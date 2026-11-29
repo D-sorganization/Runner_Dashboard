@@ -79,6 +79,22 @@ def classify_execution_result(
         )
         if fatal.failure_class == "environment_error":
             return "failed", fatal.failure_class, fatal.retryable, fatal.remediation, fatal.error
+        if (
+            run is not None
+            and run.role == "pr-remediator"
+            and opens_pr
+            and probe is not None
+            and not remote_deliverable_present(run, probe)
+        ):
+            _, marker, summary = result_line.partition("STAFF_RESULT:")
+            if marker and summary.strip().lower().startswith("blocked:"):
+                return (
+                    "failed",
+                    "unchanged_head_blocked",
+                    False,
+                    "Head was unchanged; resolve the blocker before requeuing.",
+                    summary.strip(),
+                )
         return "succeeded", "", False, "", ""
 
     diag = classify_run_failure(
