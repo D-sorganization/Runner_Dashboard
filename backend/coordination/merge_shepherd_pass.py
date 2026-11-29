@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -75,6 +77,24 @@ SHEPHERD_HOLD_LABELS = MERGE_SHEPHERD_HOLD_LABELS
 _REPO_ACCESS_DENIED = "Resource not accessible by integration"
 _REPO_NOT_VISIBLE = re.compile(r"Could not resolve to a Repository with the name '[^']+'\.")
 _PR_REF = re.compile(r"\b(?:PR\s*#|#)(\d+)\b", re.IGNORECASE)
+# Transport blips that a retry can plausibly clear: a 5xx from the API gateway and the
+# Go network errors gh passes through. Deliberately excludes 401/403/429 and the
+# pagination sentinels, which are verdicts rather than weather (#4547).
+_RETRYABLE_FETCH_STATUS = re.compile(r"\bHTTP\s+50[0-4]\b", re.IGNORECASE)
+_RETRYABLE_FETCH_MARKERS = (
+    "error connecting to api.github.com",
+    "connection reset by peer",
+    "connection refused",
+    "no such host",
+    "tls handshake timeout",
+    "i/o timeout",
+    "unexpected eof",
+)
+#: Fetch attempts per repo. UpstreamDrift, AffineDrift and Tools each cost ~50 s when
+#: GitHub 504s a large query and merge-shepherd.yml caps the job at 15 minutes, so the
+#: budget is two attempts: enough to clear a blip, not enough to risk a timeout.
+DEFAULT_FETCH_ATTEMPTS = 2
+DEFAULT_FETCH_BACKOFF_SEC = 1.0
 
 OPEN_PRS_QUERY = """
 query($owner: String!, $name: String!) {
@@ -323,6 +343,12 @@ class PassConfig:
     review_store: object | None = None
     #: ``(owner/repo, open PR count) -> drained``; asked only while the drain gate is on.
     is_drained: DrainedFn | None = None
+    #: Fetch attempts per repo for the read-only snapshot, retried only on transient
+    #: failures classified by :func:`is_retryable_fetch_error` (#4547).
+    fetch_attempts: int = DEFAULT_FETCH_ATTEMPTS
+    fetch_backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC
+    sleep: Callable[[float], None] = time.sleep
+    rng: Callable[[], float] = random.random
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -364,6 +390,8 @@ class PassSummary:
     backoff: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     inaccessible_repos: list[dict[str, str]] = field(default_factory=list)
+    #: Per-repo record of fetches that hit a transient gh failure and were retried (#4547).
+    fetch_retries: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -540,6 +568,22 @@ def is_repo_access_error(message: str) -> bool:
     """
     lines = _access_denial_lines(message)
     return bool(lines) and all(line == _REPO_ACCESS_DENIED or _REPO_NOT_VISIBLE.fullmatch(line) for line in lines)
+
+
+def is_retryable_fetch_error(message: str) -> bool:
+    """Return True only when a fetch failure is known transport noise, never a verdict.
+
+    Contract: the empty string and every unrecognised message return False, so an
+    unknown failure keeps the fatal handling it has today. The retryable class is
+    disjoint from :func:`is_repo_access_error` — a permission answer is definitive,
+    and retrying it would hide exactly the evidence #4547 needs.
+    """
+    if not message.strip():
+        return False
+    if _RETRYABLE_FETCH_STATUS.search(message):
+        return True
+    lowered = message.lower()
+    return any(marker in lowered for marker in _RETRYABLE_FETCH_MARKERS)
 
 
 def _pr_file_metadata(node: Mapping[str, Any]) -> tuple[tuple[str, ...], int, int, bool]:
@@ -956,6 +1000,45 @@ def plan_repo_pass(
     return actions, skip_rows, False
 
 
+def _fetch_repo_payload(
+    full: str,
+    config: PassConfig,
+    fetch_graphql: Callable[[str, str], Mapping[str, Any]],
+    summary: PassSummary,
+) -> Mapping[str, Any]:
+    """Fetch one repo's snapshot, retrying only known-transient gh failures (#4547).
+
+    The snapshot is read-only, so repeating it cannot arm or disarm anything twice.
+    The final failure is re-raised unchanged so ``summary.errors`` keeps its current
+    text; every repo that needed a retry is recorded in ``summary.fetch_retries``
+    whether it recovered or not, which is the evidence #4547 has been missing.
+    """
+    owner, name = full.split("/", 1)
+    errors: list[str] = []
+    while True:
+        try:
+            payload = fetch_graphql(owner, name)
+        except OSError as exc:
+            message = str(exc)
+            errors.append(message)
+            if len(errors) >= max(1, config.fetch_attempts) or not is_retryable_fetch_error(message):
+                if len(errors) > 1:
+                    summary.fetch_retries.append({"repo": full, "attempts": len(errors), "errors": list(errors)})
+                raise
+            log.warning(
+                "merge shepherd retrying %s after transient gh failure (attempt %d): %s",
+                full,
+                len(errors),
+                message,
+            )
+            config.sleep(config.rng() * config.fetch_backoff_sec * (2 ** (len(errors) - 1)))
+            continue
+        if errors:
+            summary.fetch_retries.append({"repo": full, "attempts": len(errors) + 1, "errors": list(errors)})
+            log.warning("merge shepherd recovered %s after %d transient failure(s)", full, len(errors))
+        return payload
+
+
 def run_merge_shepherd_pass(
     *,
     config: PassConfig,
@@ -968,9 +1051,8 @@ def run_merge_shepherd_pass(
     hold_rows = list(holds or ())
     summary = PassSummary()
     for full in SHEPHERD_REPOS:
-        owner, name = full.split("/", 1)
         try:
-            payload = fetch_graphql(owner, name)
+            payload = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
             if is_repo_access_error(str(exc)):
                 reason = _access_denial_lines(str(exc))[0]
@@ -1070,5 +1152,6 @@ def summary_to_json(summary: PassSummary) -> dict[str, Any]:
         "backoff": summary.backoff,
         "errors": summary.errors,
         "inaccessible_repos": summary.inaccessible_repos,
+        "fetch_retries": summary.fetch_retries,
         "escalations": summary.escalations,
     }
