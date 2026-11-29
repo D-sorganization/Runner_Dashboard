@@ -52,12 +52,12 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", SECRET)
     monkeypatch.setenv("CLAIMS_MIRROR_DB", str(tmp_path / "mirror.sqlite3"))
     monkeypatch.setenv("CLAIMS_MIRROR_REPLAY_DB", str(tmp_path / "replay.db"))
-    mirror.reset_store()
+    mirror.reset_mirror_store()
     monkeypatch.setattr(router_mod, "_replay_store", None)
     app.dependency_overrides[identity.require_fleet_peer] = lambda: "fleet-peer"
     yield TestClient(app, raise_server_exceptions=False)
     app.dependency_overrides.pop(identity.require_fleet_peer, None)
-    mirror.reset_store()
+    mirror.reset_mirror_store()
     monkeypatch.setattr(router_mod, "_replay_store", None)
 
 

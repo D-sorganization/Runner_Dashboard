@@ -223,12 +223,16 @@ a quoted block can never forge a claim, #1708) and `pull_request` (opened/reopen
 closes) update rows; anything else authenticates with zero writes. 202 `{accepted, events, applied}`. No `gh` runs
 on the request path.
 
-### `GET /api/coordination/claims/mirror?repo=&issue=` and `.../mirror/health`
+### `GET /api/coordination/claims/mirror?repo=&issue=`
 
-Mirror row (`{found, agent, session, held, source, version, as_of, updated_at}`, never a live GitHub read) and the
-freshness view. Health alerts on stated bounds only: `webhook_lag` when no authenticated delivery or reconcile
+Mirror row (`{found, agent, session, held, source, version, as_of, updated_at}`, never a live GitHub read).
+Fleet-peer read.
+
+### `GET /api/coordination/claims/mirror/health`
+
+Freshness view. Alerts on stated bounds only: `webhook_lag` when no authenticated delivery or reconcile
 success is older than `CLAIMS_MIRROR_LAG_ALERT_S` (default 900 s), `reconcile_failing` at
-`CLAIMS_MIRROR_FAILURE_ALERT` consecutive failures (default 3). Both are fleet-peer reads.
+`CLAIMS_MIRROR_FAILURE_ALERT` consecutive failures (default 3). Fleet-peer read.
 
 The periodic reconcile (`CLAIMS_MIRROR_RECONCILE_ENABLED`, default off; tick `CLAIMS_MIRROR_RECONCILE_INTERVAL_S`,
 default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_REPOS` (default

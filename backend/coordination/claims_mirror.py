@@ -440,8 +440,8 @@ def get_store() -> ClaimsMirrorStore:
         return _store
 
 
-def reset_store() -> None:
-    """Close and forget the singleton store (tests)."""
+def reset_mirror_store() -> None:
+    """Close and forget the mirror singleton (tests)."""
     global _store
     with _store_lock:
         if _store is not None:

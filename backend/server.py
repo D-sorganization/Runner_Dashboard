@@ -847,12 +847,11 @@ app.include_router(_diagnostics_logs_router.router, prefix="/api/v1/diagnostics"
 # Fleet Coordination API (epic #1192, issue #1229): sessions, messages, claims, briefing.
 from routers import coordination as _coordination_router  # noqa: E402
 
+# The claims read-model router (#4596) is nested inside the coordination router; a second
+# app.include_router would double-register its routes.
 app.include_router(_coordination_router.router)
 
 from routers import claims_mirror as _claims_mirror_router  # noqa: E402
-
-app.include_router(_claims_mirror_router.router)  # claims read-model ingest + mirror (#4596)
-
 from routers import fleet_friction as _fleet_friction_router  # noqa: E402
 
 app.include_router(_fleet_friction_router.router)  # friction ledger + owner questions

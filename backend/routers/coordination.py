@@ -478,3 +478,13 @@ async def post_provider_marker_restore(caller: Caller = WRITER) -> dict[str, Any
         payload.get("cleared_total"),
     )
     return payload
+
+
+# Claims read-model ingest + mirror routes live in their own module but ride this
+# router, so docs/coordination-api.md parity (#4596, pinned by
+# tests/api/test_coordination_job_board_docs.py) sees them on one surface.
+# Spliced as concrete APIRoutes: this Starlette defers include_router to an
+# _IncludedRouter stub that neither the parity test nor the app copy resolves.
+from routers.claims_mirror import router as _claims_mirror_router  # noqa: E402
+
+router.routes.extend(_claims_mirror_router.routes)
