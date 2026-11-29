@@ -23,7 +23,7 @@ from staff import roles as roles_mod
 from staff import scheduler as scheduler_mod
 from staff import store as store_mod
 from staff.runner import RunRequest
-from staff.schedule import in_window, next_fire, parse_cron
+from staff.schedule import in_window, next_fire, open_seconds, parse_cron
 
 LA = ZoneInfo("America/Los_Angeles")
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
@@ -120,6 +120,54 @@ def test_in_window_overnight_daytime_and_open() -> None:
     assert in_window(night, datetime(2026, 9, 23, 5, 0, tzinfo=ZoneInfo("UTC")))
     with pytest.raises(ValueError):
         in_window({"start": "22", "end": "06:00"}, _la(2026, 9, 22))
+
+
+# ── open-window accounting ───────────────────────────────────────────────
+@pytest.mark.unit
+def test_open_seconds_counts_only_the_time_the_window_is_open() -> None:
+    day = {"start": "08:00", "end": "18:00"}
+    # 21:00 -> 09:00 the next day is 12 wall-clock hours but only one open hour.
+    assert open_seconds(_la(2026, 9, 22, 21, 0), _la(2026, 9, 23, 9, 0), day) == 3600
+    # Fully inside the window it is the plain wall-clock gap.
+    assert open_seconds(_la(2026, 9, 22, 9, 0), _la(2026, 9, 22, 11, 30), day) == 9000
+    # Fully inside the closed band it is zero.
+    assert open_seconds(_la(2026, 9, 22, 19, 0), _la(2026, 9, 23, 3, 0), day) == 0
+
+
+@pytest.mark.unit
+def test_open_seconds_overnight_window_stays_open_across_midnight() -> None:
+    night = {"start": "22:00", "end": "06:00"}
+    assert open_seconds(_la(2026, 9, 22, 20, 0), _la(2026, 9, 22, 23, 30), night) == 5400
+    assert open_seconds(_la(2026, 9, 22, 23, 0), _la(2026, 9, 23, 2, 0), night) == 10800
+    # One full day of a 22:00-06:00 window holds eight open hours, split across midnight.
+    assert open_seconds(_la(2026, 9, 22, 12, 0), _la(2026, 9, 23, 12, 0), night) == 28800
+
+
+@pytest.mark.unit
+def test_open_seconds_open_window_is_the_wall_clock_gap() -> None:
+    start, end = _la(2026, 9, 22, 3, 0), _la(2026, 9, 23, 19, 30)
+    wall = int((end - start).total_seconds())
+    assert open_seconds(start, end, None) == wall
+    assert open_seconds(start, end, {"start": "", "end": ""}) == wall
+    assert open_seconds(start, end, {"start": "08:00", "end": "08:00"}) == wall
+    assert open_seconds(end, start, {"start": "08:00", "end": "18:00"}) == 0
+
+
+@pytest.mark.unit
+def test_open_seconds_agrees_with_the_shared_in_window_check() -> None:
+    """Contract (DRY): the integral and the point check cannot disagree on what is open."""
+    step = timedelta(minutes=10)
+    for window in ({"start": "08:00", "end": "18:00"}, {"start": "22:00", "end": "06:00"}, None):
+        start, end = _la(2026, 9, 20, 5, 0), _la(2026, 9, 25, 19, 0)
+        # Sum whole 10-minute buckets whose midpoint is open. Hour-aligned bounds never
+        # land on a midpoint, so each bucket is unambiguously open or closed.
+        sampled = 0
+        cursor = start
+        while cursor + step <= end:
+            if in_window(window, cursor + step / 2, "America/Los_Angeles"):
+                sampled += int(step.total_seconds())
+            cursor += step
+        assert open_seconds(start, end, window) == sampled
 
 
 # ── holds ────────────────────────────────────────────────────────────────
