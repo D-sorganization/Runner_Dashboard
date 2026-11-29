@@ -448,6 +448,7 @@ def test_auto_review_dedupe_uses_database_identity_across_path_aliases(tmp_path:
     _assert_review_database_is_intact(db)
 
 
+@pytest.mark.requires_posix
 @pytest.mark.unit
 def test_run_store_canonicalizes_alias_to_not_yet_created_database(tmp_path: Path) -> None:
     target = tmp_path / "nested" / "runs.sqlite3"
