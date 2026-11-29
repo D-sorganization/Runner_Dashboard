@@ -134,8 +134,10 @@ def test_failed_run_without_verdict() -> None:
 # which reviewed Runner_Dashboard#4767 at 1bf43d5 and approved it with one
 # [NONBLOCKING] finding. Codex CLI writes the reviewer's final message into an
 # ``item.completed`` event; Claude writes ``assistant``/``result``.
+# The dispatch host is spelled with the private-topology guard's documented
+# example, not the machine that actually ran it.
 _CODEX_EVENTS: list[dict[str, object]] = [
-    {"seq": 1, "kind": "queued", "text": "queued on DeskComputer for codex"},
+    {"seq": 1, "kind": "queued", "text": "queued on hub-a for codex"},
     {"seq": 2, "kind": "worktree", "text": "staff-worktrees/Runner_Dashboard on staff/code-reviewer-4767"},
     {"seq": 3, "kind": "start", "text": "codex (codex) in staff-worktrees/Runner_Dashboard"},
     {"seq": 4, "kind": "text", "text": "Reading additional input from stdin..."},
