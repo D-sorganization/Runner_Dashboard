@@ -144,7 +144,7 @@ def test_dry_run_logs_decisions_without_dispatch_or_arm():
     service.cycle()
     port.dispatch.assert_not_called()
     port.arm.assert_not_called()
-    assert service.status()["counts"] == {"review": 1, "arm": 1}
+    assert service.status()["counts"] == {"review": 1, "arm": 1, "clean_unarmed": 2}
 
 
 def test_live_arm_revalidates_before_mutation():

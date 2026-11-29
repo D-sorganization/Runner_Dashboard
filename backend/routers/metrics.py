@@ -18,6 +18,8 @@ _METRICS_READ = require_scope("staff.read")
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 _LABEL_RE = re.compile(r"[^a-zA-Z0-9_.:-]")
 _SNAPSHOT_OVERRIDE: Callable[[], dict[str, Any]] | None = None
+#: #4773: merges_1h reads the route-cached overload snapshot, tolerating a stale entry.
+_MERGES_CACHE_MAX_AGE_S = 600.0
 
 
 def sanitize_metric_label(value: str) -> str:
@@ -119,6 +121,9 @@ def collect_metrics_snapshot() -> dict[str, Any]:
         "activity": activity,
         "ci_fix_red_24h_zero_fix_total": int(ci_fix_red.get("count", 0)) if isinstance(ci_fix_red, dict) else 0,
         "agent_tokens": _agent_token_rows(),
+        "review_arm": _review_arm_status(),
+        "active_lanes": _active_lane_counts(),
+        "merges_1h": _merges_1h_by_repo(),
         "watchdog_rows": _watchdog_rows(nodes, in_flight=len(board.get("running", [])) + len(board.get("queued", []))),
     }
 
@@ -141,6 +146,58 @@ def _agent_token_rows() -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 - metrics must render without the identity store
         log.warning("agent token health unavailable for /api/metrics", exc_info=True)
         return []
+
+
+def _review_arm_status() -> dict[str, Any] | None:
+    """pr-remediator status (#4773); None when the in-process service is unavailable."""
+    try:
+        from staff.review_arm import runtime  # noqa: PLC0415
+
+        status = runtime.status()
+    except Exception:  # noqa: BLE001 — metrics must render without the reviewer service
+        log.warning("review-arm status unavailable for /api/metrics", exc_info=True)
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def _active_lane_counts() -> dict[str, int] | None:
+    """Live hub-registered lane sessions per repo (#4773); None if the registry fails."""
+    try:
+        from coordination.hub_sessions import list_sessions  # noqa: PLC0415
+
+        rows = list_sessions()
+    except Exception:  # noqa: BLE001 — metrics must render without the session registry
+        log.warning("hub session registry unavailable for /api/metrics", exc_info=True)
+        return None
+    counts: dict[str, int] = {}
+    for row in rows if isinstance(rows, list) else []:
+        repo = sanitize_metric_label(str(row.get("repo") or "").strip().casefold() or "unassigned")
+        counts[repo] = counts.get(repo, 0) + 1
+    return counts
+
+
+def _merges_1h_by_repo() -> dict[str, int] | None:
+    """Per-repo merged PRs in the last hour from cached overload snapshots; None on failure (#4773)."""
+    try:
+        from cache_utils import cache_get  # noqa: PLC0415
+        from coordination.overload import DEFAULT_OPEN_COUNT_THRESHOLD, overload_cache_key  # noqa: PLC0415
+        from staff.review_arm.policy import DEFAULT_REPOS  # noqa: PLC0415
+
+        out: dict[str, int] = {}
+        for repo in DEFAULT_REPOS:
+            key = overload_cache_key(repo, DEFAULT_OPEN_COUNT_THRESHOLD)
+            snapshot = cache_get(key, _MERGES_CACHE_MAX_AGE_S)
+            if not isinstance(snapshot, dict):
+                continue
+            window = (snapshot.get("windows") or {}).get("1h") or {}
+            count = window.get("merge_count")
+            if isinstance(count, bool) or not isinstance(count, int | float):
+                continue
+            out[sanitize_metric_label(repo)] = int(count)
+        return out
+    except Exception:  # noqa: BLE001 — metrics must render without the cache
+        log.warning("overload merges metric unavailable for /api/metrics", exc_info=True)
+        return None
 
 
 def render_prometheus_text(snapshot: dict[str, Any]) -> str:
@@ -220,6 +277,50 @@ def render_prometheus_text(snapshot: dict[str, Any]) -> str:
         ]
     )
     ci_slo = snapshot.get("ci_slo") or {}
+    review_arm = snapshot.get("review_arm")
+    if isinstance(review_arm, dict) and review_arm.get("enabled"):
+        arm_counts = review_arm.get("counts") or {}
+        lines += [
+            "# HELP rd_review_arm_clean_unarmed CLEAN merge-state PRs still unarmed in the last intake cycle.",
+            "# TYPE rd_review_arm_clean_unarmed gauge",
+            f"rd_review_arm_clean_unarmed {int(arm_counts.get('clean_unarmed', 0))}",
+            "# HELP rd_review_arm_escalation_ratio Share of evaluated decisions escalated in the stall window.",
+            "# TYPE rd_review_arm_escalation_ratio gauge",
+            f"rd_review_arm_escalation_ratio {float(review_arm.get('escalation_ratio') or 0.0):.4f}",
+        ]
+        scans = review_arm.get("last_complete_scan") or {}
+        if isinstance(scans, dict) and scans:
+            lines += [
+                "# HELP rd_review_arm_last_complete_scan_timestamp_seconds Last error-free scan, Unix seconds.",
+                "# TYPE rd_review_arm_last_complete_scan_timestamp_seconds gauge",
+            ]
+            for repo, stamp in sorted(scans.items()):
+                try:
+                    parsed = datetime.fromisoformat(str(stamp or "").replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=UTC)
+                lines.append(
+                    f'rd_review_arm_last_complete_scan_timestamp_seconds{{repo="{sanitize_metric_label(repo)}"}} '
+                    f"{parsed.timestamp():.0f}"
+                )
+    active_lanes = snapshot.get("active_lanes")
+    if isinstance(active_lanes, dict):
+        lines += [
+            "# HELP rd_active_lanes Live hub-registered lane sessions per repo.",
+            "# TYPE rd_active_lanes gauge",
+        ]
+        if not active_lanes:
+            lines.append("rd_active_lanes 0")
+        lines += [f'rd_active_lanes{{repo="{repo}"}} {count}' for repo, count in sorted(active_lanes.items())]
+    merges_1h = snapshot.get("merges_1h")
+    if isinstance(merges_1h, dict) and merges_1h:
+        lines += [
+            "# HELP rd_fleet_merges_1h PRs merged in the last hour per repo (from the cached overload snapshot).",
+            "# TYPE rd_fleet_merges_1h gauge",
+        ]
+        lines += [f'rd_fleet_merges_1h{{repo="{repo}"}} {count}' for repo, count in sorted(merges_1h.items())]
     activity = snapshot.get("activity") or {}
     if isinstance(activity, dict) and activity:
         lines += [

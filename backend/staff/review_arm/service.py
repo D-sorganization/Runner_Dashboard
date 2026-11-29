@@ -7,8 +7,10 @@ capability; dry-run never calls either capability.
 A cycle first processes finished review runs (verdict phase, see
 ``processor.py``), then runs intake (review dispatch / arm / escalate). The
 service publishes a status snapshot with the last intake, dispatch, verdict
-and arm times and raises one stall alert per episode when the queue is
-non-empty but nothing was dispatched or armed for ``stall_minutes``.
+and arm times, the per-repo last complete scan and the escalation ratio, and
+raises one stall alert per episode when work is indicated (queue non-empty, a
+failing source or an escalation storm) but nothing was dispatched or armed for
+``stall_minutes``.
 """
 
 from __future__ import annotations
@@ -27,10 +29,16 @@ from staff.review_arm.processor import VerdictProcessor
 log = logging.getLogger(__name__)
 
 RECENT_DECISIONS = 50
+#: #4773 storm rule: >= this share of evaluated decisions escalated across >= this many distinct CLEAN heads.
+STORM_ESCALATION_RATIO = 0.3
+STORM_CLEAN_HEADS = 10
+_OUTCOME_WINDOW_MAX = 4000
 
 
 class HubPort(Protocol):
     def candidates(self) -> Iterable[Candidate]: ...
+    def repos(self) -> tuple[str, ...]: ...  # optional (#4773): full scan list, even when empty
+
     def refresh(self, candidate: Candidate) -> Candidate: ...
     def dispatch(self, candidate: Candidate, decision: Decision) -> None: ...
     def arm(self, candidate: Candidate) -> None: ...
@@ -83,8 +91,11 @@ class ReviewArmService:
         self._queue_depth = 0
         self._recent: deque[dict[str, Any]] = deque(maxlen=RECENT_DECISIONS)
         self._stalled_since: datetime | None = None
+        self._last_complete_scan: dict[str, datetime] = {}
+        self._outcomes: deque[tuple[datetime, str, bool, bool]] = deque(maxlen=_OUTCOME_WINDOW_MAX)
 
     def status(self) -> dict[str, object]:
+        now = self._clock()
         with self._state_lock:
             return {
                 "role": "pr-remediator",
@@ -98,6 +109,8 @@ class ReviewArmService:
                 "last_arm": _iso(self._times["arm"]),
                 "queue_depth": self._queue_depth,
                 "stalled_since": _iso(self._stalled_since),
+                "last_complete_scan": {repo: _iso(ts) for repo, ts in sorted(self._last_complete_scan.items())},
+                "escalation_ratio": self._window_stats(now)[0],
                 "counts": dict(self._counts),
                 "escalations": [dict(e) for e in self._escalations],
                 "recent_decisions": [dict(d) for d in self._recent],
@@ -163,12 +176,36 @@ class ReviewArmService:
                 self._note("arm")
 
     def _intake_phase(self, counts: Counter[str], escalations: list[dict[str, str | int]]) -> int:
-        """Returns how many review obligations were deferred (queue depth)."""
+        """Returns how many review obligations were deferred (queue depth).
+
+        Candidates arrive grouped by repository (Intake contract): a repo boundary
+        proves the previous snapshot was fully consumed; a raised scan leaves its
+        repo unmarked (fail closed, #4773).
+        """
         budget = {"dispatch": self._max_dispatch, "deferred": 0}
+        last_repo: str | None = None
         for candidate in self._port.candidates():
+            if last_repo is not None and candidate.repo != last_repo:
+                self._scan_completed(last_repo)
+            last_repo = candidate.repo
             self._process(candidate, counts, escalations, budget)
+        if last_repo is not None:
+            self._scan_completed(last_repo)
+        for repo in self._declared_repos():
+            self._scan_completed(repo)  # empty or skipped repos still completed a scan
         self._note("intake")
         return budget["deferred"]
+
+    def _declared_repos(self) -> tuple[str, ...]:
+        try:
+            repos = tuple(self._port.repos())
+        except Exception:  # noqa: BLE001 — optional port capability
+            return ()
+        return repos if all(isinstance(r, str) and r for r in repos) else ()
+
+    def _scan_completed(self, repo: str) -> None:
+        with self._state_lock:
+            self._last_complete_scan[repo] = self._clock()
 
     def _process(
         self,
@@ -193,6 +230,9 @@ class ReviewArmService:
                 decision = decide(c, self._held_prs)
             key = decision.reason if decision.action == "skip" else decision.action
             counts[key] += 1
+            if c.merge_state == "CLEAN" and not c.armed and not c.in_merge_queue:
+                counts["clean_unarmed"] += 1
+            self._record_outcome(c, decision)
             log.info(
                 "review-arm %s#%s @%s: %s (%s) dry_run=%s",
                 c.repo,
@@ -238,25 +278,60 @@ class ReviewArmService:
                 budget["deferred"] += 1
             log.exception("review-arm refused %s#%s", c.repo, c.pr)
 
-    def check_stall(self) -> bool:
-        """Alert once per episode: queue non-empty, no dispatch/arm for ``stall_minutes``.
+    def _record_outcome(self, c: Candidate, decision: Decision) -> None:
+        escalated = decision.action == "escalate"
+        head_key = f"{c.repo}#{c.pr}@{c.head_sha}"
+        with self._state_lock:
+            self._outcomes.append((self._clock(), head_key, escalated, escalated and c.merge_state == "CLEAN"))
 
-        Post: returns whether the service is stalled now; progress (a dispatch or
-        arm) or an empty queue ends the episode so a later stall alerts again.
+    def _window_stats(self, now: datetime) -> tuple[float, int]:
+        """(escalation ratio, distinct CLEAN escalated heads); caller holds ``_state_lock``."""
+        cutoff = now - self._stall
+        decisions = escalated = 0
+        clean_heads: set[str] = set()
+        for at, head_key, was_escalated, was_clean_escalation in self._outcomes:
+            if at < cutoff:
+                continue
+            decisions += 1
+            if was_escalated:
+                escalated += 1
+            if was_clean_escalation:
+                clean_heads.add(head_key)
+        ratio = escalated / decisions if decisions else 0.0
+        return ratio, len(clean_heads)
+
+    def check_stall(self) -> bool:
+        """Alert once per episode: work is indicated, nothing dispatched or armed for ``stall_minutes``.
+
+        Work is indicated by a non-empty queue, a failing data source (depth
+        unmeasurable) or an escalation storm (#4773). Post: returns whether the
+        service is stalled now; progress or the end of every indication ends the
+        episode so a later stall alerts again.
         """
         now = self._clock()
         with self._state_lock:
             progress = max(t for t in (self._started, self._times["dispatch"], self._times["arm"]) if t)
-            stalled = self.enabled and self._queue_depth > 0 and now - progress >= self._stall
+            depth = self._queue_depth
+            source_error = self._counts.get("source_error", 0) > 0
+            ratio, clean_heads = self._window_stats(now)
+            storm = ratio >= STORM_ESCALATION_RATIO and clean_heads >= STORM_CLEAN_HEADS
+            pending = depth > 0 or source_error or storm
+            stalled = self.enabled and pending and now - progress >= self._stall
             first = stalled and self._stalled_since is None
             self._stalled_since = (self._stalled_since or now) if stalled else None
-            depth = self._queue_depth
         if first and self._alert is not None:
             minutes = int((now - progress).total_seconds() // 60)
+            cause = (
+                f"queue depth {depth}"
+                if depth
+                else "source error: queue not measurable"
+                if source_error
+                else f"escalation storm: {ratio:.0%} of decisions across {clean_heads} CLEAN heads"
+            )
             try:
                 self._alert(
                     "review-arm stalled",
-                    f"queue depth {depth}; no review dispatched and no PR armed for {minutes} min"
+                    f"{cause}; no review dispatched and no PR armed for {minutes} min"
                     f" (host {self.host or 'unknown'}, dry_run={self.dry_run})",
                 )
             except Exception:  # noqa: BLE001 — an alert failure must not stop the loop

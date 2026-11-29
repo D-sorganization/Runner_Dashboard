@@ -63,7 +63,8 @@ def test_dispatch_cap_defers_extra_reviews() -> None:
     service.cycle()
     assert port.dispatch.call_count == 2
     status = service.status()
-    assert status["counts"] == {"review": 2, "dispatch_cap_defer": 2}
+    # clean_unarmed (#4773) counts only fully evaluated candidates, not cap-deferred ones.
+    assert status["counts"] == {"review": 2, "dispatch_cap_defer": 2, "clean_unarmed": 2}
     assert status["queue_depth"] == 2
 
 
@@ -157,6 +158,112 @@ def test_verdict_phase_runs_before_intake_and_updates_times(tmp_path: Path) -> N
     assert status["last_verdict"] == clock.now.isoformat()
     assert status["last_arm"] == clock.now.isoformat()
     assert status["counts"] == {"verdict_arm": 1}
+
+
+def _storm_port(n_clean_escalations: int, extra_skips: int = 0) -> Mock:
+    """Mock port yielding CLEAN-head round-cap escalations plus skipped filler."""
+    port = Mock()
+    rows = [
+        candidate(100 + i, head_sha=f"{i:040x}", checks_head=f"{i:040x}", prior_runs=5, merge_state="CLEAN")
+        for i in range(n_clean_escalations)
+    ]
+    rows += [
+        candidate(500 + j, head_sha=f"{j:039d}a", checks_head=f"{j:039d}a", armed=True) for j in range(extra_skips)
+    ]
+    port.candidates.return_value = rows
+    return port
+
+
+def _stall_service(port: Mock, alerts: list, clock: Clock) -> ReviewArmService:
+    return ReviewArmService(
+        port,
+        enabled=True,
+        dry_run=False,
+        stall_minutes=30,
+        max_dispatch=0,
+        alert=lambda title, text: alerts.append((title, text)),
+        clock=clock,
+    )
+
+
+def test_source_error_stalls_even_with_zero_queue_depth() -> None:
+    port = Mock()
+    port.candidates.side_effect = RuntimeError("GraphQL unavailable")
+    alerts: list[tuple[str, str]] = []
+    clock = Clock()
+    service = _stall_service(port, alerts, clock)
+    service.cycle()
+    clock.now += timedelta(minutes=29)
+    service.cycle()
+    assert alerts == []  # still inside the stall window
+    clock.now += timedelta(minutes=3)
+    service.cycle()
+    assert len(alerts) == 1 and alerts[0][0] == "review-arm stalled"
+    assert "source error" in alerts[0][1]
+    assert service.status()["stalled_since"]
+    port.candidates.side_effect = None
+    port.candidates.return_value = []
+    service.cycle()
+    assert service.status()["stalled_since"] == ""  # recovered: source_error count cleared
+
+
+def test_escalation_storm_stalls_with_zero_queue_depth() -> None:
+    port = _storm_port(10)
+    alerts: list[tuple[str, str]] = []
+    clock = Clock()
+    service = _stall_service(port, alerts, clock)
+    service.cycle()
+    assert service.status()["queue_depth"] == 0
+    assert service.status()["escalation_ratio"] == 1.0
+    clock.now += timedelta(minutes=31)
+    service.cycle()
+    assert len(alerts) == 1
+    assert "escalation storm" in alerts[0][1]
+
+
+def test_escalation_storm_needs_both_head_count_and_ratio() -> None:
+    for kwargs in ({"n_clean_escalations": 9}, {"n_clean_escalations": 10, "extra_skips": 31}):
+        alerts: list[tuple[str, str]] = []
+        clock = Clock()
+        service = _stall_service(_storm_port(**kwargs), alerts, clock)
+        service.cycle()
+        clock.now += timedelta(hours=2)
+        service.cycle()
+        assert alerts == [], kwargs  # 9 < 10 distinct heads; 10/41 < 30% ratio
+
+
+def test_last_complete_scan_marks_grouped_repos_and_counts_clean_unarmed() -> None:
+    port = Mock()
+    port.candidates.return_value = [
+        candidate(1, repo="Runner_Dashboard"),  # CLEAN unarmed -> counted
+        candidate(2, repo="UpstreamDrift", merge_state="DIRTY"),
+        candidate(3, repo="UpstreamDrift", armed=True),
+    ]
+    clock = Clock()
+    service = ReviewArmService(port, enabled=True, dry_run=True, clock=clock)
+    service.cycle()
+    status = service.status()
+    assert status["last_complete_scan"]["Runner_Dashboard"] == clock.now.isoformat()
+    assert status["last_complete_scan"]["UpstreamDrift"] == clock.now.isoformat()
+    assert status["counts"]["clean_unarmed"] == 1
+    assert status["escalation_ratio"] == 0.0
+
+
+def test_last_complete_scan_skips_repo_whose_scan_raised() -> None:
+    port = Mock()
+
+    def rows():
+        yield candidate(1, repo="Runner_Dashboard")
+        yield candidate(2, repo="UpstreamDrift")
+        raise RuntimeError("snapshot truncated")
+
+    port.candidates.side_effect = rows
+    clock = Clock()
+    service = ReviewArmService(port, enabled=True, dry_run=True, clock=clock)
+    service.cycle()
+    scans = service.status()["last_complete_scan"]
+    assert scans["Runner_Dashboard"] == clock.now.isoformat()
+    assert "UpstreamDrift" not in scans
 
 
 def test_settings_host_is_the_enable_flag_with_kill_switch() -> None:

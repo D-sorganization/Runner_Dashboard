@@ -175,6 +175,6 @@ def test_end_to_end_dry_run_makes_no_writes_and_no_dispatch(port: tuple[RDHubPor
     service = ReviewArmService(hub, enabled=True, dry_run=True, processor=processor, held_prs=frozenset())
     service.cycle()
     status = service.status()
-    assert status["counts"] == {"review": 1, "arm": 1}, status
+    assert status["counts"] == {"review": 1, "arm": 1, "clean_unarmed": 2}, status
     assert not any(call.startswith("mutation") for call in fake.calls)
     assert hub.ledger.pending_dispatches() == []

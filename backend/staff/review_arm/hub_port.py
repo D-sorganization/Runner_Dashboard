@@ -164,6 +164,10 @@ class RDHubPort:
         return self._settings.held_prs | self.ledger.holds()
 
     # ── HubPort (intake side) ──
+    def repos(self) -> tuple[str, ...]:
+        """Full scan list so empty repos still stamp last_complete_scan (#4773)."""
+        return self._settings.repos
+
     def candidates(self) -> Iterable[Candidate]:
         source = GitHubSource(
             context=self._context,
