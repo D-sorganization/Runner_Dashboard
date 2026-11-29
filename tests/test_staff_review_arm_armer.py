@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from coordination.merge_shepherd_exact_head import HeadReviewPass
 from staff.review_arm.armer import ARM_MUTATION, GitHubArmer
 
 HEAD = "a" * 40
@@ -86,7 +87,7 @@ def _armer(gh: FakeGitHub) -> GitHubArmer:
 
 def test_arms_with_enable_auto_merge_pinned_to_head() -> None:
     gh = FakeGitHub()
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is True
     assert len(gh.mutations) == 1
     query, variables = gh.mutations[0]
@@ -115,7 +116,7 @@ def test_mutation_text_is_arm_only() -> None:
 )
 def test_refusals_make_no_mutation(kwargs: dict[str, Any], reason: str) -> None:
     gh = FakeGitHub(**kwargs)
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is False
     assert reason in out.detail
     assert gh.mutations == []
@@ -130,23 +131,32 @@ def test_held_pr_is_refused() -> None:
 
 def test_issue_4449_style_deletion_refused_unless_acknowledged() -> None:
     removed = ("articles/a.md", "articles/b.jsx")
-    assert _armer(FakeGitHub(removed=removed)).arm("AffineDrift", 7, HEAD, holds=frozenset()).armed is False
+    out = _armer(FakeGitHub(removed=removed)).arm(
+        "AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
+    assert out.armed is False
     by_label = FakeGitHub(removed=removed, labels=("deletions-acknowledged",))
-    assert _armer(by_label).arm("AffineDrift", 7, HEAD, holds=frozenset()).armed is True
+    out_label = _armer(by_label).arm(
+        "AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
+    assert out_label.armed is True
     by_body = FakeGitHub(removed=removed, body="Summary\ndeletions-acknowledged: yes\n")
-    assert _armer(by_body).arm("AffineDrift", 7, HEAD, holds=frozenset()).armed is True
+    out_body = _armer(by_body).arm(
+        "AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
+    assert out_body.armed is True
 
 
 def test_already_armed_is_not_rearmed() -> None:
     gh = FakeGitHub(armed=True)
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert (out.armed, out.detail) == (True, "already armed")
     assert gh.mutations == []
 
 
 def test_arm_error_is_reported_not_retried_or_merged() -> None:
     gh = FakeGitHub(arm_error=True)
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is False
     assert len(gh.mutations) == 1
     gh.assert_never_merged()
@@ -177,3 +187,42 @@ def test_armer_module_has_no_merge_capability() -> None:
     assert "enqueuePullRequest" not in source
     assert "pulls/{pr}/merge" not in source
     assert "arm_auto_merge" not in source
+
+
+# --- RD#4704: exact-head review pass required before arm ---
+
+
+def _review_pass(sha: str = HEAD) -> HeadReviewPass:
+    return HeadReviewPass(
+        pr=7,
+        head_sha=sha,
+        verdict="approve",
+        recorded_at="2026-11-27T00:00:00+00:00",
+        reviewer_model="gpt-6-luna",
+    )
+
+
+def test_arm_refuses_without_exact_head_review_pass() -> None:
+    gh = FakeGitHub()
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=())
+    assert out.armed is False
+    assert "no_exact_head_pass" in out.detail
+    assert gh.mutations == []
+
+
+def test_arm_refuses_when_pass_at_wrong_head() -> None:
+    gh = FakeGitHub()
+    stale_pass = HeadReviewPass(
+        pr=7, head_sha=NEW, verdict="approve", recorded_at="2026-11-27T00:00:00+00:00"
+    )
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(stale_pass,))
+    assert out.armed is False
+    assert "no_exact_head_pass" in out.detail
+    assert gh.mutations == []
+
+
+def test_arm_succeeds_with_exact_head_review_pass() -> None:
+    gh = FakeGitHub()
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
+    assert out.armed is True
+    assert len(gh.mutations) == 1

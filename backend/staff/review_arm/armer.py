@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +22,8 @@ from staff.review_arm.policy import Candidate, LiveHead, is_held
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head  # noqa: E402
 
 from scripts import automerge_guard  # noqa: E402
 
@@ -103,7 +105,15 @@ class GitHubArmer:
                 return removed
         return None
 
-    def arm(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
+    def arm(
+        self,
+        repo: str,
+        pr: int,
+        head: str,
+        *,
+        holds: frozenset[tuple[str, int]],
+        review_passes: Sequence[HeadReviewPass] = (),
+    ) -> ArmOutcome:
         """Arm squash auto-merge on ``repo#pr`` pinned to ``head``, or explain the refusal.
 
         Pre: ``head`` is the full SHA an effective approve was recorded at.
@@ -124,6 +134,8 @@ class GitHubArmer:
             refusal = "draft"
         elif node.get("headRefOid") != head:
             refusal = f"head moved (reviewed {head[:8]}, now {str(node.get('headRefOid'))[:8]})"
+        elif not pass_at_head(review_passes, pr=pr, head_sha=head)[0]:
+            refusal = "no_exact_head_pass"
         elif node.get("autoMergeRequest"):
             return ArmOutcome(True, "already armed")
         if refusal:
