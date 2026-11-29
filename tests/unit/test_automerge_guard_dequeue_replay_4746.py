@@ -33,7 +33,7 @@ pytestmark = pytest.mark.unit
 
 REPO = "o/r"
 PR = 7
-HEAD = "aabbccddeeff001122334455667788990011aabb"
+HEAD = "aabbccddeeff001122334455667788990011aabb"  # pragma: allowlist secret
 ARRIVED = "2026-11-27T09:00:00Z"
 EOF_STDERR = "gh: Post \"https://api.github.com/graphql\": unexpected EOF"
 
