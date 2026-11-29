@@ -33,6 +33,9 @@ credentials.json
 # Runtime state
 backend/.venv/
 *.pyc
+# Append-only shadow-advisory predictions (pre_pr --queue-advisory, #4684).
+# These are local measurements, not source; never commit them.
+.queue-advisory/
 # Lease + spend state written by the LeaseManager / quota singletons at
 # module import. These are per-host runtime artifacts and must never be
 # committed; tests that exercise the singletons can otherwise leak fake
