@@ -194,7 +194,13 @@ class RDHubPort:
         from staff import review  # noqa: PLC0415
 
         green, oid = required_checks_green(self.graphql(CHECKS_QUERY, {"owner": ORG, "name": c.repo, "number": c.pr}))
-        author = review.detect_author_provider(c.repo, c.pr, store=self._store, gh_probe=review.GhCliCommitProbe())
+        author = review.detect_author_provider(
+            c.repo,
+            c.pr,
+            store=self._store,
+            gh_probe=review.GhCliCommitProbe(),
+            author_login=c.author_login,
+        )
         return replace(c, checks_green=green, checks_head=oid, author_provider=author or "")
 
     def refresh(self, candidate: Candidate) -> Candidate:

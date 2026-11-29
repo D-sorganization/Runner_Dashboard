@@ -46,6 +46,24 @@ ALTERNATE_MODELS: dict[str, str] = {
     "antigravity": "gemini-3.8-flash-medium",
 }
 
+# GitHub App logins that authenticate exactly one provider (#4764). Antigravity Desktop opens
+# PRs as d-sorggeminiagent[bot] with no run-store record and no Agent-Id trailer, so the login is
+# the only provenance available to review-arm. Kept narrower on purpose than the login regex in
+# coordination.merge_shepherd_exact_head._login_provider: d-sorgcodexagent[bot] is shared by the
+# Codex and Qwen CLI lanes, and d-sorggeneralagent[bot] is the shared fleet bot, so both (plus any
+# human or external login) stay unresolved and keep escalating unknown_author (fail-closed).
+_UNAMBIGUOUS_AUTHOR_LOGINS: dict[str, str] = {
+    "d-sorggeminiagent[bot]": "antigravity",
+    "d-sorgagyagent[bot]": "antigravity",
+    "d-sorgclaudeagent[bot]": "claude",
+}
+
+
+def provider_from_author_login(login: str) -> str | None:
+    """Provider id when ``login`` names exactly one provider; None when it is shared or unknown."""
+    return _UNAMBIGUOUS_AUTHOR_LOGINS.get((login or "").strip().lower())
+
+
 # Used only until the priority file has been loaded.
 FALLBACK_P0_P1_REPOS: frozenset[str] = frozenset(
     {
@@ -207,10 +225,13 @@ def detect_author_provider(
     branch: str = "",
     store: Any = None,
     gh_probe: Any = None,
+    author_login: str = "",
 ) -> str | None:
-    """Detect the provider that created the PR from the run store or commit trailers.
+    """Detect the provider that created the PR from the run store, trailers, author login or branch.
 
-    ``RunStore.list_runs`` has no repo filter, so runs are filtered by repo here.
+    ``RunStore.list_runs`` has no repo filter, so runs are filtered by repo here. Evidence is
+    consulted strongest-first: a recorded run, then the author's own ``Agent-Id`` trailer, then a
+    single-provider App login, then the lane branch prefix (#4764).
     """
     if store is not None:
         try:
@@ -233,6 +254,10 @@ def detect_author_provider(
                     return canonical_author_provider(m.group(1).lower())
         except Exception:
             log.warning("Failed to inspect commit trailers for PR #%s in repo %s", pr_number, repo, exc_info=True)
+
+    from_login = provider_from_author_login(author_login)
+    if from_login:
+        return from_login
 
     from staff.role_provider_chains import infer_author_provider_from_branch
 
@@ -372,6 +397,7 @@ def prepare_review_params(
                 branch=branch,
                 store=store,
                 gh_probe=gh_probe,
+                author_login=str(clean_params.get("author_login") or ""),
             )
             if pr and repo
             else None
