@@ -89,11 +89,20 @@ _RETRYABLE_FETCH_MARKERS = (
     "tls handshake timeout",
     "i/o timeout",
     "unexpected eof",
+    # Go's encoding/json on a body the gateway cut short. Live on 2026-11-29: runs
+    # 46302445791 and 46295171469 each logged ["gh: HTTP 502", "unexpected end of JSON
+    # input"] for UpstreamDrift — one continuing gateway event, whose second half was
+    # unclassified and therefore fatal. It is a truncated read, never a permission answer.
+    "unexpected end of json input",
 )
 #: Fetch attempts per repo. UpstreamDrift, AffineDrift and Tools each cost ~50 s when
-#: GitHub 504s a large query and merge-shepherd.yml caps the job at 15 minutes, so the
-#: budget is two attempts: enough to clear a blip, not enough to risk a timeout.
-DEFAULT_FETCH_ATTEMPTS = 2
+#: GitHub 504s a large query and merge-shepherd.yml caps the job at 15 minutes. The
+#: budget is three attempts because the sampled blips are two events deep: the 502 and
+#: the truncated body that follows it consumed both of the two original attempts, so
+#: classifying that body would still have left the repo unrecovered. Three attempts on
+#: the worst repo is ~150 s of reads plus at most 3 s of backoff, inside the 316 s worst
+#: measured pass step and far inside the 900 s job cap (Tolerance-Change-Evidence: #4547).
+DEFAULT_FETCH_ATTEMPTS = 3
 DEFAULT_FETCH_BACKOFF_SEC = 1.0
 
 #: Per-repo scan-ledger outcomes (#4779). Every configured repo gets exactly one row per
