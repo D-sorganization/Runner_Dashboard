@@ -22,6 +22,14 @@ _NEGATED_RE = re.compile(r"\b(?:no|zero|without|none|0)\b[^\[]*\[BLOCKING\]", re
 PENDING_STATUSES = frozenset({"", "queued", "running", "preparing", "pending", "starting"})
 MAX_TEXT = 60_000
 
+#: Kinds a review run may carry its final message in. Codex CLI records it as
+#: ``item.completed``; Claude Code as ``assistant``/``result``.
+FINAL_MESSAGE_KINDS = frozenset({"result", "assistant", "item.completed"})
+#: Kinds safe to fall back on when no event carries the STAFF_RESULT contract.
+#: ``item.completed`` is excluded: Codex also emits one per executed command, so
+#: without a contract line its text is tool output, not a review body.
+FALLBACK_KINDS = frozenset({"result", "assistant"})
+
 
 def count_blocking(text: str) -> int:
     """Number of lines that carry a ``[BLOCKING]`` finding; "No [BLOCKING] findings" is none."""
@@ -41,11 +49,18 @@ class RunOutcome:
 
 
 def _final_text(events: Sequence[Mapping[str, Any]]) -> str:
-    texts = [str(e.get("text") or "") for e in events if e.get("kind") in {"result", "assistant"}]
-    for text in reversed(texts):
+    """The reviewer's final message, whichever provider kind recorded it.
+
+    Scanning only ``result``/``assistant`` returned "" for every Codex review,
+    which made the ledger grade a substantive approve as a rubber stamp and
+    suppressed the findings relay (#4251).
+    """
+    carried = [str(e.get("text") or "") for e in events if e.get("kind") in FINAL_MESSAGE_KINDS]
+    for text in reversed(carried):
         if "STAFF_RESULT" in text:
             return text[-MAX_TEXT:]
-    return texts[-1][-MAX_TEXT:] if texts else ""
+    fallback = [str(e.get("text") or "") for e in events if e.get("kind") in FALLBACK_KINDS]
+    return fallback[-1][-MAX_TEXT:] if fallback else ""
 
 
 def extract_outcome(status: str, outcome: str, events: Sequence[Mapping[str, Any]]) -> RunOutcome:
