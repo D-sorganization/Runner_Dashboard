@@ -176,7 +176,7 @@ def _queued_guard(**kw: Any) -> MergeQueueGh:
 def test_dequeue_is_attempted_when_auto_merge_request_is_null() -> None:
     """The #4746 defect: an idempotent auto-merge disarm is not a dequeue."""
     fake = MergeQueueGh(auto_merge_on=False, in_queue=True)
-    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True)
+    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True, reason="hold applies")
     assert fake.mutation_calls("dequeuePullRequest"), f"no dequeuePullRequest was issued: {error}"
     assert disarmed is True
     assert fake.in_queue is False
@@ -185,7 +185,7 @@ def test_dequeue_is_attempted_when_auto_merge_request_is_null() -> None:
 def test_still_queued_after_the_mutation_is_not_reported_as_disarmed() -> None:
     """``mergeQueueEntry == null`` readback is what licenses the success claim."""
     fake = MergeQueueGh(auto_merge_on=False, in_queue=True, dequeue_works=False)
-    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True)
+    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True, reason="hold applies")
     assert disarmed is False
     assert "merge queue" in error.lower()
 
@@ -193,14 +193,14 @@ def test_still_queued_after_the_mutation_is_not_reported_as_disarmed() -> None:
 def test_an_unreadable_queue_state_fails_closed() -> None:
     """Job 141111645728's GraphQL EOF must never read as a completed disarm."""
     fake = MergeQueueGh(auto_merge_on=True, in_queue=True, graphql_fails=True, rest_dequeue_works=False)
-    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True)
+    disarmed, error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True, reason="hold applies")
     assert disarmed is False
     assert error
 
 
 def test_rest_dequeue_route_is_used_when_graphql_has_no_node_id() -> None:
     fake = MergeQueueGh(auto_merge_on=False, in_queue=True, probe_returns_id=False)
-    disarmed, _error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True)
+    disarmed, _error = automerge_guard._try_disarm_routes(REPO, PR, fake, queue_expected=True, reason="hold applies")
     assert disarmed is True
     assert any("/merge-queue" in " ".join(c) and "DELETE" in c for c in fake.calls)
 

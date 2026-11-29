@@ -206,16 +206,19 @@ def select_reviewer_provider(
 
 
 def canonical_author_provider(provider: str) -> str:
-    """Collapse a lane-scoped Qwen id onto the ``qwen`` family key.
+    """Collapse a lane-scoped Qwen or Grok id onto its ``PROVIDER_FAMILY`` key.
 
     Lanes record ``Agent-Id: qwen`` or ``Agent-Id: qwen-<lane>`` (RM #3107
-    uses ``qwen-og-gm-rm``). Review-arm escalates ``unknown_author`` unless
-    the token is a ``PROVIDER_FAMILY`` key. Other providers are unchanged.
+    uses ``qwen-og-gm-rm``), and Grok CLI lanes name their model
+    (``grok-4.7-high``, RD#4784). Review-arm escalates ``unknown_author``
+    unless the token is a ``PROVIDER_FAMILY`` key. Other providers are unchanged.
     """
     token = provider.strip()
     lowered = token.lower()
     if lowered == "qwen" or lowered.startswith(("qwen-", "qwen/")):
         return "qwen"
+    if lowered == "grok" or lowered.startswith(("grok-", "grok/")):
+        return "grok"
     return token
 
 
