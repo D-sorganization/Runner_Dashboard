@@ -24,6 +24,7 @@ import pytest
 from agent_remediation.provider_registry import _ANTIGRAVITY_MODELS, _CURSOR_AGENT_MODELS, _QWEN_MODELS
 from staff.adapter_policies import (
     PERMISSION_BYPASS_FLAGS,
+    PERMISSION_GATE_FLAGS,
     READ_ONLY_RUN_PROVIDERS,
     unattended_argv_bypass_flags,
 )
@@ -189,7 +190,7 @@ def test_unattended_argv_carries_the_locked_flags(provider_id: str) -> None:
 @pytest.mark.parametrize("provider_id", sorted(LAUNCH_CONTRACT))
 def test_exported_headless_flags_name_the_permission_flag(provider_id: str) -> None:
     headless = set(staff_provider_specs()[provider_id].headless_flags)
-    assert {"--permission-mode", "--sandbox", "--mode", "--approval-mode"} & headless
+    assert set(PERMISSION_GATE_FLAGS) & headless
 
 
 @pytest.mark.parametrize("provider_id", sorted(EXPECTED_EXECUTABLES))
@@ -215,12 +216,43 @@ def test_build_and_chat_command_never_adopt_the_lane_session_bypass(provider_id:
 @pytest.mark.parametrize("provider_id", sorted(LAUNCH_CONTRACT))
 def test_read_only_and_resume_paths_keep_the_permission_flag(provider_id: str) -> None:
     """Resuming a session or tightening to read-only may not drop the gate."""
-    gates = ("--permission-mode", "--sandbox", "--mode", "--approval-mode")
-    flag = next(f for f in gates if f in ADAPTERS[provider_id].argv)
+    gate = ADAPTERS[provider_id].permission_gate_flag
+    assert gate is not None, provider_id
     plain = _recipe(provider_id)
     resumed = _recipe(provider_id, session_id="sess-1")
-    assert _value_after(resumed, flag) == _value_after(plain, flag)
+    assert _value_after(resumed, gate) == _value_after(plain, gate)
     assert not unattended_argv_bypass_flags(provider_id, resumed), resumed
+
+
+@pytest.mark.parametrize("provider_id", sorted(ADAPTERS))
+def test_every_adapter_declares_its_permission_gate(provider_id: str) -> None:
+    """The gate each launch needs is declared by the adapter, not guessed from argv."""
+    adapter = ADAPTERS[provider_id]
+    gate = adapter.permission_gate_flag
+    assert gate in PERMISSION_GATE_FLAGS
+    assert gate in adapter.argv
+    argv = adapter.build_command("do it", "/tmp/wt", model="m")
+    assert gate in argv, f"{provider_id}: rendered launch argv lost {gate}"
+    resumed = adapter.build_command("do it", "/tmp/wt", model="m", session_id="sess-1")
+    assert gate in resumed, f"{provider_id}: resume argv lost {gate}"
+    if provider_id in READ_ONLY_RUN_PROVIDERS:
+        read_only = adapter.build_command("inspect", "/tmp/wt", model="m", read_only=True)
+        assert gate in read_only, f"{provider_id}: read-only argv lost {gate}"
+
+
+def test_build_command_refuses_an_argv_that_lost_its_permission_gate() -> None:
+    """An empty ``{policy}`` slot drops the flag that precedes it — the gate must not go.
+
+    That drop is how a template edit could silently remove the permission gate;
+    the build_command postcondition has to fail there instead of leaving a node
+    with an interactive CLI prompt (#4783).
+    """
+    gateless = dataclasses.replace(
+        ADAPTERS["gemini"],
+        argv=("-p", "{prompt}", "--approval-mode", "{policy}", "--model", "m"),
+    )
+    with pytest.raises(AssertionError, match="permission gate"):
+        gateless.build_command("do it", "/tmp/wt")
 
 
 # ── the qwen bypass carve-out stays narrow ─────────────────────────────────

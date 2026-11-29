@@ -54,6 +54,10 @@ PERMISSION_BYPASS_FLAGS = frozenset(
 )
 # Chat turns are read-only, so they also never trust a workspace or auto-confirm.
 _CHAT_BYPASS_FLAGS = PERMISSION_BYPASS_FLAGS | {"--trust", "-y"}
+# The flag each provider CLI uses to state its permission posture. Every
+# unattended launch carries exactly one; a template edit that drops it must fail
+# at build time, not as an interactive prompt on a remote node (#4783).
+PERMISSION_GATE_FLAGS: tuple[str, ...] = ("--permission-mode", "--sandbox", "--mode", "--approval-mode")
 
 
 def unattended_argv_bypass_flags(provider_id: str, argv: Sequence[str]) -> frozenset[str]:
