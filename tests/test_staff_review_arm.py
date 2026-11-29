@@ -108,6 +108,18 @@ def test_provider_is_independent_and_only_codex_or_claude():
     assert decide(candidate(author_provider="cursor-agent")).provider in {"codex", "claude"}
 
 
+def test_qwen_author_dispatches_an_independent_reviewer():
+    """Qwen is a known family, so review-arm must not escalate unknown_author (#4755)."""
+    from staff.review import PROVIDER_FAMILY
+
+    decision = decide(candidate(author_provider="qwen"))
+    assert decision.action == "review"
+    assert decision.reason == "independent_reviewer"
+    assert decision.provider in {"codex", "claude"}
+    assert PROVIDER_FAMILY["qwen"] == "alibaba"
+    assert PROVIDER_FAMILY["qwen"] not in {PROVIDER_FAMILY["codex"], PROVIDER_FAMILY["claude"]}
+
+
 def test_exact_head_approval_arms_only_when_checks_green():
     assert decide(candidate(approved=True)).action == "arm"
     assert decide(candidate(approved=True, checks_green=False)).action == "skip"

@@ -110,6 +110,20 @@ class TestProviderSelection:
         author = detect_author_provider(repo="Runner_Dashboard", pr_number=42, store=mock_store, gh_probe=mock_gh)
         assert author == "antigravity"
 
+    def test_lane_scoped_qwen_agent_id_maps_to_qwen(self) -> None:
+        """Qwen lanes write Agent-Id: qwen-<lane>, which must still be the qwen family (#4755)."""
+        mock_store = MagicMock()
+        mock_store.list_runs.return_value = []
+        mock_gh = MagicMock()
+        mock_gh.get_commit_messages.return_value = [
+            "fix: route picker\n\nRefs #2422\n\nAgent-Id: qwen-og-gm-rm\nModel: qwen3.8-flash"
+        ]
+
+        author = detect_author_provider(
+            repo="Repository_Management", pr_number=3107, store=mock_store, gh_probe=mock_gh
+        )
+        assert author == "qwen"
+
 
 class TestVerdictParser:
     def test_valid_verdict_approve(self) -> None:

@@ -35,6 +35,7 @@ PROVIDER_FAMILY: dict[str, str] = {
     "antigravity": "google",
     "cursor-agent": "cursor",
     "ollama": "local",
+    "qwen": "alibaba",
     "grok": "xai",
     "grok-chat": "xai",  # legacy author ids on pre-registry runs
 }
@@ -186,6 +187,20 @@ def select_reviewer_provider(
     return ReviewSelection(provider=fallback_provider, model=alt_model, same_provider=True)
 
 
+def canonical_author_provider(provider: str) -> str:
+    """Collapse a lane-scoped Qwen id onto the ``qwen`` family key.
+
+    Lanes record ``Agent-Id: qwen`` or ``Agent-Id: qwen-<lane>`` (RM #3107
+    uses ``qwen-og-gm-rm``). Review-arm escalates ``unknown_author`` unless
+    the token is a ``PROVIDER_FAMILY`` key. Other providers are unchanged.
+    """
+    token = provider.strip()
+    lowered = token.lower()
+    if lowered == "qwen" or lowered.startswith(("qwen-", "qwen/")):
+        return "qwen"
+    return token
+
+
 def detect_author_provider(
     repo: str,
     pr_number: int,
@@ -205,7 +220,7 @@ def detect_author_provider(
                 if getattr(r, "pr_number", None) == pr_number or (branch and getattr(r, "branch", "") == branch):
                     prov = getattr(r, "provider", None)
                     if prov:
-                        return str(prov)
+                        return canonical_author_provider(str(prov))
         except Exception:
             log.warning("Failed to lookup run by PR #%s in repo %s", pr_number, repo, exc_info=True)
 
@@ -215,7 +230,7 @@ def detect_author_provider(
             for msg in messages:
                 m = _TRAILER_RE.search(msg)
                 if m:
-                    return m.group(1).lower()
+                    return canonical_author_provider(m.group(1).lower())
         except Exception:
             log.warning("Failed to inspect commit trailers for PR #%s in repo %s", pr_number, repo, exc_info=True)
 
