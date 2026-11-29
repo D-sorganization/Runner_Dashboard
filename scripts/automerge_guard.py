@@ -596,6 +596,7 @@ def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         ACCEPT_VERDICT,
         head_sha_matches,
+        normalize_model_token,
         withdrawn_reviewer_models,
     )
 
@@ -603,7 +604,11 @@ def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[
         return []
     at_head = [row for row in reviews if head_sha_matches(row.head_sha, head_sha)]
     withdrawn = withdrawn_reviewer_models(reviews, head_sha=head_sha)
-    blocked = [row for row in at_head if row.verdict != ACCEPT_VERDICT and row.reviewer_model not in withdrawn]
+    blocked = [
+        row
+        for row in at_head
+        if row.verdict != ACCEPT_VERDICT and normalize_model_token(row.reviewer_model) not in withdrawn
+    ]
     passed = [row for row in at_head if row.verdict == ACCEPT_VERDICT]
     if not blocked or not passed:
         return []

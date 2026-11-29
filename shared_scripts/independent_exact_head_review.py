@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any
 
 INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
@@ -147,6 +148,47 @@ def parse_issue_comments(comments: Sequence[Mapping[str, Any]]) -> list[Independ
     return rows
 
 
+def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[IndependentHeadReview]:
+    """Verdict rows from GitHub PR review objects (the REST ``/pulls/{pr}/reviews`` shape).
+
+    A CHANGES_REQUESTED submission is a formal objection bound to its commit whatever
+    its body says: the dashboard publishes its own FIX-NEEDED verdict as a
+    REQUEST_CHANGES review, so a comment-only read never sees it (#4782). Other states
+    contribute only marker verdicts from trusted publishers, the same rule as issue
+    comments (#4323). DISMISSED and APPROVED say nothing about an objection.
+    """
+    rows: list[IndependentHeadReview] = []
+    for item in reviews:
+        if not isinstance(item, Mapping):
+            continue
+        state = str(item.get("state") or "").strip().upper()
+        body = str(item.get("body") or "")
+        created_at = str(item.get("submitted_at") or "")
+        html_url = str(item.get("html_url") or "")
+        if state == "CHANGES_REQUESTED":
+            head_sha = str(item.get("commit_id") or "").strip()
+            if not head_sha:
+                continue
+            model_match = _REVIEWER_MODEL.search(body)
+            reviewer_model = model_match.group("model").strip() if model_match else comment_author_login(item)
+            rows.append(
+                IndependentHeadReview(
+                    verdict="FIX-NEEDED",
+                    head_sha=head_sha,
+                    reviewer_model=reviewer_model,
+                    created_at=created_at,
+                    html_url=html_url,
+                )
+            )
+            continue
+        if state not in {"COMMENTED", "APPROVED"} or not is_trusted_independent_reviewer_comment(item):
+            continue
+        parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url)
+        if parsed is not None:
+            rows.append(parsed)
+    return rows
+
+
 def independent_review_gate_active(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -161,17 +203,51 @@ def independent_review_gate_active(
     return False
 
 
+def _parse_stamp(stamp: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp; naive or unparseable values return ``None`` (fail closed)."""
+    text = (stamp or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else None
+
+
 def withdrawn_reviewer_models(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
 ) -> frozenset[str]:
-    """Reviewers who retracted their own verdict at ``head_sha``; an unnamed retraction retires nothing."""
-    return frozenset(
-        row.reviewer_model
-        for row in reviews
-        if row.verdict == WITHDRAWN_VERDICT and row.reviewer_model and head_sha_matches(row.head_sha, head_sha)
-    )
+    """Reviewers whose named retraction is their last word at ``head_sha`` (normalised tokens).
+
+    An unnamed retraction retires nothing, an undated one retires nothing, and — the
+    ordering rule from #4782 — a WITHDRAWN recorded *before* the reviewer's own veto
+    never clears it: retraction t=1 then objection t=2 leaves the objection standing.
+    A retraction can only retire an objection it postdates.
+    """
+    latest_withdrawal: dict[str, datetime] = {}
+    for row in reviews:
+        if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
+            continue
+        stamp = _parse_stamp(row.created_at)
+        if stamp is None:
+            continue
+        model = normalize_model_token(row.reviewer_model)
+        if model not in latest_withdrawal or stamp > latest_withdrawal[model]:
+            latest_withdrawal[model] = stamp
+    retired = set(latest_withdrawal)
+    for row in reviews:
+        if row.verdict not in VETO_VERDICTS or not head_sha_matches(row.head_sha, head_sha):
+            continue
+        model = normalize_model_token(row.reviewer_model)
+        if model not in retired:
+            continue
+        veto_stamp = _parse_stamp(row.created_at)
+        if veto_stamp is None or veto_stamp >= latest_withdrawal[model]:
+            retired.discard(model)
+    return frozenset(retired)
 
 
 def unresolved_veto_at_head(
@@ -194,7 +270,7 @@ def unresolved_veto_at_head(
         row
         for row in reviews
         if row.verdict in VETO_VERDICTS
-        and row.reviewer_model not in withdrawn
+        and normalize_model_token(row.reviewer_model) not in withdrawn
         and head_sha_matches(row.head_sha, head_sha)
         and (not author_model or models_are_independent(author_model, row.reviewer_model))
     ]
