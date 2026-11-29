@@ -55,7 +55,7 @@ class ReviewArmService:
         dry_run: bool = True,
         held_prs: frozenset[tuple[str, int]] = HELD_PRS,
         processor: VerdictProcessor | None = None,
-        max_dispatch: int = 5,
+        max_dispatch: int = 12,
         stall_minutes: int = 60,
         alert: Alert | None = None,
         host: str = "",

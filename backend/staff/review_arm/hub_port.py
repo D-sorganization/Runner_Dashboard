@@ -16,7 +16,7 @@ from dataclasses import replace
 from typing import Any, TypeVar
 
 from staff.review_arm.armer import ArmOutcome, GitHubArmer
-from staff.review_arm.github_source import LIST_QUERY, GitHubSource
+from staff.review_arm.github_source import PR_PAGE_QUERY, GitHubSource, graphql_error_suffix
 from staff.review_arm.intake import Backoff, Intake
 from staff.review_arm.ledger import Ledger
 from staff.review_arm.policy import Candidate, Decision, LiveHead
@@ -149,7 +149,7 @@ class RDHubPort:
         except gh_client.GhRateLimited as exc:
             raise Backoff(f"GitHub rate limited; retry after {exc.retry_after_seconds}s") from exc
         if not isinstance(payload, Mapping) or payload.get("errors") or not isinstance(payload.get("data"), Mapping):
-            raise OSError("GitHub GraphQL response unavailable")
+            raise OSError(f"GitHub GraphQL response unavailable{graphql_error_suffix(payload)}")
         return payload["data"]
 
     def rest_get(self, path: str) -> Any:
@@ -168,7 +168,9 @@ class RDHubPort:
         source = GitHubSource(
             context=self._context,
             confirm=self._confirm,
-            query=lambda owner, repo: self.graphql(LIST_QUERY, {"owner": owner, "name": repo}),
+            query=lambda owner, repo, after: self.graphql(
+                PR_PAGE_QUERY, {"owner": owner, "name": repo, "after": after}
+            ),
         )
         return Intake(source, repos=self._settings.repos, held_prs=self.holds()).candidates()
 

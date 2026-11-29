@@ -95,7 +95,7 @@ def test_snapshot_author_login_reaches_the_candidate() -> None:
     source = GitHubSource(
         context=lambda c: c,
         confirm=lambda c: c,
-        query=lambda owner, repo: data,
+        query=lambda owner, repo, after: data,
     )
     assert [c.author_login for c in source.list_open("UpstreamDrift")] == ["d-sorggeminiagent[bot]"]
 

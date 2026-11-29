@@ -393,8 +393,8 @@ def test_intake_does_not_treat_optional_rollup_failure_as_required_failure():
 
 
 def test_list_query_requests_completeness_evidence():
-    """The str.replace patches on the shepherd query must apply, or every cycle fails closed silently."""
-    from staff.review_arm.github_source import LIST_QUERY
+    """The slim #4772 snapshot must still carry label and pagination completeness evidence."""
+    from staff.review_arm.github_source import PR_PAGE_QUERY
 
-    assert "labels(first: 100) { pageInfo { hasNextPage }" in LIST_QUERY
-    assert "pullRequests(states: OPEN, first: 100) {\n      pageInfo { hasNextPage }\n      nodes" in LIST_QUERY
+    assert "labels(first: 100) { pageInfo { hasNextPage }" in PR_PAGE_QUERY
+    assert "pageInfo { hasNextPage endCursor }" in PR_PAGE_QUERY
