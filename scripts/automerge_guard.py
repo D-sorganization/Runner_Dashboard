@@ -523,6 +523,20 @@ def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return rows
 
 
+def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
+    """The SHAs recorded on ``repo#pr``'s commits: heads this PR has actually had.
+
+    Used to tell a stale-but-real verdict (pinned to a superseded head, retired by
+    the push) from one pinned to a SHA the PR never had — a typo or a fabrication,
+    which no push can retire. Failing to read it must not change any verdict the
+    current head accepts, so an empty result disables that extra check.
+    """
+    payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
+    if not isinstance(payload, list):
+        raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+    return [str(item.get("sha")) for item in payload if isinstance(item, dict) and item.get("sha")]
+
+
 def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _PullRequest) -> tuple[list[str], str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
@@ -547,6 +561,13 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return ["independent exact-head review state is unreadable"], "", ""
+    try:
+        commit_shas = _commit_shas(run, repo, pr)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        # Head history unknown: the stale-vs-typo distinction cannot be made, so the
+        # verdict reads keep their pre-existing (prefix-only) semantics.
+        commit_shas = []
+    known_shas = [pull.head_sha, *commit_shas] if commit_shas else []
     author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
     reviews = parse_issue_comments(comments)
     reasons = independent_review_hold_reason(
@@ -554,6 +575,7 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         head_sha=pull.head_sha,
         author_model=author_model,
         labels=pull.labels,
+        known_shas=known_shas,
     )
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
     verdict, approval_link = latest_independent_verdict_at_head(reviews, head_sha=pull.head_sha, author_model=author_model)
@@ -903,7 +925,8 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
     3. auto-merge disabled by a non-bot account more recently than the head
        commit — a reviewer said no and nobody has pushed since
     4. the diff deletes tracked files with no acknowledgement
-    5. an independent exact-head review is ``FIX-NEEDED`` at the current head
+    5. an independent exact-head review is ``FIX-NEEDED`` at the current head, or
+       pinned to a SHA the PR never had (a typo cannot be retired by a push)
     6. the PR body references closing the active coordination board
 
     Fails closed: any error computing the verdict returns ``held=True``.

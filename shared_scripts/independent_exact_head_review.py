@@ -172,6 +172,42 @@ def latest_independent_verdict_at_head(
     return latest.verdict, latest.html_url
 
 
+def _unbound_fix_needed_reasons(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    known_shas: Sequence[str],
+) -> list[str]:
+    """Hold reasons for blocking verdicts that cite a SHA this PR never had.
+
+    ``head_sha_matches`` retires a stale verdict on every push because the author
+    may have fixed and moved the head. That is fair only while the cited SHA names
+    a head the PR actually had; a mistyped or fabricated SHA matches no head, so
+    the objection can never be answered by a push and must not silently disappear
+    behind a later PASS. The check is inert while ``known_shas`` is empty: without
+    head history, a stale verdict and a typo cannot be told apart.
+    """
+    if not known_shas:
+        return []
+    reasons: list[str] = []
+    for row in reviews:
+        if row.verdict != "FIX-NEEDED" or not row.reviewer_model:
+            continue
+        if author_model and not models_are_independent(author_model, row.reviewer_model):
+            continue
+        if head_sha_matches(row.head_sha, head_sha):
+            continue
+        if any(head_sha_matches(row.head_sha, known) for known in known_shas):
+            continue
+        reasons.append(
+            f"independent exact-head review FIX-NEEDED@{row.head_sha} cites a SHA matching neither "
+            f"the current head nor any head in this PR's recorded history "
+            f"(possible verdict typo; a push cannot retire it)"
+        )
+    return reasons
+
+
 def independent_review_hold_reason(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -179,14 +215,22 @@ def independent_review_hold_reason(
     author_model: str,
     labels: Sequence[str] = (),
     unreadable: bool = False,
+    known_shas: Sequence[str] = (),
 ) -> list[str]:
-    """Signal 5: independent exact-head verdicts at the current head gate arm and merge."""
+    """Signal 5: independent exact-head verdicts at the current head gate arm and merge.
+
+    ``known_shas`` names the heads this PR has actually had (its current head plus
+    the SHAs recorded on its commits). When supplied, an independent FIX-NEEDED
+    pinned to a SHA outside that set holds the PR instead of vanishing as if it
+    were a stale verdict retired by a push.
+    """
     if unreadable:
         return ["independent exact-head review state is unreadable"]
     if not independent_review_gate_active(reviews, author_model=author_model, labels=labels):
         return []
     if not head_sha:
         return ["PR head SHA is unknown; independent exact-head review cannot be verified"]
+    unbound = _unbound_fix_needed_reasons(reviews, head_sha=head_sha, author_model=author_model, known_shas=known_shas)
     if not author_model:
         fix_at_head = [
             row
@@ -195,10 +239,10 @@ def independent_review_hold_reason(
         ]
         if fix_at_head:
             return [f"independent exact-head review is FIX-NEEDED at {head_sha}"]
-        return ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
+        return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
     verdict, detail = latest_independent_verdict_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if verdict == "FIX-NEEDED":
-        return [f"independent exact-head review is FIX-NEEDED at {head_sha}"]
+        return [f"independent exact-head review is FIX-NEEDED at {head_sha}"] + unbound
     if verdict == "PASS":
-        return []
-    return [f"no independent exact-head verdict at current head ({detail})"]
+        return unbound
+    return unbound or [f"no independent exact-head verdict at current head ({detail})"]
