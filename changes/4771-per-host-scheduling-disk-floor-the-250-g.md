@@ -4,8 +4,8 @@ summary: "Per-host scheduling disk floor: the 250 GB data-volume host (owner-app
 ---
 
 The owner approved (2026-11-29) a per-host scheduling disk floor so the 250 GB
-data-volume host keeps its standing 10 GiB inhibit floor while DeskComputer,
-ControlTower and OGLaptop keep the 30 GiB default. `backend/host_volume.py`
+data-volume host keeps its standing 10 GiB inhibit floor while the other fleet
+hosts keep the 30 GiB default. `backend/host_volume.py`
 gains `HOST_VOLUME_MIN_FREE_GB_BY_HOST` plus `host_volume_min_free_gb()`: when
 no explicit `min_free_gb` argument is passed, `evaluate_host_volume_alarm` and
 the probe's failure path resolve the floor as per-host override > env knob >
