@@ -37,6 +37,7 @@ PROVIDER_FAMILY: dict[str, str] = {
     "ollama": "local",
     "grok": "xai",
     "grok-chat": "xai",  # legacy author ids on pre-registry runs
+    "qwen": "alibaba",
 }
 
 # Alternates must be CLI-accepted ids or aliases; a provider without an entry reviews on its default model.
