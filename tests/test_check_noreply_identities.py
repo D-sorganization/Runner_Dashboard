@@ -22,6 +22,8 @@ ALLOWLIST = load_allowlist(_ALLOWLIST_PATH)
 
 GENERAL_EMAIL = "289268526+d-sorggeneralagent[bot]@users.noreply.github.com"
 CLAUDE_EMAIL = "289268093+d-sorgclaudeagent[bot]@users.noreply.github.com"
+# Merge of #4754 (bb33f51) was authored by this app and failed merge_group run 46241490487.
+RUNNER_DASHBOARD_EMAIL = "275798569+d-sorg-runner-dashboard[bot]@users.noreply.github.com"
 UNNUMBERED_CURSOR = "d-sorgcursoragent[bot]@users.noreply.github.com"
 UNNUMBERED_GEMINI = "d-sorggeminiagent[bot]@users.noreply.github.com"
 UNKNOWN_EMAIL = "106227221+derHoizer@users.noreply.github.com"
@@ -30,6 +32,15 @@ UNKNOWN_EMAIL = "106227221+derHoizer@users.noreply.github.com"
 def test_allowlisted_numbered_noreply_passes() -> None:
     assert validate_noreply_email(GENERAL_EMAIL, ALLOWLIST) is None
     assert validate_noreply_email(CLAUDE_EMAIL, ALLOWLIST) is None
+
+
+def test_runner_dashboard_merge_bot_passes_noreply_guard() -> None:
+    """The app that writes merge commits must be allowlisted.
+
+    main bb33f51 failed the noreply guard because its author was
+    d-sorg-runner-dashboard[bot], which then failed Main CI auto-release.
+    """
+    assert validate_noreply_email(RUNNER_DASHBOARD_EMAIL, ALLOWLIST) is None
 
 
 def test_unnumbered_noreply_fails() -> None:
