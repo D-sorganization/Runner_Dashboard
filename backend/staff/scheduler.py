@@ -138,8 +138,12 @@ class StaffScheduler:
         mark_scheduler_started()
         log.info("staff scheduler started (tick %.0fs)", self.tick_seconds)
 
-    def stop(self) -> None:
+    def stop(self, join_timeout: float = 0.0) -> None:
+        """Signal the ticker to stop; optionally wait up to ``join_timeout`` for its exit (#4750)."""
         self._stop.set()
+        thread = self._thread
+        if join_timeout > 0 and thread is not None:
+            thread.join(join_timeout)
 
     @property
     def running(self) -> bool:

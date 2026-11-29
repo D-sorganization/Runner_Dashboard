@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import graceful_shutdown
 from staff.workspace import rm_root
 
 DEFAULT_TIMEOUT = 120
@@ -120,18 +121,38 @@ def _rm_env() -> dict[str, str]:
 
 
 def run_argv(argv: list[str], cwd: Path, timeout: float = DEFAULT_TIMEOUT) -> ScriptResult:
+    """One tracked RM-script subprocess; the #4750 shutdown sweep can end it early.
+
+    Popen instead of ``subprocess.run`` so the child's pid is reachable while it
+    runs: on POSIX it leads its own session, letting the sweep (or the timeout
+    kill) take the script and its ``gh`` grandchildren down together, which is
+    what releases the calling thread before systemd's TimeoutStopSec.
+    """
+    popen_kwargs: dict[str, Any] = {}
+    if os.name == "posix":
+        popen_kwargs["start_new_session"] = True
     try:
-        r = subprocess.run(
+        proc = subprocess.Popen(
             argv,
             cwd=str(cwd),
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             env=_rm_env(),
+            **popen_kwargs,
         )  # noqa: S603
-        return ScriptResult(r.returncode, r.stdout or "", r.stderr or "")
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         return ScriptResult(130, "", str(exc))
+    graceful_shutdown.track_process(proc)
+    try:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            graceful_shutdown.kill_process_tree(proc)
+            return ScriptResult(130, "", str(exc))
+        return ScriptResult(proc.returncode, stdout or "", stderr or "")
+    finally:
+        graceful_shutdown.untrack_process(proc)
 
 
 def run_module(module: str, *args: str, root: Path | None = None, timeout: float = DEFAULT_TIMEOUT) -> ScriptResult:

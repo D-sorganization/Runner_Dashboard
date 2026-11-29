@@ -2984,9 +2984,24 @@ def _acquire_leader_lock() -> bool:
 
 # Runner routing audit refresh route extracted to routers/diagnostics.py (issue #360).
 
+import graceful_shutdown  # noqa: E402
+
 
 @app.on_event("startup")
 async def _startup() -> None:
+    """Capture every background task the startup path spawns (#4750).
+
+    The capture window is what the lifespan-shutdown sweep later cancels, so no
+    ``create_task`` call site — here or inside a ``start_*`` helper — can escape it.
+    """
+    graceful_shutdown.begin_task_capture()
+    try:
+        await _startup_background()
+    finally:
+        graceful_shutdown.end_task_capture()
+
+
+async def _startup_background() -> None:
     """Initialize HTTP clients and notify systemd on startup (issue #364)."""
     if os.environ.get("RUNNER_DASHBOARD_DEMO") == "1":
         log.info("Demo mode enabled; skipping external clients and background workers")
@@ -3164,11 +3179,17 @@ async def _startup() -> None:
 
 @app.on_event("shutdown")
 async def _shutdown() -> None:
-    """Close pooled HTTP clients on shutdown (issue #364)."""
+    """Cancel background work within the grace budget, then close clients (issue #364, #4750).
+
+    Pre-fix this only closed the pooled HTTP clients: the startup loops, staff
+    scheduler, review-arm and live ``agent_communicate`` children outlived
+    SIGTERM until systemd's TimeoutStopSec killed the unit mid-GitHub-write.
+    """
+    report = await graceful_shutdown.shutdown_all()
     _usage_metrics_router.get_usage_tracker().flush()
     await shutdown_http_clients()
     _BROWSER_ACCESS_VALIDATOR.close()
-    log.info("Closed pooled HTTP clients")
+    log.info("Closed pooled HTTP clients after background sweep %s", report)
 
 
 # ─── Drain mode (issue #711) ──────────────────────────────────────────────────
@@ -3215,8 +3236,8 @@ async def undrain_endpoint(
 def _read_uvicorn_env_config() -> dict[str, int]:
     """Read uvicorn tuning knobs from environment variables (#393).
 
-    Returns a dict with ``workers``, ``limit_concurrency`` and
-    ``timeout_keep_alive``.
+    Returns a dict with ``workers``, ``limit_concurrency``,
+    ``timeout_keep_alive`` and ``timeout_graceful_shutdown`` (#4750).
     """
 
     def _int_env(name: str, default: int) -> int:
@@ -3233,6 +3254,9 @@ def _read_uvicorn_env_config() -> dict[str, int]:
         "workers": _int_env("WORKERS", 1),
         "limit_concurrency": _int_env("LIMIT_CONCURRENCY", 200),
         "timeout_keep_alive": _int_env("TIMEOUT_KEEP_ALIVE", 5),
+        # #4750: without this uvicorn waits *forever* for open SSE/WS peers on
+        # SIGTERM, which is how auto-deploy reached systemd's 90s TimeoutStopSec.
+        "timeout_graceful_shutdown": _int_env("TIMEOUT_GRACEFUL_SHUTDOWN", 2),
     }
 
 
@@ -3314,6 +3338,7 @@ if __name__ == "__main__":
         workers=_uvicorn_cfg["workers"],
         limit_concurrency=_uvicorn_cfg["limit_concurrency"],
         timeout_keep_alive=_uvicorn_cfg["timeout_keep_alive"],
+        timeout_graceful_shutdown=_uvicorn_cfg["timeout_graceful_shutdown"],
         proxy_headers=False,
     )
 # ci-trigger

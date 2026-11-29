@@ -5,7 +5,9 @@
 # then escalates to SIGKILL if needed.
 set -euo pipefail
 
-DRAIN_TIMEOUT_S="${DRAIN_TIMEOUT_S:-30}"
+# Issue #4750: the dashboard now exits itself within a ~5 s grace; a long wait
+# here only delays systemd's final cleanup and keeps auto-deploy stalls visible.
+DRAIN_TIMEOUT_S="${DRAIN_TIMEOUT_S:-8}"
 DASHBOARD_PID="${MAINPID:-}"
 
 if [[ -z "$DASHBOARD_PID" ]]; then
