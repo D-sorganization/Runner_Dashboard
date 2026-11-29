@@ -4,8 +4,9 @@ The only mutation this module can send is ``enablePullRequestAutoMerge`` with
 ``expectedHeadOid`` pinned to the reviewed head. There is no merge, enqueue,
 admin or REST-merge path, and no fallback to one: a refused arm is reported.
 Before arming it re-reads the PR and refuses a moved head, a closed or draft
-PR, a hold label or held PR, incomplete label data, and unacknowledged file
-deletions (RD #4449: the guard's ``deletions-acknowledged`` label/body rule).
+PR, a hold label or held PR, incomplete label data, unacknowledged file
+deletions (RD #4449: the guard's ``deletions-acknowledged`` label/body rule) and
+a head that still carries an unresolved FIX-NEEDED or BLOCKED verdict (#4778).
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ log = logging.getLogger(__name__)
 
 ORG = "D-sorganization"
 MAX_FILE_PAGES = 30  # 3000 files; a larger diff is refused rather than partly checked
+MAX_COMMENT_PAGES = 10  # 1000 comments; a PR with more has no trustworthy veto history
 
 PR_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -103,6 +105,38 @@ class GitHubArmer:
                 return removed
         return None
 
+    def _standing_veto(self, repo: str, pr: int, head: str) -> str:
+        """Why this head may not be armed over a reviewer's objection, or ``""``.
+
+        Review-arm only saw objections from runs it dispatched itself; a FIX-NEEDED recorded
+        elsewhere on GitHub was invisible here, which is how UD#16059 was armed hours after its
+        objection (#4778). Incomplete history is a refusal, never a silent pass.
+        """
+        from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+            parse_issue_comments,
+            unresolved_veto_at_head,
+        )
+
+        comments: list[Any] = []
+        try:
+            for page in range(1, MAX_COMMENT_PAGES + 1):
+                rows = self._rest_get(f"/repos/{self._owner}/{repo}/issues/{pr}/comments?per_page=100&page={page}")
+                if not isinstance(rows, list):
+                    return "reviewer verdict history is unreadable; not armed"
+                comments += [r for r in rows if isinstance(r, Mapping)]
+                if len(rows) < 100:
+                    veto = unresolved_veto_at_head(parse_issue_comments(comments), head_sha=head)
+                    if veto is None:
+                        return ""
+                    return (
+                        f"unresolved exact-head {veto.verdict}@{veto.head_sha[:8]} from "
+                        f"{veto.reviewer_model or 'an unnamed reviewer'} still stands at this head; "
+                        "a later PASS does not retire it (#4778)"
+                    )
+        except Exception as exc:  # noqa: BLE001 — an unreadable history never authorises an arm
+            return f"reviewer verdict history unavailable; not armed: {exc}"[:300]
+        return "reviewer verdict history is incomplete; not armed"
+
     def arm(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
         """Arm squash auto-merge on ``repo#pr`` pinned to ``head``, or explain the refusal.
 
@@ -128,6 +162,9 @@ class GitHubArmer:
             return ArmOutcome(True, "already armed")
         if refusal:
             return ArmOutcome(False, refusal)
+        veto = self._standing_veto(repo, pr, head)
+        if veto:
+            return ArmOutcome(False, veto)
         removed = self._removed_files(repo, pr)
         lowered = {label.strip().lower() for label in labels or ()}
         if removed is None:

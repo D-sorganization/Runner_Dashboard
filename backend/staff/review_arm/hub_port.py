@@ -111,6 +111,10 @@ def review_prompt(c: Candidate, round_no: int) -> str:
     )
     return (
         f"Review PR #{c.pr} in {c.repo} at head {c.head_sha}. {focus} "
+        "Preflight: read this PR's existing verdict comments and reviews first; if any "
+        "FIX-NEEDED or BLOCKED verdict is still recorded at this exact head, do not approve "
+        f"and do not arm it — a later PASS cannot retire it, so report the standing objection "
+        f"and end with escalate (#4778). "
         "Tag every finding [BLOCKING] or [NONBLOCKING] and cite file:line; name the tests you ran or read. "
         "Read only: do not comment on, approve or merge the PR (the hub relays your final message). "
         f"End with 'STAFF_RESULT: review approve|changes|escalate #{c.pr} @{c.head_sha[:7]}'."

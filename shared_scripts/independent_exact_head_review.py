@@ -12,8 +12,15 @@ INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
 RUNNER_DASHBOARD_BOT_LOGIN = "d-sorg-runner-dashboard[bot]"
 TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN})
 
+#: The only verdict that clears a review gate.
+ACCEPT_VERDICT = "PASS"
+#: Verdicts that object to a head and hold it until it is answered.
+VETO_VERDICTS = frozenset({"FIX-NEEDED", "BLOCKED"})
+#: A rejecting reviewer's own retraction; it retires their veto and approves nothing.
+WITHDRAWN_VERDICT = "WITHDRAWN"
+
 _VERDICT_AT_SHA = re.compile(
-    r"(?P<verdict>FIX-NEEDED|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
     re.IGNORECASE,
 )
 _REVIEWER_MODEL = re.compile(
@@ -154,17 +161,64 @@ def independent_review_gate_active(
     return False
 
 
+def withdrawn_reviewer_models(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+) -> frozenset[str]:
+    """Reviewers who retracted their own verdict at ``head_sha``; an unnamed retraction retires nothing."""
+    return frozenset(
+        row.reviewer_model
+        for row in reviews
+        if row.verdict == WITHDRAWN_VERDICT and row.reviewer_model and head_sha_matches(row.head_sha, head_sha)
+    )
+
+
+def unresolved_veto_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str = "",
+) -> IndependentHeadReview | None:
+    """The standing objection at ``head_sha``, or ``None`` when the head is clear.
+
+    Arrival-order ranking lets one shallow PASS erase a detailed objection written against the
+    very commit it names, which is how UD#16059 merged (#4778). Only a push (the objection stops
+    matching the moved head) or an explicit WITHDRAWN from the same reviewer retires it. Without
+    ``author_model`` every named reviewer's objection binds.
+    """
+    if not head_sha:
+        return None
+    withdrawn = withdrawn_reviewer_models(reviews, head_sha=head_sha)
+    vetoes = [
+        row
+        for row in reviews
+        if row.verdict in VETO_VERDICTS
+        and row.reviewer_model not in withdrawn
+        and head_sha_matches(row.head_sha, head_sha)
+        and (not author_model or models_are_independent(author_model, row.reviewer_model))
+    ]
+    if not vetoes:
+        return None
+    return min(vetoes, key=lambda row: row.created_at or "")
+
+
 def latest_independent_verdict_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
     author_model: str,
 ) -> tuple[str | None, str]:
-    """Return the latest eligible verdict at ``head_sha``, or (None, detail) when absent."""
+    """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
+    veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
+    if veto is not None:
+        return veto.verdict, veto.html_url
     eligible = [
         row
         for row in reviews
-        if models_are_independent(author_model, row.reviewer_model) and head_sha_matches(row.head_sha, head_sha)
+        if row.verdict == ACCEPT_VERDICT
+        and models_are_independent(author_model, row.reviewer_model)
+        and head_sha_matches(row.head_sha, head_sha)
     ]
     if not eligible:
         return None, "no_independent_verdict_at_head"
@@ -192,7 +246,7 @@ def _unbound_fix_needed_reasons(
         return []
     reasons: list[str] = []
     for row in reviews:
-        if row.verdict != "FIX-NEEDED" or not row.reviewer_model:
+        if row.verdict not in VETO_VERDICTS or not row.reviewer_model:
             continue
         if author_model and not models_are_independent(author_model, row.reviewer_model):
             continue
@@ -201,7 +255,7 @@ def _unbound_fix_needed_reasons(
         if any(head_sha_matches(row.head_sha, known) for known in known_shas):
             continue
         reasons.append(
-            f"independent exact-head review FIX-NEEDED@{row.head_sha} cites a SHA matching neither "
+            f"independent exact-head review {row.verdict}@{row.head_sha} cites a SHA matching neither "
             f"the current head nor any head in this PR's recorded history "
             f"(possible verdict typo; a push cannot retire it)"
         )
@@ -232,17 +286,13 @@ def independent_review_hold_reason(
         return ["PR head SHA is unknown; independent exact-head review cannot be verified"]
     unbound = _unbound_fix_needed_reasons(reviews, head_sha=head_sha, author_model=author_model, known_shas=known_shas)
     if not author_model:
-        fix_at_head = [
-            row
-            for row in reviews
-            if row.verdict == "FIX-NEEDED" and row.reviewer_model and head_sha_matches(row.head_sha, head_sha)
-        ]
-        if fix_at_head:
-            return [f"independent exact-head review is FIX-NEEDED at {head_sha}"]
+        veto = unresolved_veto_at_head(reviews, head_sha=head_sha)
+        if veto is not None:
+            return [f"independent exact-head review is {veto.verdict} at {head_sha}"]
         return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
     verdict, detail = latest_independent_verdict_at_head(reviews, head_sha=head_sha, author_model=author_model)
-    if verdict == "FIX-NEEDED":
-        return [f"independent exact-head review is FIX-NEEDED at {head_sha}"] + unbound
-    if verdict == "PASS":
+    if verdict in VETO_VERDICTS:
+        return [f"independent exact-head review is {verdict} at {head_sha}"] + unbound
+    if verdict == ACCEPT_VERDICT:
         return unbound
     return unbound or [f"no independent exact-head verdict at current head ({detail})"]

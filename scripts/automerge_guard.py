@@ -593,13 +593,18 @@ def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[
     onto the merge queue (#4746, replay of UD#15983/#15986).
     """
     _repo_root_on_path()
-    from shared_scripts.independent_exact_head_review import head_sha_matches  # noqa: PLC0415
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        ACCEPT_VERDICT,
+        head_sha_matches,
+        withdrawn_reviewer_models,
+    )
 
     if not head_sha:
         return []
     at_head = [row for row in reviews if head_sha_matches(row.head_sha, head_sha)]
-    blocked = [row for row in at_head if row.verdict != "PASS"]
-    passed = [row for row in at_head if row.verdict == "PASS"]
+    withdrawn = withdrawn_reviewer_models(reviews, head_sha=head_sha)
+    blocked = [row for row in at_head if row.verdict != ACCEPT_VERDICT and row.reviewer_model not in withdrawn]
+    passed = [row for row in at_head if row.verdict == ACCEPT_VERDICT]
     if not blocked or not passed:
         return []
     first = min(blocked, key=lambda row: row.created_at or "")

@@ -69,21 +69,30 @@ def pass_at_head(
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
 ) -> tuple[bool, str]:
-    """Return whether the latest verdict at ``head_sha`` is a fresh approve."""
+    """Whether the governing verdict at ``head_sha`` is a fresh approve.
+
+    A reject recorded against this head holds it until the head moves, so a later approve
+    cannot retire it by arriving second; only that reviewer's own withdrawal clears it (#4778).
+    """
     known_shas = tuple(row.head_sha for row in passes)
     at_head = [
         row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
     ]
     if not at_head:
         return False, "missing_pass_at_head"
-    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in at_head]
+    withdrawn = {row.reviewer_model for row in at_head if row.verdict == "withdraw" and row.reviewer_model}
+    vetoed = [
+        row for row in at_head if row.verdict not in {"approve", "withdraw"} and row.reviewer_model not in withdrawn
+    ]
+    if vetoed:
+        return False, "rejected_at_head"
+    approved = [row for row in at_head if row.verdict == "approve"]
+    if not approved:
+        return False, "missing_pass_at_head"
+    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
     if any(stamp is None for _, stamp in dated):
         return False, "pass_timestamp_unparseable"
-    latest, recorded = max(
-        dated, key=lambda item: (item[1] or datetime.min.replace(tzinfo=UTC), item[0].verdict != "approve")
-    )
-    if latest.verdict != "approve":
-        return False, "rejected_at_head"
+    _, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
     if recorded is None:
         return False, "pass_timestamp_unparseable"
     clock = now if now is not None else datetime.now(tz=UTC)
@@ -268,22 +277,36 @@ def collect_review_passes_from_comments(
     for c in comments:
         if not isinstance(c, Mapping):
             continue
+        reviewer_login = str((c.get("author") or {}).get("login") or "")
         body = str(c.get("body") or "")
         unquoted = _strip_quoted_text(body)
         # This is the publisher's visible comment format, not a STAFF_RESULT line.
         if "Independent Exact-Head Acceptance Review" in unquoted:
             # Bold heading form (#4708): ``**Independent ... — FIX-NEEDED** @sha``.
             match = re.search(
-                r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED)\s+@([0-9a-fA-F]{7,40})\b"
-                r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED)\*\*\s*@([0-9a-fA-F]{7,40})\b",
+                r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s+@([0-9a-fA-F]{7,40})\b"
+                r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
                 unquoted,
                 re.IGNORECASE | re.MULTILINE,
             )
             if match:
                 plain = match.group(1) is not None
-                verdict_word = match.group(1) if plain else match.group(3)
+                verdict_word = (match.group(1) if plain else match.group(3)).upper()
                 sha = match.group(2) if plain else match.group(4)
-                decision = "approve" if verdict_word.upper() == "PASS" else "changes"
+                if verdict_word == "WITHDRAWN":
+                    # A retraction is neither an approval nor an objection; it only
+                    # retires the same reviewer's standing veto (pass_at_head, #4778).
+                    rows.append(
+                        HeadReviewPass(
+                            pr=pr,
+                            head_sha=sha,
+                            verdict="withdraw",
+                            recorded_at=str(c.get("createdAt") or ""),
+                            reviewer_model=reviewer_login,
+                        )
+                    )
+                    continue
+                decision = "approve" if verdict_word == "PASS" else "changes"
                 body = f"STAFF_RESULT: review {decision} #{pr} @{sha}"
         verdict = parse_review_verdict(body)
         if verdict.status != "succeeded" or not verdict.head_sha:
@@ -293,7 +316,6 @@ def collect_review_passes_from_comments(
         if verdict.verdict not in {"approve", "changes", "escalate"}:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
-        reviewer_login = str((c.get("author") or {}).get("login") or "")
         if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
             continue
         rows.append(
@@ -309,7 +331,7 @@ def collect_review_passes_from_comments(
 
 
 def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
-    """True only for structured FIX-NEEDED verdicts at ``commit_sha``, not quoted mentions."""
+    """Structured blocking verdicts (FIX-NEEDED or BLOCKED) at ``commit_sha``, not quoted mentions (#4778)."""
     if not body:
         return False
     from staff.review import parse_review_verdict
@@ -317,7 +339,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)FIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -327,7 +349,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     if verdict.status == "succeeded" and verdict.verdict in {"changes", "escalate"}:
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)FIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -335,7 +357,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\bFIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+        r"\b(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE,
     )
