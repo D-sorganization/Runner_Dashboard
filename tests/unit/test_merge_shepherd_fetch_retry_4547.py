@@ -209,11 +209,16 @@ def test_successful_repos_are_fetched_exactly_once() -> None:
 
 
 def test_default_budget_is_bounded_for_the_fifteen_minute_job() -> None:
-    """UpstreamDrift/AffineDrift/Tools each cost ~50 s per 504; the retry budget must fit."""
+    """UpstreamDrift/AffineDrift/Tools each cost ~50 s per 504; the retry budget must fit.
+
+    Amended from two attempts to three under #4547: the sampled gateway events are two
+    deep (``gh: HTTP 502`` then ``unexpected end of JSON input``), so a two-attempt
+    budget spends itself on the blip and still reports the repo as fatal.
+    """
     config = PassConfig()
 
     assert config.fetch_attempts == DEFAULT_FETCH_ATTEMPTS
-    assert DEFAULT_FETCH_ATTEMPTS == 2
+    assert DEFAULT_FETCH_ATTEMPTS == 3
     assert 0.0 < config.fetch_backoff_sec <= 2.0
 
 
