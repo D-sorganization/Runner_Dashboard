@@ -38,6 +38,7 @@ def test_fleet_gh_wrapper_prepended_when_present(monkeypatch: pytest.MonkeyPatch
     (wrapper_dir / "gh").write_text("")
     monkeypatch.setenv("FLEET_GH_WRAPPER_DIR", str(wrapper_dir))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("FLEET_GH_APP", raising=False)  # the setdefault contract, independent of the shell
 
     env = _rm_env()
 
@@ -62,15 +63,14 @@ def test_run_argv_passes_sanitized_env(tmp_path: Path, monkeypatch: pytest.Monke
 
     captured: dict = {}
 
-    def fake_run(*_args, **kwargs):
+    def fake_popen(*_args, **kwargs):
         captured["env"] = kwargs.get("env")
         mock = MagicMock()
+        mock.communicate.return_value = ("", "")
         mock.returncode = 0
-        mock.stdout = ""
-        mock.stderr = ""
         return mock
 
-    with patch("coordination.rm_scripts.subprocess.run", side_effect=fake_run):
+    with patch("coordination.rm_scripts.subprocess.Popen", side_effect=fake_popen):
         run_argv(["true"], cwd=tmp_path)
 
     assert captured["env"] is not None

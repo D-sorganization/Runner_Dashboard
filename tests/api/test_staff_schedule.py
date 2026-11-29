@@ -666,6 +666,9 @@ def test_start_scheduler_respects_env_gate(monkeypatch: pytest.MonkeyPatch) -> N
         def start(self) -> None:
             started.append(True)
 
+        def stop(self, join_timeout: float = 0.0) -> None:  # graceful-shutdown hook (#4750)
+            pass
+
     def _record_reconcile(*_a: Any, **k: Any) -> list[str]:
         reconcile_kwargs.append(k)
         return []

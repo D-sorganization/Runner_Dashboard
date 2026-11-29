@@ -34,6 +34,10 @@ ExecStartPost=-/home/YOUR_USER/actions-runners/dashboard/.venv/bin/python /home/
 ExecStopPost=-/home/YOUR_USER/actions-runners/dashboard/collect-crash-diagnostics.sh runner-dashboard.service
 Restart=always
 RestartSec=5
+# Issue #4750: the app tears background work down within a 5 s grace on SIGTERM.
+# This explicit ceiling (systemd default is 90 s) makes any future regression
+# cost a fast SIGKILL instead of stalling every auto-deploy / self-heal cycle.
+TimeoutStopSec=10
 Environment=GITHUB_ORG=D-sorganization
 Environment=NUM_RUNNERS=12
 Environment=MAX_RUNNERS=16
