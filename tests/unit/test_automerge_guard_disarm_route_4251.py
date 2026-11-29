@@ -57,7 +57,6 @@ class LiveGitHubGh(ShepherdDisarmGh):
     def mark_disarmed(self) -> None:
         self.deleted = True
         self.auto_merge_on = False
-        self.in_merge_queue = False
 
 
 def _guard_module() -> Any:

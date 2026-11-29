@@ -33,17 +33,24 @@ class ShepherdDisarmGh:
             return _completed("true" if self.auto_merge_on and not self.deleted else "false")
         if "/timeline" in joined:
             if "added_to_merge_queue" in joined:
-                events = ["added_to_merge_queue"] if self.in_merge_queue and not self.deleted else []
-                return _completed("\n".join(events))
+                return _completed("\n".join(["added_to_merge_queue"] if self.in_merge_queue else []))
             return _completed("")
         if "/issues/" in joined and "/comments" in joined and "-X" in joined and "POST" in joined:
             body = next((cmd[i + 1] for i, part in enumerate(cmd) if part == "-f" and i + 1 < len(cmd)), "")
             self.comments.append(body)
             return _completed("{}")
+        if "graphql" in cmd:
+            if "dequeuePullRequest" in joined:
+                self.in_merge_queue = False
+                return _completed('{"data": {"dequeuePullRequest": {"pullRequest": {"number": 7}}}}')
+            entry = {"position": 1} if self.in_merge_queue else None
+            node = {"id": "PR_n1", "mergeQueueEntry": entry}
+            return _completed(json.dumps({"data": {"repository": {"pullRequest": node}}}))
         if "pr" in cmd and "merge" in cmd and "--disable-auto" in joined:
+            # disablePullRequestAutoMerge drops the classic arm and leaves the queued
+            # entry, which is exactly the #4746 defect the guard now has to close.
             self.deleted = True
             self.auto_merge_on = False
-            self.in_merge_queue = False
             return _completed("{}")
         if "/ccr/auto_merge" in joined and "-X" in joined and "DELETE" in joined:
             self.deleted = True
