@@ -35,6 +35,7 @@ PROVIDER_FAMILY: dict[str, str] = {
     "antigravity": "google",
     "cursor-agent": "cursor",
     "ollama": "local",
+    "qwen": "alibaba",
     "grok": "xai",
     "grok-chat": "xai",  # legacy author ids on pre-registry runs
 }
