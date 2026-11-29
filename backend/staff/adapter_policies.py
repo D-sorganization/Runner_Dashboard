@@ -57,12 +57,22 @@ _CHAT_BYPASS_FLAGS = PERMISSION_BYPASS_FLAGS | {"--trust", "-y"}
 
 
 def unattended_argv_bypass_flags(provider_id: str, argv: Sequence[str]) -> frozenset[str]:
-    """#1586 bypass tokens in an unattended launch argv, with provider-specific carve-outs."""
-    bypass = PERMISSION_BYPASS_FLAGS & set(argv)
-    if provider_id == "qwen":
-        # Qwen names headless edits ``--approval-mode yolo`` (not the separate ``--yolo`` flag).
-        bypass -= {"--yolo", "yolo", "-y"}
-    return frozenset(bypass)
+    """#1586 bypass tokens in an unattended launch argv, with provider-specific carve-outs.
+
+    Post: a token is reported unless it is the value Qwen's ``--approval-mode``
+    takes. Qwen names headless edits ``--approval-mode yolo``; its separate
+    ``--yolo`` flag bypasses permissions outright, so a carve-out that ignored
+    position would hide it for the one provider that has that flag (#4783).
+    """
+    tokens = list(argv)
+    found: set[str] = set()
+    for index, token in enumerate(tokens):
+        if token not in PERMISSION_BYPASS_FLAGS:
+            continue
+        if provider_id == "qwen" and token == "yolo" and tokens[index - 1 : index] == ["--approval-mode"]:
+            continue
+        found.add(token)
+    return frozenset(found)
 
 
 # ── Unattended runs (#1586) ─────────────────────────────────────────────────
