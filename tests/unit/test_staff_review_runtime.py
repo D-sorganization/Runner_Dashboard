@@ -483,6 +483,7 @@ def test_auto_review_fails_closed_when_runner_persists_to_another_store(
     assert "store identity mismatch" in caplog.text
 
 
+@pytest.mark.requires_posix
 @pytest.mark.unit
 def test_auto_review_allows_distinct_store_handles_for_same_database(tmp_path: Path, auto_on: None) -> None:
     db = tmp_path / "runs.sqlite3"
