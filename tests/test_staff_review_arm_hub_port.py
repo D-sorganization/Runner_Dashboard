@@ -29,6 +29,10 @@ def _checks(nodes: list[dict[str, Any]], *, truncated: bool = False, oid: str = 
 RUN_OK = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCESS", "isRequired": True}
 
 
+def _run(name: str, conclusion: str | None, *, status: str = "COMPLETED", required: bool = True) -> dict[str, Any]:
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion, "isRequired": required}
+
+
 @pytest.mark.parametrize(
     ("nodes", "truncated", "green"),
     [
@@ -39,10 +43,38 @@ RUN_OK = {"__typename": "CheckRun", "status": "COMPLETED", "conclusion": "SUCCES
         ([{**RUN_OK, "isRequired": False}], False, False),  # no required check at all
         ([{**RUN_OK, "conclusion": "FAILURE", "isRequired": False}, RUN_OK], False, True),  # optional failure
         ([RUN_OK], True, False),
+        # A required context is named; a re-run leaves several nodes under one name.
+        ([_run("tests", "CANCELLED"), _run("tests", "SUCCESS")], False, True),
+        ([_run("tests", "STALE"), _run("tests", "SUCCESS")], False, True),
+        ([_run("tests", "CANCELLED")], False, False),  # superseded only: nothing ever verified it
+        ([_run("tests", "CANCELLED"), _run("tests", "FAILURE")], False, False),
+        ([_run("tests", "SUCCESS"), _run("tests", "FAILURE")], False, False),  # a later red run still blocks
+        ([_run("tests", "CANCELLED"), _run("tests", None, status="IN_PROGRESS")], False, False),
+        ([_run("quality-gate", "SUCCESS"), _run("tests", "CANCELLED")], False, False),  # per-name, not any-name
+        ([_run("tests", "CANCELLED", required=False), _run("tests", "SUCCESS")], False, True),
     ],
 )
 def test_required_checks_green(nodes: list[dict[str, Any]], truncated: bool, green: bool) -> None:
     assert required_checks_green(_checks(nodes, truncated=truncated)) == (green, HEAD)
+
+
+def test_superseded_cancelled_siblings_do_not_strand_a_green_head() -> None:
+    """RD#4761: a CI-tier re-run cancelled ``tests``/``quality-gate`` before re-running them green.
+
+    The rollup keeps the cancelled siblings next to the green ones, so judging every
+    node separately reported the head as never green while GitHub said CLEAN.
+    """
+    nodes = [
+        _run("frontend-required", "SUCCESS"),
+        _run("tests", "CANCELLED"),
+        _run("quality-gate", "CANCELLED"),
+        _run("tests", "CANCELLED"),
+        _run("quality-gate", "SUCCESS"),
+        _run("tests", "SUCCESS"),
+        _run("tests (3.11, 1, 1)", "SUCCESS", required=False),
+        _run("ci-health-check", "CANCELLED", required=False),
+    ]
+    assert required_checks_green(_checks(nodes)) == (True, HEAD)
 
 
 def test_review_prompt_pins_head_and_policy2_contract() -> None:

@@ -49,13 +49,41 @@ CHECKS_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   }
 }"""
 _GREEN_RUN = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+# A re-run — a CI-tier switch, a manual retry — leaves the superseded run in the rollup
+# beside its replacement under one context name. Such a run never judged the head, so it
+# neither satisfies nor fails the context (the rule ``staff.verification_types.ci_state``
+# already applies); judging them one by one stranded green heads as ``required_checks_not_green``.
+_UNVERDICTED_RUN = frozenset({"CANCELLED", "STALE"})
+
+
+def _context_name(node: Mapping[str, Any]) -> str:
+    """The identity GitHub keys a required check on: the check name, or legacy status context."""
+    return str(node.get("name") or node.get("context") or "")
+
+
+def _run_is_green(node: Mapping[str, Any]) -> bool:
+    if node.get("__typename") == "CheckRun":
+        return node.get("status") == "COMPLETED" and node.get("conclusion") in _GREEN_RUN
+    return node.get("state") == "SUCCESS"
+
+
+def _context_is_green(nodes: Iterable[Mapping[str, Any]]) -> bool:
+    """A context passed: some run judged it, and every run that judged it was green.
+
+    Fails closed both ways — a context whose only runs were superseded carries no
+    evidence, and a pending or failed sibling is not excused by a green one.
+    """
+    counted = [n for n in nodes if str(n.get("conclusion") or "").upper() not in _UNVERDICTED_RUN]
+    return bool(counted) and all(_run_is_green(n) for n in counted)
 
 
 def required_checks_green(data: Mapping[str, Any]) -> tuple[bool, str]:
-    """(green, commit oid): every required check passed and at least one exists.
+    """(green, commit oid): every required context passed and at least one exists.
 
     Mirrors ``gh pr checks --required`` in intake.py: no required check, a
-    pending one, a failed one or a truncated list is not green.
+    pending one, a failed one or a truncated list is not green. Rollup nodes are
+    grouped by context name first, so a re-run's cancelled sibling is read as the
+    supersession it is instead of blocking an otherwise green head.
     """
     pr = (data.get("repository") or {}).get("pullRequest") or {}
     nodes = ((pr.get("commits") or {}).get("nodes")) or []
@@ -65,13 +93,11 @@ def required_checks_green(data: Mapping[str, Any]) -> tuple[bool, str]:
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts")) or {}
     if (contexts.get("pageInfo") or {}).get("hasNextPage", True):
         return False, str(commit.get("oid") or "")
-    required = [n for n in contexts.get("nodes") or [] if n.get("isRequired")]
-    green = bool(required) and all(
-        (n.get("status") == "COMPLETED" and n.get("conclusion") in _GREEN_RUN)
-        if n.get("__typename") == "CheckRun"
-        else n.get("state") == "SUCCESS"
-        for n in required
-    )
+    by_context: dict[str, list[Mapping[str, Any]]] = {}
+    for node in contexts.get("nodes") or []:
+        if node.get("isRequired"):
+            by_context.setdefault(_context_name(node), []).append(node)
+    green = bool(by_context) and all(_context_is_green(runs) for runs in by_context.values())
     return green, str(commit.get("oid") or "")
 
 
