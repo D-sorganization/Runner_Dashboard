@@ -20,6 +20,7 @@ if str(_BACKEND) not in sys.path:
 from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
     CHECK_SUITES_PAGE_QUERY,
+    COVERAGE_PARTIAL,
     OPEN_PRS_QUERY,
     REMOVAL_CHECKS_QUERY,
     PassConfig,
@@ -284,18 +285,58 @@ def _arm_via_guard(repo: str, pr: int, *, strategy: str, head_sha: str, repo_roo
     return {"exit_code": code, "armed": code == 0}
 
 
+def _step_summary_markdown(payload: dict[str, Any]) -> str:
+    """Render the pass: coverage verdict, per-repo scan table, then the raw JSON.
+
+    The table names every configured repo, including the ones the token could not read,
+    so a partial sweep can never render as a clean fleet-wide queue (#4779).
+    """
+    ledger = [row for row in payload.get("scan_ledger") or () if isinstance(row, Mapping)]
+    unreadable = [row for row in payload.get("unreadable_repos") or () if isinstance(row, Mapping)]
+    scanned = [str(name) for name in payload.get("scanned_repos") or ()]
+    coverage = str(payload.get("coverage_status") or COVERAGE_PARTIAL)
+    lines = [
+        "## Merge shepherd pass",
+        "",
+        f"Coverage: **{coverage}** - {len(scanned)}/{len(ledger)} repos scanned, {len(unreadable)} unreadable",
+        "",
+        "| repo | outcome | scanned_at | reason |",
+        "| --- | --- | --- | --- |",
+    ]
+    lines.extend(
+        "| {} | {} | {} | {} |".format(
+            row.get("repo"),
+            row.get("outcome"),
+            row.get("scanned_at"),
+            str(row.get("reason") or "").replace("|", "\\|"),
+        )
+        for row in ledger
+    )
+    lines.append("")
+    if unreadable:
+        names = ", ".join(str(row.get("repo", "")).rsplit("/", 1)[-1] for row in unreadable)
+        lines.append(
+            f"**Fleet queue not verified clear:** {len(unreadable)} repo(s) above could not be "
+            f"read ({names}). Their open PRs and merge-queue depth are unknown for this pass, "
+            "so this run says nothing about them."
+        )
+        lines.append("")
+    inaccessible = [str(row["repo"]) for row in payload.get("inaccessible_repos") or ()]
+    if inaccessible:
+        lines.append(f"Skipped {len(inaccessible)} inaccessible repo(s): {', '.join(inaccessible)}")
+        lines.append("")
+    lines.append("```json")
+    lines.append(json.dumps(payload, indent=2, sort_keys=True))
+    lines.append("```")
+    return "\n".join(lines) + "\n"
+
+
 def _write_step_summary(payload: dict[str, Any]) -> None:
     path = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
     if not path:
         return
     with open(path, "a", encoding="utf-8") as fh:
-        fh.write("## Merge shepherd pass\n\n")
-        inaccessible = [str(row["repo"]) for row in payload.get("inaccessible_repos") or ()]
-        if inaccessible:
-            fh.write(f"Skipped {len(inaccessible)} inaccessible repo(s): {', '.join(inaccessible)}\n\n")
-        fh.write("```json\n")
-        fh.write(json.dumps(payload, indent=2, sort_keys=True))
-        fh.write("\n```\n")
+        fh.write(_step_summary_markdown(payload))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

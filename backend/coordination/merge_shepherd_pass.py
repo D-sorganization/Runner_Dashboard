@@ -10,7 +10,7 @@ import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -95,6 +95,31 @@ _RETRYABLE_FETCH_MARKERS = (
 #: budget is two attempts: enough to clear a blip, not enough to risk a timeout.
 DEFAULT_FETCH_ATTEMPTS = 2
 DEFAULT_FETCH_BACKOFF_SEC = 1.0
+
+#: Per-repo scan-ledger outcomes (#4779). Every configured repo gets exactly one row per
+#: pass, so a repo the token could not read can never present itself as a swept one.
+SCAN_SCANNED = "scanned"
+SCAN_RETRIED_OK = "retried_ok"
+SCAN_UNREADABLE_ACCESS = "unreadable_access"
+SCAN_FETCH_ERROR = "fetch_error"
+SCAN_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK, SCAN_UNREADABLE_ACCESS, SCAN_FETCH_ERROR})
+#: Outcomes that mean the pass actually saw that repo's queue.
+_SCANNED_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK})
+#: ``coverage_status`` values (#4779). ``partial`` is the fail-closed answer: an empty or
+#: short ledger reports it, so a sweep can never be claimed by omission.
+COVERAGE_COMPLETE = "complete"
+COVERAGE_PARTIAL = "partial"
+_UNREADABLE_REASON_FALLBACK = "unspecified fetch failure"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def utc_stamp(moment: datetime) -> str:
+    """Post: ``moment`` as a second-precision UTC ISO-8601 stamp ending in ``Z``."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 OPEN_PRS_QUERY = """
 query($owner: String!, $name: String!) {
@@ -349,6 +374,9 @@ class PassConfig:
     fetch_backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC
     sleep: Callable[[float], None] = time.sleep
     rng: Callable[[], float] = random.random
+    #: Clock for the per-repo scan ledger's ``scanned_at`` (#4779); injectable so a test
+    #: can prove the timestamp is the attempt time rather than a render-time ``now()``.
+    now: Callable[[], datetime] = _utc_now
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -392,6 +420,8 @@ class PassSummary:
     inaccessible_repos: list[dict[str, str]] = field(default_factory=list)
     #: Per-repo record of fetches that hit a transient gh failure and were retried (#4547).
     fetch_retries: list[dict[str, Any]] = field(default_factory=list)
+    #: One row per configured repo: outcome, ``scanned_at`` and reason when unreadable (#4779).
+    scan_ledger: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -584,6 +614,71 @@ def is_retryable_fetch_error(message: str) -> bool:
         return True
     lowered = message.lower()
     return any(marker in lowered for marker in _RETRYABLE_FETCH_MARKERS)
+
+
+def scan_row(repo: str, outcome: str, scanned_at: str, reason: str = "") -> dict[str, Any]:
+    """Build one per-repo scan-ledger row (#4779).
+
+    Pre: ``outcome`` is in :data:`SCAN_OUTCOMES`, and an unreadable outcome carries a
+    non-empty ``reason``.
+    Post: the row names the repo, what its fetch did and when it was attempted, and no
+    queue counts — so an unreadable repo can never be read as an empty queue.
+    """
+    if outcome not in SCAN_OUTCOMES:
+        raise ValueError(f"unknown scan outcome: {outcome!r}")
+    if outcome not in _SCANNED_OUTCOMES and not reason.strip():
+        raise ValueError(f"unreadable scan outcome {outcome!r} needs a reason")
+    return {"repo": repo, "outcome": outcome, "scanned_at": scanned_at, "reason": reason}
+
+
+def _first_fetch_error_line(message: str) -> str:
+    """Post: a non-empty single-line reason for a repo the pass could not read (#4779)."""
+    for line in _access_denial_lines(message):
+        if line:
+            return line
+    return _UNREADABLE_REASON_FALLBACK
+
+
+def scanned_repos_from_ledger(ledger: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Repo names whose ledger row says the queue was actually read."""
+    return [str(row.get("repo") or "") for row in ledger if str(row.get("outcome")) in _SCANNED_OUTCOMES]
+
+
+def unreadable_repos_from_ledger(ledger: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Repo names, outcomes, reasons and attempt times for every repo that was not read."""
+    return [
+        {
+            "repo": str(row.get("repo") or ""),
+            "outcome": str(row.get("outcome") or ""),
+            "reason": str(row.get("reason") or "") or _UNREADABLE_REASON_FALLBACK,
+            "scanned_at": str(row.get("scanned_at") or ""),
+        }
+        for row in ledger
+        if str(row.get("outcome")) not in _SCANNED_OUTCOMES
+    ]
+
+
+def coverage_status_for_ledger(
+    ledger: Sequence[Mapping[str, Any]],
+    *,
+    configured: Sequence[str] = SHEPHERD_REPOS,
+) -> str:
+    """Return ``complete`` only when every configured repo was read, else ``partial``.
+
+    Pre: ``ledger`` holds at most one row per attempted repo.
+    Post: fail closed — an empty ledger, no configured repos, a duplicated repo row or a
+    configured repo missing from the ledger all return :data:`COVERAGE_PARTIAL`, because
+    none of them prove a fleet-wide sweep (#4779).
+    """
+    if not ledger or not configured:
+        return COVERAGE_PARTIAL
+    repos = [str(row.get("repo") or "") for row in ledger]
+    if len(set(repos)) != len(repos):
+        return COVERAGE_PARTIAL
+    outcomes = dict(zip(repos, [str(row.get("outcome") or "") for row in ledger], strict=True))
+    if not all(outcomes.get(repo) in _SCANNED_OUTCOMES for repo in configured):
+        return COVERAGE_PARTIAL
+    return COVERAGE_COMPLETE
 
 
 def _pr_file_metadata(node: Mapping[str, Any]) -> tuple[tuple[str, ...], int, int, bool]:
@@ -1005,13 +1100,16 @@ def _fetch_repo_payload(
     config: PassConfig,
     fetch_graphql: Callable[[str, str], Mapping[str, Any]],
     summary: PassSummary,
-) -> Mapping[str, Any]:
+) -> tuple[Mapping[str, Any], int]:
     """Fetch one repo's snapshot, retrying only known-transient gh failures (#4547).
 
     The snapshot is read-only, so repeating it cannot arm or disarm anything twice.
     The final failure is re-raised unchanged so ``summary.errors`` keeps its current
     text; every repo that needed a retry is recorded in ``summary.fetch_retries``
     whether it recovered or not, which is the evidence #4547 has been missing.
+
+    Post: returns the payload and the number of attempts it took (1 means no retry),
+    which is what lets the pass label that repo ``retried_ok`` in the scan ledger (#4779).
     """
     owner, name = full.split("/", 1)
     errors: list[str] = []
@@ -1036,7 +1134,8 @@ def _fetch_repo_payload(
         if errors:
             summary.fetch_retries.append({"repo": full, "attempts": len(errors) + 1, "errors": list(errors)})
             log.warning("merge shepherd recovered %s after %d transient failure(s)", full, len(errors))
-        return payload
+            return payload, len(errors) + 1
+        return payload, 1
 
 
 def run_merge_shepherd_pass(
@@ -1051,16 +1150,23 @@ def run_merge_shepherd_pass(
     hold_rows = list(holds or ())
     summary = PassSummary()
     for full in SHEPHERD_REPOS:
+        scanned_at = utc_stamp(config.now())
         try:
-            payload = _fetch_repo_payload(full, config, fetch_graphql, summary)
+            payload, attempts = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
-            if is_repo_access_error(str(exc)):
-                reason = _access_denial_lines(str(exc))[0]
+            message = str(exc)
+            if is_repo_access_error(message):
+                reason = _access_denial_lines(message)[0]
                 log.warning("merge shepherd skipping inaccessible repo %s: %s", full, reason)
                 summary.inaccessible_repos.append({"repo": full, "reason": reason})
+                summary.scan_ledger.append(scan_row(full, SCAN_UNREADABLE_ACCESS, scanned_at, reason))
             else:
                 summary.errors.append(f"{full}: {exc}")
+                summary.scan_ledger.append(
+                    scan_row(full, SCAN_FETCH_ERROR, scanned_at, _first_fetch_error_line(message))
+                )
             continue
+        summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
         nodes, armed_count, queue_depth = graphql_nodes(payload)
         repo_passes = collect_review_passes_from_store(
             store=config.review_store,
@@ -1144,6 +1250,7 @@ def run_merge_shepherd_pass(
 
 
 def summary_to_json(summary: PassSummary) -> dict[str, Any]:
+    ledger = summary.scan_ledger
     return {
         "repos": summary.repos,
         "armed": summary.armed,
@@ -1153,5 +1260,11 @@ def summary_to_json(summary: PassSummary) -> dict[str, Any]:
         "errors": summary.errors,
         "inaccessible_repos": summary.inaccessible_repos,
         "fetch_retries": summary.fetch_retries,
+        # The ledger is the timestamp authority for every configured repo; the three
+        # derived keys are the coverage verdict an operator reads first (#4779).
+        "scan_ledger": ledger,
+        "coverage_status": coverage_status_for_ledger(ledger),
+        "scanned_repos": scanned_repos_from_ledger(ledger),
+        "unreadable_repos": unreadable_repos_from_ledger(ledger),
         "escalations": summary.escalations,
     }
