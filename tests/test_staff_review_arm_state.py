@@ -5,8 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from staff.review_arm.ledger import Ledger
+from staff.review_arm.ledger import Ledger, Verdict
 from staff.review_arm.policy import HELD_PRS, LiveHead, arm_gate
+from staff.review_arm.processor import SUMMARY_LIMIT
 from staff.review_arm.verdicts import count_blocking, extract_outcome
 
 HEAD = "a" * 40
@@ -127,6 +128,80 @@ def test_recovered_approve_with_blocking_findings_becomes_changes() -> None:
 
 def test_failed_run_without_verdict() -> None:
     assert extract_outcome("failed", "", _events("crashed")).kind == "failed_no_verdict"
+
+
+# Recorded on 2026-11-29 from hub run-b50f789a6726 (code-reviewer, provider=codex),
+# which reviewed Runner_Dashboard#4767 at 1bf43d5 and approved it with one
+# [NONBLOCKING] finding. Codex CLI writes the reviewer's final message into an
+# ``item.completed`` event; Claude writes ``assistant``/``result``.
+_CODEX_EVENTS: list[dict[str, object]] = [
+    {"seq": 1, "kind": "queued", "text": "queued on DeskComputer for codex"},
+    {"seq": 2, "kind": "worktree", "text": "staff-worktrees/Runner_Dashboard on staff/code-reviewer-4767"},
+    {"seq": 3, "kind": "start", "text": "codex (codex) in staff-worktrees/Runner_Dashboard"},
+    {"seq": 4, "kind": "text", "text": "Reading additional input from stdin..."},
+    {"seq": 5, "kind": "item.completed", "text": "I’ll review the exact PR head and report findings."},
+    {"seq": 6, "kind": "heartbeat", "text": '{"elapsed": 60.1}'},
+    {
+        "seq": 7,
+        "kind": "item.completed",
+        "text": (
+            "Reviewed exact head `aaaaaaa` against all six checklist items. No blocking findings.\n"
+            "- [NONBLOCKING] `changes/4547-shepherd-fetch-retry.md:3` claims inaccessible-repo "
+            "reports will improve. Limit the summary to transient transport recovery.\n"
+            "Read `tests/unit/test_merge_shepherd_fetch_retry_4547.py`; probes passed.\n"
+            "STAFF_RESULT: review approve #4767 @aaaaaaa"
+        ),
+    },
+    {"seq": 8, "kind": "exit", "text": "exit code 0 → succeeded"},
+]
+
+
+def test_outcome_reads_the_codex_item_completed_final_message() -> None:
+    """A Codex review body must survive extraction, or the ledger grades it a rubber stamp."""
+    out = extract_outcome("succeeded", "review approve #4767 @aaaaaaa", _CODEX_EVENTS)
+    assert (out.kind, out.verdict, out.blocking) == ("verdict", "approve", 0)
+    assert "STAFF_RESULT" in out.text
+    assert "changes/4547-shepherd-fetch-retry.md:3" in out.text
+
+
+def test_codex_item_completed_blocking_findings_are_counted() -> None:
+    """The same event kind carries findings, so [BLOCKING] lines must not be lost."""
+    events = [dict(e) for e in _CODEX_EVENTS]
+    events[-2]["text"] = "- [BLOCKING] unbounded retry loop a.py:41\nSTAFF_RESULT: review approve #4767 @aaaaaaa"
+    out = extract_outcome("succeeded", "review approve #4767 @aaaaaaa", events)
+    assert (out.verdict, out.blocking) == ("changes", 1)
+
+
+def test_codex_run_without_verdict_keeps_the_empty_body_guard() -> None:
+    """Fallback text stays provider-scoped, so an evidence-less changes verdict still blocks.
+
+    Widening STAFF_RESULT scanning to Codex events must not make arbitrary
+    command-output items count as the review body: the armd guard that refuses
+    to treat a blank-body ``changes`` as an approve depends on it.
+    """
+    events = [{"seq": 1, "kind": "item.completed", "text": "cmd output: 42 files touched"}]
+    out = extract_outcome("failed", "", events)
+    assert out.kind == "failed_no_verdict"
+    assert out.text == ""
+
+
+def test_ledger_keeps_a_codex_approve_as_evidence_and_not_a_rubber_stamp(ledger: Ledger) -> None:
+    out = extract_outcome("succeeded", "review approve #4767 @aaaaaaa", _CODEX_EVENTS)
+    ledger.ingest(
+        Verdict(
+            "Runner_Dashboard",
+            4767,
+            HEAD,
+            out.verdict,
+            "codex",
+            "run-b50f789a6726",
+            "gpt-6.1-sol",
+            blocking=out.blocking,
+            summary=out.text[-SUMMARY_LIMIT:],
+        )
+    )
+    blocked, approved = ledger.state("Runner_Dashboard", 4767, HEAD)
+    assert (blocked, approved) == (False, True)
 
 
 def _live(**kw: object) -> LiveHead:
