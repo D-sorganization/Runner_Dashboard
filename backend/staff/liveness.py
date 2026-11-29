@@ -19,6 +19,11 @@ scheduler state file, a status:
 ``compute_liveness`` is pure (roles, store, scheduler state, now). A role
 turning ``dead`` is recorded once per role per six hours as a ``staff_role_dead``
 fleet event (``notify_dead``); the debounce lives in memory.
+
+Ageing runs on the role's clock, not wall clock: ``age_seconds`` counts only the time
+its ``window`` was open, since :mod:`staff.scheduler` deliberately skips slots outside it
+(#4760). A role that finished its last in-window slot on time stays ``ok`` while paused
+and still turns ``late``/``dead`` once it misses slots it was actually allowed to run.
 """
 
 from __future__ import annotations
@@ -33,7 +38,7 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from fleet_events import FleetEvent, get_event_store
-from staff.schedule import DEFAULT_TZ, next_fire, parse_cron
+from staff.schedule import DEFAULT_TZ, next_fire, open_seconds, parse_cron
 from staff.scheduler import state_path
 from staff.store import ACTIVE_STATUSES, RunRecord
 
@@ -141,11 +146,11 @@ def role_liveness(
     fired_at = _parse_iso(str(state.get("last_fired") or "") or None)
     age: int | None = None
     if success_at is not None:
-        age = int((now - success_at).total_seconds())
+        age = open_seconds(success_at, now, role.window, tz)
         status = _classify(age, interval)
     elif fired_at is not None or attempt_at is not None:
         anchor = max(t for t in (fired_at, attempt_at) if t is not None)
-        age = int((now - anchor).total_seconds())
+        age = open_seconds(anchor, now, role.window, tz)
         if attempt is not None and attempt.status in ACTIVE_STATUSES:
             status = "late"
         elif interval is not None and interval > 0 and age > RETIRED_FACTOR * interval:

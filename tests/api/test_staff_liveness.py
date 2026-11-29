@@ -28,6 +28,7 @@ from staff import runner_registry
 from staff import store as store_mod
 
 NOW = datetime(2026, 9, 22, 12, 0, tzinfo=UTC)
+LA = ZoneInfo("America/Los_Angeles")
 DAY = 86400
 
 
@@ -109,6 +110,111 @@ def test_barb_schedule_does_not_false_late_after_morning_success(store: store_mo
     row = liveness_mod.compute_liveness(roles, store, {}, now, "America/Los_Angeles")[0]
     assert row["status"] == "ok"
     assert row["age_seconds"] == age
+
+
+# ── run window (#4760) ───────────────────────────────────────────────────
+_WATCH = {
+    "name": "fleet-watch",
+    "providers": ["claude"],
+    "schedule": "*/30 * * * *",
+    "window": {"start": "07:00", "end": "22:00"},
+}
+
+
+def _watch_roles() -> dict[str, roles_mod.RoleSpec]:
+    return {"fleet-watch": roles_mod.parse_role(_WATCH)}
+
+
+def _success_at(store: store_mod.RunStore, role: str, when: datetime, run_id: str = "s1") -> None:
+    stamp = when.isoformat()
+    store.create_run(
+        store_mod.RunRecord(
+            id=run_id,
+            role=role,
+            provider="claude",
+            model=None,
+            machine="Desk",
+            repo="",
+            target_kind="prompt",
+            target_ref="",
+            prompt="x",
+            status="succeeded",
+            created_at=stamp,
+            ended_at=stamp,
+        )
+    )
+
+
+@pytest.mark.unit
+def test_paused_outside_run_window_is_not_dead_or_late(store: store_mod.RunStore) -> None:
+    """Regression #4760: slots the scheduler skips as outside the run window must not page.
+
+    fleet-watch (``*/30 * * * *``, window 07:00-22:00) succeeded on its last in-window
+    slot at 21:30 PT and was flagged ``dead`` at 00:10 PT, 2h40m of *closed* time later.
+    """
+    last_slot = datetime(2026, 11, 28, 21, 30, tzinfo=LA)
+    _success_at(store, "fleet-watch", last_slot)
+    now = datetime(2026, 11, 29, 0, 10, tzinfo=LA)
+    assert int((now - last_slot).total_seconds()) > 3 * 1800  # wall clock alone would say dead
+    row = liveness_mod.compute_liveness(_watch_roles(), store, {}, now, "America/Los_Angeles")[0]
+    assert row["status"] == "ok"
+    assert row["age_seconds"] == 1800  # only 21:30 -> 22:00 was time the role could run
+    assert liveness_mod.alerts([row]) == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("hour", "minute", "expected"),
+    [
+        (8, 30, "ok"),  # 30m of open time <= 1.5 intervals
+        (9, 15, "late"),  # 45m > 1.5 intervals
+        (10, 0, "dead"),  # 2h > 3 intervals
+    ],
+)
+def test_missed_in_window_slots_still_alert_while_the_window_is_open(
+    store: store_mod.RunStore, hour: int, minute: int, expected: str
+) -> None:
+    """The window is a pause, not an amnesty: open-time misses must still escalate."""
+    opened = datetime(2026, 11, 28, 8, 0, tzinfo=LA)
+    _success_at(store, "fleet-watch", opened)
+    now = datetime(2026, 11, 28, hour, minute, tzinfo=LA)
+    row = liveness_mod.compute_liveness(_watch_roles(), store, {}, now, "America/Los_Angeles")[0]
+    assert row["status"] == expected
+    assert row["age_seconds"] == int((now - opened).total_seconds())
+
+
+@pytest.mark.unit
+def test_closed_hours_do_not_count_towards_the_retired_cutoff(store: store_mod.RunStore) -> None:
+    """A windowed role still ages out, but only by the time it was allowed to run."""
+    last = datetime(2026, 11, 20, 21, 30, tzinfo=LA)
+    _success_at(store, "fleet-watch", last)
+    now = datetime(2026, 11, 29, 0, 10, tzinfo=LA)
+    row = liveness_mod.compute_liveness(_watch_roles(), store, {}, now, "America/Los_Angeles")[0]
+    # 1800s left on the 20th plus eight full 07:00-22:00 days; the 29th has not opened yet.
+    assert row["age_seconds"] == 1800 + 8 * 15 * 3600
+    assert row["status"] == "retired"
+
+
+@pytest.mark.unit
+def test_fired_but_never_succeeded_keeps_its_dead_signal_while_paused(store: store_mod.RunStore) -> None:
+    """Deliberate scope limit: a role that fired and never succeeded stays ``dead`` even paused.
+
+    Suppression covers missed *time*, not a failed attempt that has yet to produce a success.
+    """
+    fired = datetime(2026, 11, 28, 21, 30, tzinfo=LA)
+    state = {"fleet-watch": {"cursor": fired.isoformat(), "last_fired": fired.isoformat()}}
+    now = datetime(2026, 11, 29, 0, 10, tzinfo=LA)
+    row = liveness_mod.compute_liveness(_watch_roles(), store, state, now, "America/Los_Angeles")[0]
+    assert row["status"] == "dead"
+
+
+@pytest.mark.unit
+def test_windowless_role_age_is_unchanged(store: store_mod.RunStore) -> None:
+    """No window, no change: open-window time is exactly the wall-clock gap."""
+    roles = {"hourly": roles_mod.parse_role({"name": "hourly", "providers": ["claude"], "schedule": "0 * * * *"})}
+    _success_at(store, "hourly", NOW - timedelta(seconds=7200))
+    row = liveness_mod.compute_liveness(roles, store, {}, NOW)[0]
+    assert row["status"] == "late" and row["age_seconds"] == 7200
 
 
 @pytest.mark.unit
