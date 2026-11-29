@@ -9,13 +9,21 @@ authoritative CI result.
 
 The advisory is deliberately non-blocking: it never changes ``pre_pr``'s exit
 code and never posts comments or opens issues. ``python -m scripts.queue_advisory
---summary`` renders the offline tallies.
+--summary`` renders the prediction tallies.
+
+A prediction ledger alone cannot answer the panel's guardrail questions, because
+a false alarm and a correct call are indistinguishable without the authoritative
+CI result. ``--record-outcome`` appends that result to a second append-only
+ledger keyed the same way, and ``--reconcile`` pairs the two offline and reports
+false alarms, missed failures, abstentions, repeat same-head ejections and p95
+added latency against the ``th_f4f5b5f26787`` caps.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -29,6 +37,7 @@ from scripts.hold_label_gate import blocking_hold_labels
 
 ADVISORY_CHECK = "hold-label-gate"
 DEFAULT_RECORD_PATH = Path(".queue-advisory", "queue-advisory.jsonl")
+DEFAULT_OUTCOME_PATH = Path(".queue-advisory", "queue-outcomes.jsonl")
 
 VERDICT_PASS = "pass"
 VERDICT_FAIL = "fail"
@@ -37,6 +46,26 @@ VERDICT_UNKNOWN = "unknown"
 REASON_HOLD_LABEL = "hold-label"
 REASON_NO_HOLD_LABEL = "no-hold-label"
 REASON_UNAVAILABLE = "unavailable"
+
+#: Normalised authoritative CI outcome for a shadowed check.
+CI_SUCCESS = "success"
+CI_FAILURE = "failure"
+CI_OTHER = "other"
+
+CI_RESULT_ALIASES: dict[str, str] = {
+    "success": CI_SUCCESS,
+    "passed": CI_SUCCESS,
+    "pass": CI_SUCCESS,
+    "failure": CI_FAILURE,
+    "failed": CI_FAILURE,
+    "fail": CI_FAILURE,
+}
+
+#: Panel ``th_f4f5b5f26787`` guardrails, kept as code so the pilot stays auditable.
+MIN_PAIRED_OBSERVATIONS = 20
+FALSE_ALARM_CAP = 0.05
+UNKNOWN_CAP = 0.30
+LATENCY_P95_CAP_S = 60.0
 
 RunCallable = Callable[..., subprocess.CompletedProcess[str]]
 
@@ -68,6 +97,25 @@ class Record:
 
 
 @dataclass(frozen=True)
+class Outcome:
+    """The authoritative CI result for one ``(repo, sha, check)`` key.
+
+    Predictions alone cannot answer the panel's guardrail questions: a false
+    alarm and a correct call look identical in the prediction ledger. This row
+    is what makes the two distinguishable after the fact.
+    """
+
+    timestamp: str
+    repo: str
+    merge_group_sha: str
+    check: str
+    ci_result: str
+
+    def as_json_line(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True) + "\n"
+
+
+@dataclass(frozen=True)
 class Summary:
     """Offline tallies for a single shadowed check."""
 
@@ -75,6 +123,29 @@ class Summary:
     total: int
     verdicts: dict[str, int]
     reason_codes: dict[str, int]
+
+
+@dataclass(frozen=True)
+class Reconciliation:
+    """Guardrail tallies over predictions paired with authoritative outcomes."""
+
+    check: str
+    predictions: int
+    outcomes: int
+    paired: int
+    judged: int
+    unjudgeable: int
+    correct: int
+    false_alarms: int
+    missed_failures: int
+    abstentions: int
+    false_alarm_rate: float
+    unknown_rate: float
+    repeat_ejections: int
+    elapsed_p95_s: float
+    insufficient_observations: bool
+    stop_required: bool
+    breaches: tuple[str, ...]
 
 
 def utc_now() -> str:
@@ -234,6 +305,197 @@ def render_summary(summary: Summary) -> str:
     return "\n".join(lines)
 
 
+# --- authoritative CI outcomes: the ledger that makes rates computable -----
+
+
+def normalize_ci_result(raw: str) -> str:
+    """Collapse a GitHub conclusion/status string onto ``CI_SUCCESS``/``CI_FAILURE``/``CI_OTHER``.
+
+    Anything the advisory cannot read as a terminal verdict (``cancelled``,
+    ``skipped``, ``neutral``, an empty string) is ``CI_OTHER``: it pairs but
+    never judges, so a queued or aborted CI run cannot fabricate a false alarm.
+    """
+    token = (raw or "").strip().lower()
+    return CI_RESULT_ALIASES.get(token, CI_OTHER)
+
+
+def load_outcomes(path: Path) -> list[Outcome]:
+    if not path.exists():
+        return []
+    outcomes: list[Outcome] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        outcomes.append(Outcome(**json.loads(line)))
+    return outcomes
+
+
+def append_outcome(
+    path: Path,
+    repo: str,
+    merge_group_sha: str,
+    check: str,
+    ci_result: str,
+    *,
+    now: Callable[[], str] = utc_now,
+) -> Outcome:
+    """Append the authoritative result silently; prior rows are never rewritten."""
+    if ci_result not in {CI_SUCCESS, CI_FAILURE, CI_OTHER}:
+        raise ValueError(f"ci_result must be normalised first, got {ci_result!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    outcome = Outcome(
+        timestamp=now(),
+        repo=repo,
+        merge_group_sha=merge_group_sha,
+        check=check,
+        ci_result=ci_result,
+    )
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(outcome.as_json_line())
+        fh.flush()
+    return outcome
+
+
+def _moment(stamp: str) -> datetime:
+    """Order a record's stamp; an unreadable one sorts last so it cannot pair early."""
+    try:
+        parsed = datetime.fromisoformat(stamp)
+    except ValueError:
+        return datetime.max.replace(tzinfo=UTC)
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _key(row: Record | Outcome) -> tuple[str, str, str]:
+    return (row.repo, row.merge_group_sha, row.check)
+
+
+def _heads(records: Sequence[Record]) -> dict[tuple[str, str], list[Record]]:
+    """Predictions grouped by the head they were taken at."""
+    grouped: dict[tuple[str, str], list[Record]] = {}
+    for row in records:
+        grouped.setdefault((row.repo, row.merge_group_sha), []).append(row)
+    return grouped
+
+
+def pair_predictions(
+    records: Sequence[Record], outcomes: Sequence[Outcome]
+) -> list[tuple[Record, Outcome]]:
+    """Pair every outcome with the highest-attempt prediction at its key, at or before it.
+
+    A head that was re-checked (attempt 2 after an ejection) is judged on the
+    prediction that was current when CI finished, not on the first one.
+    """
+    by_key: dict[tuple[str, str, str], list[Record]] = {}
+    for row in records:
+        by_key.setdefault(_key(row), []).append(row)
+
+    pairs: list[tuple[Record, Outcome]] = []
+    for outcome in outcomes:
+        candidates = [
+            row
+            for row in by_key.get(_key(outcome), ())
+            if _moment(row.timestamp) <= _moment(outcome.timestamp)
+        ]
+        if not candidates:
+            continue
+        pairs.append((max(candidates, key=lambda row: row.attempt), outcome))
+    return pairs
+
+
+def _percentile(values: Sequence[float], rank: int) -> float:
+    """Nearest-rank percentile, so a small sample cannot average away its tail."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    index = max(0, math.ceil(rank / 100 * len(ordered)) - 1)
+    return float(ordered[index])
+
+
+def reconcile_records(
+    records: Sequence[Record], outcomes: Sequence[Outcome], check: str = ADVISORY_CHECK
+) -> Reconciliation:
+    """Score the shadowed check against the panel guardrails; never raises, never posts."""
+    predictions = [row for row in records if row.check == check]
+    known = [row for row in outcomes if row.check == check]
+    pairs = pair_predictions(predictions, known)
+
+    correct = false_alarms = missed_failures = abstentions = unjudgeable = 0
+    for prediction, outcome in pairs:
+        if outcome.ci_result == CI_OTHER:
+            unjudgeable += 1
+            continue
+        if prediction.prediction == VERDICT_UNKNOWN:
+            abstentions += 1
+            continue
+        expected = VERDICT_PASS if outcome.ci_result == CI_SUCCESS else VERDICT_FAIL
+        if prediction.prediction == expected:
+            correct += 1
+        elif prediction.prediction == VERDICT_FAIL:
+            false_alarms += 1
+        else:
+            missed_failures += 1
+
+    judged = len(pairs) - unjudgeable
+    false_alarm_rate = false_alarms / judged if judged else 0.0
+    unknown_rate = abstentions / judged if judged else 0.0
+    elapsed_p95_s = _percentile([row.elapsed_s for row in predictions], 95)
+    insufficient = judged < MIN_PAIRED_OBSERVATIONS
+    # One head checked three times is two repeats, not three: it was ejected twice.
+    repeat_ejections = sum(max(row.attempt for row in rows) - 1 for rows in _heads(predictions).values())
+
+    breaches: list[str] = []
+    if missed_failures:
+        breaches.append("missed_failure")
+    if not insufficient and false_alarm_rate > FALSE_ALARM_CAP:
+        breaches.append("false_alarm_cap")
+    if not insufficient and unknown_rate > UNKNOWN_CAP:
+        breaches.append("unknown_cap")
+    if predictions and elapsed_p95_s > LATENCY_P95_CAP_S:
+        breaches.append("latency_cap")
+
+    return Reconciliation(
+        check=check,
+        predictions=len(predictions),
+        outcomes=len(known),
+        paired=len(pairs),
+        judged=judged,
+        unjudgeable=unjudgeable,
+        correct=correct,
+        false_alarms=false_alarms,
+        missed_failures=missed_failures,
+        abstentions=abstentions,
+        false_alarm_rate=false_alarm_rate,
+        unknown_rate=unknown_rate,
+        repeat_ejections=repeat_ejections,
+        elapsed_p95_s=elapsed_p95_s,
+        insufficient_observations=insufficient,
+        stop_required=bool(missed_failures),
+        breaches=tuple(breaches),
+    )
+
+
+def render_reconciliation(recon: Reconciliation) -> str:
+    lines = [
+        f"queue-advisory reconciliation for {recon.check}",
+        f"predictions: {recon.predictions}",
+        f"outcomes: {recon.outcomes}",
+        f"paired: {recon.paired} (judged {recon.judged}, unjudgeable {recon.unjudgeable})",
+        f"correct: {recon.correct}",
+        f"false alarms: {recon.false_alarms}",
+        f"missed failures: {recon.missed_failures}",
+        f"abstentions: {recon.abstentions}",
+        f"false alarm rate: {recon.false_alarm_rate:.3f} (cap {FALSE_ALARM_CAP:.3f})",
+        f"unknown rate: {recon.unknown_rate:.3f} (cap {UNKNOWN_CAP:.3f})",
+        f"repeat same-head ejections: {recon.repeat_ejections}",
+        f"p95 added latency: {recon.elapsed_p95_s:.3f}s (cap {LATENCY_P95_CAP_S:.1f}s)",
+        f"observations insufficient: {str(recon.insufficient_observations).lower()}"
+        f" (needs {MIN_PAIRED_OBSERVATIONS} judged)",
+        f"stop required: {str(recon.stop_required).lower()}",
+        f"breaches: {', '.join(recon.breaches) if recon.breaches else 'none'}",
+    ]
+    return "\n".join(lines)
+
+
 # --- pre_pr integration point ----------------------------------------------
 
 
@@ -276,15 +538,46 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--repo", help="owner/repo key for the advisory record")
     parser.add_argument("--sha", default="", help="merge_group_sha key (defaults to HEAD)")
     parser.add_argument("--record", type=Path, default=DEFAULT_RECORD_PATH, help="append-only JSONL path")
+    parser.add_argument(
+        "--outcome-record",
+        type=Path,
+        default=DEFAULT_OUTCOME_PATH,
+        help="append-only JSONL path for authoritative CI outcomes",
+    )
     parser.add_argument("--summary", action="store_true", help="print offline tallies and exit")
+    parser.add_argument("--reconcile", action="store_true", help="print the guardrail tally and exit")
+    parser.add_argument(
+        "--record-outcome",
+        metavar="CONCLUSION",
+        help="authoritative CI conclusion for --sha (success/failure/anything else abstains)",
+    )
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.reconcile:
+        tally = reconcile_records(load_records(args.record), load_outcomes(args.outcome_record))
+        print(render_reconciliation(tally))
+        return 0
     if args.summary:
         summary = summarize_records(load_records(args.record), ADVISORY_CHECK)
         print(render_summary(summary))
+        return 0
+    if args.record_outcome:
+        repo = args.repo or os.environ.get("REPOSITORY", "") or resolve_repo()
+        sha = args.sha or resolve_sha()
+        outcome = append_outcome(
+            args.outcome_record,
+            repo,
+            sha,
+            ADVISORY_CHECK,
+            normalize_ci_result(args.record_outcome),
+        )
+        print(
+            f"queue-advisory: recorded {outcome.ci_result} outcome for {sha[:8] or 'unknown sha'}"
+            f" (conclusion={args.record_outcome})"
+        )
         return 0
     repo = args.repo or os.environ.get("REPOSITORY", "") or resolve_repo()
     sha = args.sha or resolve_sha()

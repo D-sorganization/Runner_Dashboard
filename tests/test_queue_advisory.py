@@ -4,6 +4,10 @@ The advisory shadows the ``hold-label-gate`` check from ``ci-standard.yml``:
 it predicts, before CI runs, whether the check will pass or fail purely from
 the PR's labels, and records the timestamped prediction to a silent
 append-only JSONL file keyed by ``(repo, merge_group_sha, check, attempt)``.
+The panel guardrails for the pilot (``false alarms <= 1/20``, ``unknown <= 30%``,
+``p95 added latency <= 60s``, stop on any missed failure) are only auditable once
+the authoritative CI outcome is stored for the same key, so the outcome ledger,
+its pairing against predictions and the reconciliation tallies are covered here.
 """
 
 from __future__ import annotations
@@ -17,20 +21,32 @@ import pytest
 from scripts import pre_pr
 from scripts.queue_advisory import (
     ADVISORY_CHECK,
+    CI_FAILURE,
+    CI_OTHER,
+    CI_SUCCESS,
+    FALSE_ALARM_CAP,
     REASON_HOLD_LABEL,
     REASON_NO_HOLD_LABEL,
     REASON_UNAVAILABLE,
+    UNKNOWN_CAP,
     VERDICT_FAIL,
     VERDICT_PASS,
     VERDICT_UNKNOWN,
+    Outcome,
     Prediction,
     Record,
+    append_outcome,
     append_record,
     fetch_pr_labels,
+    load_outcomes,
     load_records,
     main,
+    normalize_ci_result,
+    pair_predictions,
     predict,
+    reconcile_records,
     record_advisory,
+    render_reconciliation,
     render_summary,
     summarize_records,
 )
@@ -51,16 +67,19 @@ def _record(
     reason_code: str = REASON_NO_HOLD_LABEL,
     sha: str = "abc",
     check: str = ADVISORY_CHECK,
+    *,
+    stamp: str = "2026-11-29T00:00:00+00:00",
+    elapsed_s: float = 0.1,
 ) -> Record:
     return Record(
-        timestamp="2026-11-29T00:00:00+00:00",
+        timestamp=stamp,
         repo="owner/repo",
         merge_group_sha=sha,
         check=check,
         attempt=attempt,
         prediction=prediction,
         reason_code=reason_code,
-        elapsed_s=0.1,
+        elapsed_s=elapsed_s,
     )
 
 
@@ -288,3 +307,273 @@ def test_pre_pr_without_flag_skips_advisory(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(pre_pr.queue_advisory, "run_pre_pr_advisory", should_not_run)
 
     assert pre_pr.main([]) == 0
+
+
+# --- authoritative CI outcomes: recording ----------------------------------
+
+
+def _outcome(
+    ci_result: str = CI_SUCCESS,
+    sha: str = "abc",
+    stamp: str = "2026-11-29T01:00:00+00:00",
+    check: str = ADVISORY_CHECK,
+    repo: str = "owner/repo",
+) -> Outcome:
+    return Outcome(timestamp=stamp, repo=repo, merge_group_sha=sha, check=check, ci_result=ci_result)
+
+
+def test_normalize_ci_result_buckets_github_conclusions() -> None:
+    assert normalize_ci_result("SUCCESS") == CI_SUCCESS
+    assert normalize_ci_result("  failure ") == CI_FAILURE
+    assert normalize_ci_result("cancelled") == CI_OTHER
+    assert normalize_ci_result("skipped") == CI_OTHER
+    assert normalize_ci_result("") == CI_OTHER
+
+
+def test_append_outcome_is_append_only_and_keyed(tmp_path: Path) -> None:
+    path = tmp_path / "outcomes.jsonl"
+    stamps = iter(["2026-11-29T00:00:00+00:00", "2026-11-29T00:05:00+00:00"])
+
+    first = append_outcome(path, "owner/repo", "abc", ADVISORY_CHECK, CI_FAILURE, now=lambda: next(stamps))
+    second = append_outcome(path, "owner/repo", "abc", ADVISORY_CHECK, CI_SUCCESS, now=lambda: next(stamps))
+
+    assert (first.ci_result, second.ci_result) == (CI_FAILURE, CI_SUCCESS)
+    rows = load_outcomes(path)
+    assert [row.timestamp for row in rows] == ["2026-11-29T00:00:00+00:00", "2026-11-29T00:05:00+00:00"]
+    assert all(row.merge_group_sha == "abc" and row.check == ADVISORY_CHECK for row in rows)
+
+
+def test_load_outcomes_handles_missing_and_empty_file(tmp_path: Path) -> None:
+    assert load_outcomes(tmp_path / "does-not-exist.jsonl") == []
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert load_outcomes(empty) == []
+
+
+def test_append_outcome_rejects_an_unnormalised_result(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        append_outcome(tmp_path / "o.jsonl", "owner/repo", "abc", ADVISORY_CHECK, "it went fine")
+
+
+# --- authoritative CI outcomes: pairing ------------------------------------
+
+
+def test_pair_predictions_selects_the_latest_prediction_at_or_before_the_outcome() -> None:
+    records = [
+        _record(1, VERDICT_PASS, REASON_NO_HOLD_LABEL, stamp="2026-11-29T00:00:00+00:00"),
+        _record(2, VERDICT_FAIL, REASON_HOLD_LABEL, stamp="2026-11-29T00:30:00+00:00"),
+    ]
+    paired = pair_predictions(records, [_outcome(ci_result=CI_SUCCESS, stamp="2026-11-29T02:00:00+00:00")])
+    assert len(paired) == 1
+    prediction_row, outcome_row = paired[0]
+    assert prediction_row.attempt == 2
+    assert outcome_row.ci_result == CI_SUCCESS
+
+
+def test_pair_predictions_ignores_other_repositories_and_checks() -> None:
+    records = [_record(1)]
+    foreign_repo = _outcome(repo="other/repo")
+    foreign_check = _outcome(check="other-check")
+    assert pair_predictions(records, [foreign_repo, foreign_check]) == []
+
+
+def test_pair_predictions_drops_an_outcome_that_precedes_every_prediction() -> None:
+    records = [_record(1, stamp="2026-11-29T05:00:00+00:00")]
+    assert pair_predictions(records, [_outcome(stamp="2026-11-29T01:00:00+00:00")]) == []
+
+
+# --- authoritative CI outcomes: reconciliation -----------------------------
+
+
+def test_reconcile_classifies_false_alarms_missed_failures_and_correct_calls() -> None:
+    records = [
+        _record(1, VERDICT_FAIL, REASON_HOLD_LABEL, sha="a", stamp="2026-11-29T00:00:00+00:00"),
+        _record(1, VERDICT_PASS, REASON_NO_HOLD_LABEL, sha="b", stamp="2026-11-29T00:00:00+00:00"),
+        _record(1, VERDICT_PASS, REASON_NO_HOLD_LABEL, sha="c", stamp="2026-11-29T00:00:00+00:00"),
+    ]
+    outcomes = [
+        _outcome(CI_SUCCESS, sha="a", stamp="2026-11-29T01:00:00+00:00"),
+        _outcome(CI_FAILURE, sha="b", stamp="2026-11-29T01:00:00+00:00"),
+        _outcome(CI_SUCCESS, sha="c", stamp="2026-11-29T01:00:00+00:00"),
+    ]
+    recon = reconcile_records(records, outcomes)
+
+    assert (recon.predictions, recon.outcomes, recon.paired, recon.judged) == (3, 3, 3, 3)
+    assert recon.correct == 1
+    assert recon.false_alarms == 1
+    assert recon.missed_failures == 1
+    assert recon.abstentions == 0
+    assert recon.stop_required is True
+    assert "missed_failure" in recon.breaches
+
+
+def test_reconcile_counts_abstentions_without_blaming_them_as_missed_failures() -> None:
+    records = [_record(1, VERDICT_UNKNOWN, REASON_UNAVAILABLE, stamp="2026-11-29T00:00:00+00:00")]
+    recon = reconcile_records(records, [_outcome(CI_FAILURE, stamp="2026-11-29T01:00:00+00:00")])
+
+    assert recon.abstentions == 1
+    assert recon.missed_failures == 0
+    assert recon.unknown_rate == pytest.approx(1.0)
+    assert recon.stop_required is False
+
+
+def test_reconcile_leaves_unjudgeable_outcomes_out_of_the_rate_denominators() -> None:
+    records = [_record(1, VERDICT_PASS, sha="a"), _record(1, VERDICT_PASS, sha="b")]
+    outcomes = [
+        _outcome(CI_OTHER, sha="a", stamp="2026-11-29T01:00:00+00:00"),
+        _outcome(CI_SUCCESS, sha="b", stamp="2026-11-29T01:00:00+00:00"),
+    ]
+    recon = reconcile_records(records, outcomes)
+
+    assert (recon.paired, recon.judged, recon.unjudgeable) == (2, 1, 1)
+    assert recon.correct == 1
+    assert recon.false_alarm_rate == 0.0
+
+
+def test_reconcile_reports_zeroed_metrics_without_data() -> None:
+    recon = reconcile_records([], [])
+
+    assert (recon.predictions, recon.paired, recon.judged) == (0, 0, 0)
+    assert (recon.false_alarm_rate, recon.unknown_rate, recon.elapsed_p95_s) == (0.0, 0.0, 0.0)
+    assert recon.insufficient_observations is True
+    assert recon.breaches == ()
+
+
+def test_reconcile_repeat_ejections_counts_extra_predictions_at_one_head() -> None:
+    records = [
+        _record(1, sha="a"),
+        _record(2, sha="a"),
+        _record(3, sha="a"),
+        _record(1, sha="b"),
+    ]
+    recon = reconcile_records(records, [])
+
+    assert recon.repeat_ejections == 2
+
+
+def test_reconcile_added_latency_p95_uses_the_nearest_rank_and_caps_at_sixty_seconds() -> None:
+    records = [_record(1, sha=f"s{index}", elapsed_s=float(index)) for index in range(1, 21)]
+    assert reconcile_records(records, []).elapsed_p95_s == pytest.approx(19.0)
+
+    slow = reconcile_records([_record(1, elapsed_s=61.0)], [])
+    assert "latency_cap" in slow.breaches
+    assert "latency_cap" not in reconcile_records([_record(1, elapsed_s=0.4)], []).breaches
+
+
+def _prediction_ladder(size: int = 20, *, false_alarms: int = 0, unknown: int = 0) -> list[Record]:
+    """``size`` predictions at distinct heads; the first few abstain or predict a hold."""
+    rows: list[Record] = []
+    for index in range(size):
+        if index < unknown:
+            verdict, reason = VERDICT_UNKNOWN, REASON_UNAVAILABLE
+        elif index < unknown + false_alarms:
+            verdict, reason = VERDICT_FAIL, REASON_HOLD_LABEL
+        else:
+            verdict, reason = VERDICT_PASS, REASON_NO_HOLD_LABEL
+        rows.append(
+            _record(
+                1,
+                verdict,
+                reason,
+                sha=f"sha{index}",
+                stamp=f"2026-11-29T00:{index:02d}:00+00:00",
+            )
+        )
+    return rows
+
+
+def _outcome_ladder(size: int = 20, *, ci_result: str = CI_SUCCESS) -> list[Outcome]:
+    return [_outcome(ci_result, sha=f"sha{index}", stamp="2026-11-29T01:00:00+00:00") for index in range(size)]
+
+
+def test_reconcile_false_alarm_cap_is_inclusive_and_needs_twenty_judged_outcomes() -> None:
+    at_cap = reconcile_records(_prediction_ladder(false_alarms=1), _outcome_ladder())
+    assert (at_cap.judged, at_cap.false_alarms) == (20, 1)
+    assert at_cap.false_alarm_rate == pytest.approx(FALSE_ALARM_CAP)
+    assert at_cap.insufficient_observations is False
+    assert "false_alarm_cap" not in at_cap.breaches
+    assert "missed_failure" not in at_cap.breaches
+
+    over_cap = reconcile_records(_prediction_ladder(false_alarms=2), _outcome_ladder())
+    assert over_cap.false_alarm_rate > FALSE_ALARM_CAP
+    assert over_cap.breaches == ("false_alarm_cap",)
+
+    thin = reconcile_records(_prediction_ladder(size=19, false_alarms=2), _outcome_ladder(size=19))
+    assert thin.insufficient_observations is True
+    assert thin.breaches == ()
+
+
+def test_reconcile_abstention_cap_breaches_above_thirty_percent() -> None:
+    at_cap = reconcile_records(_prediction_ladder(unknown=6), _outcome_ladder())
+    assert at_cap.unknown_rate == pytest.approx(UNKNOWN_CAP)
+    assert at_cap.abstentions == 6
+    assert "unknown_cap" not in at_cap.breaches
+
+    over_cap = reconcile_records(_prediction_ladder(unknown=7), _outcome_ladder())
+    assert over_cap.unknown_rate > UNKNOWN_CAP
+    assert over_cap.breaches == ("unknown_cap",)
+
+
+def test_render_reconciliation_states_the_guardrail_numbers() -> None:
+    records = [_record(1, VERDICT_PASS), _record(1, VERDICT_FAIL, REASON_HOLD_LABEL, sha="b")]
+    outcomes = [
+        _outcome(CI_FAILURE, stamp="2026-11-29T01:00:00+00:00"),
+        _outcome(CI_SUCCESS, sha="b", stamp="2026-11-29T01:00:00+00:00"),
+    ]
+    text = render_reconciliation(reconcile_records(records, outcomes))
+
+    assert "paired: 2" in text
+    assert "missed failures: 1" in text
+    assert "false alarms: 1" in text
+    assert "abstentions: 0" in text
+    assert "repeat same-head ejections: 0" in text
+    assert "observations insufficient" in text
+
+
+# --- CLI: offline reconciliation never blocks or posts ----------------------
+
+
+def test_main_record_outcome_appends_without_touching_the_predictions(tmp_path: Path) -> None:
+    predictions = tmp_path / "advisory.jsonl"
+    outcomes = tmp_path / "outcomes.jsonl"
+    append_record(
+        predictions, "owner/repo", "abc", ADVISORY_CHECK,
+        Prediction(VERDICT_PASS, REASON_NO_HOLD_LABEL), 0.1,
+        now=lambda: "2026-11-29T00:00:00+00:00",
+    )
+
+    argv = ["--record", str(predictions), "--outcome-record", str(outcomes), "--repo", "owner/repo", "--sha", "abc"]
+    assert main([*argv, "--record-outcome", "failure"]) == 0
+
+    assert load_outcomes(outcomes)[0].ci_result == CI_FAILURE
+    assert len(load_records(predictions)) == 1
+
+
+def test_main_normalises_a_non_terminal_conclusion_so_it_cannot_judge(tmp_path: Path) -> None:
+    outcomes = tmp_path / "outcomes.jsonl"
+    argv = ["--outcome-record", str(outcomes), "--repo", "owner/repo", "--sha", "abc"]
+
+    assert main([*argv, "--record-outcome", "CANCELLED"]) == 0
+
+    assert load_outcomes(outcomes)[0].ci_result == CI_OTHER
+    assert reconcile_records([], load_outcomes(outcomes)).judged == 0
+
+
+def test_main_reconcile_prints_the_tally_and_exits_zero(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    predictions = tmp_path / "advisory.jsonl"
+    outcomes = tmp_path / "outcomes.jsonl"
+    append_record(
+        predictions, "owner/repo", "abc", ADVISORY_CHECK,
+        Prediction(VERDICT_PASS, REASON_NO_HOLD_LABEL), 0.1,
+        now=lambda: "2026-11-29T00:00:00+00:00",
+    )
+    append_outcome(
+        outcomes, "owner/repo", "abc", ADVISORY_CHECK, CI_FAILURE,
+        now=lambda: "2026-11-29T01:00:00+00:00",
+    )
+
+    assert main(["--record", str(predictions), "--outcome-record", str(outcomes), "--reconcile"]) == 0
+    out = capsys.readouterr().out
+    assert "missed failures: 1" in out
+    assert "stop required: true" in out
+
