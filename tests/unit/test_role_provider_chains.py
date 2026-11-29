@@ -77,10 +77,26 @@ def test_resolve_chain_drops_antigravity_for_gasification() -> None:
         ("codex/wp-9", "codex"),
         ("cursor/foo-87d5", "cursor-agent"),
         ("gemini/lane", "antigravity"),
+        ("qwen-ct-1/4761-review", "qwen"),
+        ("qwen/4689-unchanged-head-blocked", "qwen"),
+        ("Qwen-og-rd-4750/sigterm", "qwen"),
     ],
 )
 def test_infer_author_from_branch_prefix(branch: str, provider: str) -> None:
     assert infer_author_provider_from_branch(branch) == provider
+
+
+@pytest.mark.parametrize(
+    "branch",
+    [
+        "fix-qwen-provider-4755",
+        "qwen3.8-flash-experiment",
+        "",
+    ],
+)
+def test_non_lane_qwen_branches_are_not_inferred(branch: str) -> None:
+    """Only a leading ``qwen-``/``qwen/`` lane prefix names a Qwen author (#4755)."""
+    assert infer_author_provider_from_branch(branch) is None
 
 
 def test_all_policy_roles_parse_cleanly() -> None:
