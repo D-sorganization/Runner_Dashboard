@@ -87,6 +87,29 @@ def test_a_pr_removed_from_the_queue_counts_as_unqueued() -> None:
     assert enq.seen == [5]
 
 
+class _SuppressingEnqueuer:
+    """Enqueuer that answers the way automerge_guard does after the #4678 gate."""
+
+    def __init__(self) -> None:
+        self.seen: list[int] = []
+
+    def __call__(self, repo: str, pr: int) -> tuple[bool, str]:
+        self.seen.append(pr)
+        return False, "re-queue suppressed (#4678): manual_dequeue_without_authorization on unchanged head"
+
+
+def test_a_guard_suppressed_pr_is_reported_suppressed_not_failed() -> None:
+    """#4784: the re-queue scan must converge — a suppression is an expected outcome, not red."""
+    gh = FakeGh([5])
+    enq = _SuppressingEnqueuer()
+    report = requeue.requeue_stalled("o/r", run=gh, enqueue=enq)
+    assert enq.seen == [5]
+    assert report.suppressed == (5,)
+    assert report.enqueued == ()
+    assert report.failed == ()
+    assert requeue.exit_code(report) == 0
+
+
 def test_the_open_list_is_one_rest_call_filtering_drafts_and_unarmed() -> None:
     gh = FakeGh([])
     requeue.requeue_stalled("o/r", run=gh, enqueue=Enqueuer())

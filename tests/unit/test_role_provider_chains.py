@@ -80,6 +80,8 @@ def test_resolve_chain_drops_antigravity_for_gasification() -> None:
         ("qwen-ct-1/4761-review", "qwen"),
         ("qwen/4689-unchanged-head-blocked", "qwen"),
         ("Qwen-og-rd-4750/sigterm", "qwen"),
+        ("grok/4784-attribution", "grok"),
+        ("grok-4.7-high-lane/x", "grok"),
     ],
 )
 def test_infer_author_from_branch_prefix(branch: str, provider: str) -> None:

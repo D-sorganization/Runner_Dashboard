@@ -50,12 +50,17 @@ _QUEUE_EVENTS_JQ = (
 
 @dataclass(frozen=True)
 class RequeueReport:
-    """Outcome of one scan. ``stalled`` is every PR that met the conditions."""
+    """Outcome of one scan. ``stalled`` is every PR that met the conditions.
+
+    ``suppressed`` lists PRs the guard refused under the #4678 requeue-
+    suppression gate (#4784): an expected outcome, never a scan failure.
+    """
 
     stalled: tuple[int, ...]
     enqueued: tuple[int, ...]
     failed: tuple[int, ...]
     skipped_over_limit: int = 0
+    suppressed: tuple[int, ...] = ()
 
 
 def _run(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -142,15 +147,20 @@ def requeue_stalled(
         return RequeueReport(stalled=tuple(stalled), enqueued=(), failed=())
     enqueued: list[int] = []
     failed: list[int] = []
+    suppressed: list[int] = []
     for pr in stalled[:limit]:
         ok, detail = enqueue(repo, pr)
-        (enqueued if ok else failed).append(pr)
+        if not ok and automerge_guard.REQUEUE_SUPPRESSED_PREFIX in detail:
+            suppressed.append(pr)
+        else:
+            (enqueued if ok else failed).append(pr)
         logger.info("%s#%s: %s", repo, pr, detail)
     report = RequeueReport(
         stalled=tuple(stalled),
         enqueued=tuple(enqueued),
         failed=tuple(failed),
         skipped_over_limit=max(0, len(stalled) - limit),
+        suppressed=tuple(suppressed),
     )
     assert len(report.enqueued) + len(report.failed) <= limit
     return report
@@ -175,10 +185,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("requeue scan failed: %s", exc)
         return 1
     logger.info(
-        "stalled=%s enqueued=%s failed=%s skipped_over_limit=%d",
+        "stalled=%s enqueued=%s failed=%s suppressed=%s skipped_over_limit=%d",
         list(report.stalled),
         list(report.enqueued),
         list(report.failed),
+        list(report.suppressed),
         report.skipped_over_limit,
     )
     return exit_code(report)
