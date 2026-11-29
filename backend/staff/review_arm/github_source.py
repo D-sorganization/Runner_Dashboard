@@ -77,6 +77,7 @@ class GitHubSource:
                 repo,
                 int(node["number"]),
                 node["headRefOid"],
+                author_login=str((node.get("author") or {}).get("login") or ""),
                 title=str(node.get("title", "")),
                 draft=node.get("isDraft", True),
                 mergeable=str(node.get("mergeable", "UNKNOWN")),

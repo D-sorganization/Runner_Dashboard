@@ -64,6 +64,7 @@ class Candidate:
     pr: int
     head_sha: str
     author_provider: str = ""
+    author_login: str = ""
     title: str = ""
     labels: tuple[str, ...] = ()
     state: str = "OPEN"

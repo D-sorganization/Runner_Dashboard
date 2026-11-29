@@ -26,6 +26,7 @@ _BRANCH_PREFIX_TO_PROVIDER: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^cursor/", re.I), "cursor-agent"),
     (re.compile(r"^gemini[-/]", re.I), "antigravity"),
     (re.compile(r"^agy[-/]", re.I), "antigravity"),
+    (re.compile(r"^ag[-/]", re.I), "antigravity"),
     # Qwen CLI lanes branch as ``qwen-<lane>/<topic>`` or ``qwen/<topic>`` (#4755).
     (re.compile(r"^qwen[-/]", re.I), "qwen"),
 )
