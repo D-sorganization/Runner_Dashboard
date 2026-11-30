@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from coordination.merge_shepherd import HOLD_LABELS, PRCandidate, ShepherdAction, evaluate_pr_shepherd_eligibility
-from coordination.merge_shepherd_exact_head import HeadReviewPass
+from coordination.merge_shepherd_exact_head import HeadReviewPass, _login_provider
 from staff.review import PROVIDER_FAMILY
 
 # Fleet arm intake holds (review-arm only); merge-shepherd tokens live in merge_shepherd_holds.py.
@@ -167,9 +167,16 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
     if c.author_provider not in PROVIDER_FAMILY:
         return Decision("escalate", "unknown_author")
     author_family = PROVIDER_FAMILY[c.author_provider]
+    # A Qwen lane holds the Codex App credential, so its head commit is minted by
+    # d-sorgcodexagent[bot]. The reviewer role forbids reviewing a diff its own provider
+    # wrote, so offering Codex here spends a round on a guaranteed escalation.
+    minted_by = _login_provider(c.author_login)
     for provider in c.providers:
-        if provider in {"codex", "claude"} and PROVIDER_FAMILY[provider] != author_family:
-            return Decision("review", "independent_reviewer", provider)
+        if provider not in {"codex", "claude"} or PROVIDER_FAMILY[provider] == author_family:
+            continue
+        if provider == minted_by:
+            continue
+        return Decision("review", "independent_reviewer", provider)
     return Decision("escalate", "no_independent_reviewer")
 
 
