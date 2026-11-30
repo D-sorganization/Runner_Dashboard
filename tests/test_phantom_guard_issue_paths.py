@@ -44,6 +44,24 @@ def test_change_fragment_paths_are_repo_paths() -> None:
     ]
 
 
+def test_shared_scripts_and_scripts_paths_are_repo_paths() -> None:
+    """#4804: Rule 3 could not see the directories the fleet's guard code actually ships from.
+
+    ``shared_scripts/independent_exact_head_review.py`` is imported by ``scripts/automerge_guard.py``
+    and packaged into the deploy artifact, yet neither prefix was in the vocabulary, so the PR
+    implementing that very issue failed Rule 3 while touching exactly the file the issue named.
+    """
+    body = (
+        "Expand `TRUSTED_INDEPENDENT_REVIEWER_LOGINS` in "
+        "`shared_scripts/independent_exact_head_review.py`, the gate in scripts/automerge_guard.py "
+        "and the tests/ wording stays prose."
+    )
+    assert issue_body_repo_paths(body) == [
+        "scripts/automerge_guard.py",
+        "shared_scripts/independent_exact_head_review.py",
+    ]
+
+
 def test_prose_slash_pairs_are_not_repo_paths() -> None:
     """#4777: the two live sentences from issue #3506 that made Rule 3 fail a docs PR.
 
