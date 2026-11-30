@@ -17,6 +17,11 @@ CI result. ``--record-outcome`` appends that result to a second append-only
 ledger keyed the same way, and ``--reconcile`` pairs the two offline and reports
 false alarms, missed failures, abstentions, repeat same-head ejections and p95
 added latency against the ``th_f4f5b5f26787`` caps.
+
+Two panel-tracked metrics — review rounds per PR and median time-to-merge — are
+PR-level facts no ``(repo, sha, check)`` row can carry. ``--record-pr`` appends
+them to a third append-only ledger keyed by ``(repo, pr_number)`` and the same
+``--reconcile`` run tallies them offline.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from scripts.hold_label_gate import blocking_hold_labels
 ADVISORY_CHECK = "hold-label-gate"
 DEFAULT_RECORD_PATH = Path(".queue-advisory", "queue-advisory.jsonl")
 DEFAULT_OUTCOME_PATH = Path(".queue-advisory", "queue-outcomes.jsonl")
+DEFAULT_PR_RECORD_PATH = Path(".queue-advisory", "queue-prs.jsonl")
 
 VERDICT_PASS = "pass"
 VERDICT_FAIL = "fail"
@@ -116,6 +122,26 @@ class Outcome:
 
 
 @dataclass(frozen=True)
+class PrRecord:
+    """PR-level facts for the two metrics no ``(repo, sha, check)`` row can carry.
+
+    ``opened_at``/``merged_at`` are ISO-8601 stamps as read from the PR; an
+    empty ``merged_at`` means "not merged yet", which still counts the PR for
+    the review-rounds tally but never for time-to-merge.
+    """
+
+    timestamp: str
+    repo: str
+    pr_number: int
+    review_rounds: int
+    opened_at: str
+    merged_at: str
+
+    def as_json_line(self) -> str:
+        return json.dumps(asdict(self), sort_keys=True) + "\n"
+
+
+@dataclass(frozen=True)
 class Summary:
     """Offline tallies for a single shadowed check."""
 
@@ -146,6 +172,17 @@ class Reconciliation:
     insufficient_observations: bool
     stop_required: bool
     breaches: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PrMetrics:
+    """Panel-tracked PR-level tallies: review rounds per PR, median time-to-merge."""
+
+    prs_reported: int
+    merge_samples: int
+    median_time_to_merge_s: float
+    median_review_rounds: float
+    max_review_rounds: int
 
 
 def utc_now() -> str:
@@ -356,6 +393,119 @@ def append_outcome(
     return outcome
 
 
+# --- PR-level rows: review rounds per PR and median time-to-merge ----------
+
+
+def _parse_utc(raw: str) -> datetime | None:
+    """Parse an ISO-8601 stamp; a naive one is read as UTC, garbage as ``None``."""
+    if not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _valid_rounds(review_rounds: object) -> bool:
+    return isinstance(review_rounds, int) and not isinstance(review_rounds, bool) and review_rounds >= 0
+
+
+def load_pr_records(path: Path) -> list[PrRecord]:
+    if not path.exists():
+        return []
+    rows: list[PrRecord] = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        rows.append(PrRecord(**json.loads(line)))
+    return rows
+
+
+def append_pr_record(
+    path: Path,
+    repo: str,
+    pr_number: int,
+    review_rounds: int,
+    opened_at: str,
+    merged_at: str,
+    *,
+    now: Callable[[], str] = utc_now,
+) -> PrRecord:
+    """Append one PR-level row silently; nothing is written before validation passes."""
+    if not isinstance(pr_number, int) or isinstance(pr_number, bool) or pr_number <= 0:
+        raise ValueError(f"pr_number must be a positive int, got {pr_number!r}")
+    if not _valid_rounds(review_rounds):
+        raise ValueError(f"review_rounds must be a non-negative int, got {review_rounds!r}")
+    for stamp in (opened_at, merged_at):
+        if stamp and _parse_utc(stamp) is None:
+            raise ValueError(f"timestamp must be ISO-8601 or empty, got {stamp!r}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    row = PrRecord(
+        timestamp=now(),
+        repo=repo,
+        pr_number=pr_number,
+        review_rounds=review_rounds,
+        opened_at=opened_at,
+        merged_at=merged_at,
+    )
+    with path.open("a", encoding="utf-8", newline="\n") as fh:
+        fh.write(row.as_json_line())
+        fh.flush()
+    return row
+
+
+def _median(sorted_values: Sequence[float]) -> float:
+    """Middle of an ordered sample; even counts average their two middle values."""
+    if not sorted_values:
+        return 0.0
+    mid = len(sorted_values) // 2
+    if len(sorted_values) % 2:
+        return float(sorted_values[mid])
+    return (sorted_values[mid - 1] + sorted_values[mid]) / 2.0
+
+
+def _latest_per_pr(rows: Sequence[PrRecord]) -> dict[tuple[str, int], PrRecord]:
+    """The last-recorded row per ``(repo, pr_number)``, mirroring attempt pairing."""
+    latest: dict[tuple[str, int], PrRecord] = {}
+    for row in rows:
+        key = (row.repo, row.pr_number)
+        current = latest.get(key)
+        if current is None or _moment(row.timestamp) >= _moment(current.timestamp):
+            latest[key] = row
+    return latest
+
+
+def compute_pr_metrics(rows: Sequence[PrRecord]) -> PrMetrics:
+    """Tally the two PR-level panel metrics; never raises, never posts."""
+    latest = _latest_per_pr(rows)
+    rounds = sorted(row.review_rounds for row in latest.values())
+    durations: list[float] = []
+    for row in latest.values():
+        opened, merged = _parse_utc(row.opened_at), _parse_utc(row.merged_at)
+        if opened is not None and merged is not None and merged >= opened:
+            durations.append((merged - opened).total_seconds())
+    durations.sort()
+    return PrMetrics(
+        prs_reported=len(latest),
+        merge_samples=len(durations),
+        median_time_to_merge_s=_median(durations),
+        median_review_rounds=_median(rounds),
+        max_review_rounds=max(rounds, default=0),
+    )
+
+
+def render_pr_metrics(metrics: PrMetrics) -> str:
+    merge = f"{metrics.median_time_to_merge_s:.1f}s" if metrics.merge_samples else "n/a"
+    return "\n".join(
+        [
+            f"queue-advisory PR metrics ({metrics.prs_reported} PR(s) reported)",
+            f"  median time-to-merge: {merge} ({metrics.merge_samples} sample(s))",
+            f"  review rounds per PR: median {metrics.median_review_rounds:.1f}, max {metrics.max_review_rounds}",
+        ]
+    )
+
+
 def _moment(stamp: str) -> datetime:
     """Order a record's stamp; an unreadable one sorts last so it cannot pair early."""
     try:
@@ -551,14 +701,26 @@ def _build_parser() -> argparse.ArgumentParser:
         metavar="CONCLUSION",
         help="authoritative CI conclusion for --sha (success/failure/anything else abstains)",
     )
+    parser.add_argument(
+        "--pr-record",
+        type=Path,
+        default=DEFAULT_PR_RECORD_PATH,
+        help="append-only JSONL path for PR-level rows",
+    )
+    parser.add_argument("--record-pr", type=int, metavar="PR_NUMBER", help="append a PR-level row")
+    parser.add_argument("--review-rounds", type=int, help="review rounds for --record-pr")
+    parser.add_argument("--opened-at", default="", help="ISO-8601 created stamp for --record-pr")
+    parser.add_argument("--merged-at", default="", help="ISO-8601 merged stamp for --record-pr")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    args = _build_parser().parse_args(argv)
+    parser = _build_parser()
+    args = parser.parse_args(argv)
     if args.reconcile:
         tally = reconcile_records(load_records(args.record), load_outcomes(args.outcome_record))
         print(render_reconciliation(tally))
+        print(render_pr_metrics(compute_pr_metrics(load_pr_records(args.pr_record))))
         return 0
     if args.summary:
         summary = summarize_records(load_records(args.record), ADVISORY_CHECK)
@@ -578,6 +740,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"queue-advisory: recorded {outcome.ci_result} outcome for {sha[:8] or 'unknown sha'}"
             f" (conclusion={args.record_outcome})"
         )
+        return 0
+    if args.record_pr is not None:
+        if args.review_rounds is None:
+            parser.error("--record-pr requires --review-rounds")
+        repo = args.repo or os.environ.get("REPOSITORY", "") or resolve_repo()
+        try:
+            row = append_pr_record(
+                args.pr_record,
+                repo,
+                args.record_pr,
+                args.review_rounds,
+                args.opened_at,
+                args.merged_at,
+            )
+        except ValueError as exc:
+            print(f"queue-advisory: rejected PR record: {exc}", file=sys.stderr)
+            return 2
+        print(f"queue-advisory: recorded PR #{row.pr_number} ({row.review_rounds} review round(s))")
         return 0
     repo = args.repo or os.environ.get("REPOSITORY", "") or resolve_repo()
     sha = args.sha or resolve_sha()

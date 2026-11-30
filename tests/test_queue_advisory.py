@@ -8,6 +8,10 @@ The panel guardrails for the pilot (``false alarms <= 1/20``, ``unknown <= 30%``
 ``p95 added latency <= 60s``, stop on any missed failure) are only auditable once
 the authoritative CI outcome is stored for the same key, so the outcome ledger,
 its pairing against predictions and the reconciliation tallies are covered here.
+
+Two of the panel's tracked metrics — review rounds per PR and median time-to-merge
+— are PR-level facts no ``(repo, sha, check)`` row can carry, so they live in a
+third append-only ledger and are tallied in the same offline ``--reconcile`` run.
 """
 
 from __future__ import annotations
@@ -34,11 +38,15 @@ from scripts.queue_advisory import (
     VERDICT_UNKNOWN,
     Outcome,
     Prediction,
+    PrRecord,
     Record,
     append_outcome,
+    append_pr_record,
     append_record,
+    compute_pr_metrics,
     fetch_pr_labels,
     load_outcomes,
+    load_pr_records,
     load_records,
     main,
     normalize_ci_result,
@@ -46,6 +54,7 @@ from scripts.queue_advisory import (
     predict,
     reconcile_records,
     record_advisory,
+    render_pr_metrics,
     render_reconciliation,
     render_summary,
     summarize_records,
@@ -576,4 +585,256 @@ def test_main_reconcile_prints_the_tally_and_exits_zero(tmp_path: Path, capsys: 
     out = capsys.readouterr().out
     assert "missed failures: 1" in out
     assert "stop required: true" in out
+
+
+# --- PR-level ledger: recording (review rounds, time-to-merge) --------------
+
+
+def _pr_row(
+    pr_number: int = 7,
+    review_rounds: int = 2,
+    opened_at: str = "2026-11-29T00:00:00+00:00",
+    merged_at: str = "2026-11-29T02:00:00+00:00",
+    *,
+    repo: str = "owner/repo",
+    stamp: str = "2026-11-29T03:00:00+00:00",
+) -> PrRecord:
+    return PrRecord(
+        timestamp=stamp,
+        repo=repo,
+        pr_number=pr_number,
+        review_rounds=review_rounds,
+        opened_at=opened_at,
+        merged_at=merged_at,
+    )
+
+
+def test_append_pr_record_writes_one_keyed_jsonl_row(tmp_path: Path) -> None:
+    path = tmp_path / "prs.jsonl"
+    row = append_pr_record(
+        path,
+        "owner/repo",
+        7,
+        2,
+        "2026-11-29T00:00:00+00:00",
+        "2026-11-29T02:00:00+00:00",
+        now=lambda: "2026-11-29T03:00:00+00:00",
+    )
+    assert row.pr_number == 7
+    data = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert data == {
+        "timestamp": "2026-11-29T03:00:00+00:00",
+        "repo": "owner/repo",
+        "pr_number": 7,
+        "review_rounds": 2,
+        "opened_at": "2026-11-29T00:00:00+00:00",
+        "merged_at": "2026-11-29T02:00:00+00:00",
+    }
+
+
+def test_append_pr_record_is_append_only(tmp_path: Path) -> None:
+    path = tmp_path / "prs.jsonl"
+    append_pr_record(path, "owner/repo", 7, 1, "", "", now=lambda: "2026-11-29T00:00:00+00:00")
+    append_pr_record(path, "owner/repo", 7, 2, "", "2026-11-29T05:00:00+00:00", now=lambda: "2026-11-29T01:00:00+00:00")
+    rows = load_pr_records(path)
+    assert [row.review_rounds for row in rows] == [1, 2]
+
+
+def test_load_pr_records_handles_missing_and_empty_file(tmp_path: Path) -> None:
+    assert load_pr_records(tmp_path / "does-not-exist.jsonl") == []
+    empty = tmp_path / "empty.jsonl"
+    empty.write_text("", encoding="utf-8")
+    assert load_pr_records(empty) == []
+
+
+def test_append_pr_record_rejects_negative_review_rounds(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        append_pr_record(tmp_path / "p.jsonl", "owner/repo", 7, -1, "", "")
+
+
+def test_append_pr_record_rejects_non_integer_rounds(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        append_pr_record(tmp_path / "p.jsonl", "owner/repo", 7, True, "", "")
+    with pytest.raises(ValueError):
+        append_pr_record(tmp_path / "p.jsonl", "owner/repo", 7, "2", "", "")
+
+
+def test_append_pr_record_rejects_unparseable_stamps_before_writing(tmp_path: Path) -> None:
+    path = tmp_path / "p.jsonl"
+    with pytest.raises(ValueError):
+        append_pr_record(path, "owner/repo", 7, 1, "yesterday", "")
+    with pytest.raises(ValueError):
+        append_pr_record(path, "owner/repo", 7, 1, "", "soon")
+    assert not path.exists()
+
+
+# --- PR-level ledger: tallies -----------------------------------------------
+
+
+def test_compute_pr_metrics_is_zeroed_without_rows() -> None:
+    metrics = compute_pr_metrics([])
+    assert (metrics.prs_reported, metrics.merge_samples) == (0, 0)
+    assert (metrics.median_time_to_merge_s, metrics.median_review_rounds) == (0.0, 0.0)
+    assert metrics.max_review_rounds == 0
+
+
+def test_compute_pr_metrics_median_time_to_merge_uses_sorted_middle_values() -> None:
+    rows = [
+        _pr_row(1, 1, "2026-11-29T00:00:00+00:00", "2026-11-29T01:00:00+00:00"),
+        _pr_row(2, 1, "2026-11-29T00:00:00+00:00", "2026-11-29T03:00:00+00:00"),
+        _pr_row(3, 1, "2026-11-29T00:00:00+00:00", "2026-11-29T02:00:00+00:00"),
+    ]
+    assert compute_pr_metrics(rows).median_time_to_merge_s == pytest.approx(7200.0)
+
+    rows.append(_pr_row(4, 1, "2026-11-29T00:00:00+00:00", "2026-11-29T04:00:00+00:00"))
+    assert compute_pr_metrics(rows).median_time_to_merge_s == pytest.approx(9000.0)
+
+
+def test_compute_pr_metrics_judges_a_pr_on_its_latest_row() -> None:
+    rows = [
+        _pr_row(7, 1, stamp="2026-11-29T00:00:00+00:00"),
+        _pr_row(7, 4, stamp="2026-11-29T01:00:00+00:00"),
+        _pr_row(7, 2, stamp="2026-11-29T00:30:00+00:00"),
+    ]
+    metrics = compute_pr_metrics(rows)
+    assert metrics.prs_reported == 1
+    assert metrics.median_review_rounds == pytest.approx(4.0)
+    assert metrics.max_review_rounds == 4
+
+
+def test_compute_pr_metrics_separates_repositories() -> None:
+    metrics = compute_pr_metrics([_pr_row(7, 1, repo="owner/repo"), _pr_row(7, 5, repo="other/repo")])
+    assert metrics.prs_reported == 2
+    assert metrics.median_review_rounds == pytest.approx(3.0)
+    assert metrics.max_review_rounds == 5
+
+
+def test_compute_pr_metrics_keeps_unmerged_prs_out_of_time_samples() -> None:
+    rows = [
+        _pr_row(1, 2, merged_at=""),
+        _pr_row(2, 3, "2026-11-29T00:00:00+00:00", "2026-11-29T02:00:00+00:00"),
+    ]
+    metrics = compute_pr_metrics(rows)
+    assert (metrics.prs_reported, metrics.merge_samples) == (2, 1)
+    assert metrics.median_time_to_merge_s == pytest.approx(7200.0)
+
+
+def test_compute_pr_metrics_drops_clock_skew_and_missing_open_stamps() -> None:
+    rows = [
+        _pr_row(1, 1, "2026-11-29T05:00:00+00:00", "2026-11-29T00:00:00+00:00"),
+        _pr_row(2, 1, "", "2026-11-29T00:00:00+00:00"),
+        _pr_row(3, 1, "2026-11-29T00:00:00+00:00", "2026-11-29T01:00:00+00:00"),
+    ]
+    metrics = compute_pr_metrics(rows)
+    assert (metrics.prs_reported, metrics.merge_samples) == (3, 1)
+    assert metrics.median_time_to_merge_s == pytest.approx(3600.0)
+
+
+def test_compute_pr_metrics_accepts_naive_stamps_as_utc() -> None:
+    rows = [_pr_row(1, 1, "2026-11-29T00:00:00", "2026-11-29T00:30:00")]
+    assert compute_pr_metrics(rows).median_time_to_merge_s == pytest.approx(1800.0)
+
+
+def test_render_pr_metrics_states_both_panel_numbers() -> None:
+    rows = [
+        _pr_row(1, 2, "2026-11-29T00:00:00+00:00", "2026-11-29T02:00:00+00:00"),
+        _pr_row(2, 4, "2026-11-29T00:00:00+00:00", "2026-11-29T04:00:00+00:00"),
+    ]
+    text = render_pr_metrics(compute_pr_metrics(rows))
+    assert "2 PR(s)" in text
+    assert "median time-to-merge: 10800.0s (2 sample(s))" in text
+    assert "review rounds per PR: median 3.0, max 4" in text
+
+
+def test_render_pr_metrics_reports_not_available_without_merge_samples() -> None:
+    text = render_pr_metrics(compute_pr_metrics([_pr_row(1, 1, merged_at="")]))
+    assert "n/a (0 sample(s))" in text
+
+
+# --- CLI: PR-level recording and the reconcile section -----------------------
+
+
+def test_main_record_pr_appends_without_touching_other_ledgers(tmp_path: Path) -> None:
+    predictions = tmp_path / "advisory.jsonl"
+    outcomes = tmp_path / "outcomes.jsonl"
+    prs = tmp_path / "prs.jsonl"
+    append_record(
+        predictions,
+        "owner/repo",
+        "abc",
+        ADVISORY_CHECK,
+        Prediction(VERDICT_PASS, REASON_NO_HOLD_LABEL),
+        0.1,
+        now=lambda: "2026-11-29T00:00:00+00:00",
+    )
+
+    argv = [
+        "--record",
+        str(predictions),
+        "--outcome-record",
+        str(outcomes),
+        "--pr-record",
+        str(prs),
+        "--repo",
+        "owner/repo",
+    ]
+    assert main([*argv, "--record-pr", "7", "--review-rounds", "2", "--merged-at", "2026-11-29T02:00:00+00:00"]) == 0
+
+    rows = load_pr_records(prs)
+    assert len(rows) == 1 and (rows[0].pr_number, rows[0].review_rounds) == (7, 2)
+    assert rows[0].merged_at == "2026-11-29T02:00:00+00:00"
+    assert len(load_records(predictions)) == 1
+    assert load_outcomes(outcomes) == []
+
+
+def test_main_record_pr_without_rounds_is_a_usage_error(tmp_path: Path) -> None:
+    prs = tmp_path / "prs.jsonl"
+    with pytest.raises(SystemExit):
+        main(["--pr-record", str(prs), "--repo", "owner/repo", "--record-pr", "7"])
+    assert not prs.exists()
+
+
+def test_main_record_pr_rejects_a_malformed_stamp(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    prs = tmp_path / "prs.jsonl"
+    rc = main(
+        [
+            "--pr-record",
+            str(prs),
+            "--repo",
+            "owner/repo",
+            "--record-pr",
+            "7",
+            "--review-rounds",
+            "1",
+            "--merged-at",
+            "soon",
+        ]
+    )
+    assert rc != 0
+    assert not prs.exists()
+    assert "queue-advisory" in capsys.readouterr().err
+
+
+def test_main_reconcile_includes_the_pr_metrics_section(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    predictions = tmp_path / "advisory.jsonl"
+    outcomes = tmp_path / "outcomes.jsonl"
+    prs = tmp_path / "prs.jsonl"
+    append_pr_record(
+        prs,
+        "owner/repo",
+        7,
+        3,
+        "2026-11-29T00:00:00+00:00",
+        "2026-11-29T02:00:00+00:00",
+        now=lambda: "2026-11-29T03:00:00+00:00",
+    )
+
+    assert (
+        main(["--record", str(predictions), "--outcome-record", str(outcomes), "--pr-record", str(prs), "--reconcile"])
+        == 0
+    )
+    out = capsys.readouterr().out
+    assert "queue-advisory reconciliation" in out
+    assert "median time-to-merge: 7200.0s" in out
+    assert "review rounds per PR: median 3.0, max 3" in out
 
