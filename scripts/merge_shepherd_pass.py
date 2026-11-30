@@ -10,7 +10,7 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,22 +24,28 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     COVERAGE_PARTIAL,
     DEFAULT_FETCH_BACKOFF_SEC,
     DEFAULT_PAGE_ATTEMPTS,
-    OPEN_PRS_QUERY,
+    OPEN_PR_MAX_PAGES,
+    OPEN_PR_PAGE_LADDER,
     REMOVAL_CHECKS_QUERY,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
+    connection_has_next_page,
     enrich_open_pr_nodes,
     graphql_nodes,
     holds_gate_failed_payload,
     is_retryable_fetch_error,
+    open_pr_page_query,
+    open_pr_snapshot_query,
     plan_repo_disarms,
     resolve_hub_holds_policy,
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
     retry_after_seconds,
     run_merge_shepherd_pass,
+    slimmer_page_size,
     stitch_armed_pull_request_pages,
+    stitch_connection_pages,
     summary_to_json,
 )
 
@@ -48,6 +54,10 @@ log = logging.getLogger("merge_shepherd_pass")
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
+
+
+#: A command-runner seam: production uses :func:`_default_runner`, tests inject a stub.
+_Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 
 def _graphql_query(
@@ -84,6 +94,111 @@ def _graphql_query(
     return data.get("data") if isinstance(data, dict) else {}
 
 
+def _repository(
+    query: str,
+    owner: str,
+    name: str,
+    *,
+    after: str | None = None,
+    error_prefix: str,
+    runner: _Runner = _default_runner,
+    attempts: int = DEFAULT_PAGE_ATTEMPTS,
+    backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+) -> Mapping[str, Any]:
+    """Read one page's ``repository`` block, retrying transport blips only.
+
+    Post: a Mapping, or an ``error_prefix`` OSError for every verdict — unparseable payload,
+    missing repository. A verdict is never retried, which is what keeps #4547's fail-closed
+    polarity and #4788's checkpointed reads intact.
+    """
+    attempt = 1
+    while True:
+        try:
+            data = _graphql_query(query, owner, name, after=after, runner=runner)
+        except OSError as exc:
+            if attempt >= max(1, attempts) or not is_retryable_fetch_error(str(exc)):
+                raise
+            hint = retry_after_seconds(str(exc))
+            sleep(hint if hint is not None else backoff_sec * attempt)
+            attempt += 1
+            continue
+        repo = data.get("repository") if isinstance(data, Mapping) else None
+        if not isinstance(repo, Mapping):
+            raise OSError(f"{error_prefix}:missing_repository")
+        return repo
+
+
+def _read_open_pr_pages(
+    owner: str,
+    name: str,
+    *,
+    runner: _Runner = _default_runner,
+    attempts: int = DEFAULT_PAGE_ATTEMPTS,
+    backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+    ladder: Sequence[int] = OPEN_PR_PAGE_LADDER,
+) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
+    """Walk a repo's open-PR connection, slimming the page when GitHub still objects.
+
+    Pre: ``ladder`` is non-empty and descending; its first size builds page one.
+    Post: ``(pages, page_one_repository)`` — page one is the snapshot document, so the
+    returned repo block also carries ``mergeQueue`` and ``armedPullRequests``. At most
+    ``OPEN_PR_MAX_PAGES`` requests are made per repo.
+
+    A ``Resource limits`` answer re-reads the *same* cursor with a smaller page (#4796), so
+    no PR is skipped, and the slimmer size then sticks for the rest of the walk. An
+    exhausted ladder, a lost cursor or a walk past the cap raises: the repo keeps its
+    ``fetch_error`` scan-ledger row instead of planning arms on half a snapshot.
+    """
+    if not ladder:
+        raise ValueError("ladder must name at least one page size")
+    pages: list[Mapping[str, Any]] = []
+    first_repo: Mapping[str, Any] = {}
+    page_size = ladder[0]
+    after: str | None = None
+    for _request in range(max(1, OPEN_PR_MAX_PAGES)):
+        query = open_pr_page_query(page_size) if pages else open_pr_snapshot_query(page_size)
+        try:
+            repo = _repository(
+                query,
+                owner,
+                name,
+                after=after,
+                error_prefix="open_prs_pagination_incomplete",
+                runner=runner,
+                attempts=attempts,
+                backoff_sec=backoff_sec,
+                sleep=sleep,
+            )
+        except OSError as exc:
+            slimmer = slimmer_page_size(str(exc), page_size, ladder=ladder)
+            if slimmer is None:
+                raise
+            log.warning(
+                "merge shepherd slimming %s/%s open-PR page from first: %d to %d after a GraphQL resource limit",
+                owner,
+                name,
+                page_size,
+                slimmer,
+            )
+            page_size = slimmer
+            continue
+        block = repo.get("pullRequests")
+        if not isinstance(block, Mapping):
+            raise OSError("open_prs_pagination_incomplete:missing_pull_requests")
+        if not pages:
+            first_repo = repo
+        pages.append(block)
+        has_next, cursor = connection_has_next_page(block)
+        if not has_next:
+            return pages, first_repo
+        if not cursor:
+            raise OSError("open_prs_pagination_incomplete:missing_end_cursor")
+        after = cursor
+    raise OSError(f"open_prs_pagination_exceeded_pages:{len(pages)}")
+
+
 def _graphql(
     owner: str,
     name: str,
@@ -92,84 +207,77 @@ def _graphql(
     attempts: int = DEFAULT_PAGE_ATTEMPTS,
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
     sleep=time.sleep,
+    page_sizes: Sequence[int] = OPEN_PR_PAGE_LADDER,
 ) -> Mapping[str, Any]:
-    """Read one repo's snapshot, checkpointing the armed-PR connection across blips.
+    """Read one repo's snapshot, checkpointing every connection across blips.
 
-    A gateway blip on page *n* used to discard pages 1..n-1 and re-pay the whole
-    snapshot, which on UpstreamDrift costs ~50 s per read (#4547). Pages already read are
-    now kept and only the failed page is asked for again. A *verdict* — an unparseable
+    The open-PR connection is paged at :data:`OPEN_PR_PAGE_SIZE` because one
+    ``first: 100`` request is what GitHub's resource budget rejects on UpstreamDrift-sized
+    repos (#4796). A gateway blip on page *n* used to discard pages 1..n-1 and re-pay the
+    whole snapshot, which on UpstreamDrift costs ~50 s per read (#4547). Pages already read
+    are now kept and only the failed page is asked for again. A *verdict* — an unparseable
     payload, a missing end cursor — is never retried, so #4547's fail-closed polarity
     survives (#4788).
     """
-    data = _graphql_query(OPEN_PRS_QUERY, owner, name, runner=runner)
-    if not isinstance(data, Mapping):
-        return {}
-    repo = data.get("repository")
-    if not isinstance(repo, Mapping):
-        return data
-    armed_block = repo.get("armedPullRequests")
+    pages, first_repo = _read_open_pr_pages(
+        owner,
+        name,
+        runner=runner,
+        attempts=attempts,
+        backoff_sec=backoff_sec,
+        sleep=sleep,
+        ladder=page_sizes,
+    )
+    merged_repo = dict(first_repo)
+    armed_block = merged_repo.get("armedPullRequests")
     if not isinstance(armed_block, Mapping):
-        return data
-    pages: list[Mapping[str, Any]] = [armed_block]
+        return {"repository": merged_repo}
+    armed_pages: list[Mapping[str, Any]] = [armed_block]
     has_next, cursor = armed_pull_requests_has_next_page(armed_block)
     while has_next:
         if not cursor:
             raise OSError("armed_pull_requests_pagination_incomplete:missing_end_cursor")
-        for attempt in range(1, max(1, attempts) + 1):
-            try:
-                page_data = _graphql_query(
-                    ARMED_PULL_REQUESTS_PAGE_QUERY,
-                    owner,
-                    name,
-                    after=cursor,
-                    runner=runner,
-                )
-                break
-            except OSError as exc:
-                if attempt >= attempts or not is_retryable_fetch_error(str(exc)):
-                    raise
-                hint = retry_after_seconds(str(exc))
-                sleep(hint if hint is not None else backoff_sec * attempt)
-        if not isinstance(page_data, Mapping):
-            raise OSError("armed_pull_requests_pagination_incomplete:invalid_page_payload")
-        next_repo = page_data.get("repository")
-        if not isinstance(next_repo, Mapping):
-            raise OSError("armed_pull_requests_pagination_incomplete:missing_repository")
+        next_repo = _repository(
+            ARMED_PULL_REQUESTS_PAGE_QUERY,
+            owner,
+            name,
+            after=cursor,
+            error_prefix="armed_pull_requests_pagination_incomplete",
+            runner=runner,
+            attempts=attempts,
+            backoff_sec=backoff_sec,
+            sleep=sleep,
+        )
         next_block = next_repo.get("armedPullRequests")
         if not isinstance(next_block, Mapping):
             raise OSError("armed_pull_requests_pagination_incomplete:missing_armed_pull_requests")
-        pages.append(next_block)
+        armed_pages.append(next_block)
         has_next, cursor = armed_pull_requests_has_next_page(next_block)
-    stitched = stitch_armed_pull_request_pages(pages)
-    merged_repo = dict(repo)
-    merged_repo["armedPullRequests"] = stitched
-    pr_block = merged_repo.get("pullRequests")
-    if isinstance(pr_block, Mapping):
-        raw_nodes = [node for node in (pr_block.get("nodes") or []) if isinstance(node, Mapping)]
+    merged_repo["armedPullRequests"] = stitch_armed_pull_request_pages(armed_pages)
 
-        def fetch_checks(pr_number: int) -> list[Mapping[str, Any]]:
-            payload = _graphql_query(REMOVAL_CHECKS_QUERY, owner, name, number=pr_number, runner=runner)
-            return _removal_check_events(payload)
+    def fetch_checks(pr_number: int) -> list[Mapping[str, Any]]:
+        payload = _graphql_query(REMOVAL_CHECKS_QUERY, owner, name, number=pr_number, runner=runner)
+        return _removal_check_events(payload)
 
-        def fetch_suite_page(commit_oid: str, cursor: str) -> Mapping[str, Any]:
-            payload = _graphql_query(
-                CHECK_SUITES_PAGE_QUERY,
-                owner,
-                name,
-                oid=commit_oid,
-                after=cursor,
-                runner=runner,
-            )
-            return _check_suite_page(payload)
-
-        refreshed = dict(pr_block)
-        refreshed["nodes"] = enrich_open_pr_nodes(
-            raw_nodes,
-            fetch_checks=fetch_checks,
-            fetch_suite_page=fetch_suite_page,
+    def fetch_suite_page(commit_oid: str, cursor: str) -> Mapping[str, Any]:
+        payload = _graphql_query(
+            CHECK_SUITES_PAGE_QUERY,
+            owner,
+            name,
+            oid=commit_oid,
+            after=cursor,
+            runner=runner,
         )
-        merged_repo["pullRequests"] = refreshed
-    return {**data, "repository": merged_repo}
+        return _check_suite_page(payload)
+
+    refreshed = dict(stitch_connection_pages(pages))
+    refreshed["nodes"] = enrich_open_pr_nodes(
+        [node for node in (refreshed.get("nodes") or []) if isinstance(node, Mapping)],
+        fetch_checks=fetch_checks,
+        fetch_suite_page=fetch_suite_page,
+    )
+    merged_repo["pullRequests"] = refreshed
+    return {"repository": merged_repo}
 
 
 def _removal_check_events(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:

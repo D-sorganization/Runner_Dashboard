@@ -77,6 +77,9 @@ SHEPHERD_HOLD_LABELS = MERGE_SHEPHERD_HOLD_LABELS
 _REPO_ACCESS_DENIED = "Resource not accessible by integration"
 _REPO_NOT_VISIBLE = re.compile(r"Could not resolve to a Repository with the name '[^']+'\.")
 _PR_REF = re.compile(r"\b(?:PR\s*#|#)(\d+)\b", re.IGNORECASE)
+# GitHub's own words for a request that is too big for its resource budget (#4796). gh
+# repeats the line once per rejected node, so it is matched as a substring of any line.
+_GRAPHQL_RESOURCE_LIMIT_MARKER = "resource limits for this query exceeded"
 # Transport blips that a retry can plausibly clear: a 5xx from the API gateway and the
 # Go network errors gh passes through. Deliberately excludes 401/403 and the
 # pagination sentinels, which are verdicts rather than weather (#4547).
@@ -144,23 +147,35 @@ def utc_stamp(moment: datetime) -> str:
     return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-OPEN_PRS_QUERY = """
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    mergeQueue {
-      entries(first: 100) { totalCount }
-    }
-    armedPullRequests: pullRequests(states: OPEN, first: 100) {
-      totalCount
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        autoMergeRequest { enabledAt }
-      }
-    }
-    pullRequests(states: OPEN, first: 100) {
-      nodes {
-        number
+#: GitHub's per-query resource budget is on the rows a request actually materialises, not
+#: only the :data:`GRAPHQL_NODE_LIMIT` ceiling below. Replayed live on 2026-11-29 (#4796):
+#: UpstreamDrift's 60+ open PRs made the ``first: 100`` snapshot fail ~47 PR nodes deep —
+#: every remaining node came back ``Resource limits for this query exceeded.`` on its
+#: ``comments.nodes``/``reviews.nodes``/``timelineItems.nodes`` — while the same document at
+#: ``first: 25`` returned whole pages. So the *outer* connection is paged; the inner windows
+#: stay as they are because they carry the verdict evidence (#4782) and the queue read-back
+#: (#4789), and shrinking either one would change what the shepherd can prove about a PR.
+OPEN_PR_PAGE_SIZE = 25
+#: The armed alias selects two scalar fields per node, so a 100-row page costs a fraction of
+#: an open-PR page and one read still covers the fleet's whole armed set (#4265).
+ARMED_PR_PAGE_SIZE = 100
+#: Only ``totalCount`` is ever read off the merge queue, so the connection asks for one row.
+OPEN_PR_MERGE_QUEUE_PAGE_SIZE = 1
+#: Page sizes the driver walks, descending, when a page still trips the budget. Five PRs at
+#: the full inner windows charges 806 rows, well under the observed cutoff.
+OPEN_PR_PAGE_LADDER: tuple[int, ...] = (OPEN_PR_PAGE_SIZE, 10, 5)
+#: Worst-case connection rows one snapshot page may charge, measured with
+#: :func:`graphql_connection_node_count`: ``first: 25`` charges 3,626 and the live-rejected
+#: ``first: 100`` charges 14,201, so 5,000 accepts the proven shape and refuses anything
+#: near the cutoff (~47 fat PRs ≈ 6,700 rows).
+OPEN_PR_PAGE_BUDGET = 5_000
+#: Requests allowed per repo for the open-PR walk. The bound is on requests, not pages,
+#: because each request costs up to ~50 s and merge-shepherd.yml caps the job at 15 minutes;
+#: 20 × 25 PRs also covers the fleet's largest backlog. A walk longer than this fails closed
+#: instead of looping (the same bound RD#4774 chose for review-arm intake).
+OPEN_PR_MAX_PAGES = 20
+
+_OPEN_PR_NODE_SELECTION = """        number
         title
         isDraft
         mergeable
@@ -213,25 +228,74 @@ query($owner: String!, $name: String!) {
             commit { oid }
           }
         }
-      }
-    }
-  }
-}
 """
 
-ARMED_PULL_REQUESTS_PAGE_QUERY = """
-query($owner: String!, $name: String!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    armedPullRequests: pullRequests(states: OPEN, first: 100, after: $after) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
+_ARMED_NODE_SELECTION = """        number
         autoMergeRequest { enabledAt }
-      }
-    }
-  }
-}
 """
+
+
+def _check_page_size(page_size: int) -> None:
+    """Pre: ``page_size`` is a GitHub connection page size (1..:data:`ARMED_PR_PAGE_SIZE`)."""
+    if isinstance(page_size, bool) or not isinstance(page_size, int):
+        raise ValueError(f"page_size must be an int, got {page_size!r}")
+    if not 1 <= page_size <= ARMED_PR_PAGE_SIZE:
+        raise ValueError(f"page_size must be 1..{ARMED_PR_PAGE_SIZE}, got {page_size}")
+
+
+def _connection(alias: str, page_size: int, *, after: bool, selection: str) -> str:
+    cursor = ", after: $after" if after else ""
+    return (
+        f"    {alias}pullRequests(states: OPEN, first: {page_size}{cursor}) {{\n"
+        "      totalCount\n"
+        "      pageInfo { hasNextPage endCursor }\n"
+        "      nodes {\n"
+        f"{selection}"
+        "      }\n"
+        "    }\n"
+    )
+
+
+def open_pr_snapshot_query(page_size: int = OPEN_PR_PAGE_SIZE) -> str:
+    """Build page one of a repo's snapshot: queue depth, armed PRs and ``page_size`` open PRs.
+
+    Pre: ``page_size`` is 1..:data:`ARMED_PR_PAGE_SIZE`.
+    Post: every page of :data:`OPEN_PR_PAGE_LADDER` fits :data:`OPEN_PR_PAGE_BUDGET` rows,
+    and the document always carries ``pageInfo`` so a short read cannot pass as complete.
+    """
+    _check_page_size(page_size)
+    return (
+        "query($owner: String!, $name: String!) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        "    mergeQueue {\n"
+        f"      entries(first: {OPEN_PR_MERGE_QUEUE_PAGE_SIZE}) {{ totalCount }}\n"
+        "    }\n"
+        + _connection("armedPullRequests: ", ARMED_PR_PAGE_SIZE, after=False, selection=_ARMED_NODE_SELECTION)
+        + _connection("", page_size, after=False, selection=_OPEN_PR_NODE_SELECTION)
+        + "  }\n}\n"
+    )
+
+
+def open_pr_page_query(page_size: int = OPEN_PR_PAGE_SIZE) -> str:
+    """Build a later open-PR page after ``$after``: identical node selection, nothing else."""
+    _check_page_size(page_size)
+    return (
+        "query($owner: String!, $name: String!, $after: String) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        + _connection("", page_size, after=True, selection=_OPEN_PR_NODE_SELECTION)
+        + "  }\n}\n"
+    )
+
+
+OPEN_PRS_QUERY = open_pr_snapshot_query()
+OPEN_PRS_PAGE_QUERY = open_pr_page_query()
+
+ARMED_PULL_REQUESTS_PAGE_QUERY = (
+    "query($owner: String!, $name: String!, $after: String) {\n"
+    "  repository(owner: $owner, name: $name) {\n"
+    + _connection("armedPullRequests: ", ARMED_PR_PAGE_SIZE, after=True, selection=_ARMED_NODE_SELECTION)
+    + "  }\n}\n"
+)
 
 # Check runs stay off the 100-PR snapshot. Nested ``first`` limits multiply, and
 # 100 PRs × 100 removals × 20 suites × 20 runs is 4,000,000 nodes. GitHub rejects
@@ -669,6 +733,36 @@ def is_retryable_fetch_error(message: str) -> bool:
     return any(marker in lowered for marker in _RETRYABLE_FETCH_MARKERS)
 
 
+def is_graphql_resource_limit_error(message: str) -> bool:
+    """True when GitHub rejected the *size* of a request, not the token or the transport.
+
+    Contract: the class is disjoint from :func:`is_repo_access_error` and from
+    :func:`is_retryable_fetch_error`. The answer is deterministic for a given document, so
+    repeating the same request cannot clear it — the only useful reaction is to ask for
+    fewer nodes, which is what :func:`slimmer_page_size` decides (#4796).
+    """
+    return _GRAPHQL_RESOURCE_LIMIT_MARKER in message.lower()
+
+
+def slimmer_page_size(
+    message: str,
+    page_size: int,
+    *,
+    ladder: Sequence[int] = OPEN_PR_PAGE_LADDER,
+) -> int | None:
+    """Return the next page size to try when ``message`` is a GraphQL resource limit.
+
+    Pre: ``ladder`` holds the page sizes the driver may use.
+    Post: the largest ladder step below ``page_size`` for a resource-limit failure, else
+    ``None`` — so a page already at the floor, an access denial and a plain transport blip
+    all keep the handling they have today.
+    """
+    if not is_graphql_resource_limit_error(message):
+        return None
+    smaller = [size for size in ladder if size < page_size]
+    return max(smaller) if smaller else None
+
+
 def scan_row(repo: str, outcome: str, scanned_at: str, reason: str = "") -> dict[str, Any]:
     """Build one per-repo scan-ledger row (#4779).
 
@@ -750,8 +844,12 @@ def count_armed_open_pull_requests(nodes: Sequence[Mapping[str, Any]]) -> int:
     return sum(1 for node in nodes if isinstance(node, Mapping) and node.get("autoMergeRequest") is not None)
 
 
-def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """Concatenate armed ``pullRequests`` pages into one connection block (#4265)."""
+def stitch_connection_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Concatenate one GraphQL connection's pages into a single block (#4796).
+
+    Post: nodes keep page order, ``pageInfo`` is the last page's, and ``totalCount`` is the
+    number of nodes actually read — a stitched connection never claims more PRs than it has.
+    """
     nodes: list[Mapping[str, Any]] = []
     for page in pages:
         if not isinstance(page, Mapping):
@@ -770,15 +868,25 @@ def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mappi
     }
 
 
-def armed_pull_requests_has_next_page(armed_block: Mapping[str, Any]) -> tuple[bool, str | None]:
-    """Return (hasNextPage, endCursor) from an armed PR GraphQL connection."""
-    page_info = armed_block.get("pageInfo")
+def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Concatenate armed ``pullRequests`` pages into one connection block (#4265)."""
+    return stitch_connection_pages(pages)
+
+
+def connection_has_next_page(block: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Return (hasNextPage, endCursor) from any GraphQL connection block (#4796)."""
+    page_info = block.get("pageInfo")
     if not isinstance(page_info, Mapping):
         return False, None
     has_next = bool(page_info.get("hasNextPage"))
     cursor = page_info.get("endCursor")
     end_cursor = cursor if isinstance(cursor, str) and cursor else None
     return has_next, end_cursor
+
+
+def armed_pull_requests_has_next_page(armed_block: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Return (hasNextPage, endCursor) from an armed PR GraphQL connection."""
+    return connection_has_next_page(armed_block)
 
 
 def graphql_nodes(payload: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], int, int]:
