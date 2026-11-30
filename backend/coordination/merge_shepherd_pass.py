@@ -78,9 +78,14 @@ _REPO_ACCESS_DENIED = "Resource not accessible by integration"
 _REPO_NOT_VISIBLE = re.compile(r"Could not resolve to a Repository with the name '[^']+'\.")
 _PR_REF = re.compile(r"\b(?:PR\s*#|#)(\d+)\b", re.IGNORECASE)
 # Transport blips that a retry can plausibly clear: a 5xx from the API gateway and the
-# Go network errors gh passes through. Deliberately excludes 401/403/429 and the
+# Go network errors gh passes through. Deliberately excludes 401/403 and the
 # pagination sentinels, which are verdicts rather than weather (#4547).
 _RETRYABLE_FETCH_STATUS = re.compile(r"\bHTTP\s+50[0-4]\b", re.IGNORECASE)
+#: A 429 is only weather when GitHub says how long to wait. Without the header, a rate
+#: limit is the installation's quota running out and a second later attempt makes it
+#: worse — so :data:`_RETRY_AFTER` gates the whole class (#4788).
+_RATE_LIMIT_STATUS = re.compile(r"\bHTTP\s+429\b|rate limit", re.IGNORECASE)
+_RETRY_AFTER = re.compile(r"retry[\s_-]*after\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
 _RETRYABLE_FETCH_MARKERS = (
     "error connecting to api.github.com",
     "connection reset by peer",
@@ -104,6 +109,15 @@ _RETRYABLE_FETCH_MARKERS = (
 #: measured pass step and far inside the 900 s job cap (Tolerance-Change-Evidence: #4547).
 DEFAULT_FETCH_ATTEMPTS = 3
 DEFAULT_FETCH_BACKOFF_SEC = 1.0
+#: Longest ``Retry-After`` the pass will wait out. merge-shepherd.yml caps the job at
+#: 15 minutes and a per-repo budget exists to protect that; a hint longer than this is a
+#: quota verdict for the whole pass, so the repo keeps its fatal handling instead of
+#: spending the job asleep (#4788).
+RETRY_AFTER_CAP_SEC = 60.0
+#: Attempts for one *page* of a paginated connection. A page retry sits inside the repo
+#: snapshot retry, so this stays at two: one in-place retry, then the whole snapshot is
+#: re-read by :func:`_fetch_repo_payload` under :data:`DEFAULT_FETCH_ATTEMPTS` (#4788).
+DEFAULT_PAGE_ATTEMPTS = 2
 
 #: Per-repo scan-ledger outcomes (#4779). Every configured repo gets exactly one row per
 #: pass, so a repo the token could not read can never present itself as a swept one.
@@ -381,6 +395,8 @@ class PassConfig:
     #: failures classified by :func:`is_retryable_fetch_error` (#4547).
     fetch_attempts: int = DEFAULT_FETCH_ATTEMPTS
     fetch_backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC
+    #: Longest server-requested wait the pass will honour (#4788).
+    retry_after_cap_sec: float = RETRY_AFTER_CAP_SEC
     sleep: Callable[[float], None] = time.sleep
     rng: Callable[[], float] = random.random
     #: Clock for the per-repo scan ledger's ``scanned_at`` (#4779); injectable so a test
@@ -609,6 +625,28 @@ def is_repo_access_error(message: str) -> bool:
     return bool(lines) and all(line == _REPO_ACCESS_DENIED or _REPO_NOT_VISIBLE.fullmatch(line) for line in lines)
 
 
+def retry_after_seconds(message: str, *, cap: float = RETRY_AFTER_CAP_SEC) -> float | None:
+    """Read the server's own wait out of a fetch failure, bounded by ``cap``.
+
+    Pre: ``cap`` is positive. Post: the hinted seconds when the message names a rate
+    limit *and* carries a positive numeric ``Retry-After`` within ``cap``; ``None``
+    otherwise. A hint on a non-rate-limit failure is ignored — it is not this class of
+    weather — and an over-cap hint returns ``None`` so the caller fails closed rather
+    than spending the job asleep (#4788).
+    """
+    if cap <= 0:
+        raise ValueError(f"retry-after cap must be positive, got {cap}")
+    if not message.strip() or not _RATE_LIMIT_STATUS.search(message):
+        return None
+    match = _RETRY_AFTER.search(message)
+    if match is None:
+        return None
+    seconds = float(match.group(1))
+    if seconds <= 0 or seconds > cap:
+        return None
+    return seconds
+
+
 def is_retryable_fetch_error(message: str) -> bool:
     """Return True only when a fetch failure is known transport noise, never a verdict.
 
@@ -616,10 +654,16 @@ def is_retryable_fetch_error(message: str) -> bool:
     unknown failure keeps the fatal handling it has today. The retryable class is
     disjoint from :func:`is_repo_access_error` — a permission answer is definitive,
     and retrying it would hide exactly the evidence #4547 needs.
+
+    A rate limit joins the class only when GitHub attaches an in-budget ``Retry-After``,
+    which turns "wait and ask again" into an instruction the pass can follow; a bare 429
+    stays fatal so a quota exhaustion is still reported as one (#4788).
     """
     if not message.strip():
         return False
     if _RETRYABLE_FETCH_STATUS.search(message):
+        return True
+    if retry_after_seconds(message) is not None:
         return True
     lowered = message.lower()
     return any(marker in lowered for marker in _RETRYABLE_FETCH_MARKERS)
@@ -1119,6 +1163,8 @@ def _fetch_repo_payload(
 
     Post: returns the payload and the number of attempts it took (1 means no retry),
     which is what lets the pass label that repo ``retried_ok`` in the scan ledger (#4779).
+    The wait is GitHub's own ``Retry-After`` when the failure carried one, and the
+    jittered exponential backoff otherwise (#4788).
     """
     owner, name = full.split("/", 1)
     errors: list[str] = []
@@ -1138,7 +1184,9 @@ def _fetch_repo_payload(
                 len(errors),
                 message,
             )
-            config.sleep(config.rng() * config.fetch_backoff_sec * (2 ** (len(errors) - 1)))
+            hint = retry_after_seconds(message, cap=config.retry_after_cap_sec)
+            jitter = config.rng() * config.fetch_backoff_sec * (2 ** (len(errors) - 1))
+            config.sleep(hint if hint is not None else jitter)
             continue
         if errors:
             summary.fetch_retries.append({"repo": full, "attempts": len(errors) + 1, "errors": list(errors)})
