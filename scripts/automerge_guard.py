@@ -638,9 +638,7 @@ DEQUEUE_STATE_QUERY = (
     " pullRequest(number: $number) { id mergeQueueEntry { position } } } }"
 )
 
-DEQUEUE_MUTATION = (
-    "mutation($id: ID!) { dequeuePullRequest(input: {pullRequestId: $id}) { pullRequest { number } } }"
-)
+DEQUEUE_MUTATION = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }"
 
 
 def _merge_queue_probe(run: CommandRunner, repo: str, pr: int) -> tuple[bool | None, str, str]:
