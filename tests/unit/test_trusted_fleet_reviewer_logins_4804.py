@@ -30,7 +30,7 @@ from tests.test_automerge_guard import HEAD_SHA, CleanGh, automerge_guard
 pytestmark = pytest.mark.unit
 
 #: The head UD#16080 entered the merge queue on, and the SHA Claude pinned its PASS to.
-UD_HEAD = "346ddf1269b833cb8a588b5bcaf4c43857f4a630"
+UD_HEAD = "346ddf1269b833cb8a588b5bcaf4c43857f4a630"  # pragma: allowlist secret
 #: UD#16080's declared author: labels ``agent:qwen`` + ``agent-model:qwen3.8-flash``.
 QWEN_AUTHOR = "qwen3.8-flash"
 CLAUDE_BOT = "d-sorgclaudeagent[bot]"
