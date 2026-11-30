@@ -9,6 +9,7 @@ import logging
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
     CHECK_SUITES_PAGE_QUERY,
     COVERAGE_PARTIAL,
+    DEFAULT_FETCH_BACKOFF_SEC,
+    DEFAULT_PAGE_ATTEMPTS,
     OPEN_PRS_QUERY,
     REMOVAL_CHECKS_QUERY,
     PassConfig,
@@ -29,10 +32,12 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     enrich_open_pr_nodes,
     graphql_nodes,
     holds_gate_failed_payload,
+    is_retryable_fetch_error,
     plan_repo_disarms,
     resolve_hub_holds_policy,
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
+    retry_after_seconds,
     run_merge_shepherd_pass,
     stitch_armed_pull_request_pages,
     summary_to_json,
@@ -79,7 +84,23 @@ def _graphql_query(
     return data.get("data") if isinstance(data, dict) else {}
 
 
-def _graphql(owner: str, name: str, *, runner=_default_runner) -> Mapping[str, Any]:
+def _graphql(
+    owner: str,
+    name: str,
+    *,
+    runner=_default_runner,
+    attempts: int = DEFAULT_PAGE_ATTEMPTS,
+    backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
+    sleep=time.sleep,
+) -> Mapping[str, Any]:
+    """Read one repo's snapshot, checkpointing the armed-PR connection across blips.
+
+    A gateway blip on page *n* used to discard pages 1..n-1 and re-pay the whole
+    snapshot, which on UpstreamDrift costs ~50 s per read (#4547). Pages already read are
+    now kept and only the failed page is asked for again. A *verdict* — an unparseable
+    payload, a missing end cursor — is never retried, so #4547's fail-closed polarity
+    survives (#4788).
+    """
     data = _graphql_query(OPEN_PRS_QUERY, owner, name, runner=runner)
     if not isinstance(data, Mapping):
         return {}
@@ -94,13 +115,21 @@ def _graphql(owner: str, name: str, *, runner=_default_runner) -> Mapping[str, A
     while has_next:
         if not cursor:
             raise OSError("armed_pull_requests_pagination_incomplete:missing_end_cursor")
-        page_data = _graphql_query(
-            ARMED_PULL_REQUESTS_PAGE_QUERY,
-            owner,
-            name,
-            after=cursor,
-            runner=runner,
-        )
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                page_data = _graphql_query(
+                    ARMED_PULL_REQUESTS_PAGE_QUERY,
+                    owner,
+                    name,
+                    after=cursor,
+                    runner=runner,
+                )
+                break
+            except OSError as exc:
+                if attempt >= attempts or not is_retryable_fetch_error(str(exc)):
+                    raise
+                hint = retry_after_seconds(str(exc))
+                sleep(hint if hint is not None else backoff_sec * attempt)
         if not isinstance(page_data, Mapping):
             raise OSError("armed_pull_requests_pagination_incomplete:invalid_page_payload")
         next_repo = page_data.get("repository")
@@ -210,6 +239,14 @@ def _resolve_hub_holds() -> tuple[list[dict[str, Any]], str | None]:
 
 
 def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path) -> bool:
+    """Ask the planner whether this disarm is still wanted at this exact head.
+
+    ``holds`` is empty on purpose, not an oversight: :func:`plan_repo_disarms` applies
+    hub holds to *arming* only, so a hold can never make a planned disarm unexecutable
+    here. Passing the live holds would change nothing and would add a hub read to every
+    executed disarm; the invariant is pinned by
+    ``tests/unit/test_merge_shepherd_retry_after_4788.py`` (#4788).
+    """
     owner, name = repo.split("/", 1)
     nodes, _, _ = graphql_nodes(_graphql(owner, name))
     passes = collect_review_passes_from_store(store=resolve_merge_shepherd_review_store(repo_root=repo_root), repo=name)

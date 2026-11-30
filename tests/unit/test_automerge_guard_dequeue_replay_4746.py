@@ -74,6 +74,12 @@ class MergeQueueGh:
         graphql_fails: bool = False,
         rest_dequeue_works: bool = True,
         probe_returns_id: bool = True,
+        disable_auto_fails: bool = False,
+        disable_auto_error: str = "",
+        dequeue_mutation_fails: bool = False,
+        mutation_error: str = "",
+        rest_dequeue_error: str = EOF_STDERR,
+        queue_leaves_anyway: bool = False,
     ) -> None:
         self.auto_merge_on = auto_merge_on
         self.in_queue = in_queue
@@ -95,6 +101,12 @@ class MergeQueueGh:
         self.graphql_fails = graphql_fails
         self.rest_dequeue_works = rest_dequeue_works
         self.probe_returns_id = probe_returns_id
+        self.disable_auto_fails = disable_auto_fails
+        self.disable_auto_error = disable_auto_error
+        self.dequeue_mutation_fails = dequeue_mutation_fails
+        self.mutation_error = mutation_error
+        self.rest_dequeue_error = rest_dequeue_error
+        self.queue_leaves_anyway = queue_leaves_anyway
         self.calls: list[list[str]] = []
         self.comments_posted: list[str] = []
 
@@ -104,6 +116,8 @@ class MergeQueueGh:
         joined = " ".join(argv)
         if argv[:3] == ["gh", "pr", "merge"]:
             if "--disable-auto" in argv:
+                if self.disable_auto_fails:
+                    return _completed(returncode=1, stderr=self.disable_auto_error)
                 self.auto_merge_on = False
                 return _completed(stdout="✓ Auto-merge disabled for pull request o/r#7\n")
             return _completed()
@@ -117,9 +131,12 @@ class MergeQueueGh:
             return _completed(returncode=1, stderr="gh: Not Found (HTTP 404)")
         if "/merge-queue" in joined and "DELETE" in joined:
             rest_ok = self.rest_dequeue_works
-            if rest_ok:
+            if rest_ok or self.queue_leaves_anyway:
                 self.in_queue = False
-            return _completed(returncode=0 if rest_ok else 1, stderr="" if rest_ok else EOF_STDERR)
+            return _completed(
+                returncode=0 if rest_ok else 1,
+                stderr="" if rest_ok else self.rest_dequeue_error,
+            )
         if "/issues/" in joined and "/comments" in joined:
             return _completed(stdout=json.dumps(self.issue_comments))
         if "/timeline" in joined:
@@ -150,6 +167,10 @@ class MergeQueueGh:
         if self.graphql_fails:
             return _completed(returncode=1, stderr=EOF_STDERR)
         if "dequeuePullRequest" in joined:
+            if self.dequeue_mutation_fails:
+                if self.queue_leaves_anyway:
+                    self.in_queue = False
+                return _completed(returncode=1, stderr=self.mutation_error)
             if not self.dequeue_works:
                 return _completed(stdout=json.dumps({"data": {"dequeuePullRequest": {"pullRequest": {"number": PR}}}}))
             self.in_queue = False

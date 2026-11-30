@@ -682,6 +682,11 @@ def _try_dequeue_routes(
     enqueue that put the PR there; the REST route is the fallback for runners
     whose GraphQL writes are blocked (#4251). Neither is proof on its own — the
     caller re-reads ``mergeQueueEntry``.
+
+    Post: ``error`` keeps the primary GraphQL failure. On Tools#6192 the REST
+    fallback answered ``404 Not Found`` and overwrote the real
+    ``dequeuePullRequest`` message, so the pass logged a diagnosis GitHub never
+    gave and the actual refusal was lost (#4788).
     """
     if not reason.strip():
         return False, f"dequeue of {repo}#{pr} refused: a logged reason is required (#4784)"
@@ -694,7 +699,25 @@ def _try_dequeue_routes(
     rest = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/pulls/{pr}/merge-queue"])
     if rest.returncode == 0:
         return True, ""
-    return False, rest.stderr.strip() or rest.stdout.strip() or mutation_error
+    rest_error = rest.stderr.strip() or rest.stdout.strip()
+    return False, "; ".join(part for part in (mutation_error, rest_error) if part)
+
+
+def _auto_merge_present(run: CommandRunner, repo: str, pr: int) -> bool | None:
+    """Read whether ``repo#pr`` still carries an auto-merge request.
+
+    Post: ``True`` armed, ``False`` cleared, ``None`` unreadable. Only GitHub's own
+    ``true``/``false`` answers settle the question; an error, an empty answer or a
+    body that is not that boolean returns ``None`` so the caller fails closed. An
+    absent arm is never inferred from a read that did not answer (#4788).
+    """
+    proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".auto_merge != null"])
+    if proc.returncode != 0:
+        return None
+    answer = proc.stdout.strip().lower()
+    if answer in {"true", "false"}:
+        return answer == "true"
+    return None
 
 
 def _mark_guard_dequeue(repo: str, pr: int, reason: str, run: CommandRunner) -> None:
@@ -725,9 +748,10 @@ def _try_disarm_routes(
     Precondition: ``queue_expected`` is True when the caller's own read says the
     PR has a live merge-queue entry, and ``reason`` then carries the dequeue's
     required audit reason into :func:`_try_dequeue_routes` (#4784).
-    Postcondition: with ``queue_expected`` set, ``disarmed`` is True only after
-    a re-read proves ``mergeQueueEntry`` is null, and that verified removal is
-    logged on the PR via :func:`_mark_guard_dequeue`.
+    Postcondition: with ``queue_expected`` set, ``disarmed`` is True only after a
+    re-read proves ``mergeQueueEntry`` is null and the arm is cleared by an
+    ``auto_merge`` read-back when no disarm route reported success; that verified
+    removal is logged on the PR via :func:`_mark_guard_dequeue` (#4746, #4788).
 
     ``gh pr merge --disable-auto`` is the supported auto-merge route
     (``disablePullRequestAutoMerge``) and is idempotent when nothing is armed. That
@@ -736,6 +760,12 @@ def _try_disarm_routes(
     for a queued PR (#4746). The legacy ``ccr/auto_merge`` REST path answers
     ``404 Not Found`` on every repo, so it stays only as the fallback for runners
     whose GraphQL writes are blocked (#4251).
+
+    The mirror of that trap is the failure this closes (#4788): on a queued PR that
+    was never classically armed, ``--disable-auto`` errors and the legacy path
+    404s, so both exit codes said "failed" while the dequeue had already proven the
+    queue entry gone — and the entry is the thing that merges. Exit codes are
+    attempts; the read-back is the verdict.
     """
     proc = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"])
     armed_cleared = proc.returncode == 0
@@ -751,16 +781,37 @@ def _try_disarm_routes(
     if queued is None:
         return False, f"merge-queue state unreadable for {repo}#{pr}: {probe_error}"
     if queued:
-        dequeued, dequeue_error = _try_dequeue_routes(repo, pr, run, node_id=node_id, reason=reason)
-        if not dequeued:
-            return False, dequeue_error
+        attempted, dequeue_error = _try_dequeue_routes(repo, pr, run, node_id=node_id, reason=reason)
+        # A failed route is unconfirmed, not conclusive: a 404 says nothing about
+        # whether the entry survived, so the read-back decides (#4788).
         queued, _, probe_error = _merge_queue_probe(run, repo, pr)
         if queued is None:
             return False, f"merge-queue read-back unreadable for {repo}#{pr}: {probe_error}"
         if queued:
-            return False, f"{repo}#{pr} is still in the merge queue after dequeuePullRequest"
-        _mark_guard_dequeue(repo, pr, reason, run)
-    return armed_cleared, "" if armed_cleared else error
+            return (
+                False,
+                dequeue_error or f"{repo}#{pr} is still in the merge queue after dequeuePullRequest",
+            )
+        if attempted:
+            _mark_guard_dequeue(repo, pr, reason, run)
+    return _confirm_arm_cleared(repo, pr, run, armed_cleared=armed_cleared, route_error=error)
+
+
+def _confirm_arm_cleared(
+    repo: str, pr: int, run: CommandRunner, *, armed_cleared: bool, route_error: str
+) -> tuple[bool, str]:
+    """Settle the classic arm from GitHub's state once the queue is known clear.
+
+    Pre: the merge-queue entry is proven absent (or was never expected).
+    Post: ``True`` only when the arm is cleared by exit code or by an
+    ``auto_merge == null`` read-back; an arm still present, or a state GitHub
+    would not describe, stays ``False``.
+    """
+    if armed_cleared:
+        return True, ""
+    if _auto_merge_present(run, repo, pr) is False:
+        return True, ""
+    return False, route_error or f"{repo}#{pr} auto-merge state unreadable after the disarm routes failed"
 
 
 def _disarm_auto_merge(
@@ -808,7 +859,13 @@ class MergeDisposition:
 
 
 def read_merge_disposition(repo: str, pr: int, *, runner: CommandRunner | None = None) -> MergeDisposition:
-    """Read whether ``repo#pr`` is armed and/or in the merge queue."""
+    """Read whether ``repo#pr`` is armed and/or in the merge queue.
+
+    Kept separate from :func:`_auto_merge_present` on purpose: this read is the
+    caller's *expectation* and fails closed to ``(True, True)`` when GitHub does not
+    answer, while ``_auto_merge_present`` settles a disarm and refuses to treat an
+    unanswered read as cleared.
+    """
     run = runner or _default_runner
     proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".auto_merge != null"])
     if proc.returncode != 0:
@@ -1048,8 +1105,19 @@ def _revoke_rest_arm(repo: str, pr: int, run: CommandRunner) -> tuple[str, bool]
     wrong strategy. Returns a message for ``ArmResult.detail``; a failed disarm
     is reported loudly because auto-merge may then still be on. The second item
     is True in exactly that case.
+
+    On a merge-queue base the same PUT puts the PR *in the queue*, so the revoke
+    has to expect an entry and prove it left. Passing no ``queue_expected`` here
+    was the seam that let a queued PR stay queued after its arm was revoked
+    (#4788, the shape Merge Shepherd hit on Tools#6192).
     """
-    revoked, err = _try_disarm_routes(repo, pr, run)
+    revoked, err = _try_disarm_routes(
+        repo,
+        pr,
+        run,
+        queue_expected=True,
+        reason="the REST arm could not be verified (#4788)",
+    )
     if revoked:
         logger.warning("Revoked unverified REST auto-merge arm on %s#%s.", repo, pr)
         _mark_guard_disarm(repo, pr, "the REST arm could not be verified", run)
