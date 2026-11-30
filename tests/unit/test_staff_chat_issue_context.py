@@ -362,6 +362,111 @@ async def test_truncated_markdown_lists_omitted_headings() -> None:
     assert "Omitted headings: # First Cut Heading | ## Second Cut Heading" in block
 
 
+# ── REPO#N shorthand + unverified labelling (Runner_Dashboard#4810) ─────────────
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_aliases_resolve_target_repo() -> None:
+    """``RD#4776``/``RM#3114``/``UD#15122`` bind to their own repos, not RD's."""
+    refs = parse_issue_refs("Item H cites RD#4776, RM#3114 and UD#15122 for the Board.")
+    assert refs == [
+        IssueRef(owner="D-sorganization", repo="Runner_Dashboard", number=4776),
+        IssueRef(owner="D-sorganization", repo="Repository_Management", number=3114),
+        IssueRef(owner="D-sorganization", repo="UpstreamDrift", number=15122),
+    ]
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_gm_alias() -> None:
+    assert parse_issue_refs("GM#210 needs an owner.") == [
+        IssueRef(owner="D-sorganization", repo="Gasification_Model", number=210)
+    ]
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_binds_alias_not_nearby_repo() -> None:
+    """A nearby full repo name must not hijack an alias ref (#4810 mis-resolving)."""
+    assert parse_issue_refs("Runner_Dashboard holds RD#7 while RM#8 moves on.") == [
+        IssueRef(owner="D-sorganization", repo="Runner_Dashboard", number=7),
+        IssueRef(owner="D-sorganization", repo="Repository_Management", number=8),
+    ]
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_spacing_and_case() -> None:
+    assert parse_issue_refs("check RM #3114 and ud#15122") == [
+        IssueRef(owner="D-sorganization", repo="Repository_Management", number=3114),
+        IssueRef(owner="D-sorganization", repo="UpstreamDrift", number=15122),
+    ]
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_dedupes_full_form() -> None:
+    assert parse_issue_refs("D-sorganization/Runner_Dashboard#9 (RD#9) is the carrier.") == [
+        IssueRef(owner="D-sorganization", repo="Runner_Dashboard", number=9)
+    ]
+
+
+@pytest.mark.unit
+def test_parse_repo_shorthand_does_not_split_words() -> None:
+    """'GRAD#7' / '3rd #4' are prose, not an alias reference."""
+    assert parse_issue_refs("GRAD#7 cohort and the 3rd #4 place") == []
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_block_labels_unresolved_repo_shorthand_unverified() -> None:
+    async def fake_gh_api(endpoint: str) -> dict[str, Any]:
+        assert endpoint == "repos/D-sorganization/Runner_Dashboard/issues/7"
+        return {"title": "t", "state": "open", "labels": [], "body": "b"}
+
+    fetch = IssueFetcher(gh_api=fake_gh_api, gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("Decide TP#42 before RD#7 stands.", fetch=fetch)
+    assert block is not None
+    assert "UNVERIFIED" in block
+    assert "TP#42" in block
+    # The label leads the block so a length cut can never hide it.
+    assert block.index("UNVERIFIED") < block.index("### D-sorganization/Runner_Dashboard#7")
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_block_labels_failed_fetch_unverified() -> None:
+    async def failing_gh_api(endpoint: str) -> dict[str, Any]:
+        raise RuntimeError("gone")
+
+    fetch = IssueFetcher(gh_api=failing_gh_api, gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("Look at RD#7.", fetch=fetch)
+    assert block is not None
+    assert "unavailable (RuntimeError)" in block
+    assert "UNVERIFIED" in block
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_block_fully_resolved_carries_no_unverified_label() -> None:
+    async def fake_gh_api(endpoint: str) -> dict[str, Any]:
+        return {"title": "t", "state": "open", "labels": [], "body": "b"}
+
+    fetch = IssueFetcher(gh_api=fake_gh_api, gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("Look at RD#7 and UD#15122.", fetch=fetch)
+    assert block is not None
+    assert "UNVERIFIED" not in block
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_unverified_label_survives_block_truncation() -> None:
+    async def fake_gh_api(endpoint: str) -> dict[str, Any]:
+        return {"title": "t", "state": "open", "labels": [], "body": "B" * 5000}
+
+    fetch = IssueFetcher(gh_api=fake_gh_api, gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("RD#7 plus TP#42 and MD#1.", fetch=fetch, block_chars=400)
+    assert block is not None
+    assert "UNVERIFIED" in block
+    assert len(block) <= 400
+
+
 @pytest.mark.unit
 @pytest.mark.asyncio
 async def test_truncated_markdown_with_no_trailing_headings_has_no_omitted_line() -> None:
