@@ -5,7 +5,7 @@
 # mid-job kills (see issue #651) and emit a Prometheus textfile-collector
 # snapshot to $PROM_FILE.
 #
-# Two corruption signatures are counted per runner:
+# Corruption signatures counted per runner:
 #
 #   * file_commands — files left under
 #     <runner>/_work/_temp/_runner_file_commands/.  These are cleaned at the
@@ -29,6 +29,19 @@
 #   * stale_lock — runner-busy lockfiles older than 10 minutes (600s)
 #     with no active Runner.Worker process (see issue #1987).
 #
+#   * python_truncated — Python tool-cache trees that ARE marked complete but
+#     whose content is corrupt (issue #4099).  Two file-system signatures:
+#     a <version>/<arch>.complete marker whose extracted tree was removed or
+#     emptied, and a zero-byte .py module inside a completed tree's
+#     site-packages that the owning wheel's RECORD lists with a non-zero size
+#     (an interrupted pip write).  pip then reports the dist "already
+#     satisfied" and never repairs it, so every job importing that package
+#     dies at import time (e.g. "cannot import name 'TerminalFormatter' from
+#     'pygments.formatters.terminal'").  Files a wheel genuinely shipped
+#     empty (RECORD size 0) and empty __init__.py namespace markers are
+#     excluded; a partial write that flushed some bytes but not all is not
+#     caught here — it still breaks imports and shows up as job failures.
+#
 # Output format (gauge):
 #
 #   # HELP runner_corruption_residue_count Stale corruption-residue file count by kind.
@@ -37,6 +50,7 @@
 #   runner_corruption_residue_count{host="HOST",runner="runner-01",kind="diag_pages"} 1
 #   runner_corruption_residue_count{host="HOST",runner="runner-01",kind="python_toolcache"} 0
 #   runner_corruption_residue_count{host="HOST",runner="runner-01",kind="stale_lock"} 0
+#   runner_corruption_residue_count{host="HOST",runner="runner-01",kind="python_truncated"} 0
 #
 # Designed to be invoked from a 5-minute systemd timer
 # (runner-corruption-scan.timer) and scraped by node_exporter's
@@ -107,6 +121,55 @@ count_python_toolcache() {
     printf '%s' "$count"
 }
 
+count_empty_recorded_modules() {
+    # One site-packages tree: count zero-byte .py files (excluding empty
+    # __init__.py namespace markers) whose dist RECORD lists size > 0.
+    # A wheel that shipped an empty file records size 0, so legitimate
+    # empties never match; an interrupted write leaves size 0 on disk.
+    local sp="$1" rec rel
+    local candidates
+    candidates=$( { (cd "$sp" && find . -type f -name '*.py' ! -name '__init__.py' -size 0 2>/dev/null) || true; } \
+        | sed 's|^\./||' )
+    [[ -n "$candidates" ]] || { printf '0'; return; }
+    local count=0
+    for rec in "$sp"/*.dist-info/RECORD; do
+        [[ -f "$rec" ]] || continue
+        while IFS= read -r rel; do
+            [[ -n "$rel" ]] || continue
+            if awk -F, -v p="$rel" '$1 == p && $3 ~ /^[0-9]+$/ && $3 + 0 > 0 { found = 1; exit } END { exit !found }' "$rec"; then
+                count=$((count + 1))
+            fi
+        done <<< "$candidates"
+    done
+    printf '%s' "$count"
+}
+
+count_python_truncated() {
+    # Count content-corrupt Python tool-cache trees that the toolkit marked
+    # complete (issue #4099).  The python_toolcache kind above only sees
+    # trees WITHOUT the .complete marker; this catches the inverse and worse
+    # class: the marker exists, pip/poetry consider the cache usable, yet
+    # the interpreter tree is gone or its installed packages were truncated.
+    local runner_dir="$1"
+    local pyroot="${runner_dir}/_work/_tool/Python"
+    [[ -d "$pyroot" ]] || { printf '0'; return; }
+    local count=0 marker archdir sp
+    while IFS= read -r marker; do
+        archdir="${marker%.complete}"
+        if [[ ! -d "$archdir" ]] || [[ -z "$(ls -A -- "$archdir" 2>/dev/null)" ]]; then
+            count=$((count + 1))
+        fi
+    done < <(find "$pyroot" -mindepth 2 -maxdepth 2 -type f -name '*.complete' 2>/dev/null)
+    while IFS= read -r archdir; do
+        [[ -f "${archdir}.complete" ]] || continue
+        while IFS= read -r sp; do
+            [[ -n "$sp" ]] || continue
+            count=$((count + $(count_empty_recorded_modules "$sp")))
+        done < <(find "$archdir" -maxdepth 3 -type d -name site-packages 2>/dev/null)
+    done < <(find "$pyroot" -mindepth 2 -maxdepth 2 -type d 2>/dev/null)
+    printf '%s' "$count"
+}
+
 count_stale_locks() {
     # Count stale runner-busy locks for this runner (issue #1987).
     # A lock older than $RUNNER_BUSY_LOCK_STALE_SECONDS (default 10 minutes)
@@ -155,6 +218,7 @@ if [[ -d "$RUNNER_ROOT" ]]; then
         dp_count="$(count_diag_pages "$runner_dir")"
         ptc_count="$(count_python_toolcache "$runner_dir")"
         sl_count="$(count_stale_locks "$runner_dir")"
+        ptr_count="$(count_python_truncated "$runner_dir")"
         printf 'runner_corruption_residue_count{host="%s",runner="%s",kind="file_commands"} %s\n' \
             "$FLEET_NODE_NAME" "$runner_name" "$fc_count" >>"$tmp_file"
         printf 'runner_corruption_residue_count{host="%s",runner="%s",kind="diag_pages"} %s\n' \
@@ -163,6 +227,8 @@ if [[ -d "$RUNNER_ROOT" ]]; then
             "$FLEET_NODE_NAME" "$runner_name" "$ptc_count" >>"$tmp_file"
         printf 'runner_corruption_residue_count{host="%s",runner="%s",kind="stale_lock"} %s\n' \
             "$FLEET_NODE_NAME" "$runner_name" "$sl_count" >>"$tmp_file"
+        printf 'runner_corruption_residue_count{host="%s",runner="%s",kind="python_truncated"} %s\n' \
+            "$FLEET_NODE_NAME" "$runner_name" "$ptr_count" >>"$tmp_file"
     done < <(find "$RUNNER_ROOT" -mindepth 1 -maxdepth 1 -type d -name 'runner-*' 2>/dev/null | sort)
 fi
 
