@@ -20,7 +20,9 @@ ISSUE_REMEDIATOR_SKIP_LABELS = frozenset(
     {
         "blocked",
         "do-not-automate",
+        # Board Decision D3 (#3048): epics are never auto-dispatched to issue-remediator.
         "epic",
+        "type:epic",
         "judgement:contested",
         "judgement:design",
         "measurement",

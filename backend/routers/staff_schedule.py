@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException
+from graceful_shutdown import register_shutdown_hook
 from identity import Principal, format_caller, require_scope
 from pydantic import BaseModel, Field
 from staff.audit import record_audit
@@ -109,6 +110,10 @@ def start_scheduler() -> None:
             log.exception("Failed to reconcile orphaned staff runs on startup: %s", exc)
         if sched is not None:
             sched.start()
+            # #4750: SIGTERM during bootstrap is covered by the late-registration
+            # contract in graceful_shutdown (registering after the sweep stops
+            # the scheduler immediately), so no flag check is needed here.
+            register_shutdown_hook("staff-scheduler", sched.stop)
         try:  # #4249: default off; only the RD_REVIEW_ARM_HOST machine starts the loop
             from staff.review_arm.runtime import start_review_arm
 

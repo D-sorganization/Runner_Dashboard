@@ -6,6 +6,8 @@ Verifies:
 3. Prevention of conflation between guest distro-root disk metrics and host_volume.
 4. Machine registry normalization and machine model serialization.
 5. Fleet status API serialization and scheduling inhibition propagation.
+6. Per-host scheduling floor overrides (Issue #4771): the 250 GB data-volume host
+   inhibits below 10 GiB; all other hosts keep the 30 GiB default.
 """
 
 from __future__ import annotations
@@ -398,3 +400,178 @@ async def test_fleet_status_serialization_with_host_volume() -> None:
     assert node_data["host_volume"]["scheduling_inhibited"] is True
     assert node_data.get("scheduling_inhibited") is True
     assert node_data.get("offline_reason") == "host-volume-exhaustion"
+
+
+# --- Per-host scheduling disk floor overrides (Issue #4771) -----------------
+
+# The data-volume host whose 250 GB drive carries the owner-approved 10 GiB
+# scheduling floor. Kept as a token so the private-topology pragma stays on one line.
+_SMALL_DRIVE_HOST = "brick"  # pragma: allowlist private-topology
+_SMALL_DRIVE_HOST_FQDN = f"{_SMALL_DRIVE_HOST}.example.invalid"
+_OTHER_HOST = "hub-a"
+
+# The host's real data volume is 250 GB (~232.8 GiB); 15 GiB free on it is
+# ~6.4% so only the GiB floor can trip.
+SMALL_DRIVE_TOTAL = int(232.8 * (1024**3))
+
+
+def _gib(n: float) -> int:
+    return int(n * (1024**3))
+
+
+def _as_host(monkeypatch: pytest.MonkeyPatch, name: str, aliases: tuple[str, ...] = ()) -> None:
+    """Pin dashboard machine identity so floor resolution is deterministic."""
+    import dashboard_config
+
+    monkeypatch.setattr(dashboard_config, "HOSTNAME", name)
+    monkeypatch.setattr(dashboard_config, "DISPLAY_NAME", name)
+    monkeypatch.setattr(dashboard_config, "PLATFORM_NODE", name)
+    monkeypatch.setattr(dashboard_config, "RUNNER_ALIASES", list(aliases))
+    monkeypatch.delenv("DASHBOARD_HOST_VOLUME_MIN_FREE_GB", raising=False)
+
+
+def test_override_host_at_15_gib_free_is_allowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The override host's floor is 10 GiB: 15 GiB free must NOT inhibit scheduling."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=SMALL_DRIVE_TOTAL,
+        free_bytes=_gib(15),
+        drive="E:",
+    )
+    assert metrics["min_free_gb_floor"] == 10.0
+    assert metrics["hard_floor_hit"] is False
+    assert metrics["scheduling_inhibited"] is False
+    assert metrics["status"] != "critical"
+
+
+def test_override_host_at_9_5_gib_free_is_inhibited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Below the override host's 10 GiB floor the volume trips critical and inhibits.
+
+    Total is chosen so free_percent (6.3%) stays above the 5% floor: the GiB
+    override alone must be what trips the hard floor.
+    """
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=_gib(150),
+        free_bytes=_gib(9.5),
+        drive="E:",
+    )
+    assert metrics["min_free_gb_floor"] == 10.0
+    assert metrics["scheduling_inhibited"] is True
+    assert metrics["hard_floor_hit"] is True
+    assert metrics["status"] == "critical"
+    assert any("hard floor 10.0 GB" in r for r in metrics["reasons"])
+
+
+def test_other_host_at_15_gib_free_stays_inhibited(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Non-overridden hosts keep the 30 GiB default: 15 GiB free still inhibits."""
+    _as_host(monkeypatch, _OTHER_HOST)
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=_gib(250),
+        free_bytes=_gib(15),
+        drive="D:",
+    )
+    assert metrics["min_free_gb_floor"] == DEFAULT_HOST_VOLUME_MIN_FREE_GB
+    assert metrics["scheduling_inhibited"] is True
+    assert metrics["hard_floor_hit"] is True
+    assert any("hard floor 30.0 GB" in r for r in metrics["reasons"])
+
+
+def test_override_matches_fqdn_hostname(monkeypatch: pytest.MonkeyPatch) -> None:
+    """platform.node() may report an FQDN; the leading label must still match."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST_FQDN)
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=SMALL_DRIVE_TOTAL,
+        free_bytes=_gib(15),
+        drive="E:",
+    )
+    assert metrics["min_free_gb_floor"] == 10.0
+    assert metrics["scheduling_inhibited"] is False
+
+
+def test_override_matches_via_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host can also be identified through RUNNER_ALIASES machine tokens."""
+    _as_host(monkeypatch, "dashboard-x", aliases=(_SMALL_DRIVE_HOST,))
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=SMALL_DRIVE_TOTAL,
+        free_bytes=_gib(15),
+        drive="E:",
+    )
+    assert metrics["min_free_gb_floor"] == 10.0
+    assert metrics["scheduling_inhibited"] is False
+
+
+def test_explicit_min_free_gb_wins_over_host_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A caller-supplied floor remains authoritative over the per-host table."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=SMALL_DRIVE_TOTAL,
+        free_bytes=_gib(15),
+        drive="E:",
+        min_free_gb=20,
+    )
+    assert metrics["min_free_gb_floor"] == 20.0
+    assert metrics["scheduling_inhibited"] is True
+
+
+def test_env_floor_skipped_for_override_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The owner-approved per-host floor (#4771) outranks the generic env knob."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    monkeypatch.setenv("DASHBOARD_HOST_VOLUME_MIN_FREE_GB", "25")
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=SMALL_DRIVE_TOTAL,
+        free_bytes=_gib(15),
+        drive="E:",
+    )
+    assert metrics["min_free_gb_floor"] == 10.0
+    assert metrics["scheduling_inhibited"] is False
+
+
+def test_env_floor_still_applies_to_other_hosts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Hosts without a per-host override keep honoring the env knob."""
+    _as_host(monkeypatch, _OTHER_HOST)
+    monkeypatch.setenv("DASHBOARD_HOST_VOLUME_MIN_FREE_GB", "25")
+    metrics = evaluate_host_volume_alarm(
+        total_bytes=_gib(250),
+        free_bytes=_gib(15),
+        drive="D:",
+    )
+    assert metrics["min_free_gb_floor"] == 25.0
+    assert metrics["scheduling_inhibited"] is True
+
+
+def test_probe_host_volume_applies_override_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Node-side probe path (metrics.py) inherits the per-host floor end to end."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    result = probe_host_volume(
+        drive="E:",
+        disk_usage_fn=lambda path: DummyDiskUsage(
+            total=SMALL_DRIVE_TOTAL,
+            used=SMALL_DRIVE_TOTAL - _gib(15),
+            free=_gib(15),
+        ),
+    )
+    assert result["min_free_gb_floor"] == 10.0
+    assert result["scheduling_inhibited"] is False
+
+
+def test_override_host_unknown_capacity_still_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero/unreadable capacity keeps failing closed at critical on the override host."""
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+    metrics = evaluate_host_volume_alarm(total_bytes=0, free_bytes=0, drive="E:")
+    assert metrics["status"] == "critical"
+    assert metrics["hard_floor_hit"] is True
+    assert metrics["scheduling_inhibited"] is True
+
+
+def test_probe_host_volume_oserror_reports_host_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An inaccessible volume still reports the host's configured floor, not the default."""
+
+    _as_host(monkeypatch, _SMALL_DRIVE_HOST)
+
+    def raising_du(path: str) -> None:
+        raise OSError("Drive not accessible")
+
+    result = probe_host_volume(drive="E:", disk_usage_fn=raising_du)
+    assert result["status"] == "unknown"
+    assert result["min_free_gb_floor"] == 10.0

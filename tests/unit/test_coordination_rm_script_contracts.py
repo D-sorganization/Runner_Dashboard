@@ -73,15 +73,36 @@ def test_python_discovery_fallbacks(monkeypatch: pytest.MonkeyPatch, found: list
 
 @pytest.mark.parametrize(
     "error",
-    [FileNotFoundError("missing interpreter"), PermissionError("denied"), subprocess.TimeoutExpired(["python"], 3)],
+    [FileNotFoundError("missing interpreter"), PermissionError("denied")],
 )
 def test_invocation_errors_are_results(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, error: Exception) -> None:
     monkeypatch.setattr(rm_scripts, "_rm_env", lambda: {"PATH": "/fake"})
-    invoke = Mock(side_effect=error)
-    monkeypatch.setattr(rm_scripts.subprocess, "run", invoke)
+    spawn = Mock(side_effect=error)
+    monkeypatch.setattr(rm_scripts.subprocess, "Popen", spawn)
     result = rm_scripts.run_argv(["python", "-m", "scripts.example"], tmp_path, timeout=3)
     assert result == ScriptResult(130, "", str(error))
     assert result.failure() == str(error)[-300:]
+
+
+def test_invocation_timeout_is_a_retryable_130(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """#4702 contract, re-pinned on the tracked-Popen seam of #4750."""
+    import graceful_shutdown
+
+    error = subprocess.TimeoutExpired(["python"], 3)
+    proc = Mock()
+    proc.communicate = Mock(side_effect=[error, ("", "")])
+    proc.poll.return_value = None
+    proc.returncode = None
+    kill = Mock()
+    monkeypatch.setattr(graceful_shutdown, "kill_process_tree", kill)
+    monkeypatch.setattr(rm_scripts, "_rm_env", lambda: {"PATH": "/fake"})
+    monkeypatch.setattr(rm_scripts.subprocess, "Popen", Mock(return_value=proc))
+
+    result = rm_scripts.run_argv(["python", "-m", "scripts.example"], tmp_path, timeout=3)
+
+    assert result.rc == 130 and result.timed_out is True
+    kill.assert_called_once_with(proc)
+    assert graceful_shutdown.live_process_count() == 0  # untracked on every exit path
 
 
 @pytest.mark.parametrize(("stdout", "stderr"), [(None, None), ("output", "error")])
@@ -90,12 +111,20 @@ def test_invocation_preserves_exit_status_and_parameters(
 ) -> None:
     env = {"PATH": "/fake"}
     monkeypatch.setattr(rm_scripts, "_rm_env", lambda: env)
-    invoke = Mock(return_value=subprocess.CompletedProcess(["python"], 9, stdout, stderr))
-    monkeypatch.setattr(rm_scripts.subprocess, "run", invoke)
+    proc = Mock()
+    proc.communicate.return_value = (stdout, stderr)
+    proc.returncode = 9
+    spawn = Mock(return_value=proc)
+    monkeypatch.setattr(rm_scripts.subprocess, "Popen", spawn)
     argv = ["python", "-m", "scripts.example", "argument with spaces"]
     result = rm_scripts.run_argv(argv, tmp_path, timeout=11)
     assert result == ScriptResult(9, stdout or "", stderr or "")
-    invoke.assert_called_once_with(argv, cwd=str(tmp_path), capture_output=True, text=True, timeout=11, env=env)
+    spawn.assert_called_once()
+    assert spawn.call_args.args[0] == argv
+    assert spawn.call_args.kwargs["cwd"] == str(tmp_path)
+    assert spawn.call_args.kwargs["env"] == env
+    assert spawn.call_args.kwargs["text"] is True
+    proc.communicate.assert_called_once_with(timeout=11)
 
 
 def test_missing_checkout_does_not_invoke_subprocess(monkeypatch: pytest.MonkeyPatch) -> None:

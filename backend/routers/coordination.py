@@ -27,18 +27,25 @@ A bot principal ``agent-<name>`` may only act as ``<name>`` on
 sessions ``<name>-*`` (403 otherwise). Reads degrade to ``available: false``
 with HTTP 200; failed RM writes return 502 with the script's ``error`` and
 ``guidance``; 409 when the issue is held or the sender has no live presence.
+``/jobs``, ``/briefing``, ``/inbox``, ``/presence`` and ``/messages`` answer 503
+``{error, retryable}`` (writes add ``outcome: unknown``) once the upstream misses
+``COORDINATION_TIMEOUT``, so a lane is never left waiting on a stalled board (#4702).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Callable
+import time
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from coordination import job_releases as job_releases_mod
 from coordination import jobs as jobs_mod
 from coordination import lane_prompts as lane_prompts_mod
 from coordination import postman_runner, service
+from coordination import provider_down_markers as provider_markers_mod
+from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
@@ -66,11 +73,26 @@ from fastapi.concurrency import run_in_threadpool
 from identity import require_fleet_peer
 from pydantic import BaseModel, Field
 from routers.repo_query import bare_repo_query as _repo
+from staff.barb_runtime import local_node_name
 
 log = logging.getLogger("dashboard.coordination")
 router = APIRouter(prefix="/api/coordination", tags=["coordination"])
 WRITER = Depends(require_coordination_writer)  # one write-auth dependency for every POST
 OPERATOR = Depends(require_priorities_writer)  # force-release: operator/admin only (#4677)
+COORDINATION_TIMEOUT = 4.0
+
+
+async def _bounded(operation: Awaitable[dict[str, Any]], *, write: bool = False) -> dict[str, Any]:
+    """Bound response latency; a timed-out write may still complete in its worker."""
+    try:
+        return await asyncio.wait_for(operation, timeout=COORDINATION_TIMEOUT)
+    except TimeoutError as exc:
+        detail: dict[str, Any] = {"error": "coordination upstream timed out", "retryable": True}
+        if write:
+            detail.update(
+                outcome="unknown", guidance="Check the board for delivery before retrying to avoid duplicates."
+            )
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "5"}) from exc
 
 
 async def _write(action: Callable[[], dict[str, Any]], caller: Caller, what: str) -> dict[str, Any]:
@@ -115,12 +137,14 @@ async def get_inbox(
     repo: str = Query(default=BOARD_REPO, pattern=REPO_PATTERN),
     _peer: str = Depends(require_fleet_peer),
 ) -> dict[str, Any]:
-    return await run_in_threadpool(service.inbox, session, _repo(repo) or BOARD_REPO)
+    return await _bounded(run_in_threadpool(service.inbox, session, _repo(repo) or BOARD_REPO))
 
 
 @router.post("/presence")
 async def post_presence(body: PresenceBody, caller: Caller = WRITER) -> dict[str, Any]:
-    return await _write(lambda: service.register_presence(body, caller), caller, "presence register")
+    return await _bounded(
+        _write(lambda: service.register_presence(body, caller), caller, "presence register"), write=True
+    )
 
 
 @router.post("/presence/release")
@@ -130,7 +154,7 @@ async def post_presence_release(body: ReleaseBody, caller: Caller = WRITER) -> d
 
 @router.post("/messages")
 async def post_message(body: MessageBody, caller: Caller = WRITER) -> dict[str, Any]:
-    return await _write(lambda: service.send_message(body, caller), caller, "message send")
+    return await _bounded(_write(lambda: service.send_message(body, caller), caller, "message send"), write=True)
 
 
 @router.post("/messages/ack")
@@ -172,7 +196,15 @@ async def get_jobs(
     include_excluded: bool = Query(default=False),
     _peer: str = Depends(require_fleet_peer),
 ) -> dict[str, Any]:
-    return await run_in_threadpool(jobs_mod.list_jobs, repo=_repo(repo), limit=limit, include_excluded=include_excluded)
+    return await _bounded(
+        run_in_threadpool(
+            jobs_mod.list_jobs,
+            repo=_repo(repo),
+            limit=limit,
+            include_excluded=include_excluded,
+            budget_seconds=max(0.05, COORDINATION_TIMEOUT - 0.5),
+        )
+    )
 
 
 @router.post("/jobs/claim")
@@ -219,7 +251,7 @@ async def get_briefing(
     agent: str | None = Query(default=None, pattern=AGENT_PATTERN),
     _peer: str = Depends(require_fleet_peer),
 ) -> dict[str, Any]:
-    return await build_briefing(_repo(repo), agent)
+    return await _bounded(run_in_threadpool(lambda: asyncio.run(build_briefing(_repo(repo), agent))))
 
 
 @router.get("/postman/reports")
@@ -373,3 +405,76 @@ async def post_lane_prompt_force_release(
         )
     except lane_prompts_mod.LaneNotActiveError as exc:
         raise HTTPException(status_code=404, detail={"error": str(exc)}) from exc
+
+
+class ProviderMarkerSetBody(BaseModel):
+    provider: str = Field(min_length=1, max_length=64)
+    kind: str = Field(min_length=1, max_length=32)
+    until: float | None = None
+    ttl_sec: float | None = Field(default=None, ge=1, le=604800)
+    reason: str | None = Field(default=None, max_length=512)
+
+
+@router.get("/provider-markers")
+async def get_provider_markers(
+    _peer: str = Depends(require_fleet_peer),
+) -> dict[str, Any]:
+    markers = await run_in_threadpool(provider_markers_mod.list_active_markers)
+    return {"markers": markers}
+
+
+@router.post("/provider-markers")
+async def post_provider_marker(body: ProviderMarkerSetBody, caller: Caller = WRITER) -> dict[str, Any]:
+    now = time.time()
+    if body.until is not None:
+        until = float(body.until)
+    elif body.ttl_sec is not None:
+        until = now + float(body.ttl_sec)
+    else:
+        raise HTTPException(status_code=422, detail={"error": "until or ttl_sec required"})
+    try:
+        marker = await run_in_threadpool(
+            provider_markers_mod.set_marker,
+            body.provider,
+            body.kind,
+            until=until,
+            now=now,
+            reason=body.reason,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
+    log.info("coordination: provider marker set by %s for %s (%s)", caller.label, body.provider, body.kind)
+    return {"marker": marker}
+
+
+@router.delete("/provider-markers/{provider}")
+async def delete_provider_marker(
+    provider: str,
+    kind: str | None = Query(default=None, max_length=32),
+    caller: Caller = WRITER,
+) -> dict[str, Any]:
+    try:
+        removed = await run_in_threadpool(provider_markers_mod.clear_marker, provider, kind)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail={"error": str(exc)}) from exc
+    log.info("coordination: provider marker cleared by %s for %r (%s)", caller.label, provider, kind)
+    return {"removed": removed}
+
+
+@router.post("/provider-markers/restore")
+async def post_provider_marker_restore(caller: Caller = WRITER) -> dict[str, Any]:
+    """Run one maintenance tick (expired + recovered clears) and emit audit metadata."""
+    node = local_node_name()
+
+    def _run() -> dict[str, Any]:
+        return provider_marker_restore_mod.run_provider_marker_restore_tick(
+            audit=lambda body: provider_marker_restore_mod.emit_restore_audit(body, node=node),
+        )
+
+    payload = await run_in_threadpool(_run)
+    log.info(
+        "coordination: provider marker restore by %s cleared=%s",
+        caller.label,
+        payload.get("cleared_total"),
+    )
+    return payload

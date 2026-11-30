@@ -20,6 +20,7 @@ from staff.adapter_policies import (
     CHAT_READ_ONLY_TOOLS,
     CLAUDE_WRITE_TOOLS,
     PERMISSION_BYPASS_FLAGS,
+    PERMISSION_GATE_FLAGS,
     READ_ONLY_RUN_PROVIDERS,
     READ_ONLY_RUN_SHELL_ALLOW,
     READ_ONLY_RUN_SHELL_DENY,
@@ -75,6 +76,7 @@ __all__ = [
     "CLAUDE_WRITE_TOOLS",
     "ChatReadOnlyUnsupportedError",
     "PERMISSION_BYPASS_FLAGS",
+    "PERMISSION_GATE_FLAGS",
     "ProviderAdapter",
     "ProviderId",
     "READ_ONLY_RUN_PROVIDERS",
@@ -135,6 +137,14 @@ class ProviderAdapter:
     def runtime_env(self) -> dict[str, str]:
         return {**self.extra_env, **(self.env_builder() if self.env_builder else {})}
 
+    @property
+    def permission_gate_flag(self) -> str | None:
+        """The argv flag stating this provider's permission posture (#4783).
+
+        ``None`` when the template declares no gate; every shipped adapter does.
+        """
+        return next((flag for flag in PERMISSION_GATE_FLAGS if flag in self.argv), None)
+
     def build_command(
         self,
         prompt: str,
@@ -151,7 +161,8 @@ class ProviderAdapter:
         """Return argv for one unattended run.
 
         Pre: ``prompt`` non-empty; ``gitdir`` defaults to ``workdir``; ``policy`` is the
-        rendered ``policy_text()`` path. Post: no unexpanded ``{...}`` slot or
+        rendered ``policy_text()`` path. Post: no unexpanded ``{...}`` slot, the
+        template's :data:`PERMISSION_GATE_FLAGS` entry survives (#4783), and no
         :data:`PERMISSION_BYPASS_FLAGS` entry; ``read_only`` implies no :data:`CLAUDE_WRITE_TOOLS`
         tool is allowed. Raises :class:`UnattendedUnsupportedError` when unsupported.
         ``output_schema`` (#3619) goes to :func:`staff.staff_result.apply_output_schema`.
@@ -229,6 +240,8 @@ class ProviderAdapter:
         if output_schema is not None:
             apply_output_schema(self.provider_id, out, workdir, output_schema)
         assert not any(slot in p for p in out for slot in slots)  # noqa: S101
+        if (gate := self.permission_gate_flag) is not None:
+            assert gate in out, f"unattended argv lost its {gate!r} permission gate (#4783)"  # noqa: S101
         assert not unattended_argv_bypass_flags(self.provider_id, out), "unattended argv must never bypass permissions"  # noqa: S101
         return out
 

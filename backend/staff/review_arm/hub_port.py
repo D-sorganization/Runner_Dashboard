@@ -16,7 +16,7 @@ from dataclasses import replace
 from typing import Any, TypeVar
 
 from staff.review_arm.armer import ArmOutcome, GitHubArmer
-from staff.review_arm.github_source import LIST_QUERY, GitHubSource
+from staff.review_arm.github_source import PR_PAGE_QUERY, GitHubSource, graphql_error_suffix
 from staff.review_arm.intake import Backoff, Intake
 from staff.review_arm.ledger import Ledger
 from staff.review_arm.policy import Candidate, Decision, LiveHead
@@ -49,13 +49,41 @@ CHECKS_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   }
 }"""
 _GREEN_RUN = frozenset({"SUCCESS", "NEUTRAL", "SKIPPED"})
+# A re-run — a CI-tier switch, a manual retry — leaves the superseded run in the rollup
+# beside its replacement under one context name. Such a run never judged the head, so it
+# neither satisfies nor fails the context (the rule ``staff.verification_types.ci_state``
+# already applies); judging them one by one stranded green heads as ``required_checks_not_green``.
+_UNVERDICTED_RUN = frozenset({"CANCELLED", "STALE"})
+
+
+def _context_name(node: Mapping[str, Any]) -> str:
+    """The identity GitHub keys a required check on: the check name, or legacy status context."""
+    return str(node.get("name") or node.get("context") or "")
+
+
+def _run_is_green(node: Mapping[str, Any]) -> bool:
+    if node.get("__typename") == "CheckRun":
+        return node.get("status") == "COMPLETED" and node.get("conclusion") in _GREEN_RUN
+    return node.get("state") == "SUCCESS"
+
+
+def _context_is_green(nodes: Iterable[Mapping[str, Any]]) -> bool:
+    """A context passed: some run judged it, and every run that judged it was green.
+
+    Fails closed both ways — a context whose only runs were superseded carries no
+    evidence, and a pending or failed sibling is not excused by a green one.
+    """
+    counted = [n for n in nodes if str(n.get("conclusion") or "").upper() not in _UNVERDICTED_RUN]
+    return bool(counted) and all(_run_is_green(n) for n in counted)
 
 
 def required_checks_green(data: Mapping[str, Any]) -> tuple[bool, str]:
-    """(green, commit oid): every required check passed and at least one exists.
+    """(green, commit oid): every required context passed and at least one exists.
 
     Mirrors ``gh pr checks --required`` in intake.py: no required check, a
-    pending one, a failed one or a truncated list is not green.
+    pending one, a failed one or a truncated list is not green. Rollup nodes are
+    grouped by context name first, so a re-run's cancelled sibling is read as the
+    supersession it is instead of blocking an otherwise green head.
     """
     pr = (data.get("repository") or {}).get("pullRequest") or {}
     nodes = ((pr.get("commits") or {}).get("nodes")) or []
@@ -65,13 +93,11 @@ def required_checks_green(data: Mapping[str, Any]) -> tuple[bool, str]:
     contexts = ((commit.get("statusCheckRollup") or {}).get("contexts")) or {}
     if (contexts.get("pageInfo") or {}).get("hasNextPage", True):
         return False, str(commit.get("oid") or "")
-    required = [n for n in contexts.get("nodes") or [] if n.get("isRequired")]
-    green = bool(required) and all(
-        (n.get("status") == "COMPLETED" and n.get("conclusion") in _GREEN_RUN)
-        if n.get("__typename") == "CheckRun"
-        else n.get("state") == "SUCCESS"
-        for n in required
-    )
+    by_context: dict[str, list[Mapping[str, Any]]] = {}
+    for node in contexts.get("nodes") or []:
+        if node.get("isRequired"):
+            by_context.setdefault(_context_name(node), []).append(node)
+    green = bool(by_context) and all(_context_is_green(runs) for runs in by_context.values())
     return green, str(commit.get("oid") or "")
 
 
@@ -85,6 +111,10 @@ def review_prompt(c: Candidate, round_no: int) -> str:
     )
     return (
         f"Review PR #{c.pr} in {c.repo} at head {c.head_sha}. {focus} "
+        "Preflight: read this PR's existing verdict comments and reviews first; if any "
+        "FIX-NEEDED or BLOCKED verdict is still recorded at this exact head, do not approve "
+        f"and do not arm it — a later PASS cannot retire it, so report the standing objection "
+        f"and end with escalate (#4778). "
         "Tag every finding [BLOCKING] or [NONBLOCKING] and cite file:line; name the tests you ran or read. "
         "Read only: do not comment on, approve or merge the PR (the hub relays your final message). "
         f"End with 'STAFF_RESULT: review approve|changes|escalate #{c.pr} @{c.head_sha[:7]}'."
@@ -123,7 +153,7 @@ class RDHubPort:
         except gh_client.GhRateLimited as exc:
             raise Backoff(f"GitHub rate limited; retry after {exc.retry_after_seconds}s") from exc
         if not isinstance(payload, Mapping) or payload.get("errors") or not isinstance(payload.get("data"), Mapping):
-            raise OSError("GitHub GraphQL response unavailable")
+            raise OSError(f"GitHub GraphQL response unavailable{graphql_error_suffix(payload)}")
         return payload["data"]
 
     def rest_get(self, path: str) -> Any:
@@ -142,7 +172,9 @@ class RDHubPort:
         source = GitHubSource(
             context=self._context,
             confirm=self._confirm,
-            query=lambda owner, repo: self.graphql(LIST_QUERY, {"owner": owner, "name": repo}),
+            query=lambda owner, repo, after: self.graphql(
+                PR_PAGE_QUERY, {"owner": owner, "name": repo, "after": after}
+            ),
         )
         return Intake(source, repos=self._settings.repos, held_prs=self.holds()).candidates()
 
@@ -168,7 +200,13 @@ class RDHubPort:
         from staff import review  # noqa: PLC0415
 
         green, oid = required_checks_green(self.graphql(CHECKS_QUERY, {"owner": ORG, "name": c.repo, "number": c.pr}))
-        author = review.detect_author_provider(c.repo, c.pr, store=self._store, gh_probe=review.GhCliCommitProbe())
+        author = review.detect_author_provider(
+            c.repo,
+            c.pr,
+            store=self._store,
+            gh_probe=review.GhCliCommitProbe(),
+            author_login=c.author_login,
+        )
         return replace(c, checks_green=green, checks_head=oid, author_provider=author or "")
 
     def refresh(self, candidate: Candidate) -> Candidate:

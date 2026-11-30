@@ -26,6 +26,13 @@ Code: `backend/routers/coordination.py` (routes), `backend/coordination/` (logic
   it is always `complete: false` with a warning (RM #1704 adds `--all-repos`). Every write clears the cache and
   bumps a generation counter, so a read that started before the write is never cached after it; concurrent
   cache misses share one board read.
+- **Bounded board reads.** One board _read_ is killed at `rm_scripts.READ_TIMEOUT_SECONDS` (15 s — the
+  deadline `GET /sessions` already honors, not the 120 s `DEFAULT_TIMEOUT`), so a stalled GitHub
+  round-trip can no longer occupy a worker long after every caller answered; that mismatch is what turned
+  a slow board into fleet-wide 35 s stalls (#4702). A failed read then answers from the last snapshot with
+  `stale: true, complete: false` and a fatal read warning: listings keep their rows, presence checks still
+  fail closed. Writes keep `DEFAULT_TIMEOUT`, because killing `gh api` after GitHub accepted the comment
+  turns a delivered LANE_EVENT into a duplicate retry.
 - **Advisory presence, binding claims.** Presence is advisory. A claim held by anyone but this agent and
   session is a 409.
 
@@ -141,7 +148,9 @@ register sessions whose id starts with `<agent>-` (same impersonation rules as p
 ### `GET /api/coordination/inbox?session=&repo=`
 
 `{available, complete, messages, conflicts, warnings, generated_at}` for `session` (`repo` defaults to
-Repository_Management; the board is shared).
+Repository_Management; the board is shared). Like `/jobs` and `/briefing` this route is bounded by
+`COORDINATION_TIMEOUT`: a board that cannot answer in time is **503** `{error, retryable: true}` with
+`Retry-After`, never a hung request (#4702).
 
 ### `POST /api/coordination/presence`
 
@@ -333,12 +342,34 @@ Body `{lane_id?, checkout_id?, reason?}`. Requires `priorities.write` (operator 
 active checkout without the holder's `fence_token` or `session_id` (`422` when neither id is set, `404`
 when nothing active is held, `403` for a bot principal).
 
+### `GET /api/coordination/provider-markers`
+
+Read-only. Returns active shared `provider_down` and `rate_limited` markers persisted in hub RD state (`until` UNIX
+timestamp). Expired markers are pruned on read.
+
+### `POST /api/coordination/provider-markers`
+
+Body `{provider, kind, until?|ttl_sec?, reason?}` → sets or replaces a marker (`kind` is `provider_down` or
+`rate_limited`). Requires `until` or `ttl_sec`.
+
+### `DELETE /api/coordination/provider-markers/{provider}?kind=`
+
+Clears marker(s) for a provider; optional `kind` limits the clear to one class. Lane-prompt checkout skips marked
+providers and walks the default provider chain; an unreadable marker store fails open (no skips).
+
+### `POST /api/coordination/provider-markers/restore`
+
+Body `{}` → runs one hub maintenance tick: drops markers whose `until` has passed and markers whose provider is healthy
+again. Returns `{store_ok, cleared_expired, cleared_recovered, cleared_total, remaining}`. Writes an activity-log audit
+when anything was cleared. The hub also runs this on a schedule (`PROVIDER_MARKER_RESTORE_INTERVAL_S`, default 300).
+
 ## Configuration
 
-| Variable                  | Meaning                                                                       |
-| ------------------------- | ----------------------------------------------------------------------------- |
-| `STAFF_RM_ROOT`           | Repository_Management checkout (must contain `scripts/check_agent_claim.py`). |
-| `STAFF_RM_PYTHON`         | Interpreter for the RM scripts (default `python3`).                           |
-| `COORDINATION_REPOS`      | Comma-separated repos for the per-repo fallback read.                         |
-| `DASHBOARD_LOOPBACK_AUTH` | `1` lets the node's own loopback Conductor write without a token.             |
-| `POSTMAN_DATA_DIR`        | Where postman dry-run reports are kept (default `backend/data`).              |
+| Variable                             | Meaning                                                                       |
+| ------------------------------------ | ----------------------------------------------------------------------------- |
+| `STAFF_RM_ROOT`                      | Repository_Management checkout (must contain `scripts/check_agent_claim.py`). |
+| `STAFF_RM_PYTHON`                    | Interpreter for the RM scripts (default `python3`).                           |
+| `COORDINATION_REPOS`                 | Comma-separated repos for the per-repo fallback read.                         |
+| `DASHBOARD_LOOPBACK_AUTH`            | `1` lets the node's own loopback Conductor write without a token.             |
+| `POSTMAN_DATA_DIR`                   | Where postman dry-run reports are kept (default `backend/data`).              |
+| `PROVIDER_MARKER_RESTORE_INTERVAL_S` | Hub auto-restore tick interval for shared provider markers (default `300`).   |

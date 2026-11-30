@@ -9,7 +9,8 @@ This module:
 1. Identifies the host backing volume (`runner_backing_drive`) per host/pool from
    the machine registry or configuration.
 2. Probes the host volume capacity (total bytes, used bytes, free bytes, and free %).
-3. Enforces a hard floor alarm (default: < 5% or < 30 GB free) that marks the host
+3. Enforces a hard floor alarm (default: < 5% or < 30 GB free, with per-host GiB
+   overrides from ``HOST_VOLUME_MIN_FREE_GB_BY_HOST``) that marks the host
    volume as critical and flags scheduling inhibition so new jobs are not assigned
    to a host whose VHDX would expand into disk exhaustion.
 4. Exposes `host_volume` distinctly from guest distro-root disk metrics so they
@@ -33,6 +34,43 @@ DEFAULT_HOST_VOLUME_MIN_FREE_GB: float = 30.0
 DEFAULT_HOST_VOLUME_MIN_FREE_PERCENT: float = 5.0
 DEFAULT_HOST_VOLUME_WARN_FREE_GB: float = 50.0
 DEFAULT_HOST_VOLUME_WARN_FREE_PERCENT: float = 10.0
+
+# Per-host scheduling disk floor overrides in GiB (Issue #4771, owner-approved
+# 2026-11-29): the 250 GB data-volume host carries its standing 10 GiB floor
+# instead of the 30 GiB fleet default. Keys are lowercase machine tokens.
+HOST_VOLUME_MIN_FREE_GB_BY_HOST: dict[str, float] = {"brick": 10.0}  # pragma: allowlist private-topology
+
+
+def _machine_host_tokens(hostname: str | None = None) -> frozenset[str]:
+    """Lowercase machine identity tokens, including leading FQDN labels."""
+    if hostname:
+        names: set[str] = {hostname.strip().lower()}
+    else:
+        try:
+            from dashboard_config import local_runner_machine_names  # noqa: PLC0415
+
+            names = set(local_runner_machine_names())
+        except Exception as exc:  # noqa: BLE001 - identity lookup is best effort
+            log.debug("Machine identity tokens unavailable for floor lookup: %s", exc)
+            names = set()
+    labels = {name.split(".", 1)[0] for name in names if name}
+    return frozenset(names | labels)
+
+
+def host_volume_min_free_gb(hostname: str | None = None) -> float:
+    """Effective scheduling disk floor (GiB) for this host's backing volume.
+
+    Design by Contract (Issue #4771):
+    - Precedence: per-host override (``HOST_VOLUME_MIN_FREE_GB_BY_HOST``) >
+      ``DASHBOARD_HOST_VOLUME_MIN_FREE_GB`` > ``DEFAULT_HOST_VOLUME_MIN_FREE_GB``.
+    - Postcondition: always returns the host's configured floor; an unknown
+      host resolves to the fleet default so the floor never silently drops.
+    """
+    tokens = _machine_host_tokens(hostname)
+    for token, floor_gb in HOST_VOLUME_MIN_FREE_GB_BY_HOST.items():
+        if token in tokens:
+            return floor_gb
+    return float(os.environ.get("DASHBOARD_HOST_VOLUME_MIN_FREE_GB", str(DEFAULT_HOST_VOLUME_MIN_FREE_GB)))
 
 
 def normalize_drive_letter(drive: str) -> str:
@@ -169,22 +207,15 @@ def evaluate_host_volume_alarm(
 
     Design by Contract:
     - Precondition: total_bytes >= 0, free_bytes >= 0.
+    - When ``min_free_gb`` is None the floor resolves per host via
+      ``host_volume_min_free_gb`` (Issue #4771).
     - If free_percent < min_free_percent or free_gb < min_free_gb, status MUST be
       'critical', hard_floor_hit MUST be True, and scheduling_inhibited MUST be True.
     """
     assert total_bytes >= 0, "total_bytes must be non-negative"
     assert free_bytes >= 0, "free_bytes must be non-negative"
 
-    effective_min_gb = (
-        min_free_gb
-        if min_free_gb is not None
-        else float(
-            os.environ.get(
-                "DASHBOARD_HOST_VOLUME_MIN_FREE_GB",
-                str(DEFAULT_HOST_VOLUME_MIN_FREE_GB),
-            )
-        )
-    )
+    effective_min_gb = min_free_gb if min_free_gb is not None else host_volume_min_free_gb()
     effective_min_pct = (
         min_free_percent
         if min_free_percent is not None
@@ -320,7 +351,7 @@ def probe_host_volume(
             "free_gb": None,
             "percent": None,
             "free_percent": None,
-            "min_free_gb_floor": min_free_gb or DEFAULT_HOST_VOLUME_MIN_FREE_GB,
+            "min_free_gb_floor": min_free_gb if min_free_gb is not None else host_volume_min_free_gb(),
             "min_free_percent_floor": min_free_percent or DEFAULT_HOST_VOLUME_MIN_FREE_PERCENT,
             "status": "unknown",
             "scheduling_inhibited": False,

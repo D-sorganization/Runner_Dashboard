@@ -14,7 +14,7 @@ enablement.
 | `RD_REVIEW_ARM_ENABLED` | unset | `0`/`false` is a kill switch that wins over the host. |
 | `RD_REVIEW_ARM_DRY_RUN` | true | Only `0`/`false`/`no`/`off` leaves dry-run. |
 | `RD_REVIEW_ARM_INTERVAL_MINUTES` | 10 | Cycle interval (1..1440). |
-| `RD_REVIEW_ARM_MAX_DISPATCH` | 5 | Review dispatches per cycle (0..60); the rest stay queued. |
+| `RD_REVIEW_ARM_MAX_DISPATCH` | 12 | Review dispatches per cycle (0..60); the rest stay queued. |
 | `RD_REVIEW_ARM_STALL_MINUTES` | 60 | Stall alert threshold. |
 | `RD_REVIEW_ARM_REPOS` | fleet repos | Comma-separated repository names. |
 | `RD_REVIEW_ARM_HELD_PRS` | — | Extra holds, `Repo#123`; seed holds always apply. |
@@ -37,7 +37,9 @@ counts, escalations and recent decisions.
    `arm_gate` (holds, open, draft, blocked, head moved) and the arm-only
    `GitHubArmer`. The reviewer's final message is relayed to the PR (relay.py;
    never `work_private`).
-2. **Intake** (intake.py): one GraphQL list per repo; required checks confirmed
+2. **Intake** (intake.py): one slim paged GraphQL snapshot per repo (25 PRs per
+   page, cursor-traversed; a transient 502..504 failure is retried within a
+   bound and then skips only that repo, #4772); required checks confirmed
    at the head SHA; held / hold-labelled / blocked / armed / queued / reviewed
    PRs skipped; more than four rounds escalates to the owner instead of
    re-dispatching; otherwise dispatch a code-reviewer run through

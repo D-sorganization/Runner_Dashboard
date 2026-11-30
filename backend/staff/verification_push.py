@@ -2,7 +2,8 @@
 
 pr-remediator runs often push their fix straight to the target PR's own head branch instead of
 their ``staff/...`` branch, so the staff branch is never ahead of main and the run used to be
-verified ``no_change``. This module decides whether the target PR's head was committed by the run.
+verified ``no_change``. This module decides whether the target PR's head was committed by the run,
+and what the remote proves about the run's own branch (#4689).
 """
 
 from __future__ import annotations
@@ -10,7 +11,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 
-from staff.verification_types import PrProbe, PullRequest
+from staff.verification_types import GitHubLookupError, PrProbe, PullRequest
 
 if TYPE_CHECKING:
     from staff.store import RunRecord
@@ -50,3 +51,21 @@ def pushed_to_target_branch(rec: RunRecord, target: PullRequest, probe: PrProbe,
     if committed is None or info.committer.strip().lower() in GITHUB_COMMITTERS:
         return False
     return start - PUSH_CLOCK_SKEW <= committed <= end + PUSH_CLOCK_SKEW
+
+
+def deliverable_evidence(rec: RunRecord, probe: PrProbe) -> bool | None:
+    """What the remote proves about the run's own branch: delivered, absent, or unknown.
+
+    ``True`` when the branch has a pull request or commits ahead of its base, ``False`` only when
+    GitHub answered and it has neither. ``None`` when nothing can be concluded — the run names no
+    repository/branch, or GitHub could not answer: an outage is not proof that nothing was pushed,
+    so a caller must never fail a run on it (#4689).
+    """
+    if not rec.repo or not rec.branch:
+        return None
+    try:
+        if probe.find(rec.repo, rec.branch) is not None:
+            return True
+        return probe.remote_ahead_by(rec.repo, rec.branch) > 0
+    except GitHubLookupError:
+        return None

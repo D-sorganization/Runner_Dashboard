@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from staff.classifier import classify_run_failure
-from staff.verification import remote_deliverable_present
+from staff.verification import deliverable_evidence, remote_deliverable_present
 
 if TYPE_CHECKING:
     from staff.store import RunRecord
@@ -19,6 +19,17 @@ _PHANTOM_NUDGE_SUMMARIES = frozenset(
         "no task details were provided",
     }
 )
+
+_BLOCKED_SUMMARY_PREFIX = "blocked:"
+# Roles that promise a deliverable and may legitimately stop at an external blocker. An exit 0 with a
+# ``Blocked:`` summary used to be recorded as a green run, so the scheduler kept re-queuing it (#4689).
+_SELF_REPORTED_BLOCK_ROLES = frozenset({"pr-remediator", "issue-remediator"})
+
+
+def _staff_result_summary(result_line: str) -> str:
+    """The ``STAFF_RESULT:`` payload without surrounding whitespace; "" when the marker is absent."""
+    _, marker, rest = result_line.partition("STAFF_RESULT:")
+    return rest.strip() if marker else ""
 
 
 def is_phantom_staff_result(result_line: str) -> bool:
@@ -59,6 +70,18 @@ def classify_execution_result(
         except Exception:
             pass
 
+    summary = _staff_result_summary(result_line)
+    lowered = summary.lower()
+
+    if run is not None and run.role == "board-secretary" and lowered.startswith(("blocked:", "failed:")):
+        return (
+            "failed",
+            "board_chair_failed",
+            False,
+            "Inspect the chair failure and rerun the meeting after its blockers are resolved.",
+            summary,
+        )
+
     if rc == 0 and result_line:
         fatal = classify_run_failure(
             provider=provider,
@@ -68,6 +91,26 @@ def classify_execution_result(
         )
         if fatal.failure_class == "environment_error":
             return "failed", fatal.failure_class, fatal.retryable, fatal.remediation, fatal.error
+        # A remediator that exits 0 while reporting a blocker is only a false green once the remote
+        # confirms it delivered nothing. An absent answer from GitHub, a branch that already has a
+        # pull request or commits, or a role that promised no pull request keeps main's verdict, so
+        # this never trades the re-queue loop for a stalled one (#4689).
+        if (
+            lowered.startswith(_BLOCKED_SUMMARY_PREFIX)
+            and run is not None
+            and run.role in _SELF_REPORTED_BLOCK_ROLES
+            and opens_pr
+            and probe is not None
+            and deliverable_evidence(run, probe) is False
+        ):
+            return (
+                "failed",
+                "unchanged_head_blocked",
+                False,
+                "The run reported a blocker and its branch has no open pull request and no commits "
+                "ahead of its base; clear the reported blocker before re-dispatching.",
+                summary,
+            )
         return "succeeded", "", False, "", ""
 
     diag = classify_run_failure(

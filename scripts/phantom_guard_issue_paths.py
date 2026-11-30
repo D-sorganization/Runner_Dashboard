@@ -4,7 +4,9 @@
 HTTP route literals such as ``/api/v1/metrics/weekly-summary`` must not be treated
 as repo paths (they are not ``api/v1/...`` files on disk). Change fragments under
 ``changes/`` are repo files and must count, or a PR that fixes those fragments
-fails Rule 3 (#4393).
+fails Rule 3 (#4393). Prose slash-pairs such as "explicit tests/gates" or "through
+tests/source" are English, not paths (#4777): a kept token must end in a file
+extension or an explicit directory slash, or no PR can ever satisfy Rule 3.
 """
 
 from __future__ import annotations
@@ -15,16 +17,22 @@ import sys
 _REPO_PATH = re.compile(
     r"(?:backend|frontend/src|src|tests|rust_core|changes)/[A-Za-z0-9_./-]+",
 )
+_FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]+$")
 
 
 def _strip_trailing_punctuation(path: str) -> str:
     return path.rstrip(".,;)`")
 
 
+def _is_path_like(token: str) -> bool:
+    """True for file references (extension) and explicit directory references (trailing slash)."""
+    return token.endswith("/") or bool(_FILE_EXTENSION.search(token))
+
+
 def issue_body_repo_paths(body: str) -> list[str]:
     """Sorted unique repo-relative paths mentioned in ``body``."""
     cleaned = {_strip_trailing_punctuation(p) for p in _REPO_PATH.findall(body)}
-    return sorted(cleaned)
+    return sorted(p for p in cleaned if _is_path_like(p))
 
 
 def main() -> None:

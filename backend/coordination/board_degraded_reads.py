@@ -1,4 +1,4 @@
-"""Classify board read_warnings for fail-closed presence checks (#4569)."""
+"""Classify board read_warnings for fail-closed presence checks (#4569, #4792)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,18 @@ _TOLERATED_MALFORMED_READ_MARKERS = (
     "invalid coordination envelope",
     "rejected comment without verified",
 )
+
+INFORMATIONAL_TAG = "[informational]"
+
+
+def custody_blocking_warnings(read_warnings: list[Any]) -> list[str]:
+    """Warnings that must keep a board read incomplete (#4792).
+
+    Pre: ``read_warnings`` is one board read's warning list. Post: the entries that are not
+    explicitly tagged ``[informational]``, in order. An untagged warning counts as
+    custody-bearing, so a producer that has not adopted the tag can never widen this path.
+    """
+    return [text for text in (str(w) for w in read_warnings) if INFORMATIONAL_TAG not in text.casefold()]
 
 
 def tolerated_malformed_read_warnings(read_warnings: list[Any]) -> bool:
@@ -81,6 +93,27 @@ def _history_class(data: dict[str, Any], texts: list[str]) -> str:
     if tolerated_malformed_read_warnings(texts):
         return "malformed"
     return "fatal"
+
+
+def degraded_snapshot(snapshot: dict[str, Any] | None, reason: str) -> dict[str, Any] | None:
+    """Last-known board state shaped as an explicitly incomplete read (#4702).
+
+    Pre: ``snapshot`` is an earlier available board read or ``None``. Post: ``None`` when nothing
+    was ever read; otherwise the snapshot with ``complete`` cleared plus a fatal read warning, so a
+    listing still has rows while a presence check served from it keeps failing closed (#4594).
+    """
+    if snapshot is None:
+        return None
+    warning = f"board read failed: {reason} (serving last-known board state)"
+    return {
+        **snapshot,
+        "available": True,
+        "complete": False,
+        "stale": True,
+        "retryable": True,
+        "read_warnings": [*(snapshot.get("read_warnings") or []), warning],
+        "warnings": [*(snapshot.get("warnings") or []), warning],
+    }
 
 
 def live_session_verdict(session: str, data: dict[str, Any]) -> tuple[bool, str | None]:

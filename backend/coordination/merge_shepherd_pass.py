@@ -5,9 +5,12 @@ from __future__ import annotations
 import json
 import logging
 import os
+import random
 import re
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +27,7 @@ from coordination.merge_shepherd import (
     count_queue_bounces,
     evaluate_pr_shepherd_eligibility,
     get_auto_merge_flag,
+    has_deterministic_failure_or_unauthorized_requeue,
     rank_candidates_for_shepherding,
 )
 from coordination.merge_shepherd_carry_forward import (
@@ -73,24 +77,105 @@ SHEPHERD_HOLD_LABELS = MERGE_SHEPHERD_HOLD_LABELS
 _REPO_ACCESS_DENIED = "Resource not accessible by integration"
 _REPO_NOT_VISIBLE = re.compile(r"Could not resolve to a Repository with the name '[^']+'\.")
 _PR_REF = re.compile(r"\b(?:PR\s*#|#)(\d+)\b", re.IGNORECASE)
+# GitHub's own words for a request that is too big for its resource budget (#4796). gh
+# repeats the line once per rejected node, so it is matched as a substring of any line.
+_GRAPHQL_RESOURCE_LIMIT_MARKER = "resource limits for this query exceeded"
+# Transport blips that a retry can plausibly clear: a 5xx from the API gateway and the
+# Go network errors gh passes through. Deliberately excludes 401/403 and the
+# pagination sentinels, which are verdicts rather than weather (#4547).
+_RETRYABLE_FETCH_STATUS = re.compile(r"\bHTTP\s+50[0-4]\b", re.IGNORECASE)
+#: A 429 is only weather when GitHub says how long to wait. Without the header, a rate
+#: limit is the installation's quota running out and a second later attempt makes it
+#: worse — so :data:`_RETRY_AFTER` gates the whole class (#4788).
+_RATE_LIMIT_STATUS = re.compile(r"\bHTTP\s+429\b|rate limit", re.IGNORECASE)
+_RETRY_AFTER = re.compile(r"retry[\s_-]*after\s*[:=]\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_RETRYABLE_FETCH_MARKERS = (
+    "error connecting to api.github.com",
+    "connection reset by peer",
+    "connection refused",
+    "no such host",
+    "tls handshake timeout",
+    "i/o timeout",
+    "unexpected eof",
+    # Go's encoding/json on a body the gateway cut short. Live on 2026-11-29: runs
+    # 46302445791 and 46295171469 each logged ["gh: HTTP 502", "unexpected end of JSON
+    # input"] for UpstreamDrift — one continuing gateway event, whose second half was
+    # unclassified and therefore fatal. It is a truncated read, never a permission answer.
+    "unexpected end of json input",
+)
+#: Fetch attempts per repo. UpstreamDrift, AffineDrift and Tools each cost ~50 s when
+#: GitHub 504s a large query and merge-shepherd.yml caps the job at 15 minutes. The
+#: budget is three attempts because the sampled blips are two events deep: the 502 and
+#: the truncated body that follows it consumed both of the two original attempts, so
+#: classifying that body would still have left the repo unrecovered. Three attempts on
+#: the worst repo is ~150 s of reads plus at most 3 s of backoff, inside the 316 s worst
+#: measured pass step and far inside the 900 s job cap (Tolerance-Change-Evidence: #4547).
+DEFAULT_FETCH_ATTEMPTS = 3
+DEFAULT_FETCH_BACKOFF_SEC = 1.0
+#: Longest ``Retry-After`` the pass will wait out. merge-shepherd.yml caps the job at
+#: 15 minutes and a per-repo budget exists to protect that; a hint longer than this is a
+#: quota verdict for the whole pass, so the repo keeps its fatal handling instead of
+#: spending the job asleep (#4788).
+RETRY_AFTER_CAP_SEC = 60.0
+#: Attempts for one *page* of a paginated connection. A page retry sits inside the repo
+#: snapshot retry, so this stays at two: one in-place retry, then the whole snapshot is
+#: re-read by :func:`_fetch_repo_payload` under :data:`DEFAULT_FETCH_ATTEMPTS` (#4788).
+DEFAULT_PAGE_ATTEMPTS = 2
 
-OPEN_PRS_QUERY = """
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    mergeQueue {
-      entries(first: 100) { totalCount }
-    }
-    armedPullRequests: pullRequests(states: OPEN, first: 100) {
-      totalCount
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
-        autoMergeRequest { enabledAt }
-      }
-    }
-    pullRequests(states: OPEN, first: 100) {
-      nodes {
-        number
+#: Per-repo scan-ledger outcomes (#4779). Every configured repo gets exactly one row per
+#: pass, so a repo the token could not read can never present itself as a swept one.
+SCAN_SCANNED = "scanned"
+SCAN_RETRIED_OK = "retried_ok"
+SCAN_UNREADABLE_ACCESS = "unreadable_access"
+SCAN_FETCH_ERROR = "fetch_error"
+SCAN_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK, SCAN_UNREADABLE_ACCESS, SCAN_FETCH_ERROR})
+#: Outcomes that mean the pass actually saw that repo's queue.
+_SCANNED_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK})
+#: ``coverage_status`` values (#4779). ``partial`` is the fail-closed answer: an empty or
+#: short ledger reports it, so a sweep can never be claimed by omission.
+COVERAGE_COMPLETE = "complete"
+COVERAGE_PARTIAL = "partial"
+_UNREADABLE_REASON_FALLBACK = "unspecified fetch failure"
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def utc_stamp(moment: datetime) -> str:
+    """Post: ``moment`` as a second-precision UTC ISO-8601 stamp ending in ``Z``."""
+    return moment.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+#: GitHub's per-query resource budget is on the rows a request actually materialises, not
+#: only the :data:`GRAPHQL_NODE_LIMIT` ceiling below. Replayed live on 2026-11-29 (#4796):
+#: UpstreamDrift's 60+ open PRs made the ``first: 100`` snapshot fail ~47 PR nodes deep —
+#: every remaining node came back ``Resource limits for this query exceeded.`` on its
+#: ``comments.nodes``/``reviews.nodes``/``timelineItems.nodes`` — while the same document at
+#: ``first: 25`` returned whole pages. So the *outer* connection is paged; the inner windows
+#: stay as they are because they carry the verdict evidence (#4782) and the queue read-back
+#: (#4789), and shrinking either one would change what the shepherd can prove about a PR.
+OPEN_PR_PAGE_SIZE = 25
+#: The armed alias selects two scalar fields per node, so a 100-row page costs a fraction of
+#: an open-PR page and one read still covers the fleet's whole armed set (#4265).
+ARMED_PR_PAGE_SIZE = 100
+#: Only ``totalCount`` is ever read off the merge queue, so the connection asks for one row.
+OPEN_PR_MERGE_QUEUE_PAGE_SIZE = 1
+#: Page sizes the driver walks, descending, when a page still trips the budget. Five PRs at
+#: the full inner windows charges 806 rows, well under the observed cutoff.
+OPEN_PR_PAGE_LADDER: tuple[int, ...] = (OPEN_PR_PAGE_SIZE, 10, 5)
+#: Worst-case connection rows one snapshot page may charge, measured with
+#: :func:`graphql_connection_node_count`: ``first: 25`` charges 3,626 and the live-rejected
+#: ``first: 100`` charges 14,201, so 5,000 accepts the proven shape and refuses anything
+#: near the cutoff (~47 fat PRs ≈ 6,700 rows).
+OPEN_PR_PAGE_BUDGET = 5_000
+#: Requests allowed per repo for the open-PR walk. The bound is on requests, not pages,
+#: because each request costs up to ~50 s and merge-shepherd.yml caps the job at 15 minutes;
+#: 20 × 25 PRs also covers the fleet's largest backlog. A walk longer than this fails closed
+#: instead of looping (the same bound RD#4774 chose for review-arm intake).
+OPEN_PR_MAX_PAGES = 20
+
+_OPEN_PR_NODE_SELECTION = """        number
         title
         isDraft
         mergeable
@@ -101,7 +186,7 @@ query($owner: String!, $name: String!) {
         additions
         deletions
         labels(first: 30) { nodes { name } }
-        files(first: 100) {
+        files(first: 50) {
           pageInfo { hasNextPage }
           nodes { path }
         }
@@ -116,7 +201,7 @@ query($owner: String!, $name: String!) {
             }
           }
         }
-        timelineItems(last: 100, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
           pageInfo { hasPreviousPage hasNextPage }
           nodes {
             ... on RemovedFromMergeQueueEvent {
@@ -143,25 +228,74 @@ query($owner: String!, $name: String!) {
             commit { oid }
           }
         }
-      }
-    }
-  }
-}
 """
 
-ARMED_PULL_REQUESTS_PAGE_QUERY = """
-query($owner: String!, $name: String!, $after: String) {
-  repository(owner: $owner, name: $name) {
-    armedPullRequests: pullRequests(states: OPEN, first: 100, after: $after) {
-      pageInfo { hasNextPage endCursor }
-      nodes {
-        number
+_ARMED_NODE_SELECTION = """        number
         autoMergeRequest { enabledAt }
-      }
-    }
-  }
-}
 """
+
+
+def _check_page_size(page_size: int) -> None:
+    """Pre: ``page_size`` is a GitHub connection page size (1..:data:`ARMED_PR_PAGE_SIZE`)."""
+    if isinstance(page_size, bool) or not isinstance(page_size, int):
+        raise ValueError(f"page_size must be an int, got {page_size!r}")
+    if not 1 <= page_size <= ARMED_PR_PAGE_SIZE:
+        raise ValueError(f"page_size must be 1..{ARMED_PR_PAGE_SIZE}, got {page_size}")
+
+
+def _connection(alias: str, page_size: int, *, after: bool, selection: str) -> str:
+    cursor = ", after: $after" if after else ""
+    return (
+        f"    {alias}pullRequests(states: OPEN, first: {page_size}{cursor}) {{\n"
+        "      totalCount\n"
+        "      pageInfo { hasNextPage endCursor }\n"
+        "      nodes {\n"
+        f"{selection}"
+        "      }\n"
+        "    }\n"
+    )
+
+
+def open_pr_snapshot_query(page_size: int = OPEN_PR_PAGE_SIZE) -> str:
+    """Build page one of a repo's snapshot: queue depth, armed PRs and ``page_size`` open PRs.
+
+    Pre: ``page_size`` is 1..:data:`ARMED_PR_PAGE_SIZE`.
+    Post: every page of :data:`OPEN_PR_PAGE_LADDER` fits :data:`OPEN_PR_PAGE_BUDGET` rows,
+    and the document always carries ``pageInfo`` so a short read cannot pass as complete.
+    """
+    _check_page_size(page_size)
+    return (
+        "query($owner: String!, $name: String!) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        "    mergeQueue {\n"
+        f"      entries(first: {OPEN_PR_MERGE_QUEUE_PAGE_SIZE}) {{ totalCount }}\n"
+        "    }\n"
+        + _connection("armedPullRequests: ", ARMED_PR_PAGE_SIZE, after=False, selection=_ARMED_NODE_SELECTION)
+        + _connection("", page_size, after=False, selection=_OPEN_PR_NODE_SELECTION)
+        + "  }\n}\n"
+    )
+
+
+def open_pr_page_query(page_size: int = OPEN_PR_PAGE_SIZE) -> str:
+    """Build a later open-PR page after ``$after``: identical node selection, nothing else."""
+    _check_page_size(page_size)
+    return (
+        "query($owner: String!, $name: String!, $after: String) {\n"
+        "  repository(owner: $owner, name: $name) {\n"
+        + _connection("", page_size, after=True, selection=_OPEN_PR_NODE_SELECTION)
+        + "  }\n}\n"
+    )
+
+
+OPEN_PRS_QUERY = open_pr_snapshot_query()
+OPEN_PRS_PAGE_QUERY = open_pr_page_query()
+
+ARMED_PULL_REQUESTS_PAGE_QUERY = (
+    "query($owner: String!, $name: String!, $after: String) {\n"
+    "  repository(owner: $owner, name: $name) {\n"
+    + _connection("armedPullRequests: ", ARMED_PR_PAGE_SIZE, after=True, selection=_ARMED_NODE_SELECTION)
+    + "  }\n}\n"
+)
 
 # Check runs stay off the 100-PR snapshot. Nested ``first`` limits multiply, and
 # 100 PRs × 100 removals × 20 suites × 20 runs is 4,000,000 nodes. GitHub rejects
@@ -321,6 +455,17 @@ class PassConfig:
     review_store: object | None = None
     #: ``(owner/repo, open PR count) -> drained``; asked only while the drain gate is on.
     is_drained: DrainedFn | None = None
+    #: Fetch attempts per repo for the read-only snapshot, retried only on transient
+    #: failures classified by :func:`is_retryable_fetch_error` (#4547).
+    fetch_attempts: int = DEFAULT_FETCH_ATTEMPTS
+    fetch_backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC
+    #: Longest server-requested wait the pass will honour (#4788).
+    retry_after_cap_sec: float = RETRY_AFTER_CAP_SEC
+    sleep: Callable[[float], None] = time.sleep
+    rng: Callable[[], float] = random.random
+    #: Clock for the per-repo scan ledger's ``scanned_at`` (#4779); injectable so a test
+    #: can prove the timestamp is the attempt time rather than a render-time ``now()``.
+    now: Callable[[], datetime] = _utc_now
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -362,6 +507,10 @@ class PassSummary:
     backoff: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     inaccessible_repos: list[dict[str, str]] = field(default_factory=list)
+    #: Per-repo record of fetches that hit a transient gh failure and were retried (#4547).
+    fetch_retries: list[dict[str, Any]] = field(default_factory=list)
+    #: One row per configured repo: outcome, ``scanned_at`` and reason when unreadable (#4779).
+    scan_ledger: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -540,6 +689,145 @@ def is_repo_access_error(message: str) -> bool:
     return bool(lines) and all(line == _REPO_ACCESS_DENIED or _REPO_NOT_VISIBLE.fullmatch(line) for line in lines)
 
 
+def retry_after_seconds(message: str, *, cap: float = RETRY_AFTER_CAP_SEC) -> float | None:
+    """Read the server's own wait out of a fetch failure, bounded by ``cap``.
+
+    Pre: ``cap`` is positive. Post: the hinted seconds when the message names a rate
+    limit *and* carries a positive numeric ``Retry-After`` within ``cap``; ``None``
+    otherwise. A hint on a non-rate-limit failure is ignored — it is not this class of
+    weather — and an over-cap hint returns ``None`` so the caller fails closed rather
+    than spending the job asleep (#4788).
+    """
+    if cap <= 0:
+        raise ValueError(f"retry-after cap must be positive, got {cap}")
+    if not message.strip() or not _RATE_LIMIT_STATUS.search(message):
+        return None
+    match = _RETRY_AFTER.search(message)
+    if match is None:
+        return None
+    seconds = float(match.group(1))
+    if seconds <= 0 or seconds > cap:
+        return None
+    return seconds
+
+
+def is_retryable_fetch_error(message: str) -> bool:
+    """Return True only when a fetch failure is known transport noise, never a verdict.
+
+    Contract: the empty string and every unrecognised message return False, so an
+    unknown failure keeps the fatal handling it has today. The retryable class is
+    disjoint from :func:`is_repo_access_error` — a permission answer is definitive,
+    and retrying it would hide exactly the evidence #4547 needs.
+
+    A rate limit joins the class only when GitHub attaches an in-budget ``Retry-After``,
+    which turns "wait and ask again" into an instruction the pass can follow; a bare 429
+    stays fatal so a quota exhaustion is still reported as one (#4788).
+    """
+    if not message.strip():
+        return False
+    if _RETRYABLE_FETCH_STATUS.search(message):
+        return True
+    if retry_after_seconds(message) is not None:
+        return True
+    lowered = message.lower()
+    return any(marker in lowered for marker in _RETRYABLE_FETCH_MARKERS)
+
+
+def is_graphql_resource_limit_error(message: str) -> bool:
+    """True when GitHub rejected the *size* of a request, not the token or the transport.
+
+    Contract: the class is disjoint from :func:`is_repo_access_error` and from
+    :func:`is_retryable_fetch_error`. The answer is deterministic for a given document, so
+    repeating the same request cannot clear it — the only useful reaction is to ask for
+    fewer nodes, which is what :func:`slimmer_page_size` decides (#4796).
+    """
+    return _GRAPHQL_RESOURCE_LIMIT_MARKER in message.lower()
+
+
+def slimmer_page_size(
+    message: str,
+    page_size: int,
+    *,
+    ladder: Sequence[int] = OPEN_PR_PAGE_LADDER,
+) -> int | None:
+    """Return the next page size to try when ``message`` is a GraphQL resource limit.
+
+    Pre: ``ladder`` holds the page sizes the driver may use.
+    Post: the largest ladder step below ``page_size`` for a resource-limit failure, else
+    ``None`` — so a page already at the floor, an access denial and a plain transport blip
+    all keep the handling they have today.
+    """
+    if not is_graphql_resource_limit_error(message):
+        return None
+    smaller = [size for size in ladder if size < page_size]
+    return max(smaller) if smaller else None
+
+
+def scan_row(repo: str, outcome: str, scanned_at: str, reason: str = "") -> dict[str, Any]:
+    """Build one per-repo scan-ledger row (#4779).
+
+    Pre: ``outcome`` is in :data:`SCAN_OUTCOMES`, and an unreadable outcome carries a
+    non-empty ``reason``.
+    Post: the row names the repo, what its fetch did and when it was attempted, and no
+    queue counts — so an unreadable repo can never be read as an empty queue.
+    """
+    if outcome not in SCAN_OUTCOMES:
+        raise ValueError(f"unknown scan outcome: {outcome!r}")
+    if outcome not in _SCANNED_OUTCOMES and not reason.strip():
+        raise ValueError(f"unreadable scan outcome {outcome!r} needs a reason")
+    return {"repo": repo, "outcome": outcome, "scanned_at": scanned_at, "reason": reason}
+
+
+def _first_fetch_error_line(message: str) -> str:
+    """Post: a non-empty single-line reason for a repo the pass could not read (#4779)."""
+    for line in _access_denial_lines(message):
+        if line:
+            return line
+    return _UNREADABLE_REASON_FALLBACK
+
+
+def scanned_repos_from_ledger(ledger: Sequence[Mapping[str, Any]]) -> list[str]:
+    """Repo names whose ledger row says the queue was actually read."""
+    return [str(row.get("repo") or "") for row in ledger if str(row.get("outcome")) in _SCANNED_OUTCOMES]
+
+
+def unreadable_repos_from_ledger(ledger: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
+    """Repo names, outcomes, reasons and attempt times for every repo that was not read."""
+    return [
+        {
+            "repo": str(row.get("repo") or ""),
+            "outcome": str(row.get("outcome") or ""),
+            "reason": str(row.get("reason") or "") or _UNREADABLE_REASON_FALLBACK,
+            "scanned_at": str(row.get("scanned_at") or ""),
+        }
+        for row in ledger
+        if str(row.get("outcome")) not in _SCANNED_OUTCOMES
+    ]
+
+
+def coverage_status_for_ledger(
+    ledger: Sequence[Mapping[str, Any]],
+    *,
+    configured: Sequence[str] = SHEPHERD_REPOS,
+) -> str:
+    """Return ``complete`` only when every configured repo was read, else ``partial``.
+
+    Pre: ``ledger`` holds at most one row per attempted repo.
+    Post: fail closed — an empty ledger, no configured repos, a duplicated repo row or a
+    configured repo missing from the ledger all return :data:`COVERAGE_PARTIAL`, because
+    none of them prove a fleet-wide sweep (#4779).
+    """
+    if not ledger or not configured:
+        return COVERAGE_PARTIAL
+    repos = [str(row.get("repo") or "") for row in ledger]
+    if len(set(repos)) != len(repos):
+        return COVERAGE_PARTIAL
+    outcomes = dict(zip(repos, [str(row.get("outcome") or "") for row in ledger], strict=True))
+    if not all(outcomes.get(repo) in _SCANNED_OUTCOMES for repo in configured):
+        return COVERAGE_PARTIAL
+    return COVERAGE_COMPLETE
+
+
 def _pr_file_metadata(node: Mapping[str, Any]) -> tuple[tuple[str, ...], int, int, bool]:
     files_block = node.get("files") if isinstance(node.get("files"), Mapping) else {}
     file_nodes = (files_block.get("nodes") or []) if isinstance(files_block, Mapping) else []
@@ -556,8 +844,12 @@ def count_armed_open_pull_requests(nodes: Sequence[Mapping[str, Any]]) -> int:
     return sum(1 for node in nodes if isinstance(node, Mapping) and node.get("autoMergeRequest") is not None)
 
 
-def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """Concatenate armed ``pullRequests`` pages into one connection block (#4265)."""
+def stitch_connection_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Concatenate one GraphQL connection's pages into a single block (#4796).
+
+    Post: nodes keep page order, ``pageInfo`` is the last page's, and ``totalCount`` is the
+    number of nodes actually read — a stitched connection never claims more PRs than it has.
+    """
     nodes: list[Mapping[str, Any]] = []
     for page in pages:
         if not isinstance(page, Mapping):
@@ -576,15 +868,25 @@ def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mappi
     }
 
 
-def armed_pull_requests_has_next_page(armed_block: Mapping[str, Any]) -> tuple[bool, str | None]:
-    """Return (hasNextPage, endCursor) from an armed PR GraphQL connection."""
-    page_info = armed_block.get("pageInfo")
+def stitch_armed_pull_request_pages(pages: Sequence[Mapping[str, Any]]) -> Mapping[str, Any]:
+    """Concatenate armed ``pullRequests`` pages into one connection block (#4265)."""
+    return stitch_connection_pages(pages)
+
+
+def connection_has_next_page(block: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Return (hasNextPage, endCursor) from any GraphQL connection block (#4796)."""
+    page_info = block.get("pageInfo")
     if not isinstance(page_info, Mapping):
         return False, None
     has_next = bool(page_info.get("hasNextPage"))
     cursor = page_info.get("endCursor")
     end_cursor = cursor if isinstance(cursor, str) and cursor else None
     return has_next, end_cursor
+
+
+def armed_pull_requests_has_next_page(armed_block: Mapping[str, Any]) -> tuple[bool, str | None]:
+    """Return (hasNextPage, endCursor) from an armed PR GraphQL connection."""
+    return connection_has_next_page(armed_block)
 
 
 def graphql_nodes(payload: Mapping[str, Any]) -> tuple[list[Mapping[str, Any]], int, int]:
@@ -666,6 +968,7 @@ def node_to_candidate(
     additions: int = 0,
     deletions: int = 0,
     files_complete: bool = True,
+    now: datetime | None = None,
 ) -> PRCandidate:
     number = int(node["number"])
     mergeable = str(node.get("mergeable") or "UNKNOWN").upper()
@@ -686,6 +989,17 @@ def node_to_candidate(
     auto_merge = node.get("autoMergeRequest") is not None
     effective_line_cap = line_cap if line_cap is not None else default_low_risk_line_cap()
     evidence = evidence_from_node(node)
+    commits = (node.get("commits") or {}).get("nodes") or []
+    last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
+    head_committed_at = str((last.get("commit") or {}).get("committedDate") or "")
+    timeline_events = (node.get("timelineItems") or {}).get("nodes") or []
+    comments = (node.get("comments") or {}).get("nodes") or []
+    retry_suppressed, retry_detail = has_deterministic_failure_or_unauthorized_requeue(
+        timeline_events,
+        comments,
+        head_sha=head_sha,
+        head_committed_at=head_committed_at,
+    )
     return PRCandidate(
         repo=repo,
         pr_number=number,
@@ -721,6 +1035,9 @@ def node_to_candidate(
             ci_failures_from_commits(node, pr=number),
             pr=number,
         ),
+        retry_suppressed=retry_suppressed,
+        retry_suppressed_detail=retry_detail,
+        now=now,
     )
 
 
@@ -753,15 +1070,17 @@ def plan_repo_disarms(
     """Plan disarm actions for queued/armed PRs with a fresh FIX-NEEDED at head (#4618).
 
     Runs even when the merge queue is in backoff (arming is throttled, safety disarm is not).
+
+    Disarm is evaluated before the arm pre-filter (#4708): the pre-filter rejects queued,
+    blocked, unstable, changes-requested and failing PRs, which are exactly the PRs whose
+    head-bound FIX-NEEDED must still dequeue them. ``skip_list`` and ``holds`` gate arming
+    only and are deliberately not applied to disarm.
     """
     effective_line_cap = line_cap if line_cap is not None else default_low_risk_line_cap()
     is_drained = drained
     actions: list[PassAction] = []
     for node in nodes:
         if node.get("isDraft"):
-            continue
-        pre = pre_filter_skip_reason(node, repo=repo, skip_list=skip_list, holds=holds)
-        if pre:
             continue
         paths, additions, deletions, files_complete = _pr_file_metadata(node)
         number = int(node["number"])
@@ -834,6 +1153,7 @@ def plan_repo_pass(
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
     hold_reason: HoldReasonFn | None = None,
     drained: bool = False,
+    now: datetime | None = None,
 ) -> tuple[list[PassAction], list[dict[str, Any]], bool]:
     """Plan arm actions for one repo. Returns actions, skip audit rows, backoff flag.
 
@@ -875,6 +1195,7 @@ def plan_repo_pass(
             additions=additions,
             deletions=deletions,
             files_complete=files_complete,
+            now=now,
         )
         gate = evaluate_pr_shepherd_eligibility(cand)
         if checks_pre and gate.reason != IneligibleReason.FIX_PASS_CAP:
@@ -935,6 +1256,53 @@ def plan_repo_pass(
     return actions, skip_rows, False
 
 
+def _fetch_repo_payload(
+    full: str,
+    config: PassConfig,
+    fetch_graphql: Callable[[str, str], Mapping[str, Any]],
+    summary: PassSummary,
+) -> tuple[Mapping[str, Any], int]:
+    """Fetch one repo's snapshot, retrying only known-transient gh failures (#4547).
+
+    The snapshot is read-only, so repeating it cannot arm or disarm anything twice.
+    The final failure is re-raised unchanged so ``summary.errors`` keeps its current
+    text; every repo that needed a retry is recorded in ``summary.fetch_retries``
+    whether it recovered or not, which is the evidence #4547 has been missing.
+
+    Post: returns the payload and the number of attempts it took (1 means no retry),
+    which is what lets the pass label that repo ``retried_ok`` in the scan ledger (#4779).
+    The wait is GitHub's own ``Retry-After`` when the failure carried one, and the
+    jittered exponential backoff otherwise (#4788).
+    """
+    owner, name = full.split("/", 1)
+    errors: list[str] = []
+    while True:
+        try:
+            payload = fetch_graphql(owner, name)
+        except OSError as exc:
+            message = str(exc)
+            errors.append(message)
+            if len(errors) >= max(1, config.fetch_attempts) or not is_retryable_fetch_error(message):
+                if len(errors) > 1:
+                    summary.fetch_retries.append({"repo": full, "attempts": len(errors), "errors": list(errors)})
+                raise
+            log.warning(
+                "merge shepherd retrying %s after transient gh failure (attempt %d): %s",
+                full,
+                len(errors),
+                message,
+            )
+            hint = retry_after_seconds(message, cap=config.retry_after_cap_sec)
+            jitter = config.rng() * config.fetch_backoff_sec * (2 ** (len(errors) - 1))
+            config.sleep(hint if hint is not None else jitter)
+            continue
+        if errors:
+            summary.fetch_retries.append({"repo": full, "attempts": len(errors) + 1, "errors": list(errors)})
+            log.warning("merge shepherd recovered %s after %d transient failure(s)", full, len(errors))
+            return payload, len(errors) + 1
+        return payload, 1
+
+
 def run_merge_shepherd_pass(
     *,
     config: PassConfig,
@@ -947,17 +1315,23 @@ def run_merge_shepherd_pass(
     hold_rows = list(holds or ())
     summary = PassSummary()
     for full in SHEPHERD_REPOS:
-        owner, name = full.split("/", 1)
+        scanned_at = utc_stamp(config.now())
         try:
-            payload = fetch_graphql(owner, name)
+            payload, attempts = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
-            if is_repo_access_error(str(exc)):
-                reason = _access_denial_lines(str(exc))[0]
+            message = str(exc)
+            if is_repo_access_error(message):
+                reason = _access_denial_lines(message)[0]
                 log.warning("merge shepherd skipping inaccessible repo %s: %s", full, reason)
                 summary.inaccessible_repos.append({"repo": full, "reason": reason})
+                summary.scan_ledger.append(scan_row(full, SCAN_UNREADABLE_ACCESS, scanned_at, reason))
             else:
                 summary.errors.append(f"{full}: {exc}")
+                summary.scan_ledger.append(
+                    scan_row(full, SCAN_FETCH_ERROR, scanned_at, _first_fetch_error_line(message))
+                )
             continue
+        summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
         nodes, armed_count, queue_depth = graphql_nodes(payload)
         repo_passes = collect_review_passes_from_store(
             store=config.review_store,
@@ -1041,6 +1415,7 @@ def run_merge_shepherd_pass(
 
 
 def summary_to_json(summary: PassSummary) -> dict[str, Any]:
+    ledger = summary.scan_ledger
     return {
         "repos": summary.repos,
         "armed": summary.armed,
@@ -1049,5 +1424,12 @@ def summary_to_json(summary: PassSummary) -> dict[str, Any]:
         "backoff": summary.backoff,
         "errors": summary.errors,
         "inaccessible_repos": summary.inaccessible_repos,
+        "fetch_retries": summary.fetch_retries,
+        # The ledger is the timestamp authority for every configured repo; the three
+        # derived keys are the coverage verdict an operator reads first (#4779).
+        "scan_ledger": ledger,
+        "coverage_status": coverage_status_for_ledger(ledger),
+        "scanned_repos": scanned_repos_from_ledger(ledger),
+        "unreadable_repos": unreadable_repos_from_ledger(ledger),
         "escalations": summary.escalations,
     }

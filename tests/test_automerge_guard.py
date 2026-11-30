@@ -65,6 +65,7 @@ class FakeGh:
         issue_comments: Sequence[dict[str, str]] | None = None,
         commit_messages: Sequence[str] = (),
         disarm_on_delete: bool = True,
+        in_queue: bool = False,
     ) -> None:
         self.pull = {
             "draft": draft,
@@ -91,12 +92,15 @@ class FakeGh:
         self.issue_comments = list(issue_comments or ())
         self.commit_messages = list(commit_messages)
         self.disarm_on_delete = disarm_on_delete
+        self.in_queue = in_queue
         self.calls: list[list[str]] = []
 
     def __call__(self, cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
         argv = list(cmd)
         self.calls.append(argv)
         joined = " ".join(argv)
+        if "graphql" in argv and "mergeQueueEntry" in joined:
+            return _completed(json.dumps({"data": {"repository": {"pullRequest": self._queue_node()}}}))
         if "pr" in argv and "merge" in argv:
             return _completed(
                 returncode=self.merge_returncode,
@@ -128,6 +132,16 @@ class FakeGh:
         if "/pulls/" in joined:
             return _completed(json.dumps(self.pull))
         raise AssertionError(f"unexpected gh call: {joined}")
+
+    def _queue_node(self) -> dict[str, object]:
+        """``mergeQueueEntry`` for the guard's single-PR probe (#4788).
+
+        Default ``in_queue=False``: these fixtures arm through the REST fallback on a
+        runner whose GraphQL writes are blocked, so the revoke's read-back must see an
+        absent entry rather than invent one.
+        """
+        entry = {"position": 1} if self.in_queue else None
+        return {"id": self.pull.get("node_id", ""), "mergeQueueEntry": entry}
 
     def _arm_events(self) -> str:
         """Timeline lines in the guard's ``<created_at>TAB<event>`` jq output."""
@@ -1134,7 +1148,7 @@ def test_disarm_if_held_author_bot_path_disarms_armed_pr() -> None:
     )
     verdict = automerge_guard.disarm_if_held("o/r", 7, runner=fake)
     assert verdict.held
-    assert any("DELETE" in call and "/ccr/auto_merge" in " ".join(call) for call in fake.calls)
+    assert any("--disable-auto" in " ".join(call) for call in fake.calls)
 
 
 def test_arm_cli_in_flight_hold_after_completion_exits_five(

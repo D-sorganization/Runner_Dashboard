@@ -87,9 +87,14 @@ def invalidate_repo(repo: str) -> None:
         _generation += 1
 
 
-def read(repo: str, issue: int) -> dict[str, Any]:
-    """Return claim status with ``as_of`` / ``stale`` metadata."""
-    budget = _budget_seconds()
+def read(repo: str, issue: int, *, budget_seconds: float | None = None) -> dict[str, Any]:
+    """Return claim status with ``as_of`` / ``stale`` metadata.
+
+    ``budget_seconds`` overrides the process budget for one caller (the job
+    board passes the time it has left so one slow check cannot outlive the
+    coordination response deadline).
+    """
+    budget = _budget_seconds() if budget_seconds is None else max(0.0, float(budget_seconds))
     deadline = _clock() + budget
 
     hit = _fresh_hit(repo, issue)
@@ -171,6 +176,16 @@ def _shared_load(repo: str, issue: int) -> Future[_CacheEntry]:
         inflight = _inflight.get(key)
         if inflight is not None:
             return inflight
+        # A completed future may have been removed from _inflight by its done
+        # callback before all callers reached here. If _cache already has a
+        # fresh entry for this generation, return a resolved future so callers
+        # never submit a second _loader call.
+        cached = _cache.get(key)
+        now = _clock()
+        if cached is not None and cached.generation == _generation and now - cached.completed_mono < _ttl_seconds():
+            resolved: Future[_CacheEntry] = Future()
+            resolved.set_result(cached)
+            return resolved
         generation = _generation
         future = _pool.submit(_compute_and_store, repo, issue, generation, key)
         _inflight[key] = future

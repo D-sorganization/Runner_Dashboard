@@ -31,7 +31,7 @@ from staff.completion import ARTIFACT_PR_MERGED, ARTIFACT_PR_OPEN
 from staff.run_status import persist_run_updates
 from staff.verification_diag import record_role_open_pr_diagnostic
 from staff.verification_probe import GhCliPrProbe
-from staff.verification_push import pushed_to_target_branch
+from staff.verification_push import deliverable_evidence, pushed_to_target_branch
 from staff.verification_types import (
     GH_TIMEOUT_SECONDS,
     GitHubLookupError,
@@ -184,14 +184,7 @@ def _target_pr_number(rec: RunRecord) -> int | None:
 
 def remote_deliverable_present(rec: RunRecord, probe: PrProbe) -> bool:
     """True when the run's staff branch has an open/merged PR or unpushed remote commits (#2773)."""
-    if not rec.repo or not rec.branch:
-        return False
-    try:
-        if probe.find(rec.repo, rec.branch) is not None:
-            return True
-        return probe.remote_ahead_by(rec.repo, rec.branch) > 0
-    except GitHubLookupError:
-        return False
+    return deliverable_evidence(rec, probe) is True
 
 
 def evaluate(

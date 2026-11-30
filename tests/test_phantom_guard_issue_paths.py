@@ -42,3 +42,29 @@ def test_change_fragment_paths_are_repo_paths() -> None:
         "backend/routers/activity.py",
         "changes/4249-merge-shepherd-exact-head-pass-eligibili.md",
     ]
+
+
+def test_prose_slash_pairs_are_not_repo_paths() -> None:
+    """#4777: the two live sentences from issue #3506 that made Rule 3 fail a docs PR.
+
+    "tests/gates" and "tests/source" are English slash-pairs, not paths — neither
+    exists in the repository, so no PR could ever satisfy Rule 3 against them.
+    """
+    body = (
+        "verify relevant read/auth boundaries through tests/source.\n"
+        "Fable's stronger concern must have explicit tests/gates, "
+        "not be treated as dissent waived by consensus."
+    )
+    assert issue_body_repo_paths(body) == []
+
+
+def test_real_paths_survive_beside_prose_slash_pairs() -> None:
+    """The filter is precision-only: file paths and explicit directories still count."""
+    body = (
+        "bind tests/unit/test_obsidian_ro1_contract_truthfulness.py to the code; "
+        "the tests/gates wording is prose, files under backend/routers/ stay a reference."
+    )
+    assert issue_body_repo_paths(body) == [
+        "backend/routers/",
+        "tests/unit/test_obsidian_ro1_contract_truthfulness.py",
+    ]

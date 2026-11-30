@@ -175,6 +175,10 @@ def test_private_mode_rejects_unknown_level(tmp_path: Path) -> None:
 
 def test_server_startup_runs_the_overlay_gate() -> None:
     tree = ast.parse((_BACKEND / "server.py").read_text(encoding="utf-8"))
-    startup = next(n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name == "_startup")
-    calls = {n.func.id for n in ast.walk(startup) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+    # #4750: the startup event body lives in _startup_background behind the task-capture wrapper.
+    startup_names = {"_startup", "_startup_background"}
+    nodes = [n for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef) and n.name in startup_names]
+    calls = {
+        c.func.id for n in nodes for c in ast.walk(n) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
+    }
     assert "assert_overlay_ready" in calls

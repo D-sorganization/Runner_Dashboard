@@ -202,6 +202,8 @@ class HoldVerdict:
     #: ``head_sha`` when an independent PASS is recorded at exactly that head,
     #: else empty. "No objection" is not a PASS (#4249 B-02).
     pass_head_sha: str = ""
+    #: GitHub html_url of the independent approval comment, when a PASS is recorded.
+    approval_link: str = ""
 
     def describe(self) -> str:
         if not self.held:
@@ -243,6 +245,19 @@ class _PullRequest:
     labels: list[str] = field(default_factory=list)
     body: str = ""
     head_sha: str = ""
+    #: Issue-comment count GitHub declares for the PR, or ``None`` when the
+    #: payload did not say. Fewer comments than this means a truncated read (#4746).
+    comment_count: int | None = None
+
+
+class IncompleteCommentHistory(RuntimeError):
+    """The PR's comments could not be read in full, so its verdict history is unknown.
+
+    A ``gh api --paginate`` read can come back with exit code 0 and a short body
+    (the EOF and resource-limit failures recorded on UpstreamDrift in #4746), which
+    would silently hide both an independent verdict and the guard's own disarm
+    marker. Treated as unreadable, never as absent.
+    """
 
 
 def _gh_json(runner: CommandRunner, args: Sequence[str]) -> object:
@@ -321,12 +336,14 @@ def _obj(value: object) -> dict[str, Any]:
 def _pull_from(raw: dict[str, Any], pr: int) -> _PullRequest:
     """Project the REST pull-request payload onto the fields the hold reads."""
     labels = raw.get("labels") or []
+    declared = raw.get("comments")
     return _PullRequest(
         number=pr,
         draft=bool(raw.get("draft")),
         labels=[str(_obj(item).get("name", "")) for item in labels],
         body=str(raw.get("body") or ""),
         head_sha=str(_obj(raw.get("head")).get("sha") or ""),
+        comment_count=int(declared) if isinstance(declared, int) and not isinstance(declared, bool) else None,
     )
 
 
@@ -347,6 +364,14 @@ WORKFLOW_GUARD_ACTORS = frozenset({"github-actions[bot]"})
 
 #: Hidden marker on the comment this module posts when it disarms a PR itself.
 GUARD_DISARM_MARKER = "<!-- automerge-guard:disarm -->"
+
+#: Hidden marker on the comment this module posts when it takes a PR out of the
+#: merge queue, carrying the reason that made it do so (#4784).
+GUARD_DEQUEUE_MARKER = "<!-- automerge-guard:dequeue -->"
+
+#: Start of every ``ArmResult.detail`` the #4678 suppression gate refuses with.
+#: The re-queue scanner classifies on it so a suppression never reads as failure.
+REQUEUE_SUPPRESSED_PREFIX = "re-queue suppressed"
 
 #: A disarm is the guard's own when the same account posted the marker this close to it.
 _GUARD_DISARM_WINDOW_SECONDS = 120
@@ -398,10 +423,10 @@ def _is_close_side_effect(disarm: str, closes: Sequence[str]) -> bool:
     return any(0 <= _seconds(disarm) - _seconds(close) <= _CLOSE_DISARM_WINDOW_SECONDS for close in closes)
 
 
-def _guard_disarm_marks(run: CommandRunner, repo: str, pr: int) -> list[_Disarm]:
+def _guard_disarm_marks(run: CommandRunner, repo: str, pr: int, expected: int | None = None) -> list[_Disarm]:
     """``(created_at, login)`` of every guard-disarm marker comment on the PR."""
     marks: list[_Disarm] = []
-    for comment in _issue_comments(run, repo, pr):
+    for comment in _issue_comments(run, repo, pr, expected):
         if GUARD_DISARM_MARKER in str(comment.get("body") or ""):
             login = str(_obj(comment.get("user")).get("login") or "")
             marks.append(_Disarm(str(comment.get("created_at") or ""), login))
@@ -421,24 +446,26 @@ def _is_guard_own(disarm: _Disarm, marks: Sequence[_Disarm]) -> bool:
 
 
 def _reviewer_disarms(
-    run: CommandRunner, repo: str, pr: int, arrived: str, disarms: Sequence[_Disarm]
+    run: CommandRunner, repo: str, pr: int, arrived: str, disarms: Sequence[_Disarm], expected: int | None = None
 ) -> list[_Disarm]:
     """Disarms since the head arrived that the guard did not make itself.
 
-    Comments are read only when a disarm is left to explain. Unreadable comments
-    excuse nothing (fail closed).
+    Comments are read only when a disarm is left to explain. Unreadable or incomplete
+    comments excuse nothing (fail closed).
     """
     pending = [d for d in disarms if not arrived or d.stamp > arrived]
     if not pending:
         return []
     try:
-        marks = _guard_disarm_marks(run, repo, pr)
+        marks = _guard_disarm_marks(run, repo, pr, expected)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return pending
     return [d for d in pending if not _is_guard_own(d, marks)]
 
 
-def _disarm_reasons(run: CommandRunner, repo: str, pr: int, sha: str) -> list[str]:
+def _disarm_reasons(
+    run: CommandRunner, repo: str, pr: int, sha: str, comment_count: int | None = None
+) -> list[str]:
     """Signal 3: an account disarmed auto-merge since the head arrived.
 
     Any account counts, bot or human (#4249 B-04). Not counted: the side effect
@@ -453,7 +480,7 @@ def _disarm_reasons(run: CommandRunner, repo: str, pr: int, sha: str) -> list[st
     if not disarms:
         return []
     arrived = _head_arrival(run, repo, pr, sha)
-    held = _reviewer_disarms(run, repo, pr, arrived, disarms)
+    held = _reviewer_disarms(run, repo, pr, arrived, disarms, comment_count)
     if not held:
         return []
     last = max(held, key=lambda d: d.stamp)
@@ -474,11 +501,20 @@ def _repo_root_on_path() -> None:
         sys.path.insert(0, str(root))
 
 
-def _issue_comments(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
+def _issue_comments(run: CommandRunner, repo: str, pr: int, expected: int | None = None) -> list[dict[str, Any]]:
+    """Every issue comment on ``repo#pr``, proven complete when ``expected`` is known.
+
+    Post: returns a list of at least ``expected`` rows. Raises
+    :class:`IncompleteCommentHistory` when the paginated read delivered fewer, so a
+    short page can never read as "that verdict was never posted" (#4746).
+    """
     payload = _gh_json(run, ["api", f"repos/{repo}/issues/{pr}/comments?per_page=100", "--paginate"])
     if not isinstance(payload, list):
         raise RuntimeError(f"unreadable issue comments for {repo}#{pr}")
-    return [item for item in payload if isinstance(item, dict)]
+    rows = [item for item in payload if isinstance(item, dict)]
+    if expected is not None and len(rows) < expected:
+        raise IncompleteCommentHistory(f"incomplete_comment_history:{len(rows)}_of_{expected}_on_{repo}#{pr}")
+    return rows
 
 
 def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
@@ -495,26 +531,51 @@ def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return rows
 
 
-def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _PullRequest) -> tuple[list[str], str]:
+def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
+    """The SHAs recorded on ``repo#pr``'s commits: heads this PR has actually had.
+
+    Used to tell a stale-but-real verdict (pinned to a superseded head, retired by
+    the push) from one pinned to a SHA the PR never had — a typo or a fabrication,
+    which no push can retire. Failing to read it must not change any verdict the
+    current head accepts, so an empty result disables that extra check.
+    """
+    payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
+    if not isinstance(payload, list):
+        raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+    return [str(item.get("sha")) for item in payload if isinstance(item, dict) and item.get("sha")]
+
+
+def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _PullRequest) -> tuple[list[str], str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
-    Returns ``(hold_reasons, pass_head_sha)``. ``pass_head_sha`` is the PR head
-    when the latest independent verdict at that head is PASS, else empty.
+    Returns ``(hold_reasons, pass_head_sha, approval_link)``. ``pass_head_sha``
+    is the PR head when the latest independent verdict at that head is PASS,
+    else empty. ``approval_link`` is the GitHub html_url of the approval comment.
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         author_model_from_commit_messages,
         author_model_from_labels,
+        head_sha_matches,
         independent_review_hold_reason,
         latest_independent_verdict_at_head,
         parse_issue_comments,
     )
 
     try:
-        comments = _issue_comments(run, repo, pr)
+        comments = _issue_comments(run, repo, pr, pull.comment_count)
         messages = _commit_messages(run, repo, pr)
+    except IncompleteCommentHistory as exc:
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], ""
+        return ["independent exact-head review state is unreadable"], "", ""
+    try:
+        commit_shas = _commit_shas(run, repo, pr)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        # Head history unknown: the stale-vs-typo distinction cannot be made, so the
+        # verdict reads keep their pre-existing (prefix-only) semantics.
+        commit_shas = []
+    known_shas = [pull.head_sha, *commit_shas] if commit_shas else []
     author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
     reviews = parse_issue_comments(comments)
     reasons = independent_review_hold_reason(
@@ -522,30 +583,271 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         head_sha=pull.head_sha,
         author_model=author_model,
         labels=pull.labels,
+        known_shas=known_shas,
     )
-    verdict, _detail = latest_independent_verdict_at_head(reviews, head_sha=pull.head_sha, author_model=author_model)
-    return reasons, (pull.head_sha if verdict == "PASS" and not reasons else "")
+    reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
+    verdict, approval_link = latest_independent_verdict_at_head(reviews, head_sha=pull.head_sha, author_model=author_model)
+    pass_head_sha = pull.head_sha if verdict == "PASS" and not reasons else ""
+    return reasons, pass_head_sha, (approval_link if verdict == "PASS" and not reasons else "")
 
 
-def _disarm_auto_merge(repo: str, pr: int, run: CommandRunner) -> bool:
-    proc = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/pulls/{pr}/ccr/auto_merge"])
-    if proc.returncode == 0:
+def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[str]:
+    """Hold a head whose independent reviewers disagreed, even if the later PASS won.
+
+    Signal 5 reads the *latest* verdict at the head, so a PASS posted after a
+    FIX-NEEDED at the same commit clears the hold — while nothing was pushed to
+    answer the objection. Conflicting verdicts at one head are an unresolved
+    review, not a passed one, and re-arming over them is what let a held PR back
+    onto the merge queue (#4746, replay of UD#15983/#15986).
+    """
+    _repo_root_on_path()
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        ACCEPT_VERDICT,
+        head_sha_matches,
+        normalize_model_token,
+        withdrawn_reviewer_models,
+    )
+
+    if not head_sha:
+        return []
+    at_head = [row for row in reviews if head_sha_matches(row.head_sha, head_sha)]
+    withdrawn = withdrawn_reviewer_models(reviews, head_sha=head_sha)
+    blocked = [
+        row
+        for row in at_head
+        if row.verdict != ACCEPT_VERDICT and normalize_model_token(row.reviewer_model) not in withdrawn
+    ]
+    passed = [row for row in at_head if row.verdict == ACCEPT_VERDICT]
+    if not blocked or not passed:
+        return []
+    first = min(blocked, key=lambda row: row.created_at or "")
+    return [
+        f"conflicting independent exact-head verdicts at {head_sha}: "
+        f"{first.verdict} at {first.created_at} was never superseded by a push, "
+        f"so the later PASS does not retire it"
+    ]
+
+
+#: Arming a clean PR goes through ``enqueuePullRequest``, so disarming has to go
+#: through ``dequeuePullRequest`` too. Both queries name a single pull request and
+#: carry no connection: the bulk reads in this module stay on REST
+#: (``_gh_lines``/``_gh_json`` with ``--paginate``) because the oversized GraphQL
+#: snapshots are what died of ``unexpected EOF`` on UpstreamDrift (#4746).
+DEQUEUE_STATE_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { repository(owner: $owner, name: $name) {"
+    " pullRequest(number: $number) { id mergeQueueEntry { position } } } }"
+)
+
+DEQUEUE_MUTATION = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { mergeQueueEntry { id } } }"
+
+
+def _merge_queue_probe(run: CommandRunner, repo: str, pr: int) -> tuple[bool | None, str, str]:
+    """Read ``mergeQueueEntry`` for one PR. Returns ``(queued, node_id, error)``.
+
+    Post: ``queued`` is True/False when GitHub answered, ``None`` when the state
+    could not be read. ``None`` is never coerced to False — an unreadable queue is
+    assumed to still hold the PR, the same polarity as ``_base_has_merge_queue``.
+    """
+    owner, _, name = repo.partition("/")
+    if not owner or not name:
+        return None, "", f"repository {repo!r} is not owner/name"
+    try:
+        payload = _gh_json(
+            run,
+            [
+                "api",
+                "graphql",
+                "-f",
+                f"query={DEQUEUE_STATE_QUERY}",
+                "-f",
+                f"owner={owner}",
+                "-f",
+                f"name={name}",
+                "-F",
+                f"number={pr}",
+            ],
+        )
+    except (RuntimeError, json.JSONDecodeError, OSError, ValueError) as exc:
+        return None, "", str(exc)
+    pull = _obj(_obj(_obj(_obj(payload).get("data")).get("repository")).get("pullRequest"))
+    if "mergeQueueEntry" not in pull:
+        return None, "", f"merge-queue state missing from the response for {repo}#{pr}"
+    return pull.get("mergeQueueEntry") is not None, str(pull.get("id") or ""), ""
+
+
+def _try_dequeue_routes(
+    repo: str, pr: int, run: CommandRunner, *, node_id: str, reason: str = ""
+) -> tuple[bool, str]:
+    """Take ``repo#pr`` out of the merge queue; return ``(attempted, error)``.
+
+    Precondition: ``reason`` names why the caller is removing the PR. An empty
+    reason refuses the dequeue before any call to GitHub: the 2026-11-15..29
+    effectiveness audit found 92 of 122 merge-queue removals with no logged
+    reason, and a silent ``dequeuePullRequest`` is exactly what must not leave
+    this guard (#4784).
+
+    The GraphQL mutation is primary because it is the exact counterpart of the
+    enqueue that put the PR there; the REST route is the fallback for runners
+    whose GraphQL writes are blocked (#4251). Neither is proof on its own — the
+    caller re-reads ``mergeQueueEntry``.
+
+    Post: ``error`` keeps the primary GraphQL failure. On Tools#6192 the REST
+    fallback answered ``404 Not Found`` and overwrote the real
+    ``dequeuePullRequest`` message, so the pass logged a diagnosis GitHub never
+    gave and the actual refusal was lost (#4788).
+    """
+    if not reason.strip():
+        return False, f"dequeue of {repo}#{pr} refused: a logged reason is required (#4784)"
+    mutation_error = ""
+    if node_id:
+        proc = run(["gh", "api", "graphql", "-f", f"query={DEQUEUE_MUTATION}", "-f", f"id={node_id}"])
+        if proc.returncode == 0:
+            return True, ""
+        mutation_error = proc.stderr.strip() or proc.stdout.strip()
+    rest = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/pulls/{pr}/merge-queue"])
+    if rest.returncode == 0:
+        return True, ""
+    rest_error = rest.stderr.strip() or rest.stdout.strip()
+    return False, "; ".join(part for part in (mutation_error, rest_error) if part)
+
+
+def _auto_merge_present(run: CommandRunner, repo: str, pr: int) -> bool | None:
+    """Read whether ``repo#pr`` still carries an auto-merge request.
+
+    Post: ``True`` armed, ``False`` cleared, ``None`` unreadable. Only GitHub's own
+    ``true``/``false`` answers settle the question; an error, an empty answer or a
+    body that is not that boolean returns ``None`` so the caller fails closed. An
+    absent arm is never inferred from a read that did not answer (#4788).
+    """
+    proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".auto_merge != null"])
+    if proc.returncode != 0:
+        return None
+    answer = proc.stdout.strip().lower()
+    if answer in {"true", "false"}:
+        return answer == "true"
+    return None
+
+
+def _mark_guard_dequeue(repo: str, pr: int, reason: str, run: CommandRunner) -> None:
+    """Log a verified queue removal on the PR with the reason that caused it (#4784).
+
+    Wording guard: none of the suppression phrases in
+    ``backend/coordination/merge_shepherd.py`` may appear, or the guard's own
+    audit note would block the next legitimate arm. A failed post is logged,
+    not raised: the dequeue already happened and must not be masked.
+    """
+    body = (
+        f"{GUARD_DEQUEUE_MARKER}\n"
+        "The merge guard removed this pull request from the merge queue.\n\n"
+        f"Reason: {reason}\n\n"
+        "This note is a queue-hygiene audit entry (RD#4784), not a hold and not a verdict; "
+        "re-queueing is possible once the reason above is resolved."
+    )
+    proc = run(["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f", f"body={body}"])
+    if proc.returncode != 0:
+        logger.warning("Could not log the dequeue reason on %s#%s: %s", repo, pr, proc.stderr.strip())
+
+
+def _try_disarm_routes(
+    repo: str, pr: int, run: CommandRunner, *, queue_expected: bool = False, reason: str = ""
+) -> tuple[bool, str]:
+    """Try every disarm route GitHub serves; return ``(disarmed, error)``.
+
+    Precondition: ``queue_expected`` is True when the caller's own read says the
+    PR has a live merge-queue entry, and ``reason`` then carries the dequeue's
+    required audit reason into :func:`_try_dequeue_routes` (#4784).
+    Postcondition: with ``queue_expected`` set, ``disarmed`` is True only after a
+    re-read proves ``mergeQueueEntry`` is null and the arm is cleared by an
+    ``auto_merge`` read-back when no disarm route reported success; that verified
+    removal is logged on the PR via :func:`_mark_guard_dequeue` (#4746, #4788).
+
+    ``gh pr merge --disable-auto`` is the supported auto-merge route
+    (``disablePullRequestAutoMerge``) and is idempotent when nothing is armed. That
+    is what made this route fail open: on a merge-queue base it succeeds while the
+    queued entry stays and still merges, so its exit code is never the whole story
+    for a queued PR (#4746). The legacy ``ccr/auto_merge`` REST path answers
+    ``404 Not Found`` on every repo, so it stays only as the fallback for runners
+    whose GraphQL writes are blocked (#4251).
+
+    The mirror of that trap is the failure this closes (#4788): on a queued PR that
+    was never classically armed, ``--disable-auto`` errors and the legacy path
+    404s, so both exit codes said "failed" while the dequeue had already proven the
+    queue entry gone — and the entry is the thing that merges. Exit codes are
+    attempts; the read-back is the verdict.
+    """
+    proc = run(["gh", "pr", "merge", str(pr), "--repo", repo, "--disable-auto"])
+    armed_cleared = proc.returncode == 0
+    error = proc.stderr.strip() or proc.stdout.strip()
+    if not armed_cleared:
+        legacy = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/pulls/{pr}/ccr/auto_merge"])
+        armed_cleared = legacy.returncode == 0
+        if not armed_cleared:
+            error = legacy.stderr.strip() or legacy.stdout.strip() or error
+    if not queue_expected:
+        return armed_cleared, "" if armed_cleared else error
+    queued, node_id, probe_error = _merge_queue_probe(run, repo, pr)
+    if queued is None:
+        return False, f"merge-queue state unreadable for {repo}#{pr}: {probe_error}"
+    if queued:
+        attempted, dequeue_error = _try_dequeue_routes(repo, pr, run, node_id=node_id, reason=reason)
+        # A failed route is unconfirmed, not conclusive: a 404 says nothing about
+        # whether the entry survived, so the read-back decides (#4788).
+        queued, _, probe_error = _merge_queue_probe(run, repo, pr)
+        if queued is None:
+            return False, f"merge-queue read-back unreadable for {repo}#{pr}: {probe_error}"
+        if queued:
+            return (
+                False,
+                dequeue_error or f"{repo}#{pr} is still in the merge queue after dequeuePullRequest",
+            )
+        if attempted:
+            _mark_guard_dequeue(repo, pr, reason, run)
+    return _confirm_arm_cleared(repo, pr, run, armed_cleared=armed_cleared, route_error=error)
+
+
+def _confirm_arm_cleared(
+    repo: str, pr: int, run: CommandRunner, *, armed_cleared: bool, route_error: str
+) -> tuple[bool, str]:
+    """Settle the classic arm from GitHub's state once the queue is known clear.
+
+    Pre: the merge-queue entry is proven absent (or was never expected).
+    Post: ``True`` only when the arm is cleared by exit code or by an
+    ``auto_merge == null`` read-back; an arm still present, or a state GitHub
+    would not describe, stays ``False``.
+    """
+    if armed_cleared:
+        return True, ""
+    if _auto_merge_present(run, repo, pr) is False:
+        return True, ""
+    return False, route_error or f"{repo}#{pr} auto-merge state unreadable after the disarm routes failed"
+
+
+def _disarm_auto_merge(
+    repo: str, pr: int, run: CommandRunner, *, queue_expected: bool = False, reason: str = ""
+) -> bool:
+    disarmed, error = _try_disarm_routes(repo, pr, run, queue_expected=queue_expected, reason=reason)
+    if disarmed:
         logger.warning("Disarmed auto-merge on %s#%s before a blocked merge.", repo, pr)
         return True
-    err = proc.stderr.strip() or proc.stdout.strip()
-    logger.warning("Could not disarm auto-merge on %s#%s: %s", repo, pr, err)
+    logger.warning("Could not disarm auto-merge on %s#%s: %s", repo, pr, error)
     return False
 
 
 def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -> HoldVerdict:
     """Re-check holds on an already-armed PR; disarm when a hold applies (#4315).
 
-      Post: returns the current :func:`evaluate_hold` verdict. When ``held``, one
-    ``DELETE .../ccr/auto_merge`` is attempted (author-bot / scheduled paths).
+    Post: returns the current :func:`evaluate_hold` verdict. When ``held``, one
+    disarm is attempted through :func:`_try_disarm_routes`, which also dequeues a
+    merge-queue entry and verifies it left (#4746). The marker comment is posted
+    only for a disarm that was verified, so a PR still sitting in the queue never
+    collects a note telling the next pass that its hold is gone.
     """
     run = runner or _default_runner
     verdict = evaluate_hold(repo, pr, runner=run)
-    if verdict.held and _disarm_auto_merge(repo, pr, run):
+    if not verdict.held:
+        return verdict
+    queued = read_merge_disposition(repo, pr, runner=run).in_merge_queue
+    if _disarm_auto_merge(repo, pr, run, queue_expected=queued, reason=verdict.describe()):
         _mark_guard_disarm(repo, pr, verdict.describe(), run)
     return verdict
 
@@ -565,7 +867,13 @@ class MergeDisposition:
 
 
 def read_merge_disposition(repo: str, pr: int, *, runner: CommandRunner | None = None) -> MergeDisposition:
-    """Read whether ``repo#pr`` is armed and/or in the merge queue."""
+    """Read whether ``repo#pr`` is armed and/or in the merge queue.
+
+    Kept separate from :func:`_auto_merge_present` on purpose: this read is the
+    caller's *expectation* and fails closed to ``(True, True)`` when GitHub does not
+    answer, while ``_auto_merge_present`` settles a disarm and refuses to treat an
+    unanswered read as cleared.
+    """
     run = runner or _default_runner
     proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".auto_merge != null"])
     if proc.returncode != 0:
@@ -615,18 +923,19 @@ def disarm_for_shepherd(
     verdict = evaluate_hold(repo, pr, runner=run)
     if not head_sha or not revalidate():
         raise RuntimeError("disarm revalidation failed")
-    shepherd_reject = detail == "rejected_at_head"
-    if shepherd_reject or verdict.held:
-        if before.auto_merge_on:
-            if _disarm_auto_merge(repo, pr, run):
-                why = verdict.describe() if verdict.held else f"merge shepherd ({detail})"
-                _mark_guard_disarm(repo, pr, why, run)
-        elif shepherd_reject and before.in_merge_queue:
-            _disarm_auto_merge(repo, pr, run)
-            _mark_guard_disarm(repo, pr, f"merge shepherd ({detail})", run)
-        elif verdict.held:
-            if _disarm_auto_merge(repo, pr, run):
-                _mark_guard_disarm(repo, pr, verdict.describe(), run)
+    # Reaching this point is the authorization: the planner still wants this PR out of
+    # auto-merge at this exact head, whatever the plan reason was. Requiring
+    # ``rejected_at_head`` left every requeue-suppression disarm unexecutable, so armed
+    # PRs stayed armed (#4251).
+    why = verdict.describe() if verdict.held else f"merge shepherd ({detail})"
+    if before.auto_merge_on or before.in_merge_queue:
+        # A queued entry merges on its own, so it is part of the state to clear and
+        # the route has to prove it left (#4746). The marker records intent only for
+        # a disarm that was verified, and the queue removal carries its reason on
+        # its own audit comment (#4784).
+        disarmed = _disarm_auto_merge(repo, pr, run, queue_expected=before.in_merge_queue, reason=why)
+        if disarmed:
+            _mark_guard_disarm(repo, pr, why, run)
     after = read_merge_disposition(repo, pr, runner=run)
     return before, after, verdict
 
@@ -667,7 +976,7 @@ def _deletion_reasons(run: CommandRunner, repo: str, pr: int, pull: _PullRequest
     return [f"diff deletes {len(removed)} tracked file(s) with no acknowledgement: {sample}{more}"]
 
 
-def _verdict_from(raw: dict[str, Any], pull: _PullRequest, reasons: list[str], pass_head_sha: str = "") -> HoldVerdict:
+def _verdict_from(raw: dict[str, Any], pull: _PullRequest, reasons: list[str], pass_head_sha: str = "", approval_link: str = "") -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
     head_repo = str(_obj(head.get("repo")).get("full_name") or "").lower()
@@ -681,6 +990,7 @@ def _verdict_from(raw: dict[str, Any], pull: _PullRequest, reasons: list[str], p
         head_ref=str(head.get("ref") or ""),
         head_in_base_repo=bool(head_repo) and head_repo == base_repo,
         pass_head_sha="" if reasons else pass_head_sha,
+        approval_link="" if reasons else approval_link,
     )
 
 
@@ -727,7 +1037,8 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
     3. auto-merge disabled by a non-bot account more recently than the head
        commit — a reviewer said no and nobody has pushed since
     4. the diff deletes tracked files with no acknowledgement
-    5. an independent exact-head review is ``FIX-NEEDED`` at the current head
+    5. an independent exact-head review is ``FIX-NEEDED`` at the current head, or
+       pinned to a SHA the PR never had (a typo cannot be retired by a push)
     6. the PR body references closing the active coordination board
 
     Fails closed: any error computing the verdict returns ``held=True``.
@@ -742,15 +1053,15 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
         reasons = [f"`{label}` label" for label in sorted(lowered & HOLD_LABELS)]
         if pull.draft:
             reasons.append("PR is a draft (mark ready first)")
-        reasons += _disarm_reasons(run, repo, pr, pull.head_sha)
+        reasons += _disarm_reasons(run, repo, pr, pull.head_sha, pull.comment_count)
         reasons += _deletion_reasons(run, repo, pr, pull)
-        review_reasons, pass_head_sha = _independent_review_state(run, repo, pr, pull)
+        review_reasons, pass_head_sha, approval_link = _independent_review_state(run, repo, pr, pull)
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
-    return _verdict_from(raw, pull, reasons, pass_head_sha)
+    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link)
 
 
 def _deletions_acknowledged(lowered_labels: set[str], body: str) -> bool:
@@ -799,16 +1110,26 @@ def _revoke_rest_arm(repo: str, pr: int, run: CommandRunner) -> tuple[str, bool]
     """Undo a REST arm whose stored method could not be confirmed.
 
     The PUT already succeeded, so GitHub may still auto-merge the PR with the
-    wrong strategy. Returns a message for ``ArmResult.detail``; a failed DELETE
+    wrong strategy. Returns a message for ``ArmResult.detail``; a failed disarm
     is reported loudly because auto-merge may then still be on. The second item
     is True in exactly that case.
+
+    On a merge-queue base the same PUT puts the PR *in the queue*, so the revoke
+    has to expect an entry and prove it left. Passing no ``queue_expected`` here
+    was the seam that let a queued PR stay queued after its arm was revoked
+    (#4788, the shape Merge Shepherd hit on Tools#6192).
     """
-    proc = run(["gh", "api", "-X", "DELETE", f"repos/{repo}/pulls/{pr}/ccr/auto_merge"])
-    if proc.returncode == 0:
+    revoked, err = _try_disarm_routes(
+        repo,
+        pr,
+        run,
+        queue_expected=True,
+        reason="the REST arm could not be verified (#4788)",
+    )
+    if revoked:
         logger.warning("Revoked unverified REST auto-merge arm on %s#%s.", repo, pr)
         _mark_guard_disarm(repo, pr, "the REST arm could not be verified", run)
         return "auto-merge revoked", False
-    err = proc.stderr.strip() or proc.stdout.strip()
     logger.error("Could not revoke REST auto-merge arm on %s#%s: %s", repo, pr, err)
     return (
         f"revoke FAILED ({err}); auto-merge may still be ON and needs manual disarm",
@@ -904,6 +1225,103 @@ def _enqueue_clean_pr(repo: str, pr: int, strategy: str, verdict: HoldVerdict, r
     return ArmResult(True, verdict, "enqueued in merge queue (PR was already clean)")
 
 
+#: Queue events whose presence means this head has queue history to judge.
+_QUEUE_TIMELINE_EVENTS = frozenset({"added_to_merge_queue", "removed_from_merge_queue"})
+
+_REQUEUE_TIMELINE_JQ = (
+    '.[] | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") '
+    '| "\\(.created_at)\\t\\(.event)\\t\\(.reason // "")"'
+)
+
+
+def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
+    """Load the canonical #4678 evaluator from ``backend/coordination`` when present.
+
+    Same optional-backend posture as :func:`_import_arm_cap_module`: a vendored
+    copy without the backend package returns ``None`` and the gate stands down,
+    so arming never becomes worse than it was before #4784.
+    """
+    backend = Path(__file__).resolve().parents[1] / "backend"
+    if not backend.is_dir():
+        return None
+    path = str(backend)
+    if path not in sys.path:
+        sys.path.insert(0, path)
+    try:
+        from coordination.merge_shepherd import has_deterministic_failure_or_unauthorized_requeue  # noqa: PLC0415
+    except ImportError:
+        return None
+    return has_deterministic_failure_or_unauthorized_requeue
+
+
+def requeue_suppression_reason(
+    repo: str,
+    pr: int,
+    *,
+    head_sha: str,
+    runner: CommandRunner | None = None,
+) -> str:
+    """Why the fleet's #4678 gate forbids re-queuing ``repo#pr``'s unchanged head.
+
+    Pre: ``head_sha`` is the PR's current head; empty suppresses nothing.
+    Post: a non-empty return is one of the canonical evaluator's reasons
+    (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
+    ``manual_dequeue_without_authorization``), all anchored to this head. When
+    the evidence, the head-arrival time, or the evaluator module cannot be
+    read, ``""`` is returned: this gate never blocks an arm its callers made
+    before #4784, and never invents a hold from a failed read.
+    """
+    evaluate = _requeue_evidence_evaluator()
+    if evaluate is None or not head_sha:
+        return ""
+    run = runner or _default_runner
+    try:
+        lines = _gh_lines(
+            run,
+            [
+                "api",
+                f"repos/{repo}/issues/{pr}/timeline?per_page=100",
+                "--paginate",
+                "--jq",
+                _REQUEUE_TIMELINE_JQ,
+            ],
+        )
+        arrived = _head_arrival(run, repo, pr, head_sha)
+        comments = _issue_comments(run, repo, pr)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        return ""
+    events: list[dict[str, str]] = []
+    for line in lines:
+        cols = line.split("\t")
+        if len(cols) < 2 or cols[1] not in _QUEUE_TIMELINE_EVENTS:
+            continue
+        events.append({"createdAt": cols[0], "reason": cols[2] if len(cols) > 2 else ""})
+    comment_rows = [
+        {
+            "createdAt": str(comment.get("created_at") or ""),
+            "body": str(comment.get("body") or ""),
+            "author": {"login": str(_obj(comment.get("user")).get("login") or "")},
+        }
+        for comment in comments
+    ]
+    try:
+        suppressed, reason = evaluate(events, comment_rows, head_sha=head_sha, head_committed_at=arrived)
+    except (TypeError, ValueError, KeyError):
+        return ""
+    return reason if suppressed else ""
+
+
+def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
+    """The ``ArmResult.detail`` when #4678 forbids this arm, else ``""``."""
+    reason = requeue_suppression_reason(repo, pr, head_sha=verdict.head_sha, runner=run)
+    if not reason:
+        return ""
+    return (
+        f"{REQUEUE_SUPPRESSED_PREFIX} (#4678): {reason}; the queue rejected this unchanged head "
+        f"{verdict.head_sha[:12]} and no owner retry authorization supersedes it"
+    )
+
+
 def arm_auto_merge(
     repo: str,
     pr: int,
@@ -937,6 +1355,13 @@ def arm_auto_merge(
     moved. A caller's ``match_head_commit`` must name that same head. With
     ``require_pass`` no arm is attempted unless an independent PASS is recorded
     at that head; without it a missing PASS only sets ``pass_missing``.
+
+    Re-queue suppression (#4678 enforcement extended by #4784): an arm is also
+    refused while the canonical evaluator reports the unchanged head suppressed
+    — an unauthorized manual dequeue, a head-anchored deterministic-failure
+    note, or an owner unarmed direction. Every guard-based arm/re-queue caller
+    (``--arm``, staff_pr_hygiene rearm, merge shepherd, ``enqueue_stalled_pr``)
+    inherits that gate here; unreadable evidence stands the gate down.
     """
     run = runner or _default_runner
     verdict = disarm_if_held(repo, pr, runner=run)
@@ -947,6 +1372,11 @@ def arm_auto_merge(
     if refusal:
         logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, refusal)
         return ArmResult(False, verdict, refusal)
+    suppressed = _requeue_suppression_refusal(repo, pr, verdict, run)
+    if suppressed:
+        logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, suppressed)
+        return ArmResult(False, verdict, suppressed)
+    logger.info("approval_link: %s", verdict.approval_link)
     result = _arm_pinned(repo, pr, strategy, delete_branch, verdict, run)
     if (result.armed or result.merged) and not verdict.pass_head_sha:
         return replace(result, pass_missing=True)
@@ -1052,8 +1482,10 @@ def enqueue_stalled_pr(
 
     Preconditions: the caller has seen auto-merge armed and the PR clean.
     Postconditions: nothing is enqueued unless :func:`evaluate_hold` returned
-    not-held AND the base branch has a merge queue; a base without a queue is
-    left alone (never merged directly); at most one GraphQL call is made.
+    not-held AND the base branch has a merge queue AND the #4678 requeue
+    suppression gate is silent on this unchanged head (#4784); a base without a
+    queue is left alone (never merged directly); at most one GraphQL call is
+    made.
     """
     run = runner or _default_runner
     verdict = disarm_if_held(repo, pr, runner=run)
@@ -1062,6 +1494,10 @@ def enqueue_stalled_pr(
         return ArmResult(False, verdict, "held")
     if not _base_has_merge_queue(repo, verdict.base_ref, run):
         return ArmResult(False, verdict, "base has no merge queue; left as is")
+    suppressed = _requeue_suppression_refusal(repo, pr, verdict, run)
+    if suppressed:
+        logger.warning("Refusing to enqueue %s#%s: %s", repo, pr, suppressed)
+        return ArmResult(False, verdict, suppressed)
     return _enqueue_clean_pr(repo, pr, strategy, verdict, run)
 
 

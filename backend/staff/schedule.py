@@ -13,7 +13,7 @@ and resolved with :mod:`zoneinfo`, so DST is handled by the zone database.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 DEFAULT_TZ = "America/Los_Angeles"
@@ -145,12 +145,68 @@ def in_window(window: dict[str, str] | None, now: datetime, tz: str = DEFAULT_TZ
     until midnight and from midnight until ``end``. ``start == end`` is open
     all day. The start bound is inclusive, the end bound exclusive.
     """
-    if not window or not window.get("start") or not window.get("end"):
+    bounds = _window_bounds(window)
+    if bounds is None:
         return True
-    start, end = parse_hhmm(window["start"]), parse_hhmm(window["end"])
+    start, end = bounds
     clock = _localize(now, tz).time().replace(second=0, microsecond=0)
-    if start == end:
-        return True
     if start < end:
         return start <= clock < end
     return clock >= start or clock < end
+
+
+def _window_bounds(window: dict[str, str] | None) -> tuple[time, time] | None:
+    """``(start, end)`` for a window that actually bounds the clock; ``None`` when always open.
+
+    Single definition of "this window does not restrict anything", shared by
+    :func:`in_window` and :func:`open_seconds`. Raises ``ValueError`` on a bad ``HH:MM``.
+    """
+    if not window or not window.get("start") or not window.get("end"):
+        return None
+    start, end = parse_hhmm(window["start"]), parse_hhmm(window["end"])
+    return None if start == end else (start, end)
+
+
+def _open_span(day: date, bounds: tuple[time, time], zone: ZoneInfo) -> tuple[datetime, datetime]:
+    """The one open interval that *starts* on local ``day``.
+
+    A daytime window closes the same day; an overnight one (``start > end``) closes on
+    the next, so the 22:00–06:00 block is a single interval rather than two, and blocks
+    of consecutive days never overlap.
+    """
+    start, end = bounds
+    opened = datetime(day.year, day.month, day.day, start.hour, start.minute, tzinfo=zone)
+    closed_on = day + timedelta(days=0 if start < end else 1)
+    return opened, datetime(closed_on.year, closed_on.month, closed_on.day, end.hour, end.minute, tzinfo=zone)
+
+
+def open_seconds(start: datetime, end: datetime, window: dict[str, str] | None, tz: str = DEFAULT_TZ) -> int:
+    """Seconds of ``[start, end)`` during which ``window`` is open.
+
+    The open state can only change at the window's two ``HH:MM`` bounds, so the span is
+    cut there and each whole piece counted once (an overnight window is the single block
+    ``day 22:00`` -> ``day+1 06:00``). The point check and this elapsed check share one
+    "does this window bound the clock at all" normalisation, so they cannot drift apart.
+    An always-open window yields the plain wall-clock gap, making this a drop-in for
+    ``(end - start).total_seconds()``.
+
+    Pre: ``start`` and ``end`` are timezone-aware.
+    Post: ``0 <= result <= (end - start).total_seconds()``.
+    """
+    if end <= start:
+        return 0
+    bounds = _window_bounds(window)
+    if bounds is None:
+        return int((end - start).total_seconds())
+    zone = ZoneInfo(tz)
+    # The day before the span may still be holding an overnight window open at ``start``.
+    day = start.astimezone(zone).date() - timedelta(days=1)
+    last = end.astimezone(zone).date()
+    total = timedelta()
+    while day <= last:
+        opened, closed = _open_span(day, bounds, zone)
+        lo, hi = max(start, opened), min(end, closed)
+        if hi > lo:
+            total += hi - lo
+        day += timedelta(days=1)
+    return int(total.total_seconds())

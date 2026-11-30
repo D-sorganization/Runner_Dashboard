@@ -1,9 +1,14 @@
-"""Read-only GitHub snapshot adapter, reusing the existing shepherd query.
+"""Read-only GitHub snapshot adapter for review-arm intake (Refs #4772).
 
-One GraphQL list request per repository. Local ``context`` supplies holds,
-review history and ledger state; ``confirm`` must confirm required checks and
-live PR metadata at the same SHA. These boundaries remain explicit so the
-core never mistakes an aggregate rollup for branch-protection evidence.
+Decoupled from Merge Shepherd's heavy ``OPEN_PRS_QUERY``: the bulk snapshot
+carries only the fields intake needs to judge eligibility, fetched as
+``first: 25`` pages with cursor traversal. One ``first: 100`` request with
+comment, review, commit and file history per PR is what GitHub 502/504- or
+resource-limit-truncates on UpstreamDrift-sized repos. Verdict/comment
+history is never bulk-fetched; local ``context`` supplies holds, review
+history and ledger state, and ``confirm`` fetches required checks only for
+eligible candidates. Truncated history is reported as unavailable, never as
+absence, and nothing is yielded until every page resolved.
 """
 
 from __future__ import annotations
@@ -13,21 +18,71 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any
 
-from coordination.merge_shepherd_pass import OPEN_PRS_QUERY
 from staff.review_arm.intake import Backoff
 from staff.review_arm.policy import Candidate
 
-# Preserve the shepherd snapshot contract and add completeness evidence.
-LIST_QUERY = OPEN_PRS_QUERY.replace(
-    "labels(first: 30) { nodes { name } }",
-    "labels(first: 100) { pageInfo { hasNextPage } nodes { name } }",
-).replace(
-    "pullRequests(states: OPEN, first: 100) {\n      nodes",
-    "pullRequests(states: OPEN, first: 100) {\n      pageInfo { hasNextPage }\n      nodes",
-)
+#: Items per GraphQL page; 25 keeps nested-node cost under GitHub's live
+#: per-query resource budget (verified against UpstreamDrift, #4772).
+PAGE_SIZE = 25
+#: 20 pages cover the fleet's largest open-PR backlog; a walk longer than
+#: this is stuck and must fail closed instead of looping forever.
+MAX_PAGES = 20
+
+PR_PAGE_QUERY = """
+query($owner: String!, $name: String!, $after: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequests(states: OPEN, first: 25, after: $after) {
+      pageInfo { hasNextPage endCursor }
+      nodes {
+        number
+        title
+        isDraft
+        mergeable
+        mergeStateStatus
+        headRefOid
+        author { login }
+        labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
+        autoMergeRequest { enabledAt }
+        mergeQueueEntry { position }
+      }
+    }
+  }
+}
+"""
 
 
-def query_snapshot(owner: str, repo: str) -> Mapping[str, Any]:
+def graphql_error_suffix(payload: Any) -> str:
+    """Keep GraphQL error kinds in the message so intake can spot 502-class truncation."""
+    errors = payload.get("errors") if isinstance(payload, Mapping) else None
+    kinds = sorted(
+        {
+            str((err.get("extensions") or {}).get("code") or err.get("type") or "")
+            for err in errors or []
+            if isinstance(err, Mapping)
+        }
+        - {""}
+    )
+    return f" ({','.join(kinds)[:200]})" if kinds else ""
+
+
+def _history_truncated(comments: Any) -> bool:
+    """True when a carried comment page is incomplete; verdict markers may live outside it.
+
+    Absence is fine (the slim snapshot never requests comments); a requested
+    page that GitHub truncated is not, so an explicit both-ways-false pageInfo
+    is the only clear signal (AD#5918, #4772).
+    """
+    if comments is None:
+        return False
+    if not isinstance(comments, Mapping):
+        return True
+    info = comments.get("pageInfo")
+    if not isinstance(info, Mapping):
+        return True
+    return bool(info.get("hasNextPage") or info.get("hasPreviousPage"))
+
+
+def query_page(owner: str, repo: str, after: str | None = None) -> Mapping[str, Any]:
     """Called on a worker thread; shared client owns App auth and rate headers."""
     import gh_client
 
@@ -35,16 +90,13 @@ def query_snapshot(owner: str, repo: str) -> Mapping[str, Any]:
         try:
             payload = await gh_client.post(
                 "graphql",
-                json={
-                    "query": LIST_QUERY,
-                    "variables": {"owner": owner, "name": repo},
-                },
+                json={"query": PR_PAGE_QUERY, "variables": {"owner": owner, "name": repo, "after": after}},
                 idempotent=True,
             )
         except gh_client.GhRateLimited as exc:
             raise Backoff(f"GitHub rate limited; retry after {exc.retry_after_seconds}s") from exc
         if not isinstance(payload, Mapping) or payload.get("errors"):
-            raise OSError("GitHub snapshot unavailable")
+            raise OSError(f"GitHub snapshot unavailable{graphql_error_suffix(payload)}")
         data = payload.get("data")
         if not isinstance(data, Mapping):
             raise OSError("GitHub snapshot has no data")
@@ -59,24 +111,41 @@ class GitHubSource:
         *,
         context: Callable[[Candidate], Candidate],
         confirm: Callable[[Candidate], Candidate],
-        query: Callable[[str, str], Mapping[str, Any]] = query_snapshot,
+        query: Callable[[str, str, str | None], Mapping[str, Any]] = query_page,
     ) -> None:
         self._query = query
         self._context = context
         self._confirm = confirm
 
+    def _connection(self, repo: str, after: str | None) -> Mapping[str, Any]:
+        data = self._query("D-sorganization", repo, after)
+        connection = (data.get("repository") or {}).get("pullRequests")
+        if not isinstance(connection, Mapping):
+            raise OSError(f"{repo} snapshot has no pullRequests connection")
+        return connection
+
     def list_open(self, repo: str) -> Iterable[Candidate]:
         Candidate(repo, 1, "0" * 40)
-        data = self._query("D-sorganization", repo)
-        connection = data["repository"]["pullRequests"]
-        if connection.get("pageInfo", {}).get("hasNextPage", True):
-            raise OSError("open PR snapshot incomplete; no actions planned")
-        for node in connection["nodes"]:
+        nodes: list[Mapping[str, Any]] = []
+        after: str | None = None
+        for _ in range(MAX_PAGES):
+            connection = self._connection(repo, after)
+            nodes.extend(connection.get("nodes") or [])
+            info = connection.get("pageInfo") or {}
+            if not info.get("hasNextPage", True):
+                break
+            after = info.get("endCursor") or None
+            if not after:
+                raise OSError(f"{repo} open PR pagination lost its cursor; no actions planned")
+        else:
+            raise OSError(f"{repo} open PR pagination exceeded {MAX_PAGES} pages; no actions planned")
+        for node in nodes:
             labels = node.get("labels", {})
             c = Candidate(
                 repo,
                 int(node["number"]),
                 node["headRefOid"],
+                author_login=str((node.get("author") or {}).get("login") or ""),
                 title=str(node.get("title", "")),
                 draft=node.get("isDraft", True),
                 mergeable=str(node.get("mergeable", "UNKNOWN")),
@@ -88,7 +157,7 @@ class GitHubSource:
             enriched = self._context(c)
             if (enriched.repo, enriched.pr, enriched.head_sha) != (c.repo, c.pr, c.head_sha):
                 raise ValueError("context changed the snapshot target")
-            if labels.get("pageInfo", {}).get("hasNextPage", True):
+            if labels.get("pageInfo", {}).get("hasNextPage", True) or _history_truncated(node.get("comments")):
                 enriched = replace(enriched, holds_available=False)
             yield enriched
 
