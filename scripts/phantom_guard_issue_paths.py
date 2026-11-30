@@ -7,6 +7,10 @@ as repo paths (they are not ``api/v1/...`` files on disk). Change fragments unde
 fails Rule 3 (#4393). Prose slash-pairs such as "explicit tests/gates" or "through
 tests/source" are English, not paths (#4777): a kept token must end in a file
 extension or an explicit directory slash, or no PR can ever satisfy Rule 3.
+Every shipped source root must be in the vocabulary for the same reason: the guard
+logic the deploy artifact runs lives in ``shared_scripts/`` and ``scripts/``, and
+while both were invisible Rule 3 told the PR implementing #4804 that it touched
+none of the paths its own issue named.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import re
 import sys
 
 _REPO_PATH = re.compile(
-    r"(?:backend|frontend/src|src|tests|rust_core|changes)/[A-Za-z0-9_./-]+",
+    r"(?:backend|frontend/src|src|scripts|shared_scripts|tests|rust_core|changes)/[A-Za-z0-9_./-]+",
 )
 _FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]+$")
 

@@ -11,7 +11,40 @@ from typing import Any
 INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
 
 RUNNER_DASHBOARD_BOT_LOGIN = "d-sorg-runner-dashboard[bot]"
-TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN})
+
+#: Provider family of every fleet reviewer App bot login (RD #4804, replay of UD #16080).
+#: Headless CLI lanes publish their verdicts through their own organization App, so one of
+#: these logins authenticates the comment even when the hub never relayed it. The hub App is
+#: deliberately absent: it republishes another provider's verdict, so its login names no
+#: provider and its rows stay judged by the marker's model token alone.
+FLEET_REVIEWER_PROVIDER_FAMILIES: dict[str, str] = {
+    "d-sorgclaudeagent[bot]": "anthropic",
+    "d-sorgcodexagent[bot]": "openai",
+    "d-sorggeminiagent[bot]": "google",
+}
+
+TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN, *FLEET_REVIEWER_PROVIDER_FAMILIES})
+
+#: Provider ids and lane-id words that name a family, mirroring ``staff.review.PROVIDER_FAMILY``.
+#: The backend copy cannot import this module and this one cannot import the backend (#4359),
+#: so the vocabulary is duplicated here and pinned by a test rather than shared.
+_AUTHOR_PROVIDER_TOKENS: dict[str, str] = {
+    "claude": "anthropic",
+    "anthropic": "anthropic",
+    "codex": "openai",
+    "gpt": "openai",
+    "openai": "openai",
+    "gemini": "google",
+    "agy": "google",
+    "antigravity": "google",
+    "google": "google",
+    "cursor": "cursor",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "grok": "xai",
+    "xai": "xai",
+    "deepseek": "deepseek",
+}
 
 #: The only verdict that clears a review gate.
 ACCEPT_VERDICT = "PASS"
@@ -41,6 +74,7 @@ class IndependentHeadReview:
     reviewer_model: str
     created_at: str
     html_url: str = ""
+    reviewer_login: str = ""
 
 
 def normalize_model_token(value: str) -> str:
@@ -75,6 +109,36 @@ def models_are_independent(author_model: str, reviewer_model: str) -> bool:
     return author != reviewer
 
 
+def reviewer_login_family(login: str) -> str:
+    """Provider family of a fleet reviewer App bot; ``""`` for the hub relay or any other login."""
+    return FLEET_REVIEWER_PROVIDER_FAMILIES.get((login or "").strip().lower(), "")
+
+
+def author_provider_family(author_model: str) -> str:
+    """Provider family named by an author's declared model or lane id, or ``""`` when unrecognised.
+
+    Guards read ``agent-model:<id>``/``Agent-Id: <id>``, which is a lane slug rather than a
+    provider id, so the family is the first token that names one: ``agy-desk-001`` is Google,
+    ``agent:claude`` is Anthropic, an unrecognised slug resolves to nothing.
+    """
+    for token in re.split(r"[^a-z0-9]+", normalize_model_token(author_model)):
+        family = _AUTHOR_PROVIDER_TOKENS.get(token)
+        if family:
+            return family
+    return ""
+
+
+def reviewer_is_same_provider_lane(reviewer_login: str, author_model: str) -> bool:
+    """True when the reviewer's App bot and the PR author are authenticated as one provider.
+
+    The marker's model token is self-declared prose, so on its own it lets a Claude lane
+    approve a Claude PR by naming a different model. The App login is not authorable by the
+    commenter, so it closes that gap for the logins this module trusts (#4804).
+    """
+    family = reviewer_login_family(reviewer_login)
+    return bool(family) and family == author_provider_family(author_model)
+
+
 def author_model_from_labels(labels: Sequence[str]) -> str:
     for label in labels:
         lowered = label.strip().lower()
@@ -104,7 +168,11 @@ def comment_author_login(item: Mapping[str, Any]) -> str:
 
 
 def is_trusted_independent_reviewer_comment(item: Mapping[str, Any]) -> bool:
-    """Only Runner Dashboard App verdict comments count for automerge_guard (#4323)."""
+    """Verdict comments count when an App the fleet operates published them (#4323, #4804).
+
+    Post: the hub relay plus the three fleet reviewer App bots; a human or external login is
+    never trusted, so a well-formed marker from one of them still yields no verdict row.
+    """
     login = comment_author_login(item)
     if not login:
         return False
@@ -112,7 +180,11 @@ def is_trusted_independent_reviewer_comment(item: Mapping[str, Any]) -> bool:
 
 
 def parse_independent_review_comment(
-    body: str, *, created_at: str = "", html_url: str = ""
+    body: str,
+    *,
+    created_at: str = "",
+    html_url: str = "",
+    reviewer_login: str = "",
 ) -> IndependentHeadReview | None:
     if INDEPENDENT_REVIEW_MARKER not in body:
         return None
@@ -129,6 +201,7 @@ def parse_independent_review_comment(
         reviewer_model=reviewer_model,
         created_at=created_at,
         html_url=html_url,
+        reviewer_login=reviewer_login,
     )
 
 
@@ -142,6 +215,7 @@ def parse_issue_comments(comments: Sequence[Mapping[str, Any]]) -> list[Independ
             body,
             created_at=str(item.get("created_at") or ""),
             html_url=str(item.get("html_url") or ""),
+            reviewer_login=comment_author_login(item),
         )
         if parsed is not None:
             rows.append(parsed)
@@ -178,12 +252,18 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
                     reviewer_model=reviewer_model,
                     created_at=created_at,
                     html_url=html_url,
+                    reviewer_login=comment_author_login(item),
                 )
             )
             continue
         if state not in {"COMMENTED", "APPROVED"} or not is_trusted_independent_reviewer_comment(item):
             continue
-        parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url)
+        parsed = parse_independent_review_comment(
+            body,
+            created_at=created_at,
+            html_url=html_url,
+            reviewer_login=comment_author_login(item),
+        )
         if parsed is not None:
             rows.append(parsed)
     return rows
@@ -215,6 +295,25 @@ def _parse_stamp(stamp: str) -> datetime | None:
     return parsed.astimezone(UTC) if parsed.tzinfo else None
 
 
+def _latest_withdrawals(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+) -> dict[str, tuple[datetime, str]]:
+    """Newest dated retraction per reviewer model token at ``head_sha``, as ``(stamp, login)``."""
+    latest: dict[str, tuple[datetime, str]] = {}
+    for row in reviews:
+        if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
+            continue
+        stamp = _parse_stamp(row.created_at)
+        if stamp is None:
+            continue
+        model = normalize_model_token(row.reviewer_model)
+        if model not in latest or stamp > latest[model][0]:
+            latest[model] = (stamp, normalize_model_token(row.reviewer_login))
+    return latest
+
+
 def withdrawn_reviewer_models(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -225,19 +324,12 @@ def withdrawn_reviewer_models(
     An unnamed retraction retires nothing, an undated one retires nothing, and — the
     ordering rule from #4782 — a WITHDRAWN recorded *before* the reviewer's own veto
     never clears it: retraction t=1 then objection t=2 leaves the objection standing.
-    A retraction can only retire an objection it postdates.
+    A retraction can only retire an objection it postdates. Which objection a retraction
+    actually clears also needs its publisher, so arm paths read
+    :func:`unresolved_veto_at_head` instead of this model-token set.
     """
-    latest_withdrawal: dict[str, datetime] = {}
-    for row in reviews:
-        if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
-            continue
-        stamp = _parse_stamp(row.created_at)
-        if stamp is None:
-            continue
-        model = normalize_model_token(row.reviewer_model)
-        if model not in latest_withdrawal or stamp > latest_withdrawal[model]:
-            latest_withdrawal[model] = stamp
-    retired = set(latest_withdrawal)
+    withdrawals = _latest_withdrawals(reviews, head_sha=head_sha)
+    retired = set(withdrawals)
     for row in reviews:
         if row.verdict not in VETO_VERDICTS or not head_sha_matches(row.head_sha, head_sha):
             continue
@@ -245,9 +337,27 @@ def withdrawn_reviewer_models(
         if model not in retired:
             continue
         veto_stamp = _parse_stamp(row.created_at)
-        if veto_stamp is None or veto_stamp >= latest_withdrawal[model]:
+        if veto_stamp is None or veto_stamp >= withdrawals[model][0]:
             retired.discard(model)
     return frozenset(retired)
+
+
+def _veto_is_retired(row: IndependentHeadReview, withdrawals: Mapping[str, tuple[datetime, str]]) -> bool:
+    """True when ``row``'s objection at its head is cleared by the retraction answering it.
+
+    Three fail-closed conditions: the retraction carries the objection's model token, it
+    postdates the objection (#4782), and — because #4804 let several App bots publish verdicts
+    — it came from the same App login, so one trusted bot cannot withdraw another's veto. A
+    retraction with no recorded publisher, or an objection with none, keeps the model-only rule.
+    """
+    found = withdrawals.get(normalize_model_token(row.reviewer_model))
+    if found is None:
+        return False
+    stamp, login = found
+    veto_stamp = _parse_stamp(row.created_at)
+    if veto_stamp is None or veto_stamp >= stamp:
+        return False
+    return not login or login == normalize_model_token(row.reviewer_login)
 
 
 def unresolved_veto_at_head(
@@ -265,12 +375,12 @@ def unresolved_veto_at_head(
     """
     if not head_sha:
         return None
-    withdrawn = withdrawn_reviewer_models(reviews, head_sha=head_sha)
+    withdrawals = _latest_withdrawals(reviews, head_sha=head_sha)
     vetoes = [
         row
         for row in reviews
         if row.verdict in VETO_VERDICTS
-        and normalize_model_token(row.reviewer_model) not in withdrawn
+        and not _veto_is_retired(row, withdrawals)
         and head_sha_matches(row.head_sha, head_sha)
         and (not author_model or models_are_independent(author_model, row.reviewer_model))
     ]
@@ -294,6 +404,7 @@ def latest_independent_verdict_at_head(
         for row in reviews
         if row.verdict == ACCEPT_VERDICT
         and models_are_independent(author_model, row.reviewer_model)
+        and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
         and head_sha_matches(row.head_sha, head_sha)
     ]
     if not eligible:
