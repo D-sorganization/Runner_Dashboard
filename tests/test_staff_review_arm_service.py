@@ -63,9 +63,19 @@ def test_dispatch_cap_defers_extra_reviews() -> None:
     service.cycle()
     assert port.dispatch.call_count == 2
     status = service.status()
-    # clean_unarmed (#4773) counts only fully evaluated candidates, not cap-deferred ones.
-    assert status["counts"] == {"review": 2, "dispatch_cap_defer": 2, "clean_unarmed": 2}
+    assert status["counts"] == {"review": 2, "dispatch_cap_defer": 2, "clean_unarmed": 4}
     assert status["queue_depth"] == 2
+
+
+def test_clean_unarmed_counts_candidates_deferred_by_the_dispatch_cap() -> None:
+    """#4773: the pending-work gauge must not depend on how far the decision path got."""
+    port = Mock()
+    port.candidates.return_value = [candidate(n) for n in range(1, 4)]
+    service = ReviewArmService(port, enabled=True, dry_run=False, max_dispatch=0)
+    service.cycle()
+    counts = service.status()["counts"]
+    assert counts["dispatch_cap_defer"] == 3
+    assert counts["clean_unarmed"] == 3
 
 
 def test_stall_alert_fires_once_per_episode_and_resets_on_progress() -> None:

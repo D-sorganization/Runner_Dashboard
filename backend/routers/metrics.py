@@ -78,7 +78,8 @@ def collect_metrics_snapshot() -> dict[str, Any]:
             nodes[name] = {
                 "online": int(name == runner.machine),
                 "cordon": int(name in cordoned),
-                "disk_free_bytes": 0,
+                # No reading yet: 0 here would read to the watchdog as an empty disk (#4773).
+                "disk_free_bytes": None,
             }
     for key, payload in cached_fleet.items() if isinstance(cached_fleet, dict) else []:
         if key.startswith("_") or not isinstance(payload, dict):
@@ -89,7 +90,7 @@ def collect_metrics_snapshot() -> dict[str, Any]:
         nodes[str(key)] = {
             "online": online,
             "cordon": int(str(key) in cordoned or bool(payload.get("cordoned"))),
-            "disk_free_bytes": max(0, free_b),
+            "disk_free_bytes": max(0, free_b) if disk else None,
         }
 
     liveness = board.get("liveness") or []
@@ -228,8 +229,10 @@ def render_prometheus_text(snapshot: dict[str, Any]) -> str:
         ]
     )
     for node, info in sorted(nodes.items()):
-        lbl = sanitize_metric_label(node)
-        lines.append(f'rd_node_disk_free_bytes{{node="{lbl}"}} {int(info.get("disk_free_bytes", 0))}')
+        free = info.get("disk_free_bytes")
+        if free is None:  # no telemetry: omit the series rather than report an empty disk (#4773)
+            continue
+        lines.append(f'rd_node_disk_free_bytes{{node="{sanitize_metric_label(node)}"}} {int(free)}')
 
     lines.extend(
         [

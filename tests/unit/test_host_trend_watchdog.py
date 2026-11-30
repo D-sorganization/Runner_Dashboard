@@ -135,6 +135,8 @@ def test_flat_disk_below_default_floor_still_alerts() -> None:
     missing = HostTrendWatchdog().observe({"node-a": {"disk_free_bytes": "n/a"}}, now=_NOW)
     assert missing[0]["disk_below_floor"] is False
     assert missing[0]["disk_alert"] is False
+    empty = HostTrendWatchdog().observe({"node-a": {"disk_free_bytes": 0}}, now=_NOW)
+    assert empty[0]["disk_below_floor"] is True  # a reported 0 is a full disk, not missing data
 
 
 def test_small_volume_host_uses_the_lower_floor() -> None:

@@ -52,6 +52,11 @@ def _iso(ts: datetime | None) -> str:
     return ts.isoformat() if ts else ""
 
 
+def _is_clean_unarmed(c: Candidate) -> bool:
+    """CLEAN merge state with nothing armed and nothing queued (#4773 pending-work gauge)."""
+    return c.merge_state == "CLEAN" and not c.armed and not c.in_merge_queue
+
+
 class ReviewArmService:
     """Single-flight loop; all state published as detached read-only snapshots."""
 
@@ -217,6 +222,10 @@ class ReviewArmService:
         decision: Decision | None = None
         try:
             decision = decide(c, self._held_prs)
+            # Counted ahead of every early return: a cap-deferred or head-moved PR is still
+            # CLEAN work the loop has not armed, so the gauge must not track the decision path.
+            if _is_clean_unarmed(c):
+                counts["clean_unarmed"] += 1
             if decision.action == "review" and budget["dispatch"] <= 0:
                 counts["dispatch_cap_defer"] += 1
                 budget["deferred"] += 1
@@ -230,8 +239,6 @@ class ReviewArmService:
                 decision = decide(c, self._held_prs)
             key = decision.reason if decision.action == "skip" else decision.action
             counts[key] += 1
-            if c.merge_state == "CLEAN" and not c.armed and not c.in_merge_queue:
-                counts["clean_unarmed"] += 1
             self._record_outcome(c, decision)
             log.info(
                 "review-arm %s#%s @%s: %s (%s) dry_run=%s",

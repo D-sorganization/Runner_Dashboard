@@ -154,7 +154,7 @@ def test_live_arm_revalidates_before_mutation():
     service = ReviewArmService(port, enabled=True, dry_run=False)
     service.cycle()
     port.arm.assert_not_called()
-    assert service.status()["counts"] == {"head_moved": 1}
+    assert service.status()["counts"] == {"head_moved": 1, "clean_unarmed": 1}
 
 
 def test_missing_check_head_is_not_evidence():

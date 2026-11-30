@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 
@@ -79,3 +80,33 @@ def test_collect_merges_1h_and_failure_degradation(monkeypatch) -> None:
 
     monkeypatch.setattr(runtime, "status", boom)
     assert metrics_router._review_arm_status() is None
+
+
+def test_registry_node_without_disk_reading_is_unknown_not_full(monkeypatch) -> None:
+    """#4773: a machine with no disk telemetry is unknown, never an empty disk."""
+    import cache_utils
+    from fleet_status_cache import fleet_status_cache_key
+    from staff import fleet as staff_fleet
+
+    reading = 500_000_000_000
+
+    def fake_get(key: str, max_age_seconds: float = 3600.0) -> Any:
+        if key == fleet_status_cache_key(exclude_pools=True):
+            return {"node-on": {"status": "online", "disk": {"free_bytes": reading}}}
+        return {}
+
+    monkeypatch.setattr(staff_fleet, "local_board", lambda runner: {})
+    monkeypatch.setattr("machine_registry.load_machine_registry", lambda: {"machines": [{"name": "node-off"}]})
+    monkeypatch.setattr(cache_utils, "cache_get", fake_get)
+    monkeypatch.setattr(cache_utils, "cache_set", lambda key, value: None)
+
+    snap = metrics_router.collect_metrics_snapshot()
+    assert snap["nodes"]["node-off"]["disk_free_bytes"] is None
+    rows = {row["host"]: row for row in snap["watchdog_rows"]}
+    assert rows["node-off"]["disk_below_floor"] is False
+    assert rows["node-off"]["disk_alert"] is False
+    assert rows["node-on"]["disk_alert"] is False
+
+    text = metrics_router.render_prometheus_text(snap)
+    assert 'rd_node_disk_free_bytes{node="node-off"}' not in text
+    assert f'rd_node_disk_free_bytes{{node="node-on"}} {reading}' in text
