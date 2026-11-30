@@ -22,6 +22,7 @@ from uuid import uuid4
 
 from config_schema import atomic_write_json
 from coordination import board as board_mod
+from coordination.board_envelope import _validate_envelope
 from staff.workspace import rm_root
 
 log = logging.getLogger("dashboard.coordination.board_rollover")
@@ -132,7 +133,12 @@ def _validate_journal(journal: Any, repo: str, current_issue: int, current_preds
 
 
 def _rollover_notice_envelope(repo: str, new_issue: int) -> str:
-    """Format a valid ``agent-message v1`` envelope for the retired board."""
+    """Format a valid ``agent-message v1`` envelope for the retired board.
+
+    Pre: ``new_issue`` is a positive issue number. Post: the body parses back through this
+    repository's own envelope reader, so a rollover notice can never become the malformed
+    comment that locks out fleet lane refill (#4792).
+    """
     repo_name = repo.rsplit("/", 1)[-1] or "Repository_Management"
     payload = {
         "version": 1,
@@ -144,6 +150,11 @@ def _rollover_notice_envelope(repo: str, new_issue: int) -> str:
         "recipient": "*",
         "text": f"Rollover: active board moved to #{new_issue}.",
     }
+    if type(new_issue) is not int or new_issue <= 0:
+        raise ValueError(f"Refusing to post an invalid coordination envelope: successor {new_issue!r} is not an issue")
+    rejected = _validate_envelope(payload)
+    if rejected is not None:
+        raise ValueError(f"Refusing to post an invalid coordination envelope: {rejected}")
     return f"<!-- agent-message v1 -->\n```json\n{json.dumps(payload, ensure_ascii=False)}\n```"
 
 

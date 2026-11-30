@@ -18,7 +18,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
-from coordination.board_degraded_reads import degraded_snapshot, live_session_verdict
+from coordination.board_degraded_reads import custody_blocking_warnings, degraded_snapshot, live_session_verdict
 from coordination.board_pagination import (
     _is_replay_warning,
     _merge_paginated,
@@ -239,7 +239,7 @@ def _parse_read(res: ScriptResult, *, session: str | None = None) -> dict[str, A
     is_complete = (
         bool(data.get("complete", False))
         and not limit_hit
-        and not read_warnings
+        and not custody_blocking_warnings(read_warnings)
         and all(_is_replay_warning(w) for w in active_conflicts)
         and (data.get("ok", True) is True or (not has_structured_warnings and bool(replay_warnings)))
     )
