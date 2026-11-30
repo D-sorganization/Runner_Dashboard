@@ -14,7 +14,7 @@ enablement.
 | `RD_REVIEW_ARM_ENABLED` | unset | `0`/`false` is a kill switch that wins over the host. |
 | `RD_REVIEW_ARM_DRY_RUN` | true | Only `0`/`false`/`no`/`off` leaves dry-run. |
 | `RD_REVIEW_ARM_INTERVAL_MINUTES` | 10 | Cycle interval (1..1440). |
-| `RD_REVIEW_ARM_MAX_DISPATCH` | 12 | Review dispatches per cycle (0..60); the rest stay queued. |
+| `RD_REVIEW_ARM_MAX_DISPATCH` | 5 | Review dispatches per cycle (0..60); the rest stay queued. |
 | `RD_REVIEW_ARM_STALL_MINUTES` | 60 | Stall alert threshold. |
 | `RD_REVIEW_ARM_REPOS` | fleet repos | Comma-separated repository names. |
 | `RD_REVIEW_ARM_HELD_PRS` | — | Extra holds, `Repo#123`; seed holds always apply. |

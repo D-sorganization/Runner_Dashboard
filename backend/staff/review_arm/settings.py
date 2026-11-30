@@ -27,7 +27,7 @@ class Settings:
     repos: tuple[str, ...] = DEFAULT_REPOS
     held_prs: frozenset[tuple[str, int]] = HELD_PRS
     host: str = ""
-    max_dispatch: int = 12
+    max_dispatch: int = 5
     stall_minutes: int = 60
     ledger_path: Path = DEFAULT_LEDGER
     box_state_dir: Path | None = None
@@ -70,7 +70,7 @@ class Settings:
             repos=repos,
             held_prs=frozenset(held),
             host=host,
-            max_dispatch=_bounded_int(env, "RD_REVIEW_ARM_MAX_DISPATCH", 12, 0, 60),
+            max_dispatch=_bounded_int(env, "RD_REVIEW_ARM_MAX_DISPATCH", 5, 0, 60),
             stall_minutes=_bounded_int(env, "RD_REVIEW_ARM_STALL_MINUTES", 60, 1, 1440),
             ledger_path=Path(ledger).expanduser() if ledger else DEFAULT_LEDGER,
             box_state_dir=Path(box_dir).expanduser() if box_dir else None,

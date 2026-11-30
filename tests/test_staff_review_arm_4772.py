@@ -247,12 +247,12 @@ def test_rate_limit_backoff_still_stops_the_whole_cycle() -> None:
         list(_intake(script).candidates())
 
 
-# ── Scope 3: max_dispatch raised 5 -> 12 ──
+# ── Scope 3: max_dispatch raised 5 -> 12, reverted to 5 until Item A >=8/12 green (RD #4809) ──
 
 
-def test_settings_default_max_dispatch_is_12() -> None:
-    assert Settings().max_dispatch == 12
-    assert Settings.from_env({}, machine="hub-a").max_dispatch == 12
+def test_settings_default_max_dispatch_is_5() -> None:
+    assert Settings().max_dispatch == 5
+    assert Settings.from_env({}, machine="hub-a").max_dispatch == 5
     assert Settings.from_env({"RD_REVIEW_ARM_MAX_DISPATCH": "7"}, machine="hub-a").max_dispatch == 7
 
 
