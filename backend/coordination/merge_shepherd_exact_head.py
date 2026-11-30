@@ -61,6 +61,36 @@ def _parse_recorded_at(stamp: str) -> datetime | None:
         return None
 
 
+def _retired_reviewer_models(rows: Sequence[HeadReviewPass]) -> set[str]:
+    """Identities whose latest named retraction postdates every objection they filed.
+
+    MIRRORED CONTRACT of ``shared_scripts.independent_exact_head_review.withdrawn_reviewer_models``:
+    an unnamed or undated retraction retires nothing, and one recorded *before* the
+    reviewer's own veto never clears that veto (#4782).
+    """
+    latest_withdrawal: dict[str, datetime] = {}
+    for row in rows:
+        if row.verdict != "withdraw" or not row.reviewer_model:
+            continue
+        stamp = _parse_recorded_at(row.recorded_at)
+        if stamp is None:
+            continue
+        model = row.reviewer_model.strip().lower()
+        if model not in latest_withdrawal or stamp > latest_withdrawal[model]:
+            latest_withdrawal[model] = stamp
+    retired = set(latest_withdrawal)
+    for row in rows:
+        if row.verdict in {"approve", "withdraw"}:
+            continue
+        model = row.reviewer_model.strip().lower()
+        if model not in retired:
+            continue
+        veto_stamp = _parse_recorded_at(row.recorded_at)
+        if veto_stamp is None or veto_stamp >= latest_withdrawal[model]:
+            retired.discard(model)
+    return retired
+
+
 def pass_at_head(
     passes: Sequence[HeadReviewPass],
     *,
@@ -69,21 +99,33 @@ def pass_at_head(
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
 ) -> tuple[bool, str]:
-    """Return whether the latest verdict at ``head_sha`` is a fresh approve."""
+    """Whether the governing verdict at ``head_sha`` is a fresh approve.
+
+    A reject recorded against this head holds it until the head moves, so a later approve
+    cannot retire it by arriving second; only that reviewer's own withdrawal clears it,
+    and only one recorded after the objection (#4778, #4782).
+    """
     known_shas = tuple(row.head_sha for row in passes)
     at_head = [
         row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
     ]
     if not at_head:
         return False, "missing_pass_at_head"
-    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in at_head]
+    withdrawn = _retired_reviewer_models(at_head)
+    vetoed = [
+        row
+        for row in at_head
+        if row.verdict not in {"approve", "withdraw"} and row.reviewer_model.strip().lower() not in withdrawn
+    ]
+    if vetoed:
+        return False, "rejected_at_head"
+    approved = [row for row in at_head if row.verdict == "approve"]
+    if not approved:
+        return False, "missing_pass_at_head"
+    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
     if any(stamp is None for _, stamp in dated):
         return False, "pass_timestamp_unparseable"
-    latest, recorded = max(
-        dated, key=lambda item: (item[1] or datetime.min.replace(tzinfo=UTC), item[0].verdict != "approve")
-    )
-    if latest.verdict != "approve":
-        return False, "rejected_at_head"
+    _, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
     if recorded is None:
         return False, "pass_timestamp_unparseable"
     clock = now if now is not None else datetime.now(tz=UTC)
@@ -255,35 +297,74 @@ def _strip_quoted_text(body: str) -> str:
     return text
 
 
+_HOLD_VERDICT_RE = re.compile(
+    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s+@([0-9a-fA-F]{7,40})\b"
+    r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# MIRRORED from shared_scripts.independent_exact_head_review._REVIEWER_MODEL: the deploy
+# artifact does not put the repo root (which holds shared_scripts) on sys.path (#4359).
+_REVIEWER_MODEL = re.compile(
+    r"Independent Exact-Head Acceptance Review\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    re.IGNORECASE,
+)
+
+
+def _reviewer_model_from_body(body: str) -> str:
+    """The reviewer model token from the acceptance-review heading; "" when none is named."""
+    match = _REVIEWER_MODEL.search(body)
+    return match.group("model").strip().lower() if match else ""
+
+
 def collect_review_passes_from_comments(
     comments: Sequence[Mapping[str, Any]],
     pr: int,
     *,
     author_login: str = "",
 ) -> tuple[HeadReviewPass, ...]:
-    """Parse PASS records from PR issue comments carrying STAFF_RESULT approve verdicts."""
+    """Parse PASS records from PR issue comments carrying STAFF_RESULT approve verdicts.
+
+    Marker rows carry the reviewer's own model token, not the publisher's login: every
+    dashboard-published verdict shares the ``d-sorg-runner-dashboard[bot]`` login, so a
+    retraction keyed to it would silence every independent model at once (#4782).
+    """
     from staff.review import parse_review_verdict
 
     rows: list[HeadReviewPass] = []
     for c in comments:
         if not isinstance(c, Mapping):
             continue
+        reviewer_login = str((c.get("author") or {}).get("login") or "")
         body = str(c.get("body") or "")
         unquoted = _strip_quoted_text(body)
+        reviewer_model = reviewer_login
         # This is the publisher's visible comment format, not a STAFF_RESULT line.
         if "Independent Exact-Head Acceptance Review" in unquoted:
+            marker_model = _reviewer_model_from_body(unquoted)
             # Bold heading form (#4708): ``**Independent ... — FIX-NEEDED** @sha``.
-            match = re.search(
-                r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED)\s+@([0-9a-fA-F]{7,40})\b"
-                r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED)\*\*\s*@([0-9a-fA-F]{7,40})\b",
-                unquoted,
-                re.IGNORECASE | re.MULTILINE,
-            )
+            match = _HOLD_VERDICT_RE.search(unquoted)
             if match:
                 plain = match.group(1) is not None
-                verdict_word = match.group(1) if plain else match.group(3)
+                verdict_word = (match.group(1) if plain else match.group(3)).upper()
                 sha = match.group(2) if plain else match.group(4)
-                decision = "approve" if verdict_word.upper() == "PASS" else "changes"
+                if verdict_word == "WITHDRAWN":
+                    # A retraction is neither an approval nor an objection; it only
+                    # retires the same reviewer's standing veto (pass_at_head, #4778).
+                    # The shared bot login names no model, so an unnamed retraction
+                    # retires nothing (#4782).
+                    rows.append(
+                        HeadReviewPass(
+                            pr=pr,
+                            head_sha=sha,
+                            verdict="withdraw",
+                            recorded_at=str(c.get("createdAt") or ""),
+                            reviewer_model=marker_model,
+                        )
+                    )
+                    continue
+                reviewer_model = marker_model or reviewer_login
+                decision = "approve" if verdict_word == "PASS" else "changes"
                 body = f"STAFF_RESULT: review {decision} #{pr} @{sha}"
         verdict = parse_review_verdict(body)
         if verdict.status != "succeeded" or not verdict.head_sha:
@@ -293,7 +374,6 @@ def collect_review_passes_from_comments(
         if verdict.verdict not in {"approve", "changes", "escalate"}:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
-        reviewer_login = str((c.get("author") or {}).get("login") or "")
         if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
             continue
         rows.append(
@@ -302,14 +382,14 @@ def collect_review_passes_from_comments(
                 head_sha=verdict.head_sha,
                 verdict=mapped,
                 recorded_at=str(c.get("createdAt") or ""),
-                reviewer_model=reviewer_login,
+                reviewer_model=reviewer_model,
             )
         )
     return tuple(rows)
 
 
 def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
-    """True only for structured FIX-NEEDED verdicts at ``commit_sha``, not quoted mentions."""
+    """Structured blocking verdicts (FIX-NEEDED or BLOCKED) at ``commit_sha``, not quoted mentions (#4778)."""
     if not body:
         return False
     from staff.review import parse_review_verdict
@@ -317,7 +397,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)FIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -327,7 +407,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     if verdict.status == "succeeded" and verdict.verdict in {"changes", "escalate"}:
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)FIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -335,7 +415,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\bFIX-NEEDED\s+@([0-9a-fA-F]{7,40})\b",
+        r"\b(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE,
     )
