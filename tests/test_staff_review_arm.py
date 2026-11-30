@@ -398,3 +398,80 @@ def test_list_query_requests_completeness_evidence():
 
     assert "labels(first: 100) { pageInfo { hasNextPage }" in PR_PAGE_QUERY
     assert "pageInfo { hasNextPage endCursor }" in PR_PAGE_QUERY
+    assert "reviewDecision" in PR_PAGE_QUERY
+
+
+@pytest.mark.parametrize(
+    ("merge_state", "review_decision", "action", "reason"),
+    [
+        ("BLOCKED", "CHANGES_REQUESTED", "escalate", "stale_changes_requested"),
+        ("BLOCKED", "REVIEW_REQUIRED", "skip", "merge_state"),
+        ("BEHIND", "CHANGES_REQUESTED", "skip", "merge_state"),
+        ("DIRTY", "CHANGES_REQUESTED", "skip", "merge_state"),
+        ("UNKNOWN", "", "skip", "merge_state"),
+    ],
+)
+def test_stale_changes_requested_escalates_while_other_blocked_states_stay_skips(
+    merge_state, review_decision, action, reason
+):
+    """A head GitHub blocks behind a changes-requested verdict is owner-only work, not a blind skip (#4773)."""
+    decision = decide(candidate(merge_state=merge_state, review_decision=review_decision))
+    assert decision.action == action
+    assert decision.reason == reason
+
+
+def test_stale_changes_requested_never_arms_even_with_recorded_approval():
+    decision = decide(candidate(merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", approved=True))
+    assert decision.action == "escalate"
+    assert decision.reason == "stale_changes_requested"
+
+
+def test_ledger_veto_precedes_the_owner_escalation():
+    decision = decide(candidate(merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", blocked=True))
+    assert decision.action == "skip"
+    assert decision.reason == "blocked_head"
+
+
+def test_red_checks_on_a_blocked_head_stay_a_check_skip():
+    decision = decide(candidate(merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_green=False))
+    assert decision.action == "skip"
+    assert decision.reason == "required_checks_not_green"
+
+
+def test_snapshot_carries_review_decision():
+    from staff.review_arm.github_source import GitHubSource
+
+    query = Mock(
+        return_value={
+            "repository": {
+                "pullRequests": {
+                    "pageInfo": {"hasNextPage": False},
+                    "nodes": [
+                        {
+                            "number": 42,
+                            "headRefOid": HEAD,
+                            "mergeable": "MERGEABLE",
+                            "mergeStateStatus": "BLOCKED",
+                            "reviewDecision": "CHANGES_REQUESTED",
+                            "labels": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+                        }
+                    ],
+                }
+            }
+        }
+    )
+    source = GitHubSource(query=query, context=lambda c: c, confirm=lambda c: c)
+    rows = list(source.list_open("Runner_Dashboard"))
+    assert rows[0].review_decision == "CHANGES_REQUESTED"
+
+
+def test_live_cycle_escalates_a_stale_verdict_head_without_dispatch_or_arm():
+    port = Mock()
+    port.candidates.return_value = [candidate(merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")]
+    service = ReviewArmService(port, enabled=True, dry_run=False)
+    service.cycle()
+    port.dispatch.assert_not_called()
+    port.arm.assert_not_called()
+    port.escalate.assert_called_once()
+    assert port.escalate.call_args.args[0].pr == 42
+    assert port.escalate.call_args.args[1] == "stale_changes_requested"
