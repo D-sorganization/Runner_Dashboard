@@ -60,7 +60,7 @@ would have paged on the first 2-hour window.
 | Field       | Value                                                                                       |
 | ----------- | ------------------------------------------------------------------------------------------- |
 | Type        | Gauge                                                                                       |
-| Labels      | `host`, `runner`, `kind` ∈ `{file_commands, diag_pages}`                                    |
+| Labels      | `host`, `runner`, `kind` ∈ `{file_commands, diag_pages, python_toolcache, stale_lock, python_truncated}` |
 | Emitter     | `deploy/runner-corruption-scan.sh`                                                          |
 | Scrape path | node_exporter textfile collector                                                            |
 | State file  | `${PROM_FILE}` (default `/var/lib/node_exporter/textfile_collector/runner_corruption.prom`) |
@@ -78,6 +78,19 @@ The scan walks every `runner-*` directory under `$RUNNER_ROOT` and counts:
   `<runner>/_diag/pages/` older than `DIAG_PAGES_MIN_AGE_DAYS` (default 1).
   When two runs collide on a UUID the runner aborts with
   `the file '.../<uuid>_<uuid>_1.log' already exists`.
+
+- **`kind="python_truncated"`** — Python tool-cache trees under
+  `<runner>/_work/_tool/Python/` that carry the `<arch>.complete` marker but
+  whose content is corrupt: the marker dangles (tree removed or emptied), or
+  a zero-byte `.py` module inside a completed tree's `site-packages` is
+  listed with a non-zero size in its wheel's dist-info `RECORD`. pip then
+  reports the distribution "already satisfied" and never repairs it, so every
+  job importing that package dies at import time — the failure filed in
+  issue #4099 (`cannot import name 'TerminalFormatter' from
+  'pygments.formatters.terminal'` on `d-sorg-local-Oglaptop-6`). Files the
+  wheel genuinely shipped empty (RECORD size 0) and empty `__init__.py`
+  namespace markers are excluded; the signal measures zero on healthy fleet
+  caches today.
 
 ### Alerting
 

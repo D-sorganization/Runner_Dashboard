@@ -1,7 +1,8 @@
 """Tests for deploy/runner-corruption-scan.sh.
 
-The scan script walks ``$RUNNER_ROOT`` looking for two known corruption
-signatures (see issue #651):
+The scan script walks ``$RUNNER_ROOT`` looking for known corruption
+signatures (see issue #651 for the residue kinds, #1987 for stale locks and
+#4099 for completed-but-corrupt Python tool caches):
 
 * Stale files under ``runner-*/_work/_temp/_runner_file_commands/`` — these
   should be cleaned at the end of every job; anything still present when the
@@ -9,6 +10,10 @@ signatures (see issue #651):
   allocation to fail.
 * ``runner-*/_diag/pages/*.log`` files older than one day — when the actions
   runner collides on a UUID, startup aborts with ``file already exists``.
+* Incomplete / truncated Python tool caches under
+  ``runner-*/_work/_tool/Python/`` (kinds ``python_toolcache`` and
+  ``python_truncated``).
+* Stale runner-busy lockfiles (kind ``stale_lock``).
 
 The script emits Prometheus textfile-collector format to a destination file:
 
@@ -245,6 +250,123 @@ def test_python_toolcache_absent_cache_reports_zero(tmp_path: Path) -> None:
     prom = tmp_path / "out.prom"
     content = _run_scan(runner_root, prom)
     assert _metric_value(content, "runner-07", "python_toolcache") == 0
+
+
+def _make_recorded_tree(
+    runner_root: Path,
+    runner: str,
+    version: str,
+    files: dict[str, bytes],
+    *,
+    recorded_sizes: dict[str, int],
+    arch: str = "x64",
+    dist: str = "pygments-2.21.0",
+) -> Path:
+    """Build a complete tool-cache tree with a wheel RECORD, like pip leaves it.
+
+    ``files`` maps a site-packages-relative path to its on-disk content;
+    ``recorded_sizes`` maps the same path to the size the dist-info RECORD
+    lists for it. The tree carries the ``.complete`` marker, so the
+    ``python_toolcache`` kind stays zero and only content corruption shows.
+    """
+    arch_dir = runner_root / runner / "_work" / "_tool" / "Python" / version / arch
+    sp = arch_dir / "lib" / "python3.11" / "site-packages"
+    dist_info = sp / f"{dist}.dist-info"
+    dist_info.mkdir(parents=True)
+    for rel, data in files.items():
+        target = sp / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    record_lines = [f"{rel},sha256=Zm9vYmFy,{recorded_sizes[rel]}" for rel in files]
+    (dist_info / "RECORD").write_text("\n".join(record_lines) + "\n")
+    (arch_dir.parent / f"{arch}.complete").write_text("")
+    return arch_dir
+
+
+def test_python_truncated_zero_for_recorded_healthy_tree(tmp_path: Path) -> None:
+    runner_root = tmp_path / "runners"
+    _make_recorded_tree(
+        runner_root,
+        "runner-01",
+        "3.11.18",
+        {"pygments/formatters/terminal.py": b"x" * 50, "pygments/__init__.py": b""},
+        recorded_sizes={"pygments/formatters/terminal.py": 1714, "pygments/__init__.py": 0},
+    )
+    prom = tmp_path / "out.prom"
+    content = _run_scan(runner_root, prom)
+    assert _metric_value(content, "runner-01", "python_truncated") == 0
+    # The structural kind must stay zero too — the tree is complete.
+    assert _metric_value(content, "runner-01", "python_toolcache") == 0
+
+
+def test_python_truncated_counts_empty_file_with_nonzero_record(tmp_path: Path) -> None:
+    """Issue #4099 signature: an interrupted wheel write leaves terminal.py at
+    0 bytes while its RECORD still lists the full wheel size. pip then reports
+    "already satisfied" and every pytest job dies at import."""
+    runner_root = tmp_path / "runners"
+    _make_recorded_tree(
+        runner_root,
+        "runner-01",
+        "3.11.18",
+        {"pygments/formatters/terminal.py": b"", "pygments/modeline.py": b"y" * 10},
+        recorded_sizes={"pygments/formatters/terminal.py": 1714, "pygments/modeline.py": 60},
+    )
+    prom = tmp_path / "out.prom"
+    content = _run_scan(runner_root, prom)
+    assert _metric_value(content, "runner-01", "python_truncated") == 1
+
+
+def test_python_truncated_ignores_legit_empty_files(tmp_path: Path) -> None:
+    runner_root = tmp_path / "runners"
+    # Wheels may ship genuinely empty modules (RECORD size 0 — e.g.
+    # setuptools/_distutils/tests/test_versionpredicate.py on real caches)
+    # and empty __init__.py namespace markers. Neither is corruption.
+    _make_recorded_tree(
+        runner_root,
+        "runner-01",
+        "3.11.18",
+        {
+            "setuptools/_distutils/tests/test_versionpredicate.py": b"",
+            "pandas/__init__.py": b"",
+        },
+        recorded_sizes={
+            "setuptools/_distutils/tests/test_versionpredicate.py": 0,
+            "pandas/__init__.py": 120,
+        },
+        dist="mixed-1.0",
+    )
+    prom = tmp_path / "out.prom"
+    content = _run_scan(runner_root, prom)
+    assert _metric_value(content, "runner-01", "python_truncated") == 0
+
+
+def test_python_truncated_counts_dangling_complete_marker(tmp_path: Path) -> None:
+    runner_root = tmp_path / "runners"
+    # (a) .complete marker whose extracted tree was removed entirely.
+    v1 = runner_root / "runner-01" / "_work" / "_tool" / "Python" / "3.11.9"
+    v1.mkdir(parents=True)
+    (v1 / "x64.complete").write_text("")
+    # (b) marker whose tree directory exists but is empty.
+    v2 = runner_root / "runner-01" / "_work" / "_tool" / "Python" / "3.12.4"
+    (v2 / "x64").mkdir(parents=True)
+    (v2 / "x64.complete").write_text("")
+
+    prom = tmp_path / "out.prom"
+    content = _run_scan(runner_root, prom)
+    assert _metric_value(content, "runner-01", "python_truncated") == 2
+    # Both trees are marked complete, so python_toolcache must not double-report.
+    assert _metric_value(content, "runner-01", "python_toolcache") == 0
+
+
+def test_python_truncated_zero_for_incomplete_trees(tmp_path: Path) -> None:
+    runner_root = tmp_path / "runners"
+    # Partial extraction without .complete belongs to the python_toolcache
+    # kind; the truncation scan only inspects trees marked complete.
+    _make_python_toolcache(runner_root, "runner-01", "3.11.9", complete=False)
+    prom = tmp_path / "out.prom"
+    content = _run_scan(runner_root, prom)
+    assert _metric_value(content, "runner-01", "python_truncated") == 0
+    assert _metric_value(content, "runner-01", "python_toolcache") == 1
 
 
 def test_counts_stale_lock_residue(tmp_path: Path) -> None:
