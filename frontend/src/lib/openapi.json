@@ -14174,6 +14174,98 @@
         "tags": ["coordination"]
       }
     },
+    "/api/coordination/claims/mirror": {
+      "get": {
+        "description": "One mirror row (``found`` + agent/session/source/version/as_of), never a live GitHub read.",
+        "operationId": "get_claim_mirror_api_coordination_claims_mirror_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:[A-Za-z0-9-]{1,39}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "issue",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Issue",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Claim Mirror Api Coordination Claims Mirror Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Claim Mirror",
+        "tags": ["coordination", "claims-mirror"]
+      }
+    },
+    "/api/coordination/claims/mirror/health": {
+      "get": {
+        "description": "Freshness view for #4597 consumers and monitors: lag/failure alerts beyond stated bounds.",
+        "operationId": "get_claim_mirror_health_api_coordination_claims_mirror_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Claim Mirror Health Api Coordination Claims Mirror Health Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Claim Mirror Health",
+        "tags": ["coordination", "claims-mirror"]
+      }
+    },
     "/api/coordination/claims/release": {
       "post": {
         "operationId": "post_claim_release_api_coordination_claims_release_post",
@@ -14218,6 +14310,76 @@
         ],
         "summary": "Post Claim Release",
         "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/claims/webhook": {
+      "post": {
+        "description": "Apply a signed GitHub App delivery to the claims mirror (idempotent, replay-safe).\n\nPost: an authenticated delivery counts as webhook liveness (``note_delivery``)\neven when it changes no row; a redelivered ``X-GitHub-Delivery`` is refused\nbefore any write, and stale/reordered events are refused by the store.",
+        "operationId": "claims_webhook_api_coordination_claims_webhook_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Hub-Signature-256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Hub-Signature-256"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-GitHub-Event",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Github-Event",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-GitHub-Delivery",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Github-Delivery",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Claims Webhook Api Coordination Claims Webhook Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Claims Webhook",
+        "tags": ["coordination", "claims-mirror"]
       }
     },
     "/api/coordination/fleet-efficiency": {

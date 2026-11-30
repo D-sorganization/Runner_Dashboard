@@ -205,6 +205,40 @@ Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
 → 502 with RM's errors.
 
+### Claims read model (#4596)
+
+A hub-side SQLite mirror of GitHub claim state (`backend/coordination/claims_mirror.py`, distinct from the
+`claim_state` CAS guard): one row per `repo#issue`, each carrying the writer `source` (`webhook` | `reconcile`),
+a monotonic per-row `version` and the GitHub-side `as_of` of the fact. `GET /claims` above cuts over to it in #4597.
+
+### `POST /api/coordination/claims/webhook`
+
+Ingress for a GitHub App delivery fronted by an authenticated relay (never Funnel, never smee; the managed vs
+self-hosted relay is Dieter's open decision on #4596 — both front the same HMAC'd body/headers). Authentication is
+`X-Hub-Signature-256` (HMAC-SHA256 of the raw body against `GITHUB_WEBHOOK_SECRET`; **503** unset, **401** bad).
+A repeated `X-GitHub-Delivery` is refused as `{accepted: false, reason: "replayed delivery"}`; an event older than
+the stored `as_of` is refused as stale, so deliveries may arrive reordered and every apply is idempotent.
+`issues` (labeled/unlabeled/closed with `claim:*`), `issue_comment` (the RM lease/release blocks, header-anchored so
+a quoted block can never forge a claim, #1708) and `pull_request` (opened/reopened/closed for issues the body
+closes) update rows; anything else authenticates with zero writes. 202 `{accepted, events, applied}`. No `gh` runs
+on the request path.
+
+### `GET /api/coordination/claims/mirror?repo=&issue=`
+
+Mirror row (`{found, agent, session, held, source, version, as_of, updated_at}`, never a live GitHub read).
+Fleet-peer read.
+
+### `GET /api/coordination/claims/mirror/health`
+
+Freshness view. Alerts on stated bounds only: `webhook_lag` when no authenticated delivery or reconcile
+success is older than `CLAIMS_MIRROR_LAG_ALERT_S` (default 900 s), `reconcile_failing` at
+`CLAIMS_MIRROR_FAILURE_ALERT` consecutive failures (default 3). Fleet-peer read.
+
+The periodic reconcile (`CLAIMS_MIRROR_RECONCILE_ENABLED`, default off; tick `CLAIMS_MIRROR_RECONCILE_INTERVAL_S`,
+default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_REPOS` (default
+`Runner_Dashboard`) through `gh api` off-loop. The cursor is the newest `updated_at` applied and persists only
+after a fully successful pass, so a failed pass re-reads the same window at-least-once (replay-safe per above).
+
 ### `GET /api/coordination/jobs?repo=&limit=&include_excluded=`
 
 Fleet Job Board S1+S2 (epic #2781, issues #2782/#2783), read-only: open issues (`repo` optional,
@@ -373,3 +407,4 @@ when anything was cleared. The hub also runs this on a schedule (`PROVIDER_MARKE
 | `DASHBOARD_LOOPBACK_AUTH`            | `1` lets the node's own loopback Conductor write without a token.             |
 | `POSTMAN_DATA_DIR`                   | Where postman dry-run reports are kept (default `backend/data`).              |
 | `PROVIDER_MARKER_RESTORE_INTERVAL_S` | Hub auto-restore tick interval for shared provider markers (default `300`).   |
+| `CLAIMS_MIRROR_*`                    | Claims read-model ingest/reconcile knobs, documented in #4596 above.          |

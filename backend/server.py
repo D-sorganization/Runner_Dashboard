@@ -847,8 +847,11 @@ app.include_router(_diagnostics_logs_router.router, prefix="/api/v1/diagnostics"
 # Fleet Coordination API (epic #1192, issue #1229): sessions, messages, claims, briefing.
 from routers import coordination as _coordination_router  # noqa: E402
 
+# The claims read-model router (#4596) is nested inside the coordination router; a second
+# app.include_router would double-register its routes.
 app.include_router(_coordination_router.router)
 
+from routers import claims_mirror as _claims_mirror_router  # noqa: E402
 from routers import fleet_friction as _fleet_friction_router  # noqa: E402
 
 app.include_router(_fleet_friction_router.router)  # friction ledger + owner questions
@@ -3100,6 +3103,9 @@ async def _startup_background() -> None:
 
     # Replay-store purge runs on every node regardless of leader status.
     asyncio.create_task(_periodic_replay_purge())
+
+    # Claims mirror reconcile; no-op unless CLAIMS_MIRROR_RECONCILE_ENABLED (#4596).
+    _claims_mirror_router.start_claims_mirror_loop()
 
     # A1: periodic systemd watchdog heartbeat. No-op outside systemd
     # (when _sd_notify is None or WATCHDOG_USEC is unset).

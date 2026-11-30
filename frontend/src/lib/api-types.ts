@@ -1489,6 +1489,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/claims/mirror": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Claim Mirror
+         * @description One mirror row (``found`` + agent/session/source/version/as_of), never a live GitHub read.
+         */
+        get: operations["get_claim_mirror_api_coordination_claims_mirror_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/claims/mirror/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Claim Mirror Health
+         * @description Freshness view for #4597 consumers and monitors: lag/failure alerts beyond stated bounds.
+         */
+        get: operations["get_claim_mirror_health_api_coordination_claims_mirror_health_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/claims/release": {
         parameters: {
             query?: never;
@@ -1500,6 +1540,30 @@ export interface paths {
         put?: never;
         /** Post Claim Release */
         post: operations["post_claim_release_api_coordination_claims_release_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/claims/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Claims Webhook
+         * @description Apply a signed GitHub App delivery to the claims mirror (idempotent, replay-safe).
+         *
+         *     Post: an authenticated delivery counts as webhook liveness (``note_delivery``)
+         *     even when it changes no row; a redelivered ``X-GitHub-Delivery`` is refused
+         *     before any write, and stale/reordered events are refused by the store.
+         */
+        post: operations["claims_webhook_api_coordination_claims_webhook_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -16963,6 +17027,62 @@ export interface operations {
             };
         };
     };
+    get_claim_mirror_api_coordination_claims_mirror_get: {
+        parameters: {
+            query: {
+                repo: string;
+                issue: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_claim_mirror_health_api_coordination_claims_mirror_health_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     post_claim_release_api_coordination_claims_release_post: {
         parameters: {
             query?: never;
@@ -16978,6 +17098,41 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claims_webhook_api_coordination_claims_webhook_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Hub-Signature-256"?: string | null;
+                "X-GitHub-Event"?: string;
+                "X-GitHub-Delivery"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
                 headers: {
                     [name: string]: unknown;
                 };

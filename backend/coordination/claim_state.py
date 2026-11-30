@@ -3,6 +3,10 @@
 The serving hub's SQLite row is the authoritative claim. GitHub
 ``post_agent_lease`` / ``check_agent_claim`` / ``release_agent_lease`` are the
 mirror. A failed mirror must not release a row this store already set to held.
+
+This CAS guard is deliberately not the GitHub claims mirror: the freshness-
+bearing read model (webhook ingest, reconcile cursor, per-row
+source/version/as_of) lives in ``coordination.claims_mirror`` (#4596).
 """
 
 from __future__ import annotations
