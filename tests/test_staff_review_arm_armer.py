@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -136,14 +137,10 @@ def test_issue_4449_style_deletion_refused_unless_acknowledged() -> None:
     )
     assert out.armed is False
     by_label = FakeGitHub(removed=removed, labels=("deletions-acknowledged",))
-    out_label = _armer(by_label).arm(
-        "AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
-    )
+    out_label = _armer(by_label).arm("AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out_label.armed is True
     by_body = FakeGitHub(removed=removed, body="Summary\ndeletions-acknowledged: yes\n")
-    out_body = _armer(by_body).arm(
-        "AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
-    )
+    out_body = _armer(by_body).arm("AffineDrift", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out_body.armed is True
 
 
@@ -193,11 +190,13 @@ def test_armer_module_has_no_merge_capability() -> None:
 
 
 def _review_pass(sha: str = HEAD) -> HeadReviewPass:
+    # Fresh timestamp: pass_at_head enforces a 72h TTL, so a pinned date turns this
+    # suite into a time bomb (red for every test at first, CI never ran it here).
     return HeadReviewPass(
         pr=7,
         head_sha=sha,
         verdict="approve",
-        recorded_at="2026-11-27T00:00:00+00:00",
+        recorded_at=datetime.now(tz=UTC).isoformat(),
         reviewer_model="gpt-6-luna",
     )
 
@@ -210,15 +209,43 @@ def test_arm_refuses_without_exact_head_review_pass() -> None:
     assert gh.mutations == []
 
 
+def test_arm_refuses_when_pass_older_than_ttl() -> None:
+    """A pinned 72h+ old approve must not satisfy the gate (the shipped-branch defect)."""
+    gh = FakeGitHub()
+    old_pass = HeadReviewPass(pr=7, head_sha=HEAD, verdict="approve", recorded_at="2026-11-27T00:00:00+00:00")
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(old_pass,))
+    assert out.armed is False
+    assert "no_exact_head_pass" in out.detail
+    assert gh.mutations == []
+
+
 def test_arm_refuses_when_pass_at_wrong_head() -> None:
     gh = FakeGitHub()
     stale_pass = HeadReviewPass(
-        pr=7, head_sha=NEW, verdict="approve", recorded_at="2026-11-27T00:00:00+00:00"
+        pr=7,
+        head_sha=NEW,
+        verdict="approve",
+        recorded_at=datetime.now(tz=UTC).isoformat(),
     )
     out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(stale_pass,))
     assert out.armed is False
     assert "no_exact_head_pass" in out.detail
     assert gh.mutations == []
+
+
+def test_arm_without_review_passes_keeps_hub_caller_contract() -> None:
+    """RDHubPort.arm/arm_head call arm() with no review_passes; that must still arm.
+
+    The gate is opt-in per call site: omitting the argument keeps the pre-#4801
+    contract (ledger approve / arm_gate upstream + the standing-veto read here).
+    A fail-closed default would refuse every hub arm and stop fleet auto-arming
+    after the next auto-deploy — the defect this fix lane was dispatched for.
+    """
+    gh = FakeGitHub()
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
+    assert out.armed is True
+    assert len(gh.mutations) == 1
+    gh.assert_never_merged()
 
 
 def test_arm_succeeds_with_exact_head_review_pass() -> None:
