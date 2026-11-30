@@ -1,4 +1,4 @@
-"""Classify board read_warnings for fail-closed presence checks (#4569)."""
+"""Classify board read_warnings for fail-closed presence checks (#4569, #4792)."""
 
 from __future__ import annotations
 
@@ -20,6 +20,18 @@ _TOLERATED_MALFORMED_READ_MARKERS = (
     "invalid coordination envelope",
     "rejected comment without verified",
 )
+
+INFORMATIONAL_TAG = "[informational]"
+
+
+def custody_blocking_warnings(read_warnings: list[Any]) -> list[str]:
+    """Warnings that must keep a board read incomplete (#4792).
+
+    Pre: ``read_warnings`` is one board read's warning list. Post: the entries that are not
+    explicitly tagged ``[informational]``, in order. An untagged warning counts as
+    custody-bearing, so a producer that has not adopted the tag can never widen this path.
+    """
+    return [text for text in (str(w) for w in read_warnings) if INFORMATIONAL_TAG not in text.casefold()]
 
 
 def tolerated_malformed_read_warnings(read_warnings: list[Any]) -> bool:
