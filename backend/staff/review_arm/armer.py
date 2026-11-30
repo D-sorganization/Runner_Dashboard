@@ -7,14 +7,16 @@ Before arming it re-reads the PR and refuses a moved head, a closed or draft
 PR, a hold label or held PR, incomplete label data, unacknowledged file
 deletions (RD #4449: the guard's ``deletions-acknowledged`` label/body rule) and
 a head that still carries an unresolved FIX-NEEDED or BLOCKED verdict, from its
-issue comments or its formal GitHub reviews, at the head (#4778, #4782).
+issue comments or its formal GitHub reviews, at the head (#4778, #4782). When the
+caller supplies ``review_passes``, the head must also carry a fresh approve in
+that list before any arm is attempted (#4704).
 """
 
 from __future__ import annotations
 
 import logging
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,8 @@ from staff.review_arm.policy import Candidate, LiveHead, is_held
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
+
+from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head  # noqa: E402
 
 from scripts import automerge_guard  # noqa: E402
 
@@ -153,10 +157,24 @@ class GitHubArmer:
         except Exception as exc:  # noqa: BLE001 — an unreadable history never authorises an arm
             return f"reviewer verdict history unavailable; not armed: {exc}"[:300]
 
-    def arm(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
+    def arm(
+        self,
+        repo: str,
+        pr: int,
+        head: str,
+        *,
+        holds: frozenset[tuple[str, int]],
+        review_passes: Sequence[HeadReviewPass] | None = None,
+    ) -> ArmOutcome:
         """Arm squash auto-merge on ``repo#pr`` pinned to ``head``, or explain the refusal.
 
         Pre: ``head`` is the full SHA an effective approve was recorded at.
+        Pre: when ``review_passes`` is passed (even empty), it must contain a fresh
+        independent approve at exactly ``head``; the armer then verifies that
+        precondition itself instead of trusting the caller (#4704). ``None`` keeps the
+        historical contract where the caller's gate (ledger approve / arm_gate) is the
+        authority — both hub callers pass nothing, so a fail-closed default here would
+        silently stop the hub arming anything.
         Post: at most one ``enablePullRequestAutoMerge``; ``armed`` is True only if
         GitHub reports auto-merge enabled at ``head`` (or it already was).
         """
@@ -174,6 +192,8 @@ class GitHubArmer:
             refusal = "draft"
         elif node.get("headRefOid") != head:
             refusal = f"head moved (reviewed {head[:8]}, now {str(node.get('headRefOid'))[:8]})"
+        elif review_passes is not None and not pass_at_head(review_passes, pr=pr, head_sha=head)[0]:
+            refusal = "no_exact_head_pass"
         elif node.get("autoMergeRequest"):
             return ArmOutcome(True, "already armed")
         if refusal:
