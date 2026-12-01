@@ -40,7 +40,7 @@ import subprocess
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -204,6 +204,11 @@ class HoldVerdict:
     pass_head_sha: str = ""
     #: GitHub html_url of the independent approval comment, when a PASS is recorded.
     approval_link: str = ""
+    #: UTC stamp of the verdict row behind ``pass_head_sha``, empty without a PASS.
+    #: The #4678 re-queue gate reads it as the #4831 supersession stamp: an
+    #: independent exact-head PASS recorded *after* a manual dequeue makes that
+    #: hold stale, so the guard arms the head the reviewer has since approved.
+    pass_created_at: str = ""
 
     def describe(self) -> str:
         if not self.held:
@@ -593,7 +598,9 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return [str(item.get("sha")) for item in payload if isinstance(item, dict) and item.get("sha")]
 
 
-def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _PullRequest) -> tuple[list[str], str, str]:
+def _independent_review_state(
+    run: CommandRunner, repo: str, pr: int, pull: _PullRequest
+) -> tuple[list[str], str, str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
     Both verdict surfaces are read, the same set the review-arm hub binds on
@@ -602,9 +609,11 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
     only repeated in a comment, so comments alone dequeued approved heads and armed
     rejected ones (#4802).
 
-    Returns ``(hold_reasons, pass_head_sha, approval_link)``. ``pass_head_sha``
-    is the PR head when the latest independent verdict at that head is PASS,
-    else empty. ``approval_link`` is the GitHub html_url of the approval comment.
+    Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at)``.
+    ``pass_head_sha`` is the PR head when the latest independent verdict at that
+    head is PASS, else empty. ``approval_link`` is the GitHub html_url of the
+    approval comment; ``pass_created_at`` is that PASS row's UTC stamp — the
+    evidence the #4831 stale-dequeue supersession is measured against (#4831).
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
@@ -612,7 +621,7 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         author_model_from_labels,
         head_sha_matches,
         independent_review_hold_reason,
-        latest_independent_verdict_at_head,
+        latest_independent_verdict_record_at_head,
         parse_github_reviews,
         parse_issue_comments,
     )
@@ -622,9 +631,9 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         review_rows = _pr_reviews(run, repo, pr)
         messages = _commit_messages(run, repo, pr)
     except IncompleteCommentHistory as exc:
-        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", ""
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], "", ""
+        return ["independent exact-head review state is unreadable"], "", "", ""
     try:
         commit_shas = _commit_shas(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -642,9 +651,16 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         known_shas=known_shas,
     )
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
-    verdict, approval_link = latest_independent_verdict_at_head(reviews, head_sha=pull.head_sha, author_model=author_model)
-    pass_head_sha = pull.head_sha if verdict == "PASS" and not reasons else ""
-    return reasons, pass_head_sha, (approval_link if verdict == "PASS" and not reasons else "")
+    winner, approval_link = latest_independent_verdict_record_at_head(
+        reviews, head_sha=pull.head_sha, author_model=author_model
+    )
+    accepted = winner is not None and winner.verdict == "PASS" and not reasons
+    return (
+        reasons,
+        pull.head_sha if accepted else "",
+        approval_link if accepted else "",
+        winner.created_at if accepted and winner is not None else "",
+    )
 
 
 def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[str]:
@@ -1050,7 +1066,14 @@ def _deletion_reasons(run: CommandRunner, repo: str, pr: int, pull: _PullRequest
     return [f"diff deletes {len(removed)} tracked file(s) with no acknowledgement: {sample}{more}"]
 
 
-def _verdict_from(raw: dict[str, Any], pull: _PullRequest, reasons: list[str], pass_head_sha: str = "", approval_link: str = "") -> HoldVerdict:
+def _verdict_from(
+    raw: dict[str, Any],
+    pull: _PullRequest,
+    reasons: list[str],
+    pass_head_sha: str = "",
+    approval_link: str = "",
+    pass_created_at: str = "",
+) -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
     head_repo = str(_obj(head.get("repo")).get("full_name") or "").lower()
@@ -1065,6 +1088,7 @@ def _verdict_from(raw: dict[str, Any], pull: _PullRequest, reasons: list[str], p
         head_in_base_repo=bool(head_repo) and head_repo == base_repo,
         pass_head_sha="" if reasons else pass_head_sha,
         approval_link="" if reasons else approval_link,
+        pass_created_at="" if reasons else pass_created_at,
     )
 
 
@@ -1129,13 +1153,13 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
             reasons.append("PR is a draft (mark ready first)")
         reasons += _disarm_reasons(run, repo, pr, pull.head_sha, pull.comment_count)
         reasons += _deletion_reasons(run, repo, pr, pull)
-        review_reasons, pass_head_sha, approval_link = _independent_review_state(run, repo, pr, pull)
+        review_reasons, pass_head_sha, approval_link, pass_created_at = _independent_review_state(run, repo, pr, pull)
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
-    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link)
+    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link, pass_created_at)
 
 
 def _deletions_acknowledged(lowered_labels: set[str], body: str) -> bool:
@@ -1328,16 +1352,48 @@ def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
     return has_deterministic_failure_or_unauthorized_requeue
 
 
+def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -> str:
+    """The #4831 supersession stamp the canonical evaluator expects, or ``""``.
+
+    Pre: ``pass_created_at`` is the UTC stamp of the independent exact-head PASS
+    the verdict certified for this head (``HoldVerdict.pass_created_at``), empty
+    when the head has none.
+    Post: a second-precision ``Z`` stamp, or ``""`` when the PASS is absent,
+    unparseable, naive, or older than the shepherd's review-pass TTL — an expired
+    approval supersedes no dequeue, and the backend rule is imported rather than
+    restated so the guard and the planner can never disagree (#4831).
+    """
+    if not pass_created_at:
+        return ""
+    try:
+        from coordination.merge_shepherd_exact_head import (  # noqa: PLC0415
+            DEFAULT_REVIEW_PASS_TTL_HOURS,
+            utc_stamp,
+        )
+    except ImportError:
+        return ""
+    stamp = utc_stamp(pass_created_at)
+    if not stamp:
+        return ""
+    clock = now if now is not None else datetime.now(UTC)
+    age = clock - datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+    return stamp if age <= timedelta(hours=max(1, DEFAULT_REVIEW_PASS_TTL_HOURS)) else ""
+
+
 def requeue_suppression_reason(
     repo: str,
     pr: int,
     *,
     head_sha: str,
     runner: CommandRunner | None = None,
+    superseding_pass_at: str = "",
 ) -> str:
     """Why the fleet's #4678 gate forbids re-queuing ``repo#pr``'s unchanged head.
 
     Pre: ``head_sha`` is the PR's current head; empty suppresses nothing.
+    ``superseding_pass_at`` is the UTC stamp of a verified independent PASS at
+    that head; a stamp that postdates the newest manual dequeue makes that hold
+    stale (#4831) and is passed through the same freshness rule the planner uses.
     Post: a non-empty return is one of the canonical evaluator's reasons
     (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
     ``manual_dequeue_without_authorization``), all anchored to this head. When
@@ -1379,7 +1435,13 @@ def requeue_suppression_reason(
         for comment in comments
     ]
     try:
-        suppressed, reason = evaluate(events, comment_rows, head_sha=head_sha, head_committed_at=arrived)
+        suppressed, reason = evaluate(
+            events,
+            comment_rows,
+            head_sha=head_sha,
+            head_committed_at=arrived,
+            superseding_pass_at=_superseding_pass_at(superseding_pass_at),
+        )
     except (TypeError, ValueError, KeyError):
         return ""
     return reason if suppressed else ""
@@ -1387,7 +1449,13 @@ def requeue_suppression_reason(
 
 def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
     """The ``ArmResult.detail`` when #4678 forbids this arm, else ``""``."""
-    reason = requeue_suppression_reason(repo, pr, head_sha=verdict.head_sha, runner=run)
+    reason = requeue_suppression_reason(
+        repo,
+        pr,
+        head_sha=verdict.head_sha,
+        runner=run,
+        superseding_pass_at=verdict.pass_created_at,
+    )
     if not reason:
         return ""
     return (
@@ -1435,7 +1503,10 @@ def arm_auto_merge(
     — an unauthorized manual dequeue, a head-anchored deterministic-failure
     note, or an owner unarmed direction. Every guard-based arm/re-queue caller
     (``--arm``, staff_pr_hygiene rearm, merge shepherd, ``enqueue_stalled_pr``)
-    inherits that gate here; unreadable evidence stands the gate down.
+    inherits that gate here; unreadable evidence stands the gate down. A fresh
+    independent PASS the verdict certifies at the head supersedes a stale manual
+    dequeue (#4831); it never overrules an owner unarmed instruction or a
+    deterministic merge-group failure.
     """
     run = runner or _default_runner
     verdict = disarm_if_held(repo, pr, runner=run)

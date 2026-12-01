@@ -204,11 +204,19 @@ def _provider_family(provider: str) -> str:
 
 
 def _login_provider(login: str) -> str:
-    """Only known authenticated fleet App logins carry provider provenance."""
-    lower = login.lower()
-    if lower == "d-sorggeneralagent[bot]":
+    """Provider provenance of a fleet App account, in either API shape.
+
+    Only known authenticated fleet App logins carry provider provenance. GitHub
+    renders one bot account as ``name[bot]`` on REST and bare ``name`` on GraphQL,
+    and the shepherd reads its verdict surfaces through GraphQL, so both forms
+    must resolve: a bare login named no provider, every independent approval at
+    RD#4807's head failed the independence test, and the #4678 hold outlived the
+    PASS that was supposed to supersede it (#4831).
+    """
+    stem = login.strip().lower().removesuffix("[bot]")
+    if stem == "d-sorggeneralagent":
         return "fleet"
-    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent\[bot\]", lower)
+    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent", stem)
     return {"agy": "antigravity", "cursor": "cursor-agent"}.get(match[1], match[1]) if match else ""
 
 
