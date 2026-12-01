@@ -37,40 +37,40 @@ and `hasNextPage: false`. Bodies could have been edited since the run; no
 historical-body equivalence is claimed. Raw GraphQL/REST captures and the job
 log are retained locally in `_tmp/shepherd-pagination-4844` outside the checkout.
 
-| PR | Head prefix | Total | Returned | Older omitted |
-| --- | --- | ---: | ---: | ---: |
-| RD 4807 | 381f8759 | 21 | 10 | 11 |
-| UD 16080 | 346ddf12 | 23 | 10 | 13 |
+| PR       | Head prefix | Total | Returned | Older omitted |
+| -------- | ----------- | ----: | -------: | ------------: |
+| RD 4807  | 381f8759    |    21 |       10 |            11 |
+| UD 16080 | 346ddf12    |    23 |       10 |            13 |
 
 Returned RD 4807 comments, oldest first:
 
-| Comment ID | Created UTC | Kind |
-| --- | --- | --- |
+| Comment ID | Created UTC          | Kind               |
+| ---------- | -------------------- | ------------------ |
 | 7312577688 | 2026-12-01T13:24:46Z | independent review |
-| 7313985571 | 2026-12-01T14:16:39Z | guard dequeue |
-| 7313986681 | 2026-12-01T14:16:42Z | guard disarm |
-| 7314979605 | 2026-12-01T14:52:53Z | guard dequeue |
-| 7314980650 | 2026-12-01T14:52:55Z | guard disarm |
-| 7317865826 | 2026-12-01T16:35:44Z | guard dequeue |
-| 7317866362 | 2026-12-01T16:35:45Z | guard disarm |
+| 7313985571 | 2026-12-01T14:16:39Z | guard dequeue      |
+| 7313986681 | 2026-12-01T14:16:42Z | guard disarm       |
+| 7314979605 | 2026-12-01T14:52:53Z | guard dequeue      |
+| 7314980650 | 2026-12-01T14:52:55Z | guard disarm       |
+| 7317865826 | 2026-12-01T16:35:44Z | guard dequeue      |
+| 7317866362 | 2026-12-01T16:35:45Z | guard disarm       |
 | 7321182431 | 2026-12-01T18:35:20Z | independent review |
-| 7322427975 | 2026-12-01T19:13:36Z | review relay |
+| 7322427975 | 2026-12-01T19:13:36Z | review relay       |
 | 7325794065 | 2026-12-01T21:07:58Z | independent review |
 
 Returned UD 16080 comments, oldest first:
 
-| Comment ID | Created UTC | Kind |
-| --- | --- | --- |
+| Comment ID | Created UTC          | Kind          |
+| ---------- | -------------------- | ------------- |
 | 7287575557 | 2026-11-30T18:15:21Z | guard dequeue |
-| 7287576529 | 2026-11-30T18:15:24Z | guard disarm |
+| 7287576529 | 2026-11-30T18:15:24Z | guard disarm  |
 | 7288008558 | 2026-11-30T18:32:50Z | guard dequeue |
-| 7288009082 | 2026-11-30T18:32:52Z | guard disarm |
+| 7288009082 | 2026-11-30T18:32:52Z | guard disarm  |
 | 7290490666 | 2026-11-30T20:09:20Z | guard dequeue |
-| 7290491131 | 2026-11-30T20:09:21Z | guard disarm |
+| 7290491131 | 2026-11-30T20:09:21Z | guard disarm  |
 | 7294781962 | 2026-11-30T23:09:35Z | guard dequeue |
-| 7294782337 | 2026-11-30T23:09:36Z | guard disarm |
+| 7294782337 | 2026-11-30T23:09:36Z | guard disarm  |
 | 7318355715 | 2026-12-01T16:51:37Z | guard dequeue |
-| 7318356273 | 2026-12-01T16:51:38Z | guard disarm |
+| 7318356273 | 2026-12-01T16:51:38Z | guard disarm  |
 
 Guard notes are by d-sorggeneralagent; review/relay notes by d-sorgclaudeagent.
 UD 16080's newest page consists entirely of guard audit notes. Neither complete
