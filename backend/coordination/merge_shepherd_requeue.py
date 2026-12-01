@@ -3,7 +3,8 @@
 A merge_group failure leaves the PR's own checks green, so an armed PR is
 pushed back into the queue. Repeated unchanged deterministic failures, and a
 manual dequeue with no later retry authorization, stop that loop. Transient
-infrastructure failures do not.
+infrastructure failures do not. A manual dequeue that a newer independent
+exact-head PASS postdates is stale and stops holding (#4831).
 """
 
 from __future__ import annotations
@@ -562,17 +563,32 @@ def _truncated_comments_may_hide_hold(
     )
 
 
+def pass_supersedes_dequeue(*, dequeue_at: str, pass_at: str) -> bool:
+    """True when an independent exact-head PASS postdates a manual dequeue.
+
+    Pre: both stamps are UTC ``Z`` text; either may be empty.
+    Post: an empty or equal stamp supersedes nothing, so an unread verdict never releases
+    a hold (#4831).
+    """
+    return bool(pass_at) and bool(dequeue_at) and pass_at > dequeue_at
+
+
 def _manual_dequeue_without_authorization(
     *,
     head_committed_at: str,
     removals: Sequence[tuple[str, str]],
     comments: Sequence[tuple[str, str, str]],
+    superseding_pass_at: str = "",
 ) -> bool:
     """True when a manual dequeue has no later owner or Barb retry note.
 
     Pre: each comment is ``(created_at, author, body)`` and each removal is
-    ``(created_at, reason)``.
-    Post: an unauthorized later ``retry authorized`` comment leaves this True.
+    ``(created_at, reason)``; ``superseding_pass_at`` is the UTC stamp of the fresh
+    independent PASS at the live head, empty when the head has none.
+    Post: an unauthorized later ``retry authorized`` comment leaves this True. A PASS
+    recorded after the newest dequeue supersedes it, because the reviewer then has the
+    last word on that head; the PASS never overrules an owner unarmed instruction, which
+    :func:`suppression_detail` still checks after this returns False (#4831).
     """
     manual_at = [
         created_at
@@ -582,6 +598,8 @@ def _manual_dequeue_without_authorization(
     if not manual_at:
         return False
     latest = max(manual_at)
+    if pass_supersedes_dequeue(dequeue_at=latest, pass_at=superseding_pass_at):
+        return False
     return not any(
         created_at > latest and _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body)
         for created_at, author, body in comments
@@ -598,15 +616,18 @@ def suppression_detail(
     queue_history_truncated: bool = False,
     comments_truncated: bool = False,
     checks_truncated: bool = False,
+    superseding_pass_at: str = "",
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
     Pre: ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
     ``comments_truncated`` and ``checks_truncated`` come from connection ``pageInfo``.
+    ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
+    empty when the head has none.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
     truncated check runs on a merge-group suite, then fails closed. Then a
-    truncated timeline, then a
-    manual dequeue. An owner or Barb unarmed instruction holds across a new
+    truncated timeline, then a manual dequeue, which a PASS recorded after it
+    supersedes. An owner or Barb unarmed instruction holds across a new
     head until a later authorized retry.
     A truncated comment page fails closed when that instruction could be off-page.
     """
@@ -620,6 +641,7 @@ def suppression_detail(
         head_committed_at=head_committed_at,
         removals=removals,
         comments=comments,
+        superseding_pass_at=superseding_pass_at,
     ):
         return "manual_dequeue"
     if _owner_unarmed_active(comments):

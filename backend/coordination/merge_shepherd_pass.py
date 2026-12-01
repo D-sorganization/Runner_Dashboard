@@ -43,6 +43,7 @@ from coordination.merge_shepherd_exact_head import (
     collect_review_passes_from_comments,
     collect_review_passes_from_github_reviews,
     collect_review_passes_from_store,
+    superseding_pass_stamp,
 )
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
 from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_low_risk_line_cap
@@ -1024,6 +1025,13 @@ def node_to_candidate(
         comments,
         head_sha=head_sha,
         head_committed_at=head_committed_at,
+        superseding_pass_at=superseding_pass_stamp(
+            review_passes,
+            pr=number,
+            head_sha=head_sha,
+            now=now,
+            ttl_hours=review_pass_ttl_hours,
+        ),
     )
     return PRCandidate(
         repo=repo,
