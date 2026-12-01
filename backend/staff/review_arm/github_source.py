@@ -39,6 +39,7 @@ query($owner: String!, $name: String!, $after: String) {
         isDraft
         mergeable
         mergeStateStatus
+        reviewDecision
         headRefOid
         author { login }
         labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
@@ -150,6 +151,7 @@ class GitHubSource:
                 draft=node.get("isDraft", True),
                 mergeable=str(node.get("mergeable", "UNKNOWN")),
                 merge_state=str(node.get("mergeStateStatus", "UNKNOWN")),
+                review_decision=str(node.get("reviewDecision") or ""),
                 labels=tuple(str(row["name"]) for row in labels.get("nodes", [])),
                 armed=bool(node.get("autoMergeRequest")),
                 in_merge_queue=bool(node.get("mergeQueueEntry")),
