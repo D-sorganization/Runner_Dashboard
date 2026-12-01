@@ -16,6 +16,7 @@ for _sub in ("backend", "scripts"):
 
 import merge_shepherd_pass as msp  # noqa: E402
 from coordination.merge_shepherd import IneligibleReason, ShepherdAction, evaluate_pr_shepherd_eligibility  # noqa: E402
+from coordination.merge_shepherd_exact_head import HeadReviewPass  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
     CHECK_RUNS_PAGE_QUERY,
     CHECK_SUITES_PAGE_QUERY,
@@ -46,6 +47,9 @@ CONTROL_HEAD = "b" * 40
 HEAD_AT = "2026-11-24T21:50:00Z"
 SIGNATURE = "stale-generated-typescript+hash-seed"
 RUN_IDS = (45496778157, 45502515157, 45502515158, 45502515159)
+#: An approve recorded before the 23:07:31Z dequeue. One recorded after it is its own
+#: release (#4831), so the retry-authorization cases below need this older stamp.
+PASS_BEFORE_DEQUEUE = "2026-11-24T22:00:00Z"
 
 
 def _removal(at: str, reason: str) -> dict[str, str]:
@@ -134,8 +138,23 @@ def _control_node() -> dict:
     return _with_head(_open_pr_node(CONTROL_PR, paths=["docs/readme.md"]), CONTROL_HEAD, HEAD_AT)
 
 
-def _plan(nodes: list[dict]) -> tuple[list, list]:
-    passes = [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+def _plan_passes(nodes: list[dict], pass_at: str) -> list[HeadReviewPass]:
+    if not pass_at:
+        return [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+    return [
+        HeadReviewPass(
+            pr=int(node["number"]),
+            head_sha=str(node["headRefOid"]),
+            verdict="approve",
+            recorded_at=pass_at,
+        )
+        for node in nodes
+    ]
+
+
+def _plan(nodes: list[dict], *, pass_at: str = "") -> tuple[list, list]:
+    """Plan arms and disarms. ``pass_at`` ages the approve to that stamp instead of now."""
+    passes = _plan_passes(nodes, pass_at)
     arms, _, backoff = plan_repo_pass(
         REPO,
         nodes,
@@ -292,7 +311,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             }
         ]
     }
-    _, suppressed = _plan([node])
+    _, suppressed = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert [action.pr_number for action in suppressed] == [71]
     assert suppressed[0].detail == "manual_dequeue"
 
@@ -303,7 +322,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             "body": "retry authorized for this head",
         }
     )
-    _, released = _plan([node])
+    _, released = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert released == []
 
 
@@ -323,7 +342,7 @@ def test_unauthorized_comment_does_not_lift_a_manual_dequeue() -> None:
     }
     candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
     assert candidate.comment_bodies[-1][1] == "unrelated-commenter"
-    _, disarms = _plan([node])
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
@@ -381,7 +400,7 @@ def test_deceptive_login_does_not_lift_a_manual_dequeue() -> None:
         node = _manual_retry_node(number, login)
         candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
         assert candidate.comment_bodies[-1][1] == login
-        _, disarms = _plan([node])
+        _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
         assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 

@@ -15,6 +15,7 @@ from coordination.merge_shepherd_exact_head import (
     HeadReviewPass,
     pass_at_head,
     shepherd_arm_eligibility,
+    superseding_pass_stamp,
 )
 from coordination.merge_shepherd_holds import (
     MERGE_SHEPHERD_HOLD_LABELS,
@@ -22,7 +23,7 @@ from coordination.merge_shepherd_holds import (
     pr_title_indicates_hold,
 )
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
-from coordination.merge_shepherd_requeue import suppression_detail
+from coordination.merge_shepherd_requeue import pass_supersedes_dequeue, suppression_detail
 
 
 class _StrEnum(str, enum.Enum):  # noqa: UP042
@@ -232,18 +233,22 @@ def has_deterministic_failure_or_unauthorized_requeue(
     *,
     head_sha: str,
     head_committed_at: str = "",
+    superseding_pass_at: str = "",
 ) -> tuple[bool, str]:
     """Detect repeated deterministic failure, manual dequeue, or unarmed notes on an unchanged head (#4658).
 
     Suppression stands unless the owner or Barb authorizes a retry after the latest incident.
     A timeline dequeue is itself a manual dequeue. Comment phrases such as "deterministic failure"
-    count only when they also name this head.
+    count only when they also name this head. ``superseding_pass_at`` is the UTC stamp of the
+    fresh independent PASS at this head; when it postdates the newest dequeue the manual hold is
+    stale and lifts, while an unarmed instruction or a deterministic failure keeps holding (#4831).
     """
     head_prefix = head_sha[:7].lower() if head_sha else ""
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False
     incident_at: list[str] = []
+    manual_at: list[str] = []
     comment_rows: list[tuple[str, str, str]] = []
 
     for event in timeline_events:
@@ -259,6 +264,8 @@ def has_deterministic_failure_or_unauthorized_requeue(
             incident_at.append(created_at)
         if reason in _MANUAL_DEQUEUE_REASONS:
             manual_dequeue = True
+            if created_at:
+                manual_at.append(created_at)
 
     for comment in comments:
         if not isinstance(comment, Mapping):
@@ -272,6 +279,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
             manual_dequeue = True
             if created_at:
                 incident_at.append(created_at)
+                manual_at.append(created_at)
         if any(phrase in body_lower for phrase in _UNARMED_PHRASES):
             unarmed_direction = True
             if created_at:
@@ -305,7 +313,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
         return True, "unarmed_owner_direction"
     if deterministic_fail:
         return True, "deterministic_failure_unchanged_head"
-    if manual_dequeue:
+    if manual_dequeue and not pass_supersedes_dequeue(
+        dequeue_at=max(manual_at) if manual_at else "",
+        pass_at=superseding_pass_at,
+    ):
         return True, "manual_dequeue_without_authorization"
     return False, ""
 
@@ -326,6 +337,13 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         queue_history_truncated=candidate.queue_history_truncated,
         comments_truncated=candidate.comments_truncated,
         checks_truncated=candidate.checks_truncated,
+        superseding_pass_at=superseding_pass_stamp(
+            candidate.review_passes,
+            pr=candidate.pr_number,
+            head_sha=candidate.head_sha,
+            now=candidate.now,
+            ttl_hours=candidate.review_pass_ttl_hours,
+        ),
     )
 
 
