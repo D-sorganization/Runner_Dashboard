@@ -162,6 +162,9 @@ def test_verdict_phase_runs_before_intake_and_updates_times(tmp_path: Path) -> N
 def test_settings_host_is_the_enable_flag_with_kill_switch() -> None:
     from staff.review_arm.settings import Settings
 
+    # RD #4809: the dispatch cap stays at 5 until Board Item A liveness holds >=8/12 green.
+    assert Settings().max_dispatch == 5
+    assert Settings.from_env({}, machine="hub-a").max_dispatch == 5
     assert Settings.from_env({"RD_REVIEW_ARM_HOST": "hub-a"}, machine="hub-a").enabled
     assert not Settings.from_env({"RD_REVIEW_ARM_HOST": "hub-a"}, machine="worker-b").enabled
     assert not Settings.from_env({"RD_REVIEW_ARM_HOST": "hub-a", "RD_REVIEW_ARM_ENABLED": "0"}, machine="hub-a").enabled
