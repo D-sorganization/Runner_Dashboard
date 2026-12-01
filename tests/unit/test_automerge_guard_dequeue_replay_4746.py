@@ -35,7 +35,7 @@ REPO = "o/r"
 PR = 7
 HEAD = "aabbccddeeff001122334455667788990011aabb"  # pragma: allowlist secret
 ARRIVED = "2026-11-27T09:00:00Z"
-EOF_STDERR = "gh: Post \"https://api.github.com/graphql\": unexpected EOF"
+EOF_STDERR = 'gh: Post "https://api.github.com/graphql": unexpected EOF'
 
 
 def _completed(stdout: str = "", returncode: int = 0, stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -151,7 +151,10 @@ class MergeQueueGh:
         if "/pulls/" in joined and "/commits" in joined:
             return _completed(stdout=json.dumps([{"commit": {"message": "feat: x"}}]))
         if "--jq" in argv and ".auto_merge != null" in joined:
-            return _completed(stdout="true" if self.auto_merge_on else "false")
+            # ``read_merge_disposition`` asks for [state, armed] as TSV (#4821);
+            # ``_auto_merge_present`` still settles on the bare boolean alone.
+            armed = "true" if self.auto_merge_on else "false"
+            return _completed(stdout=f"open\t{armed}" if "@tsv" in joined else armed)
         if "/pulls/" in joined:
             return _completed(stdout=json.dumps(self.pull))
         raise AssertionError(f"unexpected gh call: {joined}")

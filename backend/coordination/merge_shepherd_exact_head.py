@@ -13,6 +13,16 @@ from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normal
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
+#: Reviewer outcomes that settle a head: an approval, or an objection naming a defect.
+#:
+#: ``escalate`` is deliberately absent. It is what a reviewer emits when the review never
+#: ran — RD #4821 replayed three of them, each ending in a DNS or connectivity failure and
+#: stating "no code findings established" — so it carries no judgement about the head.
+#: Recording it as a veto let the merge guard dequeue PRs nobody had rejected, and because
+#: the hub relay is not an independent provider its row was the only one the ledger held,
+#: which made the fabricated rejection stick.
+DETERMINED_VERDICTS = frozenset({"approve", "changes"})
+
 
 @dataclass(frozen=True)
 class HeadReviewPass:
@@ -257,7 +267,7 @@ def collect_review_passes_from_store(
             verdict = parse_review_verdict(str(getattr(rec, "last_line", "") or ""))
         if verdict.status != "succeeded" or not verdict.pr_number or not verdict.head_sha:
             continue
-        if verdict.verdict not in {"approve", "changes", "escalate"}:
+        if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
         reviewer = _run_provider(rec)
@@ -371,7 +381,7 @@ def collect_review_passes_from_comments(
             continue
         if verdict.pr_number and int(verdict.pr_number) != pr:
             continue
-        if verdict.verdict not in {"approve", "changes", "escalate"}:
+        if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
         if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
@@ -404,7 +414,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         if match:
             return head_sha_matches(match.group(1), commit_sha)
     verdict = parse_review_verdict(unquoted)
-    if verdict.status == "succeeded" and verdict.verdict in {"changes", "escalate"}:
+    if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
         r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",

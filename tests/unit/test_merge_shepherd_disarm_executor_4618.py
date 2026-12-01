@@ -30,7 +30,10 @@ class ShepherdDisarmGh:
         self.calls.append(cmd)
         joined = " ".join(cmd)
         if "--jq" in cmd and ".auto_merge != null" in joined:
-            return _completed("true" if self.auto_merge_on and not self.deleted else "false")
+            # ``read_merge_disposition`` asks for [state, armed] as TSV (#4821);
+            # ``_auto_merge_present`` still settles on the bare boolean alone.
+            armed = "true" if self.auto_merge_on and not self.deleted else "false"
+            return _completed(f"open\t{armed}" if "@tsv" in joined else armed)
         if "/timeline" in joined:
             if "added_to_merge_queue" in joined:
                 return _completed("\n".join(["added_to_merge_queue"] if self.in_merge_queue else []))
