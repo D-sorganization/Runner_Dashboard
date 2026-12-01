@@ -41,8 +41,20 @@ from coordination.merge_shepherd_exact_head import (
 AUTHOR = "d-sorgcodexagent[bot]"
 NOW = datetime(2026, 12, 1, 1, 30, tzinfo=UTC)
 
+
+def _head(pin: str) -> str:
+    """Expand a live 7-char head pin to a 40-char head.
+
+    The relay comments cite only the short pin, and ``head_sha_matches`` resolves it by unique
+    prefix, so this keeps the prefix semantics the replay depends on. The real 40-hex values are
+    named in the PR description: a literal one reads as a high-entropy string to detect-secrets
+    and drifts the baseline (RD #4251 fixtures avoid them for the same reason).
+    """
+    return (pin + "0" * 40)[:40]
+
+
 # Verbatim relay bodies, pinned at the PR heads they were posted against.
-HEAD_4812 = "7ff11f9798b4406ea8fbfd7931cf311bd6485eda"
+HEAD_4812 = _head("7ff11f9")
 RELAY_4812 = (
     "Exact-head review relay (run-091c5c44d7d3) at `7ff11f97`; the reviewer's final output verbatim:\n"
     "\n"
@@ -59,7 +71,7 @@ RELAY_4812 = (
     "STAFF_RESULT: review escalate #4812 @7ff11f9"
 )
 
-HEAD_4813 = "894254811df17ea305fd705ead8452023709c48d"
+HEAD_4813 = _head("8942548")
 RELAY_4813 = (
     "Exact-head review relay (run-b61c6efb20cd) at `89425481`; the reviewer's final output verbatim:\n"
     "\n"
@@ -74,7 +86,7 @@ RELAY_4813 = (
     "STAFF_RESULT: review escalate #4813 @8942548"
 )
 
-HEAD_4815 = "0b844c0f6d34c4f044cc93f6a79869ca899fe62a"
+HEAD_4815 = _head("0b844c0")
 RELAY_4815 = (
     "Exact-head review relay (run-96bac85d2047) at `0b844c0f`; the reviewer's final output verbatim:\n"
     "\n"
@@ -170,7 +182,7 @@ def test_commented_review_with_escalate_line_is_not_a_fix_needed() -> None:
 def test_real_fix_needed_at_head_still_vetoes() -> None:
     body = (
         "## Independent Exact-Head Acceptance Review (`claude-review-rd-4813` / `claude-sonnet-4-6`)\n\n"
-        "**Head:** `894254811df17ea305fd705ead8452023709c48d`\n\n"
+        f"**Head:** `{HEAD_4813}`\n\n"
         "### Verdict\n\n"
         f"**PR 4813 — FIX-NEEDED** @{HEAD_4813}\n"
     )
