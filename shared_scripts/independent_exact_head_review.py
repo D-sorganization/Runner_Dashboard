@@ -295,23 +295,78 @@ def _parse_stamp(stamp: str) -> datetime | None:
     return parsed.astimezone(UTC) if parsed.tzinfo else None
 
 
+def _publisher_key(model: str, login: str) -> tuple[str, str]:
+    """Identity a withdrawal is filed under: its model token *and* its publishing App login.
+
+    A retraction has to be matched to the objection it answers, and #4804 put several App bots on
+    the trusted list whose comments can name the same self-declared model token. The login is the
+    half the commenter cannot forge, so it belongs in the identity; ``""`` is a real key, naming a
+    verdict row recorded with no publisher at all.
+    """
+    return (normalize_model_token(model), normalize_model_token(login))
+
+
 def _latest_withdrawals(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
-) -> dict[str, tuple[datetime, str]]:
-    """Newest dated retraction per reviewer model token at ``head_sha``, as ``(stamp, login)``."""
-    latest: dict[str, tuple[datetime, str]] = {}
+) -> dict[tuple[str, str], datetime]:
+    """Newest dated retraction per ``(model, login)`` publisher at ``head_sha``.
+
+    Keying by model alone lost a retraction whenever two trusted bots published a WITHDRAWN naming
+    the same model token: only the later stamp survived, so the first publisher's own retraction
+    was gone and its veto came back to life (#4818, relayed at RD#4805 ``bbe2c18a``).
+    """
+    latest: dict[tuple[str, str], datetime] = {}
     for row in reviews:
         if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
             continue
         stamp = _parse_stamp(row.created_at)
         if stamp is None:
             continue
-        model = normalize_model_token(row.reviewer_model)
-        if model not in latest or stamp > latest[model][0]:
-            latest[model] = (stamp, normalize_model_token(row.reviewer_login))
+        key = _publisher_key(row.reviewer_model, row.reviewer_login)
+        if key not in latest or stamp > latest[key]:
+            latest[key] = stamp
     return latest
+
+
+def _retirement_stamp(
+    row: IndependentHeadReview,
+    withdrawals: Mapping[tuple[str, str], datetime],
+) -> datetime | None:
+    """The retraction that answers veto ``row``, or ``None`` when nothing answers it.
+
+    Two publishers qualify: the one that filed the objection, matched on ``(model, login)``, and a
+    retraction recorded with no publisher at all, which keeps the model-only rule that predates
+    #4804. The later of the two governs; a retraction from a *different* bot naming the same model
+    answers nothing, which is what stops one trusted App from withdrawing another's veto.
+    """
+    stamps = [
+        withdrawals[key]
+        for key in (
+            _publisher_key(row.reviewer_model, row.reviewer_login),
+            (normalize_model_token(row.reviewer_model), ""),
+        )
+        if key in withdrawals
+    ]
+    return max(stamps) if stamps else None
+
+
+def _veto_is_retired(
+    row: IndependentHeadReview,
+    withdrawals: Mapping[tuple[str, str], datetime],
+) -> bool:
+    """True when ``row``'s objection at its head is cleared by the retraction answering it.
+
+    Two fail-closed conditions: the retraction has to answer *this* publisher (see
+    :func:`_retirement_stamp`), and it has to postdate the objection (#4782) — an equal timestamp
+    proves nothing about which came last.
+    """
+    stamp = _retirement_stamp(row, withdrawals)
+    if stamp is None:
+        return False
+    veto_stamp = _parse_stamp(row.created_at)
+    return veto_stamp is not None and veto_stamp < stamp
 
 
 def withdrawn_reviewer_models(
@@ -324,40 +379,24 @@ def withdrawn_reviewer_models(
     An unnamed retraction retires nothing, an undated one retires nothing, and — the
     ordering rule from #4782 — a WITHDRAWN recorded *before* the reviewer's own veto
     never clears it: retraction t=1 then objection t=2 leaves the objection standing.
-    A retraction can only retire an objection it postdates. Which objection a retraction
-    actually clears also needs its publisher, so arm paths read
-    :func:`unresolved_veto_at_head` instead of this model-token set.
+    A retraction can only retire an objection it postdates.
+
+    The model token is the only identity this set can return, so a model is listed only when
+    *every* objection filed under it is retired by its own publisher; a veto that another bot's
+    retraction cannot answer keeps the whole model out of the set. Callers that must know which
+    objection survives (arm paths) read :func:`unresolved_veto_at_head`, which is publisher-aware.
     """
     withdrawals = _latest_withdrawals(reviews, head_sha=head_sha)
-    retired = set(withdrawals)
+    retired = {model for model, _login in withdrawals}
     for row in reviews:
         if row.verdict not in VETO_VERDICTS or not head_sha_matches(row.head_sha, head_sha):
             continue
         model = normalize_model_token(row.reviewer_model)
         if model not in retired:
             continue
-        veto_stamp = _parse_stamp(row.created_at)
-        if veto_stamp is None or veto_stamp >= withdrawals[model][0]:
+        if not _veto_is_retired(row, withdrawals):
             retired.discard(model)
     return frozenset(retired)
-
-
-def _veto_is_retired(row: IndependentHeadReview, withdrawals: Mapping[str, tuple[datetime, str]]) -> bool:
-    """True when ``row``'s objection at its head is cleared by the retraction answering it.
-
-    Three fail-closed conditions: the retraction carries the objection's model token, it
-    postdates the objection (#4782), and — because #4804 let several App bots publish verdicts
-    — it came from the same App login, so one trusted bot cannot withdraw another's veto. A
-    retraction with no recorded publisher, or an objection with none, keeps the model-only rule.
-    """
-    found = withdrawals.get(normalize_model_token(row.reviewer_model))
-    if found is None:
-        return False
-    stamp, login = found
-    veto_stamp = _parse_stamp(row.created_at)
-    if veto_stamp is None or veto_stamp >= stamp:
-        return False
-    return not login or login == normalize_model_token(row.reviewer_login)
 
 
 def unresolved_veto_at_head(
