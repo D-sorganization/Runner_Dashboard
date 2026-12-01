@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "Runner_Dashboard",
-  "updated": "2026-11-04",
+  "updated": "2026-12-01",
   "records": [
     {
       "id": "DV-#2613",
@@ -77,6 +77,43 @@
       "reviewed_on": null,
       "record_url": null,
       "notes": "Code/doc slices merged (#3623 and follow-ons). Close #2511 after this live run is recorded with receipts."
+    },
+    {
+      "id": "DV-#4312",
+      "title": "Per-runner resource shaping: live single-host go/no-go measurement",
+      "origin_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/4312",
+      "origin_state": "open",
+      "disposition": "retain",
+      "retained_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/4312",
+      "blocked_on": ["physical_measurement", "human_trial"],
+      "validation_state": "blocked_external",
+      "justification": "The remaining acceptance is a written go/no-go with numbers plus no job-failure regressions, measured live over a 7-day baseline and a 7-day trial window on one runner host with the opt-in shaping drop-ins enabled; the optional .wslconfig phase additionally needs the owner's approval and a planned wsl --shutdown window. No coding agent can enable shaping on the operator's host or run the week-long measurement, and the harness's synthetic fixtures must never be mistaken for those numbers.",
+      "evidence": [
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/4312",
+        "https://github.com/D-sorganization/Runner_Dashboard/pull/4485",
+        "docs/runbooks/resource-shaping-trial.md",
+        "config/resource-shaping-trial.json",
+        "deploy/configure-runner-resource-shaping.sh"
+      ],
+      "resource_prerequisites": [
+        "One operator-approved trial host running the systemd-managed runner service",
+        "A 7-day baseline window followed by a 7-day trial window measured through python -m deploy.resource_shaping_trial",
+        "Owner approval plus a planned wsl --shutdown window for the optional .wslconfig phase"
+      ],
+      "acceptance_criteria": [
+        "A written go/no-go with numbers is posted on issue #4312 after the baseline and trial windows complete.",
+        "No job-failure regressions during the trial window: job durations, timeouts and OOM kills stay within the runbook tolerances against the baseline.",
+        "Interactive latency stays within the runbook tolerances.",
+        "The optional .wslconfig phase (autoMemoryReclaim=gradual with memory and processors caps) is decided only after owner approval."
+      ],
+      "reopen_criteria": [
+        "The owner schedules the single-host trial; the measured go/no-go is then recorded on the retained issue with receipts, resolving this record."
+      ],
+      "discovery": "manual_review",
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "record_url": null,
+      "notes": "Tooling shipped on main via merged PR #4485 (systemd drop-ins, installer, measurement harness, runbook; default off). Live enablement remains a separate operator action under the deployment hold tracked on #2657. The issue stays open until the go/no-go is recorded."
     }
   ]
 }
