@@ -17,7 +17,7 @@ for _sub in ("backend",):
 
 from coordination.merge_shepherd_requeue import suppression_detail  # noqa: E402
 
-_HEAD_SHA = "aabbccdd1122334455667788990011223344556677"
+_HEAD_SHA = "aabbccdd1122334455667788990011223344556677"  # pragma: allowlist secret
 _HEAD_AT = "2026-11-20T13:00:00Z"
 _DEQUEUE_AT = "2026-11-20T13:39:00Z"
 _REVIEW_AT = "2026-11-20T13:54:00Z"
