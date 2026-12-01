@@ -414,6 +414,14 @@ def test_parse_repo_shorthand_does_not_split_words() -> None:
 
 
 @pytest.mark.unit
+def test_parse_unknown_shorthand_is_not_bare_number_for_nearby_repo() -> None:
+    """``TP#42`` is an unknown shorthand, not a bare ``#42`` for the repo named nearby (#4810)."""
+    assert parse_issue_refs("Runner_Dashboard: TP#42 and RD#7") == [
+        IssueRef(owner="D-sorganization", repo="Runner_Dashboard", number=7)
+    ]
+
+
+@pytest.mark.unit
 @pytest.mark.asyncio
 async def test_block_labels_unresolved_repo_shorthand_unverified() -> None:
     async def fake_gh_api(endpoint: str) -> dict[str, Any]:
@@ -465,6 +473,40 @@ async def test_unverified_label_survives_block_truncation() -> None:
     assert block is not None
     assert "UNVERIFIED" in block
     assert len(block) <= 400
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_block_labels_unknown_shorthand_unverified_next_to_repo_name() -> None:
+    """A nearby repo name must not silently absorb an unknown shorthand (#4810 BLOCKING-1)."""
+    endpoints: list[str] = []
+
+    async def fake_gh_api(endpoint: str) -> dict[str, Any]:
+        endpoints.append(endpoint)
+        return {"title": "t", "state": "open", "labels": [], "body": "b"}
+
+    fetch = IssueFetcher(gh_api=fake_gh_api, gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("Runner_Dashboard: TP#42 and RD#7", fetch=fetch)
+
+    assert block is not None
+    assert "UNVERIFIED" in block
+    assert "TP#42" in block
+    assert "### D-sorganization/Runner_Dashboard#42" not in block
+    assert endpoints == ["repos/D-sorganization/Runner_Dashboard/issues/7"]
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_block_warns_when_no_named_reference_resolves() -> None:
+    """An entirely unresolved message returns an UNVERIFIED block, not None (#4810 BLOCKING-2)."""
+    fetch = IssueFetcher(gh_api=AsyncMock(), gh_api_raw=AsyncMock())
+    block = await build_referenced_items_block("Decide TP#42", fetch=fetch)
+
+    assert block is not None
+    assert block.startswith("## Referenced items")
+    assert "UNVERIFIED" in block
+    assert "TP#42" in block
+    fetch.gh_api.assert_not_called()
 
 
 @pytest.mark.unit
