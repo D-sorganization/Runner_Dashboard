@@ -5,11 +5,14 @@ Gate for moving collation off the per-merge path to a daily/release cadence:
 audits every fragment at a git ref against the SPEC.md change log and the
 merged-PR stream, with zero data loss (pure read-only git plumbing:
 ``ls-tree``, ``cat-file --batch``, ``log``, ``show``; nothing is written,
-deleted or moved). Each fragment resolves the commit that added it and the
-``(#N)`` in that subject -- the fallback the collate workflow uses before
-``commits/<sha>/pulls`` -- plus whether a SPEC row ``#<pr>`` already covers
-it. Orphans (``malformed``, ``pr_unresolved``, ``add_commit_missing``) are
-the fragments collation could never fold; they are listed, never touched.
+deleted or moved). Each fragment resolves the commit that added it and its
+merged PR the way ``collate-changes.yml`` does: the add-commit ``(#N)``
+subject first (offline), then the ``commits/<sha>/pulls`` API lookup for
+fragments the subject cannot resolve, so a valid merged fragment without a
+subject marker is never reported as an orphan. Plus whether a SPEC row
+``#<pr>`` already covers it. Orphans (``malformed``, ``pr_unresolved``,
+``add_commit_missing``) are the fragments collation could never fold; they
+are listed, never touched.
 
 Exit ``0`` zero orphans, ``1`` orphans found, ``2`` unauditable repository.
 
@@ -23,7 +26,7 @@ import json
 import re
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -94,10 +97,18 @@ class RepoAudit:
         return {status: sum(1 for a in self.audits if a.status == status) for status in STATUS_ORDER}
 
 
-def classify(text: str, name: str, add: tuple[str, str] | None, spec_rows: Mapping[str, str]) -> FragmentAudit:
+def classify(
+    text: str,
+    name: str,
+    add: tuple[str, str] | None,
+    spec_rows: Mapping[str, str],
+    pr_resolver: Callable[[str], int | None] | None = None,
+) -> FragmentAudit:
     """Classify ``text`` (file ``name``) with its add ``(sha, subject)`` or ``None``.
 
     ``spec_rows`` maps change-log keys (``#<pr>``) to summary text.
+    ``pr_resolver`` is the workflow's ``commits/<sha>/pulls`` fallback, consulted
+    only when the subject carries no ``(#N)`` marker.
     """
     fragment, errors = schema.parse(text, Path(name).name)
     if errors:
@@ -105,12 +116,16 @@ def classify(text: str, name: str, add: tuple[str, str] | None, spec_rows: Mappi
     assert fragment is not None
     if add is None:
         return FragmentAudit(name, fragment.issue, None, "add_commit_missing", "no adding commit found at the ref")
-    _sha, subject = add
+    sha, subject = add
     match = PR_SUBJECT.search(subject)
-    if match is None:
-        detail = f"add-commit subject carries no '(#N)': {subject!r}"
-        return FragmentAudit(name, fragment.issue, None, "pr_unresolved", detail)
-    pr = int(match.group(1))
+    pr: int | None
+    if match is not None:
+        pr = int(match.group(1))
+    else:
+        pr = pr_resolver(sha) if pr_resolver is not None else None
+        if pr is None:
+            detail = f"subject carries no '(#N)' and no merged PR via commits/<sha>/pulls: {subject!r}"
+            return FragmentAudit(name, fragment.issue, None, "pr_unresolved", detail)
     row = spec_rows.get(f"#{pr}")
     if row is None:
         return FragmentAudit(name, fragment.issue, pr, "pending_fold")
@@ -132,6 +147,58 @@ def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProc
     if check and proc.returncode != 0:
         raise AuditError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
     return proc
+
+
+_ORIGIN_SLUG = re.compile(r"[:/]([^/]+)/([^/]+?)(?:\.git)?/?$")
+
+
+def first_merged_pr(rows: Sequence[Mapping[str, object]]) -> int | None:
+    """Mirror the workflow filter ``[.[] | select(.merged_at != null)][0].number``."""
+    for row in rows:
+        if row.get("merged_at"):
+            number = row.get("number")
+            return number if isinstance(number, int) else None
+    return None
+
+
+def repo_slug(root: Path) -> str | None:
+    """``owner/repo`` of ``origin`` -- the workflow's ``REPO_SLUG``; ``None`` if absent."""
+    url = _git(root, "remote", "get-url", "origin", check=False).stdout.strip()
+    match = _ORIGIN_SLUG.search(url)
+    return f"{match.group(1)}/{match.group(2)}" if match else None
+
+
+def gh_pr_lookup(root: Path) -> Callable[[str], int | None] | None:
+    """Build the ``commits/<sha>/pulls`` resolver the collate workflow runs first.
+
+    Subject-first here (workflow is API-first) keeps a 1,600-fragment audit from
+    becoming 1,600 API calls -- fleet network hygiene -- and the two orders agree
+    whenever the squash subject carries the marker, so the API is consulted only
+    for fragments that would otherwise be reported as ``pr_unresolved`` orphans.
+    ``None`` when no origin slug resolves: the audit stays runnable offline.
+    """
+    slug = repo_slug(root)
+    if slug is None:
+        return None
+
+    def lookup(sha: str) -> int | None:
+        try:
+            proc = subprocess.run(
+                ["gh", "api", f"repos/{slug}/commits/{sha}/pulls"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode != 0:
+                return None
+            return first_merged_pr(json.loads(proc.stdout))
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
+    return lookup
 
 
 def fragment_blobs(root: Path, ref: str, directory: str = schema.CHANGES_DIR) -> dict[str, str]:
@@ -207,8 +274,18 @@ def spec_rows_at(root: Path, ref: str) -> dict[str, str]:
     return {row.key: row.summary for row in changelog.rows}
 
 
-def audit_repo(root: Path, ref: str = "HEAD", label: str = "") -> RepoAudit:
-    """Reconcile every pending fragment of ``root`` at ``ref``. Reads only."""
+def audit_repo(
+    root: Path,
+    ref: str = "HEAD",
+    label: str = "",
+    *,
+    pr_resolver: Callable[[str], int | None] | None = None,
+) -> RepoAudit:
+    """Reconcile every pending fragment of ``root`` at ``ref``. Reads only.
+
+    ``pr_resolver`` overrides the ``commits/<sha>/pulls`` fallback; ``None`` builds
+    the gh-backed one and degrades to subject-only when no origin slug resolves.
+    """
     audit = RepoAudit(label=label or root.name, root=root, ref=ref)
     if not (root / ".git").exists():
         audit.error = f"{root}: not a git repository"
@@ -223,9 +300,10 @@ def audit_repo(root: Path, ref: str = "HEAD", label: str = "") -> RepoAudit:
         return audit
     texts = fragment_blobs(root, ref)
     added = added_subjects(root, ref)
+    resolver = pr_resolver if pr_resolver is not None else gh_pr_lookup(root)
     for path, text in sorted(texts.items()):
         add = added.get(path) or fallback_added_subject(root, ref, path)
-        audit.audits.append(classify(text, path, add, rows))
+        audit.audits.append(classify(text, path, add, rows, resolver))
     return audit
 
 
@@ -249,6 +327,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="emit the machine-readable report instead of text")
     parser.add_argument("--max-list", type=int, default=50, help="cap on printed orphan lines per repo")
     args = parser.parse_args(argv)
+    if not args.repo:
+        parser.error("--repo NAME=PATH is required; auditing zero repositories is not a pass")
 
     audits = [audit_repo(root, args.ref, label) for label, root in _parse_repos(args.repo)]
     failed = [a for a in audits if a.error]

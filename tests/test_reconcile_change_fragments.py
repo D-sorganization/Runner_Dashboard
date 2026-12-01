@@ -152,3 +152,58 @@ def test_main_reports_json_and_exit_codes(repo: Path, capsys: pytest.CaptureFixt
 def test_main_missing_repo_exits_2(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     assert rcf.main(["--repo", f"gone={tmp_path / 'nope'}"]) == 2
     assert "not a git repository" in capsys.readouterr().out
+
+
+# merged-PR resolution mirrors collate-changes.yml (PR #4815 exact-head review, run-96bac85d2047)
+
+
+def test_first_merged_pr_mirrors_workflow_jq() -> None:
+    unmerged = {"number": 5, "merged_at": None}
+    merged = {"number": 9, "merged_at": "2026-11-30T12:00:00Z"}
+    assert rcf.first_merged_pr([unmerged, merged]) == 9
+    assert rcf.first_merged_pr([unmerged]) is None
+    assert rcf.first_merged_pr([]) is None
+
+
+def test_repo_slug_parses_origin_urls(repo: Path) -> None:
+    _git(repo, "remote", "add", "origin", "https://github.com/ACME/widget.git")
+    assert rcf.repo_slug(repo) == "ACME/widget"
+    _git(repo, "remote", "set-url", "origin", "git@github.com:ACME/widget")
+    assert rcf.repo_slug(repo) == "ACME/widget"
+    assert rcf.repo_slug(repo.parent) is None
+
+
+def test_pulls_api_fallback_clears_false_orphan(repo: Path) -> None:
+    _commit_fragment(repo, "303-manual.md", UNRESOLVED, "chore: dropped straight in")
+
+    def resolver(sha: str) -> int | None:
+        assert sha, "the add-commit sha must reach the commits/<sha>/pulls lookup"
+        return 777
+
+    audit = rcf.audit_repo(repo, "HEAD", "unit", pr_resolver=resolver)
+    assert audit.orphans == []
+    assert (audit.audits[0].status, audit.audits[0].pr) == ("pending_fold", 777)
+
+
+def test_subject_marker_skips_api_lookup(repo: Path) -> None:
+    _commit_fragment(repo, "202-new.md", PENDING, "feat: new thing (#202)")
+
+    def resolver(sha: str) -> int | None:
+        raise AssertionError("commits/<sha>/pulls must not be queried when the subject carries (#N)")
+
+    audit = rcf.audit_repo(repo, "HEAD", "unit", pr_resolver=resolver)
+    assert audit.orphans == []
+    assert audit.audits[0].pr == 202
+
+
+def test_api_miss_still_orphans(repo: Path) -> None:
+    _commit_fragment(repo, "303-manual.md", UNRESOLVED, "chore: dropped straight in")
+    audit = rcf.audit_repo(repo, "HEAD", "unit", pr_resolver=lambda sha: None)
+    assert [a.status for a in audit.orphans] == ["pr_unresolved"]
+
+
+def test_main_without_repo_is_rejected(capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as refused:
+        rcf.main(["--json"])
+    assert refused.value.code == 2
+    assert '"pass": true' not in capsys.readouterr().out
