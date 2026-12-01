@@ -263,3 +263,38 @@ def test_main_exits_nonzero_when_arm_fails_silent_green_prevention(
 
     code = msp.main(["--json"])
     assert code == 1
+
+
+def test_graphql_fetches_older_comment_page_before_evaluation(monkeypatch):
+    def page(ids, previous=False):
+        return {
+            "totalCount": 12,
+            "nodes": [{"id": str(i)} for i in ids],
+            "pageInfo": {"hasPreviousPage": previous, "hasNextPage": False, "startCursor": "older"},
+        }
+
+    node = {"number": 4807, "comments": page(range(2, 12), True)}
+    monkeypatch.setattr(
+        msp,
+        "_read_open_pr_pages",
+        lambda *a, **k: (
+            [{"nodes": [node], "pageInfo": {"hasNextPage": False}}],
+            {"armedPullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}}},
+        ),
+    )
+    calls = []
+
+    def runner(cmd):
+        import subprocess
+
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd, 0, json.dumps({"data": {"repository": {"pullRequest": {"comments": page(range(2))}}}}), ""
+        )
+
+    payload = msp._graphql("D-sorganization", "Runner_Dashboard", runner=runner)
+    comments = payload["repository"]["pullRequests"]["nodes"][0]["comments"]
+    assert len(comments["nodes"]) == 12
+    assert len(calls) == 1
+    assert "number=4807" in calls[0]
+    assert "after=older" in calls[0]

@@ -214,8 +214,10 @@ _OPEN_PR_NODE_SELECTION = """        number
           }
         }
         comments(last: 10) {
-          pageInfo { hasPreviousPage hasNextPage }
+          totalCount
+          pageInfo { hasPreviousPage hasNextPage startCursor }
           nodes {
+            id
             body
             createdAt
             author { login }
