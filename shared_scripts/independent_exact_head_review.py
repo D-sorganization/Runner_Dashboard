@@ -428,16 +428,21 @@ def unresolved_veto_at_head(
     return min(vetoes, key=lambda row: row.created_at or "")
 
 
-def latest_independent_verdict_at_head(
+def latest_independent_verdict_record_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
     author_model: str,
-) -> tuple[str | None, str]:
-    """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
+) -> tuple[IndependentHeadReview | None, str]:
+    """The verdict row governing ``head_sha``, or ``None`` with the reason.
+
+    Same selection as :func:`latest_independent_verdict_at_head` (a standing
+    objection outranks a later PASS), but returns the row itself so an arm gate
+    can cite *when* the verdict was recorded (#4831).
+    """
     veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
-        return veto.verdict, veto.html_url
+        return veto, veto.html_url
     eligible = [
         row
         for row in reviews
@@ -449,7 +454,20 @@ def latest_independent_verdict_at_head(
     if not eligible:
         return None, "no_independent_verdict_at_head"
     latest = max(eligible, key=lambda row: row.created_at or "")
-    return latest.verdict, latest.html_url
+    return latest, latest.html_url
+
+
+def latest_independent_verdict_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+) -> tuple[str | None, str]:
+    """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
+    row, detail = latest_independent_verdict_record_at_head(
+        reviews, head_sha=head_sha, author_model=author_model
+    )
+    return (row.verdict if row is not None else None), detail
 
 
 def _unbound_fix_needed_reasons(
