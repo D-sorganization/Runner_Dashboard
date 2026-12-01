@@ -269,6 +269,93 @@ def complete_check_suites(
     return copied
 
 
+# A merge-group run connection is walked per suite like the suite pages: five
+# extra pages of 20 is 120 runs; anything still unread fails closed (#4817).
+MAX_CHECK_RUN_PAGES = 5
+
+
+def append_check_run_page(connection: Mapping[str, Any], page: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``connection`` with ``page`` runs appended and a forward-only ``pageInfo``.
+
+    Pre: both arguments are check-run connections.
+    Post: runs already on ``connection`` stay first. The result holds every run
+    since the connection head, so ``hasPreviousPage`` is cleared — it would
+    otherwise make a completed walk look truncated forever. A page with no
+    ``pageInfo`` is unread: nothing is appended and the prior ``pageInfo``
+    stands, keeping the removal fail-closed.
+    """
+    nodes = [run for run in (connection.get("nodes") or []) if isinstance(run, Mapping)]
+    raw_info = page.get("pageInfo") if isinstance(page, Mapping) else None
+    if not isinstance(raw_info, Mapping):
+        return {"nodes": nodes, "pageInfo": dict(connection.get("pageInfo") or {})}
+    extra = page.get("nodes") or ()
+    nodes.extend(run for run in extra if isinstance(run, Mapping))
+    return {
+        "nodes": nodes,
+        "pageInfo": {
+            "hasNextPage": bool(raw_info.get("hasNextPage")),
+            "endCursor": raw_info.get("endCursor"),
+            "hasPreviousPage": False,
+        },
+    }
+
+
+def complete_check_runs(
+    event: Mapping[str, Any],
+    fetch_page: Callable[[str, str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Follow ``checkRuns`` pages for every explicit merge-group suite.
+
+    Pre: ``fetch_page(suite_id, end_cursor)`` returns one check-run connection
+    for the global CheckSuite id.
+    Post: a suite with no truncation is returned untouched, so a non-merge-group
+    or already-complete suite costs no request. A suite without ``id``, without
+    ``endCursor``, or with an unreadable page keeps ``hasNextPage`` set, so the
+    removal fails closed exactly as before #4817. At most ``MAX_CHECK_RUN_PAGES``
+    extra fetches per suite.
+    """
+    copied = dict(event)
+    before = copied.get("beforeCommit")
+    if not isinstance(before, Mapping):
+        return copied
+    suites = before.get("checkSuites")
+    if not isinstance(suites, Mapping):
+        return copied
+    new_suites: list[Any] = []
+    for suite in suites.get("nodes") or []:
+        if not isinstance(suite, Mapping):
+            new_suites.append(suite)
+            continue
+        runs = suite.get("checkRuns")
+        if (
+            not _explicit_merge_group(suite)
+            or not isinstance(runs, Mapping)
+            or not _page_truncated(runs.get("pageInfo"))
+        ):
+            new_suites.append(suite)
+            continue
+        suite_id = _text(suite.get("id"))
+        current = dict(runs)
+        for _ in range(MAX_CHECK_RUN_PAGES):
+            info = current.get("pageInfo")
+            if not isinstance(info, Mapping) or not info.get("hasNextPage"):
+                break
+            cursor = _text(info.get("endCursor"))
+            if not suite_id or not cursor:
+                break
+            page = fetch_page(suite_id, cursor)
+            if not isinstance(page, Mapping) or not isinstance(page.get("pageInfo"), Mapping):
+                break
+            current = append_check_run_page(current, page)
+        updated = dict(suite)
+        updated["checkRuns"] = current
+        new_suites.append(updated)
+    before = dict(before)
+    before["checkSuites"] = dict(suites, nodes=new_suites)
+    copied["beforeCommit"] = before
+    return copied
+
+
 def attach_removal_checks(
     node: Mapping[str, Any],
     detail_events: Sequence[Mapping[str, Any]],

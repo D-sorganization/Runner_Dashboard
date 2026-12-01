@@ -48,6 +48,7 @@ from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normal
 from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_low_risk_line_cap
 from coordination.merge_shepherd_requeue import (
     attach_removal_checks,
+    complete_check_runs,
     complete_check_suites,
     evidence_from_node,
 )
@@ -315,10 +316,11 @@ query($owner: String!, $name: String!, $number: Int!) {
               checkSuites(first: 20) {
                 pageInfo { hasNextPage endCursor }
                 nodes {
+                  id
                   conclusion
                   workflowRun { event databaseId }
                   checkRuns(first: 20) {
-                    pageInfo { hasNextPage }
+                    pageInfo { hasNextPage endCursor }
                     nodes { name conclusion title summary }
                   }
                 }
@@ -340,14 +342,31 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
         checkSuites(first: 20, after: $after) {
           pageInfo { hasNextPage endCursor }
           nodes {
+            id
             conclusion
             workflowRun { event databaseId }
             checkRuns(first: 20) {
-              pageInfo { hasNextPage }
+              pageInfo { hasNextPage endCursor }
               nodes { name conclusion title summary }
             }
           }
         }
+      }
+    }
+  }
+}
+"""
+
+# A merge-group suite can carry far more runs than one page (RD#4817: UpstreamDrift
+# commits top 50-100 runs, and page one alone made ``checks_truncated`` lie).
+# ``CheckSuite`` is a Node, so a later run page is addressed by the suite's global id.
+CHECK_RUNS_PAGE_QUERY = """
+query($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on CheckSuite {
+      checkRuns(first: 20, after: $after) {
+        pageInfo { hasNextPage endCursor }
+        nodes { name conclusion title summary }
       }
     }
   }
@@ -410,13 +429,16 @@ def enrich_open_pr_nodes(
     *,
     fetch_checks: Callable[[int], Sequence[Mapping[str, Any]]],
     fetch_suite_page: Callable[[str, str], Mapping[str, Any]],
+    fetch_run_page: Callable[[str, str], Mapping[str, Any]] | None = None,
 ) -> list[Any]:
-    """Attach per-PR removal checks and follow suite pages before eligibility.
+    """Attach per-PR removal checks and follow every check page before eligibility.
 
     Pre: ``fetch_checks(pr_number)`` returns removal events for that PR.
     ``fetch_suite_page(oid, cursor)`` returns one later check-suite page.
-    Post: a PR with no queue removal is unchanged. A removal's unread suite
-    page stays ``hasNextPage`` so eligibility fails closed.
+    ``fetch_run_page(suite_id, cursor)``, when given, returns one later check-run
+    page of that suite (#4817).
+    Post: a PR with no queue removal is unchanged. A removal's unread suite or
+    run page stays ``hasNextPage`` so eligibility fails closed.
     """
     enriched: list[Any] = []
     for node in nodes:
@@ -428,7 +450,10 @@ def enrich_open_pr_nodes(
         events: list[Any] = []
         for event in timeline.get("nodes") or []:
             if isinstance(event, Mapping):
-                events.append(complete_check_suites(event, fetch_suite_page))
+                completed = complete_check_suites(event, fetch_suite_page)
+                if fetch_run_page is not None:
+                    completed = complete_check_runs(completed, fetch_run_page)
+                events.append(completed)
             else:
                 events.append(event)
         timeline["nodes"] = events

@@ -20,6 +20,7 @@ if str(_BACKEND) not in sys.path:
 
 from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
+    CHECK_RUNS_PAGE_QUERY,
     CHECK_SUITES_PAGE_QUERY,
     COVERAGE_PARTIAL,
     DEFAULT_FETCH_BACKOFF_SEC,
@@ -62,29 +63,31 @@ _Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
 
 def _graphql_query(
     query: str,
-    owner: str,
-    name: str,
+    owner: str = "",
+    name: str = "",
     *,
     after: str | None = None,
     number: int | None = None,
     oid: str | None = None,
+    node_id: str | None = None,
     runner=_default_runner,
 ) -> Mapping[str, Any]:
-    cmd = [
-        "gh",
-        "api",
-        "graphql",
-        "-f",
-        f"query={query}",
-        "-f",
-        f"owner={owner}",
-        "-f",
-        f"name={name}",
-    ]
+    """Run one GraphQL document through ``gh``, passing only the variables it declares.
+
+    Pre: a query whose document does not name ``$owner``/``$name`` (the ``node(id:)``
+    run-page read, #4817) gets them only when the caller supplies them.
+    """
+    cmd = ["gh", "api", "graphql", "-f", f"query={query}"]
+    if owner:
+        cmd.extend(["-f", f"owner={owner}"])
+    if name:
+        cmd.extend(["-f", f"name={name}"])
     if number is not None:
         cmd.extend(["-F", f"number={number}"])
     if oid:
         cmd.extend(["-f", f"oid={oid}"])
+    if node_id:
+        cmd.extend(["-f", f"id={node_id}"])
     if after:
         cmd.extend(["-f", f"after={after}"])
     proc = runner(cmd)
@@ -105,17 +108,26 @@ def _repository(
     attempts: int = DEFAULT_PAGE_ATTEMPTS,
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
     sleep: Callable[[float], None] = time.sleep,
+    node_id: str | None = None,
+    root_key: str = "repository",
 ) -> Mapping[str, Any]:
-    """Read one page's ``repository`` block, retrying transport blips only.
+    """Read one page's ``repository`` (or ``node``) block, retrying transport blips only.
 
     Post: a Mapping, or an ``error_prefix`` OSError for every verdict — unparseable payload,
-    missing repository. A verdict is never retried, which is what keeps #4547's fail-closed
+    missing root block. A verdict is never retried, which is what keeps #4547's fail-closed
     polarity and #4788's checkpointed reads intact.
     """
     attempt = 1
     while True:
         try:
-            data = _graphql_query(query, owner, name, after=after, runner=runner)
+            data = _graphql_query(
+                query,
+                owner,
+                name,
+                after=after,
+                node_id=node_id,
+                runner=runner,
+            )
         except OSError as exc:
             if attempt >= max(1, attempts) or not is_retryable_fetch_error(str(exc)):
                 raise
@@ -123,10 +135,10 @@ def _repository(
             sleep(hint if hint is not None else backoff_sec * attempt)
             attempt += 1
             continue
-        repo = data.get("repository") if isinstance(data, Mapping) else None
-        if not isinstance(repo, Mapping):
-            raise OSError(f"{error_prefix}:missing_repository")
-        return repo
+        root = data.get(root_key) if isinstance(data, Mapping) else None
+        if not isinstance(root, Mapping):
+            raise OSError(f"{error_prefix}:missing_{root_key}")
+        return root
 
 
 def _read_open_pr_pages(
@@ -270,11 +282,38 @@ def _graphql(
         )
         return _check_suite_page(payload)
 
+    def fetch_run_page(suite_id: str, cursor: str) -> Mapping[str, Any]:
+        """One later check-run page of a merge-group suite (#4817).
+
+        A failed or unreadable page returns ``{}``, which leaves the suite's
+        ``hasNextPage`` set: that removal alone keeps the ``incomplete_check_page``
+        verdict instead of turning the whole repo into a scan error.
+        """
+        try:
+            payload = _repository(
+                CHECK_RUNS_PAGE_QUERY,
+                "",
+                "",
+                after=cursor,
+                node_id=suite_id,
+                error_prefix="check_runs_pagination_incomplete",
+                root_key="node",
+                runner=runner,
+                attempts=attempts,
+                backoff_sec=backoff_sec,
+                sleep=sleep,
+            )
+        except OSError as exc:
+            log.warning("merge shepherd could not read a check-run page of %s: %s", suite_id, exc)
+            return {}
+        return _check_runs_page(payload)
+
     refreshed = dict(stitch_connection_pages(pages))
     refreshed["nodes"] = enrich_open_pr_nodes(
         [node for node in (refreshed.get("nodes") or []) if isinstance(node, Mapping)],
         fetch_checks=fetch_checks,
         fetch_suite_page=fetch_suite_page,
+        fetch_run_page=fetch_run_page,
     )
     merged_repo["pullRequests"] = refreshed
     return {"repository": merged_repo}
@@ -295,6 +334,16 @@ def _check_suite_page(payload: Mapping[str, Any]) -> Mapping[str, Any]:
     if isinstance(suites, Mapping):
         return suites
     return {"nodes": [], "pageInfo": {"hasNextPage": True}}
+
+
+def _check_runs_page(node_block: Mapping[str, Any]) -> Mapping[str, Any]:
+    """One check-run connection from a resolved ``node(id:)`` block, or ``{}`` when unread.
+
+    Post: an empty mapping has no ``pageInfo``, so the walker stops and the
+    removal keeps its fail-closed truncation (#4817).
+    """
+    runs = node_block.get("checkRuns") if isinstance(node_block, Mapping) else {}
+    return runs if isinstance(runs, Mapping) else {}
 
 
 def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
