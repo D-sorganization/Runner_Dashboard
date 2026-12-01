@@ -23,7 +23,17 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from staff.review_arm.hub_port import COMMENT_LIMIT, RDHubPort, build_relay_body, relay_marker
+from staff.independent_exact_head_verdict import INDEPENDENT_REVIEW_MARKER
+from staff.review_arm import hub_port
+from staff.review_arm.hub_port import (
+    COMMENT_LIMIT,
+    ORG,
+    RDHubPort,
+    RelayPublisherMismatch,
+    build_relay_body,
+    relay_marker,
+    relay_publish_defect,
+)
 from staff.review_arm.ledger import Ledger
 from staff.review_arm.settings import Settings
 from staff.review_arm.verdicts import RunOutcome
@@ -204,25 +214,45 @@ class _Store:
         ]
 
 
-def _port(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store: _Store, name: str) -> tuple[RDHubPort, list[str]]:
+def _port(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    store: _Store,
+    name: str,
+    *,
+    author: str = HUB_LOGIN,
+    reads: list[str] | None = None,
+    notes: list[Any] | None = None,
+    stored_body: str | None = None,
+) -> tuple[RDHubPort, list[str]]:
     import gh_client
 
     posted: list[str] = []
 
     async def capture(_path: str, **kw: Any) -> dict[str, Any]:
         posted.append(str(kw["json"]["body"]))
-        return {}
+        return {"id": 991}
+
+    async def read_back(path: str) -> dict[str, Any]:
+        if reads is not None:
+            reads.append(path)
+        return {"id": 991, "user": {"login": author}, "body": posted[-1] if stored_body is None else stored_body}
 
     monkeypatch.setattr(gh_client, "post", capture)
+    monkeypatch.setattr(gh_client, "get", read_back)
+    monkeypatch.setattr(hub_port.time, "sleep", lambda _s: None)
     port = RDHubPort(
         settings=Settings(enabled=True, repos=("Runner_Dashboard",), ledger_path=tmp_path / name),
         ledger=Ledger(tmp_path / name),
         loop=asyncio.new_event_loop(),
         store=store,
-        notify=lambda *_a: None,
+        notify=(lambda *_a: None) if notes is None else (lambda *a: notes.append(a)),
     )
     monkeypatch.setattr(port, "_await", _drive, raising=False)
     return port, posted
+
+
+APPROVE_TEXT = f"no [BLOCKING] findings\nSTAFF_RESULT: review approve #{PR} @{HEAD[:7]}"
 
 
 def test_post_findings_publishes_the_marker_on_the_relayed_comment(
@@ -230,9 +260,7 @@ def test_post_findings_publishes_the_marker_on_the_relayed_comment(
 ) -> None:
     port, posted = _port(tmp_path, monkeypatch, _Store(MODEL), "l1.sqlite3")
 
-    port.post_findings(
-        "Runner_Dashboard", PR, HEAD, RUN, f"no [BLOCKING] findings\nSTAFF_RESULT: review approve #{PR} @{HEAD[:7]}"
-    )
+    port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
 
     assert len(posted) == 1
     row = _parse(posted[0])
@@ -244,9 +272,7 @@ def test_post_findings_is_unchanged_when_the_run_named_no_model(
 ) -> None:
     port, posted = _port(tmp_path, monkeypatch, _Store(""), "l2.sqlite3")
 
-    port.post_findings(
-        "Runner_Dashboard", PR, HEAD, RUN, f"no [BLOCKING] findings\nSTAFF_RESULT: review approve #{PR} @{HEAD[:7]}"
-    )
+    port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
 
     assert "Independent Exact-Head Acceptance Review" not in posted[0]
     assert posted[0].startswith(f"Exact-head review relay ({RUN}) at `{HEAD[:8]}`")
@@ -262,3 +288,67 @@ def test_post_findings_survives_an_unreadable_run(tmp_path: Path, monkeypatch: p
         f"Exact-head review relay ({RUN}) at `{HEAD[:8]}`; the reviewer's final output verbatim:\n\n"
         "whatever the reviewer said"
     ]
+
+
+# ── RM #3140: the stored comment's publisher, not the POST's word ────────────────────
+
+
+def test_relay_read_back_as_the_hub_bot_is_certified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hub-published marker is the one relay that Signal 5 can actually bind, so it passes quietly."""
+    reads: list[str] = []
+    notes: list[Any] = []
+    port, posted = _port(tmp_path, monkeypatch, _Store(MODEL), "l4.sqlite3", reads=reads, notes=notes)
+
+    port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
+
+    assert reads == [f"/repos/{ORG}/Runner_Dashboard/issues/comments/991"]
+    assert notes == [] and _parse(posted[0]) is not None
+
+
+def test_relay_published_under_a_personal_login_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The RD #4836 shape: the marker is on the thread, GitHub credits a human, and every gate ignores it.
+
+    ``gh_client`` falls back to the hub's ``GH_TOKEN`` when the App mint fails, so the write lands as
+    that personal login and Signal 5 drops it — yet today's relay still reports itself a success.
+    """
+    notes: list[Any] = []
+    port, posted = _port(tmp_path, monkeypatch, _Store(MODEL), "l5.sqlite3", author="dieterolson", notes=notes)
+
+    with pytest.raises(RelayPublisherMismatch, match="dieterolson"):
+        port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
+
+    assert INDEPENDENT_REVIEW_MARKER in posted[0]
+    assert notes and "relay_publisher_mismatch" in str(notes[0][1])
+
+
+def test_relay_without_a_marker_is_never_read_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A prose-only relay promises nothing bindable, so it certifies nothing and costs no extra read."""
+    reads: list[str] = []
+    port, _posted = _port(tmp_path, monkeypatch, _Store(""), "l6.sqlite3", reads=reads)
+
+    port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
+
+    assert reads == []
+
+
+def test_stored_marker_at_another_head_is_not_certified(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """GitHub stored a body that binds no PASS at the reviewed head: the relay must not claim one."""
+    stale = f"relay prose\n\n{_marker(head=_head('0bc4ff6'))}"
+    notes: list[Any] = []
+    port, _posted = _port(tmp_path, monkeypatch, _Store(MODEL), "l7.sqlite3", notes=notes, stored_body=stale)
+
+    with pytest.raises(RelayPublisherMismatch, match="head"):
+        port.post_findings("Runner_Dashboard", PR, HEAD, RUN, APPROVE_TEXT)
+
+    assert notes
+
+
+def test_defect_rules_are_pure_and_fail_closed() -> None:
+    assert relay_publish_defect({}, head=HEAD, marker="m") != ""
+    inert_human = {"user": {"login": "dieterolson"}, "body": _marker()}
+    assert "dieterolson" in relay_publish_defect(inert_human, head=HEAD, marker="m")
+    untrusted_bot = {"user": {"login": "dependabot[bot]"}, "body": _marker()}
+    assert relay_publish_defect(untrusted_bot, head=HEAD, marker="m") != ""
+    hub = {"user": {"login": HUB_LOGIN}, "body": _marker()}
+    assert relay_publish_defect(hub, head=HEAD, marker="m") == ""
+    assert relay_publish_defect(inert_human, head=HEAD, marker="") == ""
