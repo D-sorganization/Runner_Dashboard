@@ -301,14 +301,14 @@ def _strip_quoted_text(body: str) -> str:
     # Remove only quoted/backticked FIX-NEEDED or PASS @sha mentions (not arbitrary apostrophe prose).
     verdict_in_quotes = (
         r"(?<!Verdict:\s)(?<!Verdict: )"
-        r'["`][^"\n`]*(?:FIX-NEEDED|PASS)\s+@[0-9a-fA-F]{7,40}[^"\n`]*["`]'
+        r'["`][^"\n`]*(?:FIX-NEEDED|PASS)\s*@[0-9a-fA-F]{7,40}[^"\n`]*["`]'
     )
     text = re.sub(verdict_in_quotes, "", text, flags=re.IGNORECASE)
     return text
 
 
 _HOLD_VERDICT_RE = re.compile(
-    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s+@([0-9a-fA-F]{7,40})\b"
+    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@([0-9a-fA-F]{7,40})\b"
     r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -407,7 +407,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -417,7 +417,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -425,7 +425,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\b(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+        r"\b(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE,
     )
