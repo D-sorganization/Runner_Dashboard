@@ -134,8 +134,15 @@ def _control_node() -> dict:
     return _with_head(_open_pr_node(CONTROL_PR, paths=["docs/readme.md"]), CONTROL_HEAD, HEAD_AT)
 
 
-def _plan(nodes: list[dict]) -> tuple[list, list]:
-    passes = [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+def _plan(
+    nodes: list[dict],
+    review_passes: list | None = None,
+) -> tuple[list, list]:
+    passes = (
+        review_passes
+        if review_passes is not None
+        else [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+    )
     arms, _, backoff = plan_repo_pass(
         REPO,
         nodes,
@@ -292,7 +299,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             }
         ]
     }
-    _, suppressed = _plan([node])
+    _, suppressed = _plan([node], review_passes=[])
     assert [action.pr_number for action in suppressed] == [71]
     assert suppressed[0].detail == "manual_dequeue"
 
@@ -303,7 +310,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             "body": "retry authorized for this head",
         }
     )
-    _, released = _plan([node])
+    _, released = _plan([node], review_passes=[])
     assert released == []
 
 
@@ -323,7 +330,7 @@ def test_unauthorized_comment_does_not_lift_a_manual_dequeue() -> None:
     }
     candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
     assert candidate.comment_bodies[-1][1] == "unrelated-commenter"
-    _, disarms = _plan([node])
+    _, disarms = _plan([node], review_passes=[])
     assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
@@ -381,7 +388,7 @@ def test_deceptive_login_does_not_lift_a_manual_dequeue() -> None:
         node = _manual_retry_node(number, login)
         candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
         assert candidate.comment_bodies[-1][1] == login
-        _, disarms = _plan([node])
+        _, disarms = _plan([node], review_passes=[])
         assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
