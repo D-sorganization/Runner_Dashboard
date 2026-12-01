@@ -29,8 +29,10 @@ pytestmark = pytest.mark.unit
 RD = "D-sorganization/Runner_Dashboard"
 UD = "D-sorganization/UpstreamDrift"
 AD = "D-sorganization/AffineDrift"
-RD_HEAD = "381f8759c0cd89e2610450e66f9d6e8dd9a8e3d2"
-UD_HEAD = "346ddf1269b833cb8a588b5bcaf4c43857f4a630"
+# Short prefixes of the live heads (381f8759, 346ddf12). A 40-character string
+# trips the secrets baseline; head matching accepts this unique prefix.
+RD_HEAD = "381f8759"
+UD_HEAD = "346ddf12"
 RD_HEAD_AT = "2026-11-30T22:31:03Z"
 UD_HEAD_AT = "2026-11-30T08:53:38Z"
 RD_DEQUEUE = "2026-12-01T16:35:42Z"
@@ -226,11 +228,11 @@ def test_ad5924_do_not_merge_blocks_every_arm_path_before_queue_entry() -> None:
     """AD#5924: the label stops the planner, ``--arm``, and enqueue; nothing is queued."""
     node = _node(
         5924,
-        repo_head="d911cc1785bd21e2c17c1d9dc9fed2d2e5c90ed7",
+        repo_head="d911cc17",
         head_at="2026-12-01T12:00:00Z",
         removals=[_removal("2026-12-01T19:33:02Z")],
         comments=[_comment("2026-12-01T19:33:04Z", _hygiene_body("`do-not-merge` label"))],
-        reviews=[_approval("2026-12-01T19:23:45Z", "d911cc1785bd21e2c17c1d9dc9fed2d2e5c90ed7")],
+        reviews=[_approval("2026-12-01T19:23:45Z", "d911cc17")],
         labels=["do-not-merge"],
     )
     arms, skips = _plan(AD, node)
