@@ -564,15 +564,21 @@ def _truncated_comments_may_hide_hold(
 
 def _manual_dequeue_without_authorization(
     *,
+    head_sha: str,
     head_committed_at: str,
     removals: Sequence[tuple[str, str]],
     comments: Sequence[tuple[str, str, str]],
+    independent_pass_reviews: Sequence[tuple[str, str]] = (),
 ) -> bool:
     """True when a manual dequeue has no later owner or Barb retry note.
 
     Pre: each comment is ``(created_at, author, body)`` and each removal is
-    ``(created_at, reason)``.
-    Post: an unauthorized later ``retry authorized`` comment leaves this True.
+    ``(created_at, reason)``.  ``independent_pass_reviews`` is a sequence of
+    ``(recorded_at, review_head_sha)`` pairs from independent exact-head PASS
+    reviews (verdict == "approve") already validated upstream.
+    Post: an unauthorized later ``retry authorized`` comment leaves this True
+    unless a newer independent exact-head PASS review for the same SHA supersedes
+    the hold (RD#4831).
     """
     manual_at = [
         created_at
@@ -582,10 +588,14 @@ def _manual_dequeue_without_authorization(
     if not manual_at:
         return False
     latest = max(manual_at)
-    return not any(
+    authorized_by_comment = any(
         created_at > latest and _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body)
         for created_at, author, body in comments
     )
+    authorized_by_review = any(
+        recorded_at > latest and review_sha == head_sha for recorded_at, review_sha in independent_pass_reviews
+    )
+    return not (authorized_by_comment or authorized_by_review)
 
 
 def suppression_detail(
@@ -598,16 +608,20 @@ def suppression_detail(
     queue_history_truncated: bool = False,
     comments_truncated: bool = False,
     checks_truncated: bool = False,
+    independent_pass_reviews: Sequence[tuple[str, str]] = (),
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
     Pre: ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
     ``comments_truncated`` and ``checks_truncated`` come from connection ``pageInfo``.
+    ``independent_pass_reviews`` is a sequence of ``(recorded_at, head_sha)`` pairs
+    from independent exact-head PASS reviews (verdict == "approve") already validated
+    upstream; a newer review for the current head supersedes a stale manual_dequeue hold.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
     truncated check runs on a merge-group suite, then fails closed. Then a
     truncated timeline, then a
     manual dequeue. An owner or Barb unarmed instruction holds across a new
-    head until a later authorized retry.
+    head until a later authorized retry or a newer independent exact-head PASS review.
     A truncated comment page fails closed when that instruction could be off-page.
     """
     if _deterministic_signatures(head_sha=head_sha, failures=failures):
@@ -617,9 +631,11 @@ def suppression_detail(
     if queue_history_truncated:
         return "incomplete_queue_history"
     if _manual_dequeue_without_authorization(
+        head_sha=head_sha,
         head_committed_at=head_committed_at,
         removals=removals,
         comments=comments,
+        independent_pass_reviews=independent_pass_reviews,
     ):
         return "manual_dequeue"
     if _owner_unarmed_active(comments):

@@ -317,6 +317,9 @@ def is_pr_held(labels: Sequence[str] = (), title: str = "") -> bool:
 
 def requeue_suppression(candidate: PRCandidate) -> str:
     """Why this head must not be requeued, or ``""`` when requeue is still allowed."""
+    independent_pass_reviews = tuple(
+        (p.recorded_at, p.head_sha) for p in candidate.review_passes if p.verdict == "approve"
+    )
     return suppression_detail(
         head_sha=candidate.head_sha,
         head_committed_at=candidate.head_committed_at,
@@ -326,6 +329,7 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         queue_history_truncated=candidate.queue_history_truncated,
         comments_truncated=candidate.comments_truncated,
         checks_truncated=candidate.checks_truncated,
+        independent_pass_reviews=independent_pass_reviews,
     )
 
 
