@@ -475,3 +475,77 @@ def test_live_cycle_escalates_a_stale_verdict_head_without_dispatch_or_arm():
     port.escalate.assert_called_once()
     assert port.escalate.call_args.args[0].pr == 42
     assert port.escalate.call_args.args[1] == "stale_changes_requested"
+
+
+def test_armed_head_behind_a_stale_changes_requested_review_still_escalates():
+    """An enabled auto-merge pinned behind a changes-requested block can never fire, so
+    counting it as already_armed hides the one owner-only state the escalation exists to
+    surface (#4773 residual: carrier PR #4776 is armed and blocked right now)."""
+    decision = decide(candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED"))
+    assert decision.action == "escalate"
+    assert decision.reason == "stale_changes_requested"
+
+
+def test_armed_head_stays_already_armed_without_the_owner_only_block():
+    assert decide(candidate(armed=True)).reason == "already_armed"
+    assert (
+        decide(candidate(armed=True, merge_state="BLOCKED", review_decision="REVIEW_REQUIRED")).reason
+        == "already_armed"
+    )
+
+
+def test_armed_head_holds_and_queue_state_precede_the_owner_escalation():
+    held = decide(candidate(armed=True, held=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED"))
+    assert (held.action, held.reason) == ("skip", "held_pr")
+    queued = decide(
+        candidate(armed=True, in_merge_queue=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
+    )
+    assert (queued.action, queued.reason) == ("skip", "already_queued")
+    vetoed = decide(
+        candidate(armed=True, blocked=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
+    )
+    assert (vetoed.action, vetoed.reason) == ("skip", "blocked_head")
+
+
+def test_armed_head_checks_precede_the_owner_escalation():
+    red = decide(
+        candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_green=False)
+    )
+    assert (red.action, red.reason) == ("skip", "required_checks_not_green")
+    moved = decide(
+        candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_head="b" * 40)
+    )
+    assert (moved.action, moved.reason) == ("skip", "checks_not_at_head")
+
+
+def test_intake_probes_an_armed_head_behind_a_stale_verdict():
+    from staff.review_arm.intake import Intake
+
+    source = Mock()
+    snapshot = candidate(
+        armed=True,
+        merge_state="BLOCKED",
+        review_decision="CHANGES_REQUESTED",
+        checks_green=False,
+        checks_head="",
+    )
+    confirmed = candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
+    source.list_open.return_value = [snapshot]
+    source.confirm.return_value = confirmed
+    rows = list(Intake(source, repos=("Runner_Dashboard",)).candidates())
+    source.confirm.assert_called_once_with(snapshot)
+    assert rows == [confirmed]
+    assert decide(rows[0]).action == "escalate"
+
+
+def test_live_cycle_escalates_an_armed_stale_verdict_head_without_arm_or_dispatch():
+    port = Mock()
+    port.candidates.return_value = [
+        candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
+    ]
+    service = ReviewArmService(port, enabled=True, dry_run=False)
+    service.cycle()
+    port.dispatch.assert_not_called()
+    port.arm.assert_not_called()
+    port.escalate.assert_called_once()
+    assert port.escalate.call_args.args[1] == "stale_changes_requested"
