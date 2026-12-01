@@ -5,6 +5,10 @@ after startup reconcile). It always publishes a status object; it starts the
 loop thread only when ``RD_REVIEW_ARM_HOST`` names this machine. The loop calls
 ``ReviewArmService.cycle`` every ``interval_seconds``. Dry-run (the default)
 decides and logs everything but performs no GitHub write and no dispatch.
+
+The #4816 pilot is wired here: ``admission_from_env`` builds the reversible
+UpstreamDrift-scoped state and :func:`set_owner_slot` is the operator owner-slot
+entry (memory only, 24h expiry, no label, ledger row or GitHub write).
 """
 
 from __future__ import annotations
@@ -15,11 +19,14 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import graceful_shutdown
 from staff.review_arm.ledger import Ledger
+from staff.review_arm.policy import DEFAULT_PRIORITY_REPOS, AdmissionRuntime
 from staff.review_arm.processor import VerdictProcessor
 from staff.review_arm.service import ReviewArmService
 from staff.review_arm.settings import Settings
@@ -27,6 +34,7 @@ from staff.review_arm.settings import Settings
 log = logging.getLogger(__name__)
 
 BOX_FILES = {"holds": "arm_holds.txt", "blocked": "blocked_heads.txt", "overrides": "arm_override.txt"}
+_PRIORITY_OFF = {"0", "false", "no", "off"}
 
 _lock = threading.Lock()
 _service: ReviewArmService | None = None
@@ -44,6 +52,32 @@ def import_box_state(ledger: Ledger, directory: Path) -> dict[str, int]:
     counts = ledger.import_box_state(**texts)
     log.info("review-arm box state import from %s: %s", directory, counts)
     return counts
+
+
+def admission_from_env(env: Mapping[str, str], *, started: datetime | None = None) -> AdmissionRuntime:
+    """Reversible #4816 pilot flag: ``RD_REVIEW_ARM_PRIORITY=0`` rolls back instantly (AC5).
+
+    ``RD_REVIEW_ARM_PRIORITY_REPOS`` overrides the UpstreamDrift-only default; a
+    misspelled value keeps the default, like dry-run fails safe.
+    """
+    enabled = env.get("RD_REVIEW_ARM_PRIORITY", "1").strip().casefold() not in _PRIORITY_OFF
+    raw = env.get("RD_REVIEW_ARM_PRIORITY_REPOS", "")
+    repos = tuple(s.strip() for s in raw.split(",") if s.strip()) or DEFAULT_PRIORITY_REPOS
+    return AdmissionRuntime(enabled=enabled, repos=repos, started=started or datetime.now(UTC))
+
+
+def set_owner_slot(repo: str, pr: int, *, set_by: str) -> dict[str, object]:
+    """Operator entry: mark repo#PR a 24h runtime-only review priority (#4816 AC4).
+
+    Pre: the review-arm service is built on this process; one slot per repo, newest wins.
+    """
+    with _lock:
+        service = _service
+    if service is None:
+        raise RuntimeError("review-arm is not running; start it before setting an owner slot")
+    slot = service.admission.set_owner_slot(repo, pr, set_by=set_by, now=datetime.now(UTC))
+    log.info("review-arm owner slot: %s#%s set by %s until %s", repo, pr, set_by, slot.expires_at())
+    return {"repo": slot.repo, "pr": slot.pr, "set_by": slot.set_by, "expires_at": slot.expires_at().isoformat()}
 
 
 def notify_owner(title: str, text: str, recommended_action: str, dedupe_key: str) -> None:
@@ -118,6 +152,7 @@ def build_service(settings: Settings, loop: asyncio.AbstractEventLoop | None, *,
         stall_minutes=settings.stall_minutes,
         alert=stall_alert,
         host=settings.host,
+        admission=admission_from_env(os.environ),
     )
 
 

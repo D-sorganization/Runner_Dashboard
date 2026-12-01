@@ -1,10 +1,16 @@
-"""Pure intake and arm preconditions for #4249; no GitHub mutations."""
+"""Pure intake and arm preconditions for #4249; no GitHub mutations.
+
+#4816 adds the runtime-only review-admission priority over the same inputs.
+"""
 
 from __future__ import annotations
 
 import re
+import statistics
+from collections import deque
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from coordination.merge_shepherd import HOLD_LABELS, PRCandidate, ShepherdAction, evaluate_pr_shepherd_eligibility
 from coordination.merge_shepherd_exact_head import HeadReviewPass, _login_provider
@@ -54,6 +60,8 @@ DEFAULT_REPOS = (
     "Tools",
     "Tools_Private",
 )
+# #4816 AC5: the priority pilot opens on UpstreamDrift only, behind a reversible flag.
+DEFAULT_PRIORITY_REPOS = ("UpstreamDrift",)
 
 
 @dataclass(frozen=True)
@@ -83,6 +91,10 @@ class Candidate:
     reviewed: bool = False
     prior_runs: int = 0
     providers: tuple[str, ...] = ("codex", "claude")
+    # #4816 base/dependency evidence, read-only over the existing snapshot fields.
+    head_ref: str = ""
+    base_ref: str = ""
+    ready_since: str = ""  # ISO-8601 UTC lower bound for when this head became clean-ready
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", self.repo) or ".." in self.repo:
@@ -231,3 +243,235 @@ def arm_gate(
     if live.head_sha != verdict_head:
         return Decision("requeue", "head_moved")
     return Decision("arm", "exact_head_approval")
+
+
+# ── #4816 review-admission priority (stage a; merge queue itself stays FIFO) ──
+
+MIN_DOWNSTREAM_READY = 3
+MIN_TRACKS = 2
+PILOT_SECONDS = 7 * 24 * 3600  # AC5: the rule self-expires with the pilot window
+OWNER_SLOT_TTL_SECONDS = 24 * 3600  # AC4: owner slots expire automatically
+QUOTA_ORDINARY_GAP = 3  # AC2: at most one priority in every four dispatches
+CLAMP_FACTOR = 2.0  # AC3: priority yields while an ordinary PR waits > 2x the median
+CLAMP_MIN_SAMPLES = 3
+WAITS_WINDOW = 20
+
+
+def _otherwise_ready(d: Candidate) -> bool:
+    """Downstream evidence counts only open, unheld, non-draft, unarmed PRs."""
+    flags = (d.state == "OPEN", not d.draft, d.holds_available, not d.held, not d.armed, not d.in_merge_queue)
+    return all(flags) and is_held(d.repo, d.pr, d.labels, d.title, frozenset()) == ""
+
+
+def _track(d: Candidate) -> str:
+    """Author login when the snapshot carries one, else the lane prefix (AC4 tracks)."""
+    return d.author_login.strip().casefold() or d.head_ref.split("/", 1)[0].strip().casefold() or "unknown"
+
+
+def _sole_open_prerequisite(d: Candidate, by_head: dict[tuple[str, str], Candidate]) -> Candidate | None:
+    """The one open PR beneath ``d`` in its base chain, else None (unverified fails closed)."""
+    if not d.base_ref:
+        return None
+    ref: str | None = d.base_ref
+    first: Candidate | None = None
+    seen: set[str] = {d.head_ref}
+    while ref and (open_pr := by_head.get((d.repo, ref))) is not None:
+        if open_pr.head_ref in seen or first is not None:
+            return None
+        first = open_pr
+        seen.add(open_pr.head_ref)
+        ref = open_pr.base_ref
+    return first
+
+
+def bottleneck_prs(candidates: Sequence[Candidate]) -> frozenset[tuple[str, int]]:
+    """Verified sole-remaining-prerequisite bottlenecks from existing base refs (AC4).
+
+    Qualifies when >= ``MIN_DOWNSTREAM_READY`` otherwise-ready open PRs have it as
+    their only unmerged prerequisite, from >= ``MIN_TRACKS`` distinct identities.
+    """
+    by_head = {(c.repo, c.head_ref): c for c in candidates if c.head_ref and c.state == "OPEN"}
+    graph: dict[tuple[str, int], tuple[set[int], set[str]]] = {}
+    for d in candidates:
+        b = _sole_open_prerequisite(d, by_head) if _otherwise_ready(d) else None
+        if b is None:
+            continue
+        downs, tracks = graph.setdefault((b.repo, b.pr), (set(), set()))
+        downs.add(d.pr)
+        tracks.add(_track(d))
+    # Author titles and self-declarations are never evidence for this predicate.
+    return frozenset(k for k, (d, t) in graph.items() if len(d) >= MIN_DOWNSTREAM_READY and len(t) >= MIN_TRACKS)
+
+
+@dataclass(frozen=True)
+class OwnerSlot:
+    """The single runtime owner-priority slot of one repo (#4816 AC4)."""
+
+    repo: str
+    pr: int
+    set_by: str
+    at: datetime
+
+    def __post_init__(self) -> None:
+        Candidate(self.repo, self.pr, "0" * 40)
+        if not self.set_by.strip():
+            raise ValueError("an owner slot must name who set it")
+
+    def live(self, now: datetime) -> bool:
+        return now - self.at < timedelta(seconds=OWNER_SLOT_TTL_SECONDS)
+
+    def expires_at(self) -> datetime:
+        return self.at + timedelta(seconds=OWNER_SLOT_TTL_SECONDS)
+
+
+class AdmissionRuntime:
+    """Runtime-only state for the #4816 bottleneck review-admission pilot.
+
+    Clean-ready stamps (AC1), per-repo 1-in-4 quota (AC2), 2x aging clamp (AC3),
+    owner slots (AC4) and the reversible 7-day UpstreamDrift pilot (AC5). Nothing
+    reaches GitHub or the ledger; unproven qualification never wins a slot.
+    """
+
+    def __init__(
+        self,
+        *,
+        enabled: bool = True,
+        repos: Sequence[str] = DEFAULT_PRIORITY_REPOS,
+        started: datetime | None = None,
+    ) -> None:
+        repos = tuple(repos)
+        if enabled and not repos:
+            raise ValueError("an enabled priority pilot needs at least one repo")
+        for repo in repos:
+            Candidate(repo, 1, "0" * 40)
+        self._enabled = enabled
+        self._repos = frozenset(repos)
+        self._started = started or datetime.now(UTC)
+        self._clean_ready: dict[tuple[str, int], datetime] = {}
+        self._waits: dict[str, deque[float]] = {}
+        self._since_priority: dict[str, int] = {}
+        self._last_priority: dict[str, bool] = {}
+        self._owner_slots: dict[str, OwnerSlot] = {}
+        self._dispatched = {"priority": 0, "ordinary": 0}
+
+    def pilot_active(self, now: datetime) -> bool:
+        return self._enabled and (now - self._started).total_seconds() < PILOT_SECONDS
+
+    # ── owner slots (AC4) ──
+    def set_owner_slot(self, repo: str, pr: int, *, set_by: str, now: datetime) -> OwnerSlot:
+        slot = OwnerSlot(repo, pr, set_by, now)
+        self._owner_slots[repo] = slot  # one slot per repo: the newest set wins
+        return slot
+
+    def owner_slot(self, repo: str, now: datetime) -> OwnerSlot | None:
+        slot = self._owner_slots.get(repo)
+        if slot is None:
+            return None
+        if not slot.live(now):
+            del self._owner_slots[repo]  # auto-expire on read (AC4)
+            return None
+        return slot
+
+    def clean_ready(self, c: Candidate, now: datetime) -> datetime:
+        """Earliest known clean-ready time (AC1): the candidate hint or the observation
+        time; once stamped, only an earlier one replaces it, so order cannot be reset.
+        """
+        stamp = now
+        if c.ready_since:
+            try:
+                parsed = datetime.fromisoformat(c.ready_since)
+            except ValueError:
+                parsed = None
+            if parsed is not None:
+                stamp = parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+        key = (c.repo, c.pr)
+        seen = self._clean_ready.get(key)
+        if seen is None or stamp < seen:
+            self._clean_ready[key] = stamp
+        return self._clean_ready[key]
+
+    def waited(self, c: Candidate, now: datetime) -> float:
+        return max(0.0, (now - self.clean_ready(c, now)).total_seconds())
+
+    def qualifies(self, c: Candidate, bottlenecks: frozenset[tuple[str, int]], now: datetime) -> bool:
+        if not self.pilot_active(now) or c.repo not in self._repos:
+            return False
+        if (c.repo, c.pr) in bottlenecks:
+            return True
+        slot = self.owner_slot(c.repo, now)
+        return slot is not None and slot.pr == c.pr
+
+    def median_wait(self, repo: str) -> float | None:
+        waits = self._waits.get(repo)
+        if waits is None or len(waits) < CLAMP_MIN_SAMPLES:
+            return None
+        return statistics.median(waits)
+
+    def record_dispatch(self, repo: str, *, priority: bool, waited_seconds: float | None, now: datetime) -> None:
+        """Commit one real review dispatch to the per-repo quota window; dry-run never calls it."""
+        if waited_seconds is not None:
+            self._waits.setdefault(repo, deque(maxlen=WAITS_WINDOW)).append(max(0.0, float(waited_seconds)))
+        self._since_priority[repo] = 0 if priority else self._since_priority.get(repo, 0) + 1
+        self._last_priority[repo] = priority
+        self._dispatched["priority" if priority else "ordinary"] += 1
+
+    def _priority_ok(self, repo: str, *, since: int, last: bool, oldest_ordinary_wait: float) -> bool:
+        if last or since < QUOTA_ORDINARY_GAP:
+            return False  # AC2: never two in a row, and at most one of every four
+        med = self.median_wait(repo)
+        return not (med is not None and oldest_ordinary_wait > CLAMP_FACTOR * med)  # AC3
+
+    def plan(
+        self, reviews: Sequence[Candidate], bottlenecks: frozenset[tuple[str, int]], now: datetime
+    ) -> list[tuple[Candidate, bool]]:
+        """Per-repo order: oldest-CLEAN-first baseline (AC1), then quota-bound priority.
+
+        Every review candidate appears once with its priority flag; repo blocks keep
+        the intake order. Only simulated counters move here (real state advances on
+        :meth:`record_dispatch`); a qualifying PR yields to the 1-in-4 window (AC2)
+        and to any ordinary PR aging past the clamp until that one dispatches (AC3).
+        """
+        ordered: list[tuple[Candidate, bool]] = []
+        for repo in dict.fromkeys(c.repo for c in reviews):
+            group = sorted(
+                (c for c in reviews if c.repo == repo),
+                key=lambda c: (self.clean_ready(c, now), c.pr),
+            )
+            qual = [c for c in group if self.qualifies(c, bottlenecks, now)]
+            qual_keys = {(c.repo, c.pr) for c in qual}
+            ordinary = [c for c in group if (c.repo, c.pr) not in qual_keys]
+            since, last = self._since_priority.get(repo, 0), self._last_priority.get(repo, False)
+            while qual or ordinary:
+                ok = bool(qual)
+                if ok and ordinary:
+                    ok = self._priority_ok(
+                        repo, since=since, last=last, oldest_ordinary_wait=self.waited(ordinary[0], now)
+                    )
+                if ok:
+                    ordered.append((qual.pop(0), True))
+                    since, last = 0, True
+                else:
+                    ordered.append((ordinary.pop(0), False))
+                    since, last = since + 1, False
+        return ordered
+
+    def snapshot(self, now: datetime) -> dict[str, object]:
+        """Bounded runtime-only view for the review-arm status (AC5 kill metrics)."""
+        return {
+            "pilot_active": self.pilot_active(now),
+            "repos": sorted(self._repos),
+            "dispatched": dict(self._dispatched),
+            "per_repo": {
+                repo: {
+                    "since_priority": self._since_priority.get(repo, 0),
+                    "last_priority": self._last_priority.get(repo, False),
+                    "median_wait_seconds": self.median_wait(repo),
+                }
+                for repo in sorted(self._repos)
+            },
+            "owner_slots": {
+                repo: {"pr": s.pr, "set_by": s.set_by, "expires_at": s.expires_at().isoformat()}
+                for repo, s in list(self._owner_slots.items())
+                if s.live(now)
+            },
+        }

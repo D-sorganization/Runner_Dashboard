@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from staff.review_arm.intake import Backoff
-from staff.review_arm.policy import HELD_PRS, Candidate, Decision, decide
+from staff.review_arm.policy import HELD_PRS, AdmissionRuntime, Candidate, Decision, bottleneck_prs, decide
 from staff.review_arm.processor import VerdictProcessor
 
 log = logging.getLogger(__name__)
@@ -60,6 +60,7 @@ class ReviewArmService:
         alert: Alert | None = None,
         host: str = "",
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        admission: AdmissionRuntime | None = None,
     ) -> None:
         if max_dispatch < 0 or stall_minutes < 1:
             raise ValueError("max_dispatch must be >= 0 and stall_minutes >= 1")
@@ -73,6 +74,9 @@ class ReviewArmService:
         self._stall = timedelta(minutes=stall_minutes)
         self._alert = alert
         self._clock = clock
+        # Without deployment wiring the baseline stays oldest-clean-first (AC1)
+        # and every priority path is off (#4816).
+        self._admission = admission if admission is not None else AdmissionRuntime(enabled=False)
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._started = clock()
@@ -83,6 +87,11 @@ class ReviewArmService:
         self._queue_depth = 0
         self._recent: deque[dict[str, Any]] = deque(maxlen=RECENT_DECISIONS)
         self._stalled_since: datetime | None = None
+
+    @property
+    def admission(self) -> AdmissionRuntime:
+        """The live priority state the operator owner-slot entry acts on (#4816)."""
+        return self._admission
 
     def status(self) -> dict[str, object]:
         with self._state_lock:
@@ -101,6 +110,7 @@ class ReviewArmService:
                 "counts": dict(self._counts),
                 "escalations": [dict(e) for e in self._escalations],
                 "recent_decisions": [dict(d) for d in self._recent],
+                "priority": self._admission.snapshot(self._clock()),
             }
 
     def _note(self, kind: str, **fields: Any) -> None:
@@ -163,10 +173,25 @@ class ReviewArmService:
                 self._note("arm")
 
     def _intake_phase(self, counts: Counter[str], escalations: list[dict[str, str | int]]) -> int:
-        """Returns how many review obligations were deferred (queue depth)."""
+        """Returns how many review obligations were deferred (queue depth).
+
+        Review dispatches run in #4816 admission order (oldest clean-ready first,
+        bottleneck priority inside the quota); other decisions keep intake order.
+        """
         budget = {"dispatch": self._max_dispatch, "deferred": 0}
-        for candidate in self._port.candidates():
-            self._process(candidate, counts, escalations, budget)
+        candidates = list(self._port.candidates())
+        reviews = [c for c in candidates if decide(c, self._held_prs).action == "review"]
+        plan = self._admission.plan(reviews, bottleneck_prs(candidates), self._clock())
+        queues: dict[str, deque[tuple[Candidate, bool]]] = {}
+        for c, priority in plan:
+            queues.setdefault(c.repo, deque()).append((c, priority))
+        review_keys = {(c.repo, c.pr) for c in reviews}
+        for c in candidates:
+            if (c.repo, c.pr) in review_keys:
+                item, priority = queues[c.repo].popleft()
+                self._process(item, counts, escalations, budget, priority=priority)
+            else:
+                self._process(c, counts, escalations, budget)
         self._note("intake")
         return budget["deferred"]
 
@@ -176,6 +201,8 @@ class ReviewArmService:
         counts: Counter[str],
         escalations: list[dict[str, str | int]],
         budget: dict[str, int],
+        *,
+        priority: bool = False,
     ) -> None:
         decision: Decision | None = None
         try:
@@ -211,6 +238,7 @@ class ReviewArmService:
                     action=decision.action,
                     reason=decision.reason,
                     provider=decision.provider,
+                    **({"priority": priority} if decision.action == "review" else {}),
                 )
             if decision.action == "escalate":
                 escalations.append({"repo": c.repo, "pr": c.pr, "head_sha": c.head_sha, "reason": decision.reason})
@@ -224,6 +252,11 @@ class ReviewArmService:
                 return
             if decision.action == "review":
                 self._port.dispatch(c, decision)
+                # Quota and clamp state moves only for dispatches that happened (#4816 AC2).
+                stamp = self._clock()
+                self._admission.record_dispatch(
+                    c.repo, priority=priority, waited_seconds=self._admission.waited(c, stamp), now=stamp
+                )
                 self._note("dispatch")
             elif decision.action == "arm":
                 self._port.arm(c)

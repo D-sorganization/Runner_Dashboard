@@ -40,6 +40,9 @@ query($owner: String!, $name: String!, $after: String) {
         mergeable
         mergeStateStatus
         headRefOid
+        headRefName
+        baseRefName
+        createdAt
         author { login }
         labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
         autoMergeRequest { enabledAt }
@@ -153,6 +156,10 @@ class GitHubSource:
                 labels=tuple(str(row["name"]) for row in labels.get("nodes", [])),
                 armed=bool(node.get("autoMergeRequest")),
                 in_merge_queue=bool(node.get("mergeQueueEntry")),
+                # #4816 admission evidence: refs + immutable createdAt (clean-ready lower bound).
+                head_ref=str(node.get("headRefName") or ""),
+                base_ref=str(node.get("baseRefName") or ""),
+                ready_since=str(node.get("createdAt") or ""),
             )
             enriched = self._context(c)
             if (enriched.repo, enriched.pr, enriched.head_sha) != (c.repo, c.pr, c.head_sha):
