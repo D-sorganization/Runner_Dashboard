@@ -873,16 +873,34 @@ def read_merge_disposition(repo: str, pr: int, *, runner: CommandRunner | None =
     caller's *expectation* and fails closed to ``(True, True)`` when GitHub does not
     answer, while ``_auto_merge_present`` settles a disarm and refuses to treat an
     unanswered read as cleared.
+
+    A PR GitHub reports as ``closed`` reports ``(False, False)``: it cannot merge again, so
+    there is no arm or queue entry left to remove (#4821). The merge queue keeps
+    ``added_to_merge_queue`` in the timeline after it lands a PR, so reading that history as
+    live state made an already-merged PR impossible to disarm — the plan still wanted the
+    disarm, ``_revalidate_disarm`` could not produce one for a closed PR, and the pass failed
+    red on work that had already shipped.
     """
     run = runner or _default_runner
-    proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", ".auto_merge != null"])
+    proc = run(["gh", "api", f"repos/{repo}/pulls/{pr}", "--jq", "[.state, .auto_merge != null] | @tsv"])
     if proc.returncode != 0:
         return MergeDisposition(True, True)
-    auto_on = proc.stdout.strip().lower() == "true"
+    state, _, auto_raw = proc.stdout.strip().partition("\t")
+    state = state.strip().lower()
+    if state not in {"open", "closed"}:
+        # An answer that is not one of GitHub's two PR states is not an answer: keep the
+        # fail-closed expectation instead of reading a mystery value as "already landed".
+        return MergeDisposition(True, True)
+    if state == "closed":
+        return MergeDisposition(False, False)
+    auto_on = auto_raw.strip().lower() == "true"
     try:
         events = _gh_lines(
             run,
             [
+                # ``_gh_lines`` prepends only ``gh``: without the ``api`` subcommand the CLI
+                # rejects the path and the handler below reported a queue entry for every PR.
+                "api",
                 f"repos/{repo}/issues/{pr}/timeline?per_page=100",
                 "--paginate",
                 "--jq",
