@@ -195,6 +195,42 @@ def superseding_pass_stamp(
     return utc_stamp(row.recorded_at) if row is not None else ""
 
 
+def latest_approve_stamp(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """UTC stamp of the newest fresh approve at ``head_sha``, even when a veto also binds.
+
+    Pre: ``passes`` are already filtered for reviewer independence.
+    Post: ``""`` when no approve at this head is dated and inside the TTL. A standing
+    reject does not blank the stamp: :func:`pass_at_head` still refuses the arm, but a
+    dequeue comparison can see that the approve postdates the removal (#4831). An
+    undated approve yields ``""``, the same fail-closed rule as :func:`governing_pass_at_head`.
+    """
+    known_shas = tuple(row.head_sha for row in passes)
+    approved = [
+        row
+        for row in passes
+        if row.pr == pr and row.verdict == "approve" and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
+    ]
+    if not approved:
+        return ""
+    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
+    if any(stamp is None for _, stamp in dated):
+        return ""
+    winner, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
+    if recorded is None:
+        return ""
+    clock = now if now is not None else datetime.now(tz=UTC)
+    if clock - recorded > timedelta(hours=max(1, ttl_hours)):
+        return ""
+    return utc_stamp(winner.recorded_at)
+
+
 def _provider_family(provider: str) -> str:
     from staff.review import PROVIDER_FAMILY
 
