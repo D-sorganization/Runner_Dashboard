@@ -538,7 +538,19 @@ def _pr_reviews(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
     """
     rows: list[dict[str, Any]] = []
     for page in range(1, MAX_REVIEW_PAGES + 1):
-        payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/reviews?per_page=100&page={page}"])
+        payload = _gh_json(
+            run,
+            [
+                "api",
+                "-X",
+                "GET",
+                f"repos/{repo}/pulls/{pr}/reviews",
+                "-F",
+                "per_page=100",
+                "-F",
+                f"page={page}",
+            ],
+        )
         if not isinstance(payload, list):
             raise RuntimeError(f"unreadable reviews for {repo}#{pr}")
         rows += [item for item in payload if isinstance(item, dict)]
