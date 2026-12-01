@@ -54,6 +54,7 @@ python scripts/automerge_guard.py D-sorganization/Runner_Dashboard <pr> --arm
 Each block below is synced fleet-wide from `fleet-rules/`; edit the source module in Repository_Management.
 
 <!-- BEGIN FLEET-MANAGED: pr-lifecycle -->
+
 ### PR Lifecycle: End the Session at PR Open; No Check-Ins
 
 1. **Before pushing, run `python -m scripts.pre_pr` (RM-6).** Push once.
@@ -63,9 +64,11 @@ Each block below is synced fleet-wide from `fleet-rules/`; edit the source modul
 5. **Issue closure evidence.** Include `Closes #<issue>` on a real newline in PR descriptions. Never run `gh issue close` unless citing a verified merged PR `#<num>` in `--comment` or after applying an exempt label (`duplicate`, `wontfix`, `invalid`, `not-planned`, `roadmap`).
 
 → [fleet-rules/pr-lifecycle.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/pr-lifecycle.md)
+
 <!-- END FLEET-MANAGED: pr-lifecycle -->
 
 <!-- BEGIN FLEET-MANAGED: agent-identity -->
+
 ### Agent Identity and Repository Settings (GOV-1)
 
 - **Fleet App bot identity only.** Agents run `gh`/`git` as the fleet App bot. Never use `gh-personal` or the owner's personal token (`ghp_`, `github_pat_`, `gho_`) for agent work — if a write would run under a personal login, STOP, make no write, and report it on RM #2376.
@@ -74,9 +77,11 @@ Each block below is synced fleet-wide from `fleet-rules/`; edit the source modul
 - **Never touch another session's PR state.** Do not convert to/from draft, disable auto-merge, or close it.
 
 → [fleet-rules/agent-identity.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/agent-identity.md)
+
 <!-- END FLEET-MANAGED: agent-identity -->
 
 <!-- BEGIN FLEET-MANAGED: fleet-guard -->
+
 ### Git Safety and Fleet-Guard Hooks
 
 - Work in your own worktree, never the primary checkout or another session's worktree. Never push or force-push to `main`; when the remote branch moved, rebase instead of `--force`. Never commit conflict markers.
@@ -84,17 +89,21 @@ Each block below is synced fleet-wide from `fleet-rules/`; edit the source modul
 - **Never loosen a tolerance, performance budget or coverage floor to turn CI green.**
 
 → [fleet-rules/fleet-guard.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/fleet-guard.md)
+
 <!-- END FLEET-MANAGED: fleet-guard -->
 
 <!-- BEGIN FLEET-MANAGED: headless-execution -->
+
 ### Headless Execution: Never Launch GUI Processes
 
 Never launch `pythonw.exe`, `*.pyw`, shortcuts or bare GUI entry points. Set `QT_QPA_PLATFORM=offscreen`, `MPLBACKEND=Agg`, `MUJOCO_GL=egl` and `SDL_VIDEODRIVER=dummy`, and exercise GUI code through offscreen tests. Never change DLL paths to work around a GUI failure; report the dialog text and stop.
 
 → [fleet-rules/headless-execution.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/headless-execution.md)
+
 <!-- END FLEET-MANAGED: headless-execution -->
 
 <!-- BEGIN FLEET-MANAGED: network-api-hygiene -->
+
 ### GitHub API Quotas
 
 - REST and GraphQL each allow 5,000 requests/hour. Local context first.
@@ -102,33 +111,41 @@ Never launch `pythonw.exe`, `*.pyw`, shortcuts or bare GUI entry points. Set `QT
 - On a rate-limit error, stop all network activity, tell the user and pivot to local work.
 
 → [fleet-rules/network-api-hygiene.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/network-api-hygiene.md)
+
 <!-- END FLEET-MANAGED: network-api-hygiene -->
 
 <!-- BEGIN FLEET-MANAGED: durable-handoffs -->
+
 ### Handoffs and Change Fragments
 
 Each PR ships a change fragment: `python shared_scripts/changes_fragment.py new --issue N --summary "..."` (add `--dl-state in_review --next-step "..."` for live work). Do not edit `HANDOFF.md`, `DEVELOPMENT_LOG.md` or the `SPEC.md` change log directly. Put the handoff (branch, commit, PR; validation; blockers; next step) in the PR body's **Handoff** section.
 
 → [fleet-rules/durable-handoffs.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/durable-handoffs.md)
+
 <!-- END FLEET-MANAGED: durable-handoffs -->
 
 <!-- BEGIN FLEET-MANAGED: development-logs -->
+
 ### Development Logs
 
 `docs/development/DEVELOPMENT_LOG.md` is a state table: one `DL-#<issue>` entry per feature, updated in place (by collated fragments), never appended to, never a new serial. Check with `python shared_scripts/development_log.py --repo-root .`.
 
 → [fleet-rules/development-logs.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/development-logs.md)
+
 <!-- END FLEET-MANAGED: development-logs -->
 
 <!-- BEGIN FLEET-MANAGED: agent-tiers -->
+
 ### Agent Tiers
 
 `tier:strong` is reserved for frontier agents, `tier:cli` is for any CLI agent, `tier:ollama` is mechanical work. An explicit label wins; an unclassified issue is strong. A CLI-tier agent never claims a strong issue: open a ready PR with a `Blocked:` section and stop. Dispatch with `python -m scripts.dispatch_cli_agent`.
 
 → [fleet-rules/agent-tiers.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/agent-tiers.md)
+
 <!-- END FLEET-MANAGED: agent-tiers -->
 
 <!-- BEGIN FLEET-MANAGED: reasoning-engagement -->
+
 ### Reasoning & Engagement
 
 - Surface genuine requirement ambiguity and ask; make routine choices yourself and state the assumption. Never guess silently. Push back on overcomplication.
@@ -136,50 +153,62 @@ Each PR ships a change fragment: `python shared_scripts/changes_fragment.py new 
 - State a verifiable success criterion (for a bug, a failing test) before coding.
 
 → [fleet-rules/reasoning-engagement.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/reasoning-engagement.md)
+
 <!-- END FLEET-MANAGED: reasoning-engagement -->
 
 <!-- BEGIN FLEET-MANAGED: agent-communication -->
+
 ### Agent Presence and Communication
 
 - Presence board and mailbox: `python -m scripts.agent_communicate --repo REPO --session ID register|inbox|send|ack|release` from Repository_Management, or `GET /api/coordination/briefing?repo=REPO` on Runner Dashboard. Presence is advisory; keep claim checks and leases.
 - Agents propose architectural, cross-repository, or strategic directions through the formal `board-proposal` issue form in `Repository_Management`, never by opening ad-hoc "idea" issues.
 
 → [fleet-rules/agent-communication.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/agent-communication.md)
+
 <!-- END FLEET-MANAGED: agent-communication -->
 
 <!-- BEGIN FLEET-MANAGED: repo-context-codemap -->
+
 ### Repo Context and Codemap
 
 When `docs/agent_context/catalog.json` exists, use `agent-context --root . search`; read provider and consumer contracts before changing a boundary, require current source evidence, and never auto-renew a review. Otherwise use `docs/codemap.md`, `.codemap/` or `rg` and tests. Do not commit `.codemap/`.
 
 → [fleet-rules/repo-context-codemap.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/repo-context-codemap.md)
+
 <!-- END FLEET-MANAGED: repo-context-codemap -->
 
 <!-- BEGIN FLEET-MANAGED: agent-lanes -->
+
 ### Agent Lanes
 
 Sweeps belong to Staff Hub roles, issue implementation to Conductor, refactors and cross-repo work to interactive sessions. Defer out-of-lane work only to a lane that is running. Never cancel or re-run another PR's CI to jump the queue.
 
 → [fleet-rules/agent-lanes.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/agent-lanes.md)
+
 <!-- END FLEET-MANAGED: agent-lanes -->
 
 <!-- BEGIN FLEET-MANAGED: pr-queue-consolidation -->
+
 Disabled by owner (Dieter, 2026-10-26); never consolidate PRs.
 
 → [fleet-rules/pr-queue-consolidation.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/pr-queue-consolidation.md)
+
 <!-- END FLEET-MANAGED: pr-queue-consolidation -->
 
 <!-- BEGIN FLEET-MANAGED: deferred-validation -->
+
 ### Work You Cannot Execute: Defer It, Never Fake It
 
 Acceptance that needs a physical measurement, lab, hardware or a human trial is deferred, never faked or silently closed: record it in the deferred-validation catalog, then publish, verify and close, in that order.
 
 → [fleet-rules/deferred-validation.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/deferred-validation.md)
+
 <!-- END FLEET-MANAGED: deferred-validation -->
 
 ---
 
 <!-- BEGIN FLEET-MANAGED: merge-queue -->
+
 ### Merge Queue
 
 - Every fleet repository merges through the GitHub merge queue. Arm PRs **only** with `python scripts/automerge_guard.py <owner>/<repo> <pr> --arm`; never pass a merge-method flag or use `gh pr merge --admin`.
@@ -187,21 +216,25 @@ Acceptance that needs a physical measurement, lab, hardware or a human trial is 
 - Workflows that report a required check must trigger on `merge_group:`. Never edit the merge-queue rulesets without an owner decision on #1900.
 
 → [fleet-rules/merge-queue.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/merge-queue.md)
+
 <!-- END FLEET-MANAGED: merge-queue -->
 
 ---
 
 <!-- BEGIN FLEET-MANAGED: remote-destructive-commands -->
+
 ### Remote and Destructive Commands: Guarded Scripts Only
 
 Never run an inline delete or cleanup one-liner on another host. Run a reviewed script that refuses empty, relative or home paths, defaults to a dry run and caps deletions. Never delete by age under a home directory.
 
 → [fleet-rules/remote-destructive-commands.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/remote-destructive-commands.md)
+
 <!-- END FLEET-MANAGED: remote-destructive-commands -->
 
 ---
 
 <!-- BEGIN FLEET-MANAGED: remote-persistence -->
+
 ### Never Leave Work on One Machine
 
 1. **Work on a feature branch, never `main`.** Open a PR from that branch; do not commit on the default branch.
@@ -212,31 +245,37 @@ Never run an inline delete or cleanup one-liner on another host. Run a reviewed 
 ---
 
 <!-- BEGIN FLEET-MANAGED: lane-prs -->
+
 ### Lane PRs (One Open PR per Work Lane)
 
 Default workflow: one open non-draft PR per work lane on branch `<agent>/<lane-slug>` (or label `agent:<id>`). Push further fixes to that branch; do not open a second PR for the same lane. Cap: three non-draft open PRs per agent per repo.
 
 → [fleet-rules/lane-prs.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/lane-prs.md)
+
 <!-- END FLEET-MANAGED: lane-prs -->
 
 ---
 
 <!-- BEGIN FLEET-MANAGED: progressive-principles -->
+
 ### Progressive Coding Principles (Ratchet)
 
 Seven active standards (P1–P7) apply only to **new and changed** code in the active diff — never as a backfill mandate on untouched legacy. Agents must not open cleanup issues for grandfathered gaps.
 
 → [fleet-rules/progressive-principles.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/progressive-principles.md)
+
 <!-- END FLEET-MANAGED: progressive-principles -->
 
 ---
 
 <!-- BEGIN FLEET-MANAGED: runner-dashboard-rollout-handoff -->
+
 ### Runner Dashboard Rollout in PR Handoffs
 
 For Runner_Dashboard changes merged to main, do not list per-node redeploy or SSH steps in the PR Handoff. Say that the auto-deploy timer picks up main within ~10 minutes once main CI is green, and verify the `auto_deploy` section in `/api/fleet/status` (deployed SHA) on the hub and nodes. Reserve manual steps for first-time bootstrap only.
 
 → [fleet-rules/runner-dashboard-rollout-handoff.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/runner-dashboard-rollout-handoff.md)
+
 <!-- END FLEET-MANAGED: runner-dashboard-rollout-handoff -->
 
 ## Specification
@@ -245,9 +284,11 @@ This repository's specification is `SPEC.md` at the repo root. Read it before
 changing documented functionality, features or architecture.
 
 <!-- BEGIN FLEET-MANAGED: spec-changelog-rows -->
+
 ### SPEC.md Change Log
 
 One row per PR, keyed by PR number and written by the fragment collate step. Never bump `Spec Version`, never renumber or reword another row, and keep both rows on a rebase conflict.
 
 → [fleet-rules/spec-changelog-rows.md](https://github.com/D-sorganization/Repository_Management/blob/main/fleet-rules/spec-changelog-rows.md)
+
 <!-- END FLEET-MANAGED: spec-changelog-rows -->
