@@ -55,6 +55,7 @@ def _patch_reads(monkeypatch, comments: list[dict]) -> None:
     monkeypatch.setattr(ag, "_deletion_reasons", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_closing_board_reasons", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_issue_comments", lambda *a, **k: comments)
+    monkeypatch.setattr(ag, "_pr_reviews", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_commit_messages", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_commit_shas", lambda *a, **k: [_CHAIN_1, _CHAIN_2])
 

@@ -251,9 +251,10 @@ class _PullRequest:
 
 
 class IncompleteCommentHistory(RuntimeError):
-    """The PR's comments could not be read in full, so its verdict history is unknown.
+    """A verdict surface could not be read in full, so the PR's review history is unknown.
 
-    A ``gh api --paginate`` read can come back with exit code 0 and a short body
+    Covers both reads that carry verdicts (#4802): the issue comments and the pull-request
+    Reviews. A ``gh api --paginate`` read can come back with exit code 0 and a short body
     (the EOF and resource-limit failures recorded on UpstreamDrift in #4746), which
     would silently hide both an independent verdict and the guard's own disarm
     marker. Treated as unreadable, never as absent.
@@ -517,6 +518,35 @@ def _issue_comments(run: CommandRunner, repo: str, pr: int, expected: int | None
     return rows
 
 
+#: Pages of ``/pulls/{pr}/reviews`` the guard will read before giving up (#4802). A PR with
+#: more filed reviews than this is rare enough that refusing to judge it beats guessing.
+MAX_REVIEW_PAGES = 5
+
+
+def _pr_reviews(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
+    """Every review submission on ``repo#pr``, with completeness proven page by page.
+
+    Pre: ``pr`` is a pull request in ``repo``. Post: rows in the REST
+    ``/pulls/{pr}/reviews`` shape, or :class:`IncompleteCommentHistory` when no page
+    came back short of ``per_page`` inside ``MAX_REVIEW_PAGES``, and
+    ``RuntimeError`` when any page is unreadable.
+
+    Why this surface at all: a verdict publisher files its decision as a review, and
+    only repeats it in a comment. Comments alone therefore hide both halves of the
+    record — an approval that should clear the gate and a formal
+    ``CHANGES_REQUESTED`` objection that should hold it (#4782, #4802).
+    """
+    rows: list[dict[str, Any]] = []
+    for page in range(1, MAX_REVIEW_PAGES + 1):
+        payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/reviews?per_page=100&page={page}"])
+        if not isinstance(payload, list):
+            raise RuntimeError(f"unreadable reviews for {repo}#{pr}")
+        rows += [item for item in payload if isinstance(item, dict)]
+        if len(payload) < 100:
+            return rows
+    raise IncompleteCommentHistory(f"incomplete_review_history:{len(rows)}_on_{repo}#{pr}")
+
+
 def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
     payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
     if not isinstance(payload, list):
@@ -548,6 +578,12 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
 def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _PullRequest) -> tuple[list[str], str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
+    Both verdict surfaces are read, the same set the review-arm hub binds on
+    (``backend/staff/review_arm/armer.py::_standing_veto``, #4782): issue comments and
+    the pull-request Reviews. A reviewer's decision lives on the Reviews surface and is
+    only repeated in a comment, so comments alone dequeued approved heads and armed
+    rejected ones (#4802).
+
     Returns ``(hold_reasons, pass_head_sha, approval_link)``. ``pass_head_sha``
     is the PR head when the latest independent verdict at that head is PASS,
     else empty. ``approval_link`` is the GitHub html_url of the approval comment.
@@ -559,11 +595,13 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         head_sha_matches,
         independent_review_hold_reason,
         latest_independent_verdict_at_head,
+        parse_github_reviews,
         parse_issue_comments,
     )
 
     try:
         comments = _issue_comments(run, repo, pr, pull.comment_count)
+        review_rows = _pr_reviews(run, repo, pr)
         messages = _commit_messages(run, repo, pr)
     except IncompleteCommentHistory as exc:
         return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", ""
@@ -577,7 +615,7 @@ def _independent_review_state(run: CommandRunner, repo: str, pr: int, pull: _Pul
         commit_shas = []
     known_shas = [pull.head_sha, *commit_shas] if commit_shas else []
     author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
-    reviews = parse_issue_comments(comments)
+    reviews = [*parse_issue_comments(comments), *parse_github_reviews(review_rows)]
     reasons = independent_review_hold_reason(
         reviews,
         head_sha=pull.head_sha,

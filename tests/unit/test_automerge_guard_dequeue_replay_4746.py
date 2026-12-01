@@ -66,6 +66,7 @@ class MergeQueueGh:
         node_id: str = "PR_node7",
         labels: Sequence[str] = (),
         comments: Sequence[dict[str, str]] = (),
+        reviews: Sequence[dict[str, object]] = (),
         comment_count: int | None = None,
         queue_events: Sequence[str] = ("added_to_merge_queue",),
         disarm_events: Sequence[tuple[str, str]] = (),
@@ -94,6 +95,7 @@ class MergeQueueGh:
             "node_id": node_id,
         }
         self.issue_comments = list(comments)
+        self.reviews = list(reviews)
         self.queue_events = list(queue_events)
         self.disarm_events = list(disarm_events)
         self.removed_files = list(removed_files)
@@ -150,6 +152,8 @@ class MergeQueueGh:
             return _completed(stdout="\n".join(self.removed_files))
         if "/pulls/" in joined and "/commits" in joined:
             return _completed(stdout=json.dumps([{"commit": {"message": "feat: x"}}]))
+        if "/pulls/" in joined and "/reviews" in joined:
+            return _completed(stdout=json.dumps(self.reviews))
         if "--jq" in argv and ".auto_merge != null" in joined:
             # ``read_merge_disposition`` asks for [state, armed] as TSV (#4821);
             # ``_auto_merge_present`` still settles on the bare boolean alone.
