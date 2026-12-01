@@ -63,6 +63,9 @@ class FakeGh:
         force_push_fails: bool = False,
         merge_returncode: int = 0,
         issue_comments: Sequence[dict[str, str]] | None = None,
+        reviews: Sequence[dict[str, object]] | None = None,
+        review_pages: Sequence[Sequence[dict[str, object]]] | None = None,
+        reviews_returncode: int = 0,
         commit_messages: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
@@ -90,6 +93,9 @@ class FakeGh:
         self.force_push_fails = force_push_fails
         self.merge_returncode = merge_returncode
         self.issue_comments = list(issue_comments or ())
+        self.reviews = list(reviews or ())
+        self.review_pages = [list(page) for page in review_pages] if review_pages is not None else None
+        self.reviews_returncode = reviews_returncode
         self.commit_messages = list(commit_messages)
         self.disarm_on_delete = disarm_on_delete
         self.in_queue = in_queue
@@ -132,6 +138,17 @@ class FakeGh:
         if "/pulls/" in joined and "/commits" in joined:
             payload = [{"commit": {"message": message}} for message in self.commit_messages]
             return _completed(json.dumps(payload))
+        if "/pulls/" in joined and "/reviews" in joined:
+            if self.reviews_returncode:
+                return _completed(returncode=self.reviews_returncode, stderr="reviews boom")
+            if self.review_pages is not None:
+                page = 1
+                for part in argv:
+                    if "page=" in part:
+                        page = int(part.rsplit("page=", 1)[1].split("&")[0])
+                rows = self.review_pages[page - 1] if page - 1 < len(self.review_pages) else []
+                return _completed(json.dumps(rows))
+            return _completed(json.dumps(self.reviews))
         if "/ccr/auto_merge" in joined:
             return _completed(returncode=0 if self.disarm_on_delete else 1, stderr="disarm failed")
         if "--jq" in argv and ".head.sha" in joined:
