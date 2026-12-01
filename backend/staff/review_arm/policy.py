@@ -133,10 +133,13 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
     """Arm iff exact-head approval, confirmed checks, no hold and open/non-draft.
 
     A head GitHub blocks behind a changes-requested verdict escalates instead:
-    the loop can neither arm it nor clear the block. The caller must re-evaluate
-    immediately before arming and pin the mutation to this full SHA. All
-    candidates pass the existing shepherd's base policy.
+    the loop can neither arm it nor clear the block, and an auto-merge already
+    enabled on that head is not progress — it can never fire while the block
+    stands. The caller must re-evaluate immediately before arming and pin the
+    mutation to this full SHA. All candidates pass the existing shepherd's
+    base policy.
     """
+    stale_changes = c.merge_state == "BLOCKED" and c.review_decision == "CHANGES_REQUESTED"
     reason = ""
     if not c.holds_available:
         reason = "holds_unavailable"
@@ -144,7 +147,7 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
         reason = "held_pr"
     elif hold := is_held(c.repo, c.pr, c.labels, c.title, held_prs):
         reason = hold
-    elif c.armed:
+    elif c.armed and not stale_changes:
         reason = "already_armed"
     elif c.in_merge_queue:
         reason = "already_queued"
@@ -154,14 +157,15 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
         reason = "checks_not_at_head"
     elif not c.checks_green:
         reason = "required_checks_not_green"
-    elif c.merge_state == "BLOCKED" and c.review_decision == "CHANGES_REQUESTED":
+    elif stale_changes:
         reason = "stale_changes_requested"
     elif c.merge_state not in {"CLEAN", "UNSTABLE", "HAS_HOOKS"}:
         reason = "merge_state"
     if reason == "stale_changes_requested":
         # Only a fresh review from the blocking reviewer login or a maintainer dismissal lifts
         # GitHub's changes-requested block, so a dispatched read-only round cannot clear it;
-        # the owner must commission one (#4773 — previously this state was skipped blind).
+        # the owner must commission one (#4773 — previously this state was skipped blind,
+        # and an enabled auto-merge hid it behind already_armed).
         return Decision("escalate", reason)
     if reason:
         return Decision("skip", reason)
