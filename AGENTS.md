@@ -72,7 +72,7 @@ Each block below is synced fleet-wide from `fleet-rules/`; edit the source modul
 ### Agent Identity and Repository Settings (GOV-1)
 
 - **Fleet App bot identity only.** Agents run `gh`/`git` as the fleet App bot. Never use `gh-personal` or the owner's personal token (`ghp_`, `github_pat_`, `gho_`) for agent work — if a write would run under a personal login, STOP, make no write, and report it on RM #2376.
-- **Identity check before any gh write:** run `gh api user`. HTTP 403 = fleet App (safe). A user login returned = STOP.
+- **Identity check before any gh write:** run `gh api user`. Fleet App identity returns HTTP 403 `"Resource not accessible by integration"` — that specific message is safe. Any other result (a user login, or a 403 with a different body such as a rate-limit error) = STOP, make no write, report on RM #2376.
 - **Never change rulesets, branch protection or repository settings** unless the issue is explicitly admin-scoped and the session is an admin session. Never use `gh pr merge --admin` or any protection bypass.
 - **Never touch another session's PR state.** Do not convert to/from draft, disable auto-merge, or close it.
 
