@@ -121,6 +121,56 @@ def review_prompt(c: Candidate, round_no: int) -> str:
     )
 
 
+#: Seat the hub files a relayed verdict under, so the comment says the model reviewed it, not the hub.
+RELAY_SEAT = "review-arm"
+
+
+def relay_marker(*, head: str, outcome: RunOutcome, reviewer_model: str) -> str:
+    """The Signal 5 marker block for a relayed approve, or ``""`` when the relay proves nothing.
+
+    A reviewer's ``STAFF_RESULT: review approve #<pr> @<head7>`` is the verdict review-arm arms
+    on, but Signal 5 (``shared_scripts/independent_exact_head_review.py``, read by
+    ``scripts/automerge_guard.py --arm``) parses only the marker heading. So the verbatim relay
+    RD #4821 made veto-free carried no approval either, and an arm on that head refused with
+    ``no independent exact-head verdict at current head`` (RM #3140, RD #4813 head
+    ``894254811d``) although a cross-provider reviewer had approved it at that exact commit.
+
+    Post: the marker binds only what this run stated — no marker for a non-approve outcome, for
+    a verdict pinned to a head other than ``head``, or for a run that recorded no model. The
+    last of those is deliberate: ``build_independent_verdict_comment_body`` falls back to the
+    literal ``"unknown"``, and ``models_are_independent`` is plain string inequality, so a
+    fabricated token would be independent of every author and make a relay a self-service PASS.
+    """
+    if outcome.kind != "verdict" or outcome.verdict != "approve":
+        return ""
+    full = (head or "").strip().lower()
+    pin = (outcome.verdict_head or "").strip().lower()
+    if len(full) < 7 or len(pin) < 7 or not full.startswith(pin):
+        return ""
+    model = (reviewer_model or "").strip()
+    if not model:
+        return ""
+    from staff.independent_exact_head_verdict import build_independent_verdict_comment_body  # noqa: PLC0415
+
+    return build_independent_verdict_comment_body(verdict="PASS", head_sha=full, reviewer_model=model, seat=RELAY_SEAT)
+
+
+def build_relay_body(*, run_id: str, head: str, text: str, outcome: RunOutcome, reviewer_model: str) -> str:
+    """The findings-relay comment: the reviewer's output verbatim, then its bindable marker.
+
+    The marker is appended rather than prefixed because Signal 5 scans the raw body and keeps
+    the *last* verdict token: a round-2 relay quotes the objection its push resolved
+    (``FIX-NEEDED@<old head>``), and a marker above that prose loses the comment to it — the
+    same arm refusal, reproduced on the head the reviewer just approved. The verbatim text is
+    shortened instead, so the cap cannot truncate away the only part any gate can read.
+    """
+    relay = f"Exact-head review relay ({run_id}) at `{head[:8]}`; the reviewer's final output verbatim:\n\n{text}"
+    marker = relay_marker(head=head, outcome=outcome, reviewer_model=reviewer_model)
+    if not marker:
+        return relay[:COMMENT_LIMIT]
+    return f"{relay[: max(0, COMMENT_LIMIT - len(marker) - 2)]}\n\n{marker}"
+
+
 class RDHubPort:
     def __init__(
         self,
@@ -297,8 +347,15 @@ class RDHubPort:
     def post_findings(self, repo: str, pr: int, head: str, run_id: str, text: str) -> None:
         import gh_client  # noqa: PLC0415
 
-        body = f"Exact-head review relay ({run_id}) at `{head[:8]}`; the reviewer's final output verbatim:\n\n{text}"
-        self._await(gh_client.post(f"/repos/{ORG}/{repo}/issues/{pr}/comments", json={"body": body[:COMMENT_LIMIT]}))
+        run = self._store.get_run(run_id)
+        body = build_relay_body(
+            run_id=run_id,
+            head=head,
+            text=text,
+            outcome=self.run_outcome(run_id),
+            reviewer_model=str(getattr(run, "model", "") or ""),
+        )
+        self._await(gh_client.post(f"/repos/{ORG}/{repo}/issues/{pr}/comments", json={"body": body}))
 
 
 class ProcessorAdapter:
