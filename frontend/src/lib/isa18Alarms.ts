@@ -15,7 +15,7 @@ export function isa18OperatorAlerts(alarms: readonly Isa18OperatorAlarm[]): Flee
   if (alarms.length === 0) return [];
   const title =
     alarms.length === 1
-      ? `ISA-18.2 ${alarms[0].kind.replaceAll("_", " ")}`
+      ? `ISA-18.2 ${alarms[0].kind.replace(/_/g, " ")}`
       : `${alarms.length} ISA-18.2 operator alarms`;
   const detail = alarms.map((alarm) => `${alarm.repo} ${alarm.kind}: ${alarm.detail}`).join("; ");
   const base = {

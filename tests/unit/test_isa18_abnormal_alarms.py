@@ -19,6 +19,8 @@ from staff.isa18_abnormal_alarms import (
     PullFacts,
     SweepFacts,
     facts_from_nodes,
+    in_pilot,
+    pilot_repos,
 )
 
 _REPO = "D-sorganization/Runner_Dashboard"
@@ -408,3 +410,58 @@ def test_shepherd_pass_invokes_the_observer() -> None:
         fetch_graphql=fetch,
     )
     assert summary.repos and seen and all(depth == 0 for _repo, depth in seen)
+
+
+@pytest.mark.unit
+def test_pilot_allow_list_defaults_to_upstreamdrift(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    assert pilot_repos() == frozenset({"UpstreamDrift"})
+    assert in_pilot("D-sorganization/UpstreamDrift") and in_pilot("UpstreamDrift")
+    assert not in_pilot("D-sorganization/Runner_Dashboard")
+    monkeypatch.setenv("ISA18_PILOT_REPOS", " UpstreamDrift , D-sorganization/Repository_Management ")
+    assert in_pilot("D-sorganization/Repository_Management") and not in_pilot("D-sorganization/Tools")
+
+
+@pytest.mark.unit
+def test_observe_records_nothing_outside_the_pilot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The pilot is one repo for one week: a non-pilot sweep must not latch, wake or notify."""
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    ctrl, latch, wakes, notes = _controller(tmp_path)
+    result = ctrl.observe("D-sorganization/Runner_Dashboard", 0, (), now=_now(), quota_fraction=0.9)
+    assert result.wakes == () and result.operator == ()
+    assert wakes == [] and notes == [] and latch.events == []
+    assert result.skips == (("D-sorganization/Runner_Dashboard", "outside pilot"),)
+
+
+@pytest.mark.unit
+def test_observe_still_alarms_for_the_pilot_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    ctrl, _latch, _wakes, notes = _controller(tmp_path)
+    result = ctrl.observe("D-sorganization/UpstreamDrift", 0, (), now=_now(), quota_fraction=0.9)
+    assert [alarm.kind for alarm in result.operator] == ["quota_pressure"]
+    assert any("quota pressure" in title.lower() for _topic, title, _body in notes)
+
+
+@pytest.mark.unit
+def test_two_heartbeat_outages_each_notify_the_operator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A recovered heartbeat re-arms the latch, so the next outage is reported too."""
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    ctrl, _latch, _wakes, notes = _controller(tmp_path)
+
+    def sweep(hour: int, minute: int) -> None:
+        ctrl.observe(
+            "D-sorganization/UpstreamDrift",
+            0,
+            (),
+            now=datetime(2026, 12, 1, hour, minute, tzinfo=UTC),
+            quota_fraction=0.1,
+        )
+
+    sweep(12, 0)
+    sweep(13, 0)
+    first = [title for _topic, title, _body in notes if "heartbeat" in title.lower()]
+    assert len(first) == 1
+    sweep(13, 20)
+    sweep(14, 20)
+    second = [title for _topic, title, _body in notes if "heartbeat" in title.lower()]
+    assert len(second) == 2

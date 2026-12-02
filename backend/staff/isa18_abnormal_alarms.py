@@ -33,6 +33,11 @@ _QUOTA_INHIBIT = 0.80
 _QUOTA_RELEASE = 0.60
 _LA = ZoneInfo("America/Los_Angeles")
 _RD_BARB = "rd-barb"
+_FLEET = "fleet"
+#: The pilot is one repository for one week (panel ``th_9b7c1f410c8d``); the
+#: allow-list widens it without a code change.
+_PILOT_ENV = "ISA18_PILOT_REPOS"
+_PILOT_DEFAULT = "UpstreamDrift"
 _TIER1 = frozenset({"queue_starvation", "stale_changes_requested"})
 _QUEUE_HEALTH = frozenset(
     {"queue_starvation", "stale_changes_requested", "manual_hold", "manual_dequeue", "bounce_limit"}
@@ -93,6 +98,23 @@ class SweepResult:
 
 def _bare(repo: str) -> str:
     return repo.rsplit("/", 1)[-1]
+
+
+def pilot_repos() -> frozenset[str]:
+    """Bare names of the repositories in the pilot (#4857).
+
+    ``ISA18_PILOT_REPOS`` is a comma-separated list of bare or org-qualified
+    names. Unset or blank yields the single repository the panel authorised, so
+    an env-less hub never alarm-wakes fleet-wide.
+    """
+    raw = os.environ.get(_PILOT_ENV, "")
+    names = frozenset({part.strip().rsplit("/", 1)[-1] for part in raw.split(",") if part.strip()})
+    return names or frozenset({_PILOT_DEFAULT})
+
+
+def in_pilot(repo: str) -> bool:
+    """True when ``repo`` (bare or ``owner/name``) is inside :func:`pilot_repos`."""
+    return _bare(repo) in pilot_repos()
 
 
 def _day(now: datetime) -> str:
@@ -260,10 +282,17 @@ class Isa18AlarmController:
         now: datetime,
         quota_fraction: float | None = None,
     ) -> SweepResult:
-        """Shepherd entry: report a stale heartbeat, then evaluate this fresh snapshot."""
+        """Shepherd entry: one pilot-scoped sweep of a fresh snapshot.
+
+        Post: a repo outside :func:`pilot_repos` mutates nothing. The synthetic
+        ``fleet`` sweep runs on every call so a refreshed heartbeat releases the
+        tier-2 latch; otherwise only the first outage of the pilot is ever
+        reported (#4857).
+        """
+        if not in_pilot(repo):
+            return SweepResult((), (), ((repo, "outside pilot"),))
         age = self._heartbeat_age(now)
-        if age is not None and age > HEARTBEAT_STALE_S:
-            self.evaluate(SweepFacts("fleet", 0, (), None, age, now))
+        self.evaluate(SweepFacts(_FLEET, 0, (), None, age, now))
         self._meta_set("heartbeat", now.isoformat())
         facts = facts_from_nodes(
             repo,
@@ -532,7 +561,9 @@ def _read_quota(now: datetime) -> float | None:
             continue
         peak = snap.peak() if snap is not None else None
         if peak is not None:
-            peaks.append(float(peak.used_percent) / 100.0)
+            # A provider snapshot reporting >100% must not fail ``_check`` and
+            # drop the whole sweep for this repo.
+            peaks.append(min(1.0, max(0.0, float(peak.used_percent) / 100.0)))
     return max(peaks) if peaks else None
 
 
