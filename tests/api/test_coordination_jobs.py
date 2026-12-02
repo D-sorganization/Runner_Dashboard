@@ -54,10 +54,11 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
-    from server import app  # noqa: PLC0415
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=_REMOTE)
+    del rm
+    return open_tailnet_client(monkeypatch, _REMOTE)
 
 
 @pytest.mark.unit

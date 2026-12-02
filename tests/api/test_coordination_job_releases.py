@@ -36,10 +36,11 @@ def activity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # noqa: AN
 
 
 @pytest.fixture
-def client(rm: FakeRM, activity_store: Any) -> TestClient:
-    from server import app  # noqa: PLC0415
+def client(rm: FakeRM, activity_store: Any, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=_REMOTE)
+    del rm, activity_store
+    return open_tailnet_client(monkeypatch, _REMOTE)
 
 
 @pytest.mark.unit

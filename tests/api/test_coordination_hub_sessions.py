@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator
 
 import pytest
 from coordination import hub_sessions
 from coordination_fake_rm import FakeRM, board, bot, install
 from fastapi.testclient import TestClient
+
 from staff import runner as runner_mod
 from staff import store as store_mod
 
@@ -23,10 +24,11 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
-    from server import app  # noqa: PLC0415
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    del rm
+    return open_tailnet_client(monkeypatch)
 
 
 @pytest.mark.unit

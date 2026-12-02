@@ -11,6 +11,27 @@ import pytest
 from fastapi.testclient import TestClient
 
 _TAILNET = ("100.64.0.9", 51000)
+_HARNESS_FLEET_TOKEN = "coord-test-fleet-token"  # pragma: allowlist secret
+
+
+def open_tailnet_client(
+    monkeypatch: pytest.MonkeyPatch,
+    peer: tuple[str, int] = _TAILNET,
+) -> TestClient:
+    """Tailnet client that presents the harness fleet token.
+
+    Coordination reads fail closed when ``HUB_FLEET_TOKEN`` is unset. Business
+    tests call this after ``coordination_fake_rm.install``, which clears the token.
+    """
+    monkeypatch.setenv("HUB_FLEET_TOKEN", _HARNESS_FLEET_TOKEN)
+    from server import app  # noqa: PLC0415
+
+    return TestClient(
+        app,
+        raise_server_exceptions=False,
+        client=peer,
+        headers={"Authorization": f"Bearer {_HARNESS_FLEET_TOKEN}"},
+    )
 
 
 def _tailnet_client() -> TestClient:
@@ -19,7 +40,6 @@ def _tailnet_client() -> TestClient:
     return TestClient(app, raise_server_exceptions=False, client=_TAILNET)
 
 
-@pytest.mark.integration
 def test_unset_fleet_token_rejects_tailnet_coordination_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """An unauthenticated tailnet caller must not read coordination data when the token is unset."""
     monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
@@ -30,7 +50,6 @@ def test_unset_fleet_token_rejects_tailnet_coordination_read(monkeypatch: pytest
     assert response.status_code == 401
 
 
-@pytest.mark.integration
 def test_configured_fleet_token_still_authorizes_coordination_read(monkeypatch: pytest.MonkeyPatch) -> None:
     """A matching fleet bearer remains a coordination reader when the token is configured."""
     monkeypatch.setenv("HUB_FLEET_TOKEN", "the-fleet-token")  # pragma: allowlist secret
