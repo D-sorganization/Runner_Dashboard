@@ -325,6 +325,7 @@ query($owner: String!, $name: String!, $number: Int!) {
                   conclusion
                   workflowRun { event databaseId }
                   checkRuns(first: 20) {
+                    totalCount
                     pageInfo { hasNextPage endCursor }
                     nodes { name conclusion title summary }
                   }
@@ -351,6 +352,7 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
             conclusion
             workflowRun { event databaseId }
             checkRuns(first: 20) {
+              totalCount
               pageInfo { hasNextPage endCursor }
               nodes { name conclusion title summary }
             }
@@ -370,6 +372,7 @@ query($id: ID!, $after: String) {
   node(id: $id) {
     ... on CheckSuite {
       checkRuns(first: 20, after: $after) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes { name conclusion title summary }
       }
