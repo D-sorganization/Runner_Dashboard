@@ -37,9 +37,9 @@ def marker_rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRM:
 @pytest.fixture
 def marker_api(tmp_path: Path, marker_rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     monkeypatch.setenv("RUNNER_DASHBOARD_STATE_DIR", str(tmp_path / "rd-state"))
-    from server import app  # noqa: PLC0415
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    return open_tailnet_client(monkeypatch)
 
 
 def test_provider_markers_set_get_clear(marker_api: TestClient) -> None:

@@ -63,10 +63,10 @@ def lane_api(lane_rm: FakeRM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
         subagent_model="gpt-6-luna",
         max_children=1,
     )
-    from server import app  # noqa: PLC0415
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
     return (
-        TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000)),
+        open_tailnet_client(monkeypatch),
         store,
     )
 
@@ -205,7 +205,6 @@ def test_checkout_role_mismatch_returns_role_unavailable(
     lane_rm: FakeRM, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from coordination import lane_prompts
-    from server import app  # noqa: PLC0415
 
     store = lane_prompts.LanePromptStore(db_path=tmp_path / "role-4630.sqlite3")
     monkeypatch.setattr(lane_prompts, "_default_store", store)
@@ -218,7 +217,9 @@ def test_checkout_role_mismatch_returns_role_unavailable(
         subagent_model="gpt-6-luna",
         max_children=1,
     )
-    client = TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
+
+    client = open_tailnet_client(monkeypatch)
     response = client.post(
         "/api/coordination/lane-prompts/checkout",
         json={

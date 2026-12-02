@@ -14,7 +14,8 @@ _VERDICT_AT_SHA = re.compile(
     re.IGNORECASE,
 )
 _REVIEWER_MODEL = re.compile(
-    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
+    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -76,13 +77,17 @@ def author_model_from_commit_messages(messages: Sequence[str]) -> str:
 
 
 def parse_independent_review_comment(body: str, *, created_at: str = "") -> IndependentHeadReview | None:
-    if INDEPENDENT_REVIEW_MARKER not in body:
+    # Mirror of the shared parser: model, verdict, and head are one block, so a
+    # quoted earlier marker cannot lend its model to a later PASS (RM #3140).
+    idx = body.rfind(INDEPENDENT_REVIEW_MARKER)
+    if idx < 0:
         return None
-    model_match = _REVIEWER_MODEL.search(body)
+    segment = body[idx:]
+    # The last marker block alone declares the reviewer; match anchors at the
+    # block start so a later case-variant heading cannot hijack the model.
+    model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = None
-    for match in _VERDICT_AT_SHA.finditer(body):
-        verdict_match = match
+    verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
     return IndependentHeadReview(
@@ -154,9 +159,7 @@ def independent_review_hold_reason(
         fix_at_head = [
             row
             for row in reviews
-            if row.verdict == "FIX-NEEDED"
-            and row.reviewer_model
-            and head_sha_matches(row.head_sha, head_sha)
+            if row.verdict == "FIX-NEEDED" and row.reviewer_model and head_sha_matches(row.head_sha, head_sha)
         ]
         if fix_at_head:
             return [f"independent exact-head review is FIX-NEEDED at {head_sha}"]
