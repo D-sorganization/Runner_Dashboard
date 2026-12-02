@@ -186,7 +186,7 @@ def _run_main_with_gh_failures(
 
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
-    monkeypatch.setattr(msp, "_graphql", lambda o, n: real_graphql(o, n, runner=runner))
+    monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
@@ -265,7 +265,8 @@ def test_main_exits_nonzero_when_arm_fails_silent_green_prevention(
     assert code == 1
 
 
-def test_graphql_fetches_older_comment_page_before_evaluation(monkeypatch):
+@pytest.mark.parametrize("refresh_failures", [0, 2, 3])
+def test_graphql_fetches_older_comment_page_before_evaluation(monkeypatch, refresh_failures):
     def page(ids, previous=False):
         return {
             "totalCount": 12,
@@ -288,13 +289,86 @@ def test_graphql_fetches_older_comment_page_before_evaluation(monkeypatch):
         import subprocess
 
         calls.append(cmd)
+        if len(calls) <= refresh_failures:
+            return subprocess.CompletedProcess(cmd, 1, "", "gh_app_credential: required App token refresh failed")
         return subprocess.CompletedProcess(
             cmd, 0, json.dumps({"data": {"repository": {"pullRequest": {"comments": page(range(2))}}}}), ""
         )
 
-    payload = msp._graphql("D-sorganization", "Runner_Dashboard", runner=runner)
+    delays = []
+    payload = msp._graphql("D-sorganization", "Runner_Dashboard", runner=runner, sleep=delays.append)
+    incomplete = refresh_failures == 3
+    assert bool(payload.get("incomplete_pr_reads")) is incomplete
+    assert delays == ([1, 2] if refresh_failures else [])
     comments = payload["repository"]["pullRequests"]["nodes"][0]["comments"]
-    assert len(comments["nodes"]) == 12
-    assert len(calls) == 1
+    assert len(comments["nodes"]) == (10 if incomplete else 12)
+    assert len(calls) == min(3, refresh_failures + 1)
     assert "number=4807" in calls[0]
     assert "after=older" in calls[0]
+
+
+def test_scan_retries_app_refresh_with_exponential_backoff() -> None:
+    import subprocess
+
+    delays = []
+
+    def runner(cmd):
+        if len(delays) < 2:
+            return subprocess.CompletedProcess(cmd, 1, "", "gh_app_credential: required App token refresh failed")
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    msp._graphql("D-sorganization", "UpstreamDrift", runner=runner, sleep=delays.append)
+    assert delays == [1, 2]
+
+
+def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path, capsys) -> None:
+    import subprocess
+
+    clock = [0.0]
+    timeouts = []
+
+    def run(cmd, *, timeout, **kwargs):
+        timeouts.append(timeout)
+        if "name=UpstreamDrift" in cmd:
+            clock[0] += timeout
+            raise OSError("GitHub command timed out")
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
+    monkeypatch.setattr(msp, "_run_command", run)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 1
+    rows = {row["repo"].split("/")[1]: row for row in json.loads(capsys.readouterr().out)["scan_ledger"]}
+    assert rows["UpstreamDrift"]["scan_complete"] is False
+    assert rows["UpstreamDrift"]["reason"] == "repo_scan_budget_exhausted"
+    assert rows["AffineDrift"]["scan_complete"] is True
+    assert max(timeouts) == 5
+
+
+def test_last_complete_pass_survives_a_later_failed_scan(monkeypatch, tmp_path, capsys) -> None:
+    history = tmp_path / "history.json"
+    args = ["--repo-root", str(tmp_path), "--json", "--dry-run", "--scan-history", str(history)]
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+    monkeypatch.setattr(msp, "_graphql", lambda *args, **kw: json.loads(_EMPTY_REPO_STDOUT)["data"])
+
+    assert msp.main(args) == 0
+    baseline = json.loads(capsys.readouterr().out)["scan_ledger"]
+    previous = next(row for row in baseline if row["repo"].endswith("/UpstreamDrift"))
+    assert previous["scan_complete"] is True
+    assert previous["last_complete_pass_utc"].endswith("Z")
+
+    def fetch(_owner, name, **kwargs):
+        if name == "UpstreamDrift":
+            raise OSError("gh: HTTP 401: Bad credentials")
+        return json.loads(_EMPTY_REPO_STDOUT)["data"]
+
+    monkeypatch.setattr(msp, "_graphql", fetch)
+    assert msp.main(args) == 1
+    rows = json.loads(capsys.readouterr().out)["scan_ledger"]
+    failed = next(row for row in rows if row["repo"] == previous["repo"])
+    assert failed["scan_complete"] is False
+    assert failed["last_complete_pass_utc"] == previous["last_complete_pass_utc"]

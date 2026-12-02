@@ -99,30 +99,20 @@ _RETRYABLE_FETCH_MARKERS = (
     "tls handshake timeout",
     "i/o timeout",
     "unexpected eof",
+    "gh_app_credential: required app token refresh failed",
+    "github command timed out",
     # Go's encoding/json on a body the gateway cut short. Live on 2026-11-29: runs
     # 46302445791 and 46295171469 each logged ["gh: HTTP 502", "unexpected end of JSON
     # input"] for UpstreamDrift — one continuing gateway event, whose second half was
     # unclassified and therefore fatal. It is a truncated read, never a permission answer.
     "unexpected end of json input",
 )
-#: Fetch attempts per repo. UpstreamDrift, AffineDrift and Tools each cost ~50 s when
-#: GitHub 504s a large query and merge-shepherd.yml caps the job at 15 minutes. The
-#: budget is three attempts because the sampled blips are two events deep: the 502 and
-#: the truncated body that follows it consumed both of the two original attempts, so
-#: classifying that body would still have left the repo unrecovered. Three attempts on
-#: the worst repo is ~150 s of reads plus at most 3 s of backoff, inside the 316 s worst
-#: measured pass step and far inside the 900 s job cap (Tolerance-Change-Evidence: #4547).
+#: Snapshot and page retries share the CLI's per-repo deadline (#4862).
 DEFAULT_FETCH_ATTEMPTS = 3
 DEFAULT_FETCH_BACKOFF_SEC = 1.0
-#: Longest ``Retry-After`` the pass will wait out. merge-shepherd.yml caps the job at
-#: 15 minutes and a per-repo budget exists to protect that; a hint longer than this is a
-#: quota verdict for the whole pass, so the repo keeps its fatal handling instead of
-#: spending the job asleep (#4788).
+#: Longer rate-limit hints are treated as quota errors (#4788).
 RETRY_AFTER_CAP_SEC = 60.0
-#: Attempts for one *page* of a paginated connection. A page retry sits inside the repo
-#: snapshot retry, so this stays at two: one in-place retry, then the whole snapshot is
-#: re-read by :func:`_fetch_repo_payload` under :data:`DEFAULT_FETCH_ATTEMPTS` (#4788).
-DEFAULT_PAGE_ATTEMPTS = 2
+DEFAULT_PAGE_ATTEMPTS = 3
 
 #: Per-repo scan-ledger outcomes (#4779). Every configured repo gets exactly one row per
 #: pass, so a repo the token could not read can never present itself as a swept one.
@@ -542,6 +532,7 @@ class PassSummary:
     #: One row per configured repo: outcome, ``scanned_at`` and reason when unreadable (#4779).
     scan_ledger: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    completed_scans: dict[str, str] = field(default_factory=dict)
 
 
 def default_skip_path(repo_root: Path) -> Path:
@@ -693,9 +684,15 @@ def resolve_live_arming(
     return merge_shepherd_live.strip().lower() == "true"
 
 
-def holds_gate_failed_payload(*, live: bool, reason: str) -> dict[str, Any]:
-    summary = PassSummary(errors=[reason])
-    payload = summary_to_json(summary)
+def holds_gate_failed_payload(
+    *, live: bool, reason: str, last_complete_passes: Mapping[str, str] | None = None
+) -> dict[str, Any]:
+    stamp = utc_stamp(_utc_now())
+    summary = PassSummary(
+        errors=[reason],
+        scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
+    )
+    payload = summary_to_json(summary, last_complete_passes=last_complete_passes)
     payload["live"] = live
     payload["armed"] = []
     payload["executed"] = []
@@ -1391,7 +1388,14 @@ def run_merge_shepherd_pass(
                     scan_row(full, SCAN_FETCH_ERROR, scanned_at, _first_fetch_error_line(message))
                 )
             continue
-        summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
+        incomplete_reads = payload.get("incomplete_pr_reads")
+        if incomplete_reads:
+            reason = _first_fetch_error_line(str(incomplete_reads[0]))
+            summary.errors.append(f"{full}: incomplete PR reads: {reason}")
+            summary.scan_ledger.append(scan_row(full, SCAN_FETCH_ERROR, scanned_at, reason))
+        else:
+            summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
+            summary.completed_scans[full] = utc_stamp(config.now())
         nodes, armed_count, queue_depth = graphql_nodes(payload)
         repo_passes = collect_review_passes_from_store(
             store=config.review_store,
@@ -1474,8 +1478,9 @@ def run_merge_shepherd_pass(
     return summary
 
 
-def summary_to_json(summary: PassSummary) -> dict[str, Any]:
+def summary_to_json(summary: PassSummary, *, last_complete_passes: Mapping[str, str] | None = None) -> dict[str, Any]:
     ledger = summary.scan_ledger
+    last_complete = {**(last_complete_passes or {}), **summary.completed_scans}
     return {
         "repos": summary.repos,
         "armed": summary.armed,
@@ -1487,7 +1492,14 @@ def summary_to_json(summary: PassSummary) -> dict[str, Any]:
         "fetch_retries": summary.fetch_retries,
         # The ledger is the timestamp authority for every configured repo; the three
         # derived keys are the coverage verdict an operator reads first (#4779).
-        "scan_ledger": ledger,
+        "scan_ledger": [
+            {
+                **row,
+                "scan_complete": row["outcome"] in _SCANNED_OUTCOMES,
+                "last_complete_pass_utc": last_complete.get(row["repo"]),
+            }
+            for row in ledger
+        ],
         "coverage_status": coverage_status_for_ledger(ledger),
         "scanned_repos": scanned_repos_from_ledger(ledger),
         "unreadable_repos": unreadable_repos_from_ledger(ledger),

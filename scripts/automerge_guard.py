@@ -469,9 +469,7 @@ def _reviewer_disarms(
     return [d for d in pending if not _is_guard_own(d, marks)]
 
 
-def _disarm_reasons(
-    run: CommandRunner, repo: str, pr: int, sha: str, comment_count: int | None = None
-) -> list[str]:
+def _disarm_reasons(run: CommandRunner, repo: str, pr: int, sha: str, comment_count: int | None = None) -> list[str]:
     """Signal 3: an account disarmed auto-merge since the head arrived.
 
     Any account counts, bot or human (#4249 B-04). Not counted: the side effect
@@ -619,7 +617,6 @@ def _independent_review_state(
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         author_model_from_commit_messages,
         author_model_from_labels,
-        head_sha_matches,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
         parse_github_reviews,
@@ -747,9 +744,7 @@ def _merge_queue_probe(run: CommandRunner, repo: str, pr: int) -> tuple[bool | N
     return pull.get("mergeQueueEntry") is not None, str(pull.get("id") or ""), ""
 
 
-def _try_dequeue_routes(
-    repo: str, pr: int, run: CommandRunner, *, node_id: str, reason: str = ""
-) -> tuple[bool, str]:
+def _try_dequeue_routes(repo: str, pr: int, run: CommandRunner, *, node_id: str, reason: str = "") -> tuple[bool, str]:
     """Take ``repo#pr`` out of the merge queue; return ``(attempted, error)``.
 
     Precondition: ``reason`` names why the caller is removing the PR. An empty
@@ -925,8 +920,7 @@ def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -
 
 
 _MERGE_QUEUE_EVENTS_JQ = (
-    '.[] | select(.event == "added_to_merge_queue" '
-    'or .event == "removed_from_merge_queue") | .event'
+    '.[] | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") | .event'
 )
 
 
@@ -1736,6 +1730,7 @@ def _arm_cli(
         delete_branch=delete_branch,
         match_head_commit=match_head_commit,
         require_pass=require_pass,
+        **({"runner": runner} if runner else {}),
     )
     if arm_cap is not None and cap_token:
         store_path = (
@@ -1764,7 +1759,7 @@ def _arm_cli(
     return 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = None) -> int:
     """CLI: ``automerge_guard.py <owner/repo> <pr> [--arm] [--strategy squash]``.
 
     Without ``--arm`` this only reports. Exit code 0 means "safe to arm", 1
@@ -1822,7 +1817,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    if not check_token_identity(require_app_token=args.require_app_token):
+    runner_kwargs = {"runner": runner} if runner else {}
+    identity_ok = (
+        check_token_identity(require_app_token=args.require_app_token, runner=runner)
+        if runner
+        else check_token_identity(require_app_token=args.require_app_token)
+    )
+    if not identity_ok:
         return EXIT_IDENTITY_REFUSED
 
     if args.arm:
@@ -1836,12 +1837,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_root=args.repo_root,
             match_head_commit=args.match_head_commit,
             require_pass=args.require_pass or pass_required(),
+            **runner_kwargs,
         )
 
     if args.disarm_if_held:
-        verdict = disarm_if_held(args.repo, args.pr)
+        verdict = disarm_if_held(args.repo, args.pr, **runner_kwargs)
     else:
-        verdict = evaluate_hold(args.repo, args.pr)
+        verdict = evaluate_hold(args.repo, args.pr, **runner_kwargs)
     _emit(f"{args.repo}#{args.pr}: {verdict.describe()}")
     return 1 if verdict.held else 0
 

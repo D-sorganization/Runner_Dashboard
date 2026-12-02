@@ -186,7 +186,8 @@ def test_holds_gate_failure_reports_partial_coverage() -> None:
 
     assert payload["status"] == "holds_unavailable"
     assert payload["coverage_status"] == COVERAGE_PARTIAL
-    assert payload["scan_ledger"] == []
+    assert len(payload["scan_ledger"]) == len(SHEPHERD_REPOS)
+    assert all(not row["scan_complete"] for row in payload["scan_ledger"])
     assert payload["scanned_repos"] == []
 
 
@@ -225,7 +226,7 @@ def _run_main(
 
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
-    monkeypatch.setattr(msp, "_graphql", lambda o, n: real_graphql(o, n, runner=runner))
+    monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
@@ -241,7 +242,7 @@ def test_step_summary_tables_every_repo_with_outcome_and_timestamp(
 ) -> None:
     _code, payload, markdown = _run_main(monkeypatch, capsys, tmp_path, {"Tools_Private": _REAL_ACCESS_DENIED})
 
-    assert "| repo | outcome | scanned_at | reason |" in markdown
+    assert "| repo | outcome | scanned_at | scan_complete | last_complete_pass_utc | reason |" in markdown
     for repo in SHEPHERD_REPOS:
         assert f"| {repo} |" in markdown
     assert _STAMP_RE.search(markdown)

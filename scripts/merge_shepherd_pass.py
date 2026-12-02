@@ -7,10 +7,13 @@ import argparse
 import json
 import logging
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +32,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     OPEN_PR_MAX_PAGES,
     OPEN_PR_PAGE_LADDER,
     REMOVAL_CHECKS_QUERY,
+    SHEPHERD_REPOS,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
@@ -54,8 +58,83 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
 log = logging.getLogger("merge_shepherd_pass")
 
 
+REQUEST_TIMEOUT_SEC = 55
+REPO_TIMEOUT_SEC = 90
+SCAN_TIMEOUT_SEC = 11 * 60
+PASS_TIMEOUT_SEC = 13 * 60
+
+
+def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+    # The Linux fleet gh wrapper launches a child. Stop the whole process group on timeout.
+    args = [shutil.which(cmd[0]) or cmd[0], *cmd[1:]]
+    with subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=os.name == "posix",
+    ) as proc:
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if sys.platform != "win32":
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            else:
+                proc.kill()
+            raise OSError("GitHub command timed out") from None
+        return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
+    return _run_command(cmd, timeout=REQUEST_TIMEOUT_SEC)
+
+
+def _run_guard_command(cmd: Sequence[str], *, deadline: float) -> subprocess.CompletedProcess[str]:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return subprocess.CompletedProcess(cmd, 124, "", "fleet_pass_budget_exhausted")
+    try:
+        return _run_command(cmd, timeout=min(REQUEST_TIMEOUT_SEC, remaining))
+    except OSError as exc:
+        return subprocess.CompletedProcess(cmd, 124, "", str(exc))
+
+
+class ScanBudget:
+    """Share one deadline across all pages, enrichment and retries for a repo."""
+
+    def __init__(self, deadline: float) -> None:
+        self.deadline = deadline
+        self.repo = ""
+        self.repo_deadline = deadline
+
+    def check(self) -> float:
+        now = time.monotonic()
+        if now >= self.deadline:
+            raise OSError("fleet_scan_budget_exhausted")
+        if now >= self.repo_deadline:
+            raise OSError("repo_scan_budget_exhausted")
+        return min(self.deadline, self.repo_deadline) - now
+
+    def run(self, cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
+        return _run_command(cmd, timeout=min(REQUEST_TIMEOUT_SEC, self.check()))
+
+    def sleep(self, seconds: float) -> None:
+        remaining = min(self.deadline, self.repo_deadline) - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(seconds, remaining))
+
+    def fetch(self, owner: str, name: str) -> Mapping[str, Any]:
+        if self.repo != name:
+            self.repo = name
+            self.repo_deadline = time.monotonic() + REPO_TIMEOUT_SEC
+        self.check()
+        payload = _graphql(owner, name, runner=self.run, sleep=self.sleep)
+        self.check()
+        return payload
 
 
 #: A command-runner seam: production uses :func:`_default_runner`, tests inject a stub.
@@ -71,7 +150,10 @@ def _graphql_query(
     number: int | None = None,
     oid: str | None = None,
     node_id: str | None = None,
-    runner=_default_runner,
+    runner: _Runner = _default_runner,
+    attempts: int = DEFAULT_PAGE_ATTEMPTS,
+    backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
+    sleep: Callable[[float], None] = time.sleep,
 ) -> Mapping[str, Any]:
     """Run one GraphQL document through ``gh``, passing only the variables it declares.
 
@@ -91,11 +173,21 @@ def _graphql_query(
         cmd.extend(["-f", f"id={node_id}"])
     if after:
         cmd.extend(["-f", f"after={after}"])
-    proc = runner(cmd)
-    if proc.returncode != 0:
-        raise OSError(proc.stderr.strip() or proc.stdout.strip() or "graphql failed")
+    for attempt in range(max(1, attempts)):
+        try:
+            proc = runner(cmd)
+            if proc.returncode != 0:
+                raise OSError(proc.stderr.strip() or proc.stdout.strip() or "graphql failed")
+        except OSError as exc:
+            if attempt + 1 >= attempts or not is_retryable_fetch_error(str(exc)):
+                raise
+            hint = retry_after_seconds(str(exc))
+            sleep(hint if hint is not None else backoff_sec * 2**attempt)
+        else:
+            break
     data = json.loads(proc.stdout or "{}")
-    return data.get("data") if isinstance(data, dict) else {}
+    root = data.get("data") if isinstance(data, dict) else None
+    return root if isinstance(root, Mapping) else {}
 
 
 def _repository(
@@ -118,28 +210,21 @@ def _repository(
     missing root block. A verdict is never retried, which is what keeps #4547's fail-closed
     polarity and #4788's checkpointed reads intact.
     """
-    attempt = 1
-    while True:
-        try:
-            data = _graphql_query(
-                query,
-                owner,
-                name,
-                after=after,
-                node_id=node_id,
-                runner=runner,
-            )
-        except OSError as exc:
-            if attempt >= max(1, attempts) or not is_retryable_fetch_error(str(exc)):
-                raise
-            hint = retry_after_seconds(str(exc))
-            sleep(hint if hint is not None else backoff_sec * attempt)
-            attempt += 1
-            continue
-        root = data.get(root_key) if isinstance(data, Mapping) else None
-        if not isinstance(root, Mapping):
-            raise OSError(f"{error_prefix}:missing_{root_key}")
-        return root
+    data = _graphql_query(
+        query,
+        owner,
+        name,
+        after=after,
+        node_id=node_id,
+        runner=runner,
+        attempts=attempts,
+        backoff_sec=backoff_sec,
+        sleep=sleep,
+    )
+    root = data.get(root_key) if isinstance(data, Mapping) else None
+    if not isinstance(root, Mapping):
+        raise OSError(f"{error_prefix}:missing_{root_key}")
+    return root
 
 
 def _read_open_pr_pages(
@@ -216,10 +301,10 @@ def _graphql(
     owner: str,
     name: str,
     *,
-    runner=_default_runner,
+    runner: _Runner = _default_runner,
     attempts: int = DEFAULT_PAGE_ATTEMPTS,
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
-    sleep=time.sleep,
+    sleep: Callable[[float], None] = time.sleep,
     page_sizes: Sequence[int] = OPEN_PR_PAGE_LADDER,
 ) -> Mapping[str, Any]:
     """Read one repo's snapshot, checkpointing every connection across blips.
@@ -268,18 +353,20 @@ def _graphql(
         has_next, cursor = armed_pull_requests_has_next_page(next_block)
     merged_repo["armedPullRequests"] = stitch_armed_pull_request_pages(armed_pages)
 
+    read = partial(_graphql_query, runner=runner, attempts=attempts, backoff_sec=backoff_sec, sleep=sleep)
+    incomplete_reads: list[str] = []
+
     def fetch_checks(pr_number: int) -> list[Mapping[str, Any]]:
-        payload = _graphql_query(REMOVAL_CHECKS_QUERY, owner, name, number=pr_number, runner=runner)
+        payload = read(REMOVAL_CHECKS_QUERY, owner, name, number=pr_number)
         return _removal_check_events(payload)
 
     def fetch_suite_page(commit_oid: str, cursor: str) -> Mapping[str, Any]:
-        payload = _graphql_query(
+        payload = read(
             CHECK_SUITES_PAGE_QUERY,
             owner,
             name,
             oid=commit_oid,
             after=cursor,
-            runner=runner,
         )
         return _check_suite_page(payload)
 
@@ -304,13 +391,18 @@ def _graphql(
                 backoff_sec=backoff_sec,
                 sleep=sleep,
             )
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
+            incomplete_reads.append(str(exc))
             log.warning("merge shepherd could not read a check-run page of %s: %s", suite_id, exc)
             return {}
         return _check_runs_page(payload)
 
     def fetch_comment_page(pr_number: int, cursor: str) -> Mapping[str, Any]:
-        payload = _graphql_query(COMMENTS_PAGE_QUERY, owner, name, number=pr_number, after=cursor, runner=runner)
+        try:
+            payload = read(COMMENTS_PAGE_QUERY, owner, name, number=pr_number, after=cursor)
+        except (OSError, ValueError) as exc:
+            incomplete_reads.append(str(exc))
+            raise
         repo = payload.get("repository") if isinstance(payload, Mapping) else None
         pull = repo.get("pullRequest") if isinstance(repo, Mapping) else None
         block = pull.get("comments") if isinstance(pull, Mapping) else None
@@ -328,7 +420,10 @@ def _graphql(
         fetch_run_page=fetch_run_page,
     )
     merged_repo["pullRequests"] = refreshed
-    return {"repository": merged_repo}
+    payload = {"repository": merged_repo}
+    if incomplete_reads:
+        return {**payload, "incomplete_pr_reads": incomplete_reads}
+    return payload
 
 
 def _removal_check_events(payload: Mapping[str, Any]) -> list[Mapping[str, Any]]:
@@ -407,7 +502,7 @@ def _resolve_hub_holds() -> tuple[list[dict[str, Any]], str | None]:
     )
 
 
-def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path) -> bool:
+def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path, runner: _Runner | None = None) -> bool:
     """Ask the planner whether this disarm is still wanted at this exact head.
 
     ``holds`` is empty on purpose, not an oversight: :func:`plan_repo_disarms` applies
@@ -417,20 +512,24 @@ def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path) ->
     ``tests/unit/test_merge_shepherd_retry_after_4788.py`` (#4788).
     """
     owner, name = repo.split("/", 1)
-    nodes, _, _ = graphql_nodes(_graphql(owner, name))
+    payload = _graphql(owner, name, runner=runner) if runner else _graphql(owner, name)
+    nodes, _, _ = graphql_nodes(payload)
     passes = collect_review_passes_from_store(store=resolve_merge_shepherd_review_store(repo_root=repo_root), repo=name)
     actions = plan_repo_disarms(repo, nodes, skip_list=frozenset(), holds=(), live=True, review_passes=passes)
     return any(action.pr_number == pr and action.head_sha == head_sha for action in actions)
 
 
-def _disarm_via_guard(repo: str, pr: int, *, repo_root: Path, head_sha: str, detail: str = "") -> dict[str, Any]:
+def _disarm_via_guard(
+    repo: str, pr: int, *, repo_root: Path, head_sha: str, detail: str = "", runner: _Runner | None = None
+) -> dict[str, Any]:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
         sys.path.insert(0, _SCRIPT_DIR)
     import automerge_guard  # noqa: PLC0415
 
     try:
-        planned = automerge_guard.read_merge_disposition(repo, pr)
+        runner_kwargs = {"runner": runner} if runner else {}
+        planned = automerge_guard.read_merge_disposition(repo, pr, **runner_kwargs)
         if automerge_guard.disposition_cleared(planned):
             # Neither armed nor queued: the plan is already satisfied and the guard would
             # issue no route call anyway, so do not pay its hold read and repository-wide
@@ -449,7 +548,10 @@ def _disarm_via_guard(repo: str, pr: int, *, repo_root: Path, head_sha: str, det
             pr,
             detail=detail,
             head_sha=head_sha,
-            revalidate=lambda: _revalidate_disarm(repo=repo, pr=pr, head_sha=head_sha, repo_root=repo_root),
+            revalidate=lambda: _revalidate_disarm(
+                repo=repo, pr=pr, head_sha=head_sha, repo_root=repo_root, **runner_kwargs
+            ),
+            **runner_kwargs,
         )
     except (RuntimeError, OSError, ValueError) as exc:
         return {"exit_code": 1, "disarmed": False, "error": str(exc)}
@@ -467,7 +569,9 @@ def _disarm_via_guard(repo: str, pr: int, *, repo_root: Path, head_sha: str, det
     }
 
 
-def _arm_via_guard(repo: str, pr: int, *, strategy: str, head_sha: str, repo_root: Path) -> dict[str, Any]:
+def _arm_via_guard(
+    repo: str, pr: int, *, strategy: str, head_sha: str, repo_root: Path, runner: _Runner | None = None
+) -> dict[str, Any]:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
         sys.path.insert(0, _SCRIPT_DIR)
@@ -484,7 +588,7 @@ def _arm_via_guard(repo: str, pr: int, *, strategy: str, head_sha: str, repo_roo
     ]
     if head_sha:
         argv.extend(["--match-head-commit", head_sha])
-    code = automerge_guard.main(argv)
+    code = automerge_guard.main(argv, runner=runner) if runner else automerge_guard.main(argv)
     return {"exit_code": code, "armed": code == 0}
 
 
@@ -503,14 +607,16 @@ def _step_summary_markdown(payload: dict[str, Any]) -> str:
         "",
         f"Coverage: **{coverage}** - {len(scanned)}/{len(ledger)} repos scanned, {len(unreadable)} unreadable",
         "",
-        "| repo | outcome | scanned_at | reason |",
-        "| --- | --- | --- | --- |",
+        "| repo | outcome | scanned_at | scan_complete | last_complete_pass_utc | reason |",
+        "| --- | --- | --- | --- | --- | --- |",
     ]
     lines.extend(
-        "| {} | {} | {} | {} |".format(
+        "| {} | {} | {} | {} | {} | {} |".format(
             row.get("repo"),
             row.get("outcome"),
             row.get("scanned_at"),
+            json.dumps(row.get("scan_complete")),
+            row.get("last_complete_pass_utc") or "",
             str(row.get("reason") or "").replace("|", "\\|"),
         )
         for row in ledger
@@ -542,12 +648,40 @@ def _write_step_summary(payload: dict[str, Any]) -> None:
         fh.write(_step_summary_markdown(payload))
 
 
+def _read_scan_history(path: Path | None) -> dict[str, str]:
+    if path is None:
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {repo: data[repo] for repo in SHEPHERD_REPOS if isinstance(data.get(repo), str)}
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        log.warning("Merge shepherd could not read scan history: %s", exc)
+    return {}
+
+
+def _save_scan_history(path: Path | None, history: Mapping[str, str]) -> None:
+    if path is not None and history:
+        try:
+            pending = path.with_suffix(".tmp")
+            pending.write_text(json.dumps(dict(history), sort_keys=True), encoding="utf-8")
+            pending.replace(path)
+        except OSError as exc:
+            log.warning("Merge shepherd could not save scan history: %s", exc)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
     parser.add_argument("--dry-run", action="store_true", help="force dry run (no arming)")
     parser.add_argument("--json", action="store_true", help="print JSON summary to stdout")
+    parser.add_argument("--scan-history", type=Path, help="restore and update per-repo scan timestamps")
     args = parser.parse_args(argv)
+    start = time.monotonic()
+    budget = ScanBudget(start + SCAN_TIMEOUT_SEC)
+    history = _read_scan_history(args.scan_history)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     live = resolve_live_arming(
@@ -563,7 +697,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.path.insert(0, _SCRIPT_DIR)
             import automerge_guard  # noqa: PLC0415
 
-            verdict = automerge_guard.evaluate_hold(repo, pr)
+            verdict = automerge_guard.evaluate_hold(repo, pr, runner=budget.run)
             return verdict.describe() if verdict.held else ""
         except Exception as exc:  # noqa: BLE001 — fail closed at arm if hold checks break
             return f"hold_check_failed:{exc}"
@@ -576,22 +710,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         dry_run=not live,
         repo_root=repo_root,
         hold_reason=_hold_reason,
+        fetch_attempts=1,  # Pages already retry under the shared repo deadline.
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:
-        payload = holds_gate_failed_payload(live=live, reason=hold_error)
+        payload = holds_gate_failed_payload(live=live, reason=hold_error, last_complete_passes=history)
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
         return 1
     summary = run_merge_shepherd_pass(
         config=config,
-        fetch_graphql=lambda o, n: _graphql(o, n),
+        fetch_graphql=budget.fetch,
         holds=holds,
     )
+    payload = summary_to_json(summary, last_complete_passes=history)
+    _save_scan_history(args.scan_history, {**history, **summary.completed_scans})
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []
+
+    action_runner = partial(_run_guard_command, deadline=start + PASS_TIMEOUT_SEC)
+
     if live:
         for row in summary.disarmed:
             if row.get("dry_run"):
@@ -602,6 +742,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=config.repo_root,
                 head_sha=str(row.get("head_sha") or ""),
                 detail=str(row.get("detail") or ""),
+                runner=action_runner,
             )
             executed_disarms.append({"repo": row["repo"], "pr": row["pr"], **result})
         for row in summary.armed:
@@ -611,6 +752,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 str(row["repo"]),
                 int(row["pr"]),
                 strategy=str(row.get("strategy") or "squash"),
+                runner=action_runner,
                 head_sha=str(row.get("head_sha") or ""),
                 repo_root=config.repo_root,
             )
@@ -631,7 +773,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             ex.get("armed"),
             ex.get("exit_code"),
         )
-    payload = summary_to_json(summary)
     payload["live"] = live
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms

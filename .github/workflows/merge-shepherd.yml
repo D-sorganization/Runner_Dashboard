@@ -27,7 +27,7 @@ concurrency:
 jobs:
   shepherd:
     runs-on: [self-hosted, Linux, X64, d-sorg-fleet-bulk]
-    timeout-minutes: 15
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Mint fleet general-agent token
@@ -51,6 +51,12 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install Python dependencies
         run: pip install -r requirements.txt
+      - name: Restore scheduled scan timestamps
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .merge-shepherd-scan-history.json
+          key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: merge-shepherd-scan-v1-
       - name: Merge shepherd pass
         env:
           GH_TOKEN: ${{ steps.general-token.outputs.token }}
@@ -63,4 +69,11 @@ jobs:
           PYTHONPATH: backend
         run: |
           set -euo pipefail
-          python3 scripts/merge_shepherd_pass.py --repo-root "$GITHUB_WORKSPACE" --json
+          python3 scripts/merge_shepherd_pass.py --repo-root "$GITHUB_WORKSPACE" --json \
+            --scan-history .merge-shepherd-scan-history.json
+      - name: Save scheduled scan timestamps
+        if: ${{ !cancelled() && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json') != '' }}
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: .merge-shepherd-scan-history.json
+          key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}
