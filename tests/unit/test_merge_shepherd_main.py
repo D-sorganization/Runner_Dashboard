@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -207,6 +208,24 @@ def test_main_exits_zero_and_reports_repo_the_token_cannot_read(
     assert [row["repo"] for row in payload["inaccessible_repos"]] == ["D-sorganization/Tools_Private"]
     assert len(payload["repos"]) == 6
     assert "Skipped 1 inaccessible repo(s): D-sorganization/Tools_Private" in step_summary
+
+
+@pytest.mark.parametrize("pilot_snapshot_available", [False, True])
+def test_main_records_one_heartbeat_independent_of_the_pilot_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    pilot_snapshot_available: bool,
+) -> None:
+    from staff.isa18_abnormal_alarms import default_controller
+
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    failures = {} if pilot_snapshot_available else {"UpstreamDrift": _REAL_ACCESS_DENIED_STDERR}
+    controller = default_controller()
+    with patch.object(controller, "_record_heartbeat", wraps=controller._record_heartbeat) as record:
+        code, _, _ = _run_main_with_gh_failures(monkeypatch, capsys, tmp_path, failures)
+    assert code == 0
+    record.assert_called_once()
 
 
 def test_main_exits_nonzero_on_real_graphql_error(

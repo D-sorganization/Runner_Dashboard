@@ -282,17 +282,9 @@ class Isa18AlarmController:
         now: datetime,
         quota_fraction: float | None = None,
     ) -> SweepResult:
-        """Shepherd entry: one pilot-scoped sweep of a fresh snapshot.
-
-        Post: a repo outside :func:`pilot_repos` mutates nothing. The first
-        sweep after a heartbeat gap reports the outage retrospectively and
-        records recovery, so the next gap can raise a new incident.
-        """
+        """Evaluate a fresh repository snapshot. Non-pilot repos mutate nothing."""
         if not in_pilot(repo):
             return SweepResult((), (), ((repo, "outside pilot"),))
-        age = self._heartbeat_age(now)
-        self.evaluate(SweepFacts(_FLEET, 0, (), None, age, now))
-        self._record_heartbeat(now)
         facts = facts_from_nodes(
             repo,
             queue_depth,
@@ -302,6 +294,11 @@ class Isa18AlarmController:
             now=now,
         )
         return self.evaluate(facts)
+
+    def observe_heartbeat(self, *, now: datetime) -> None:
+        """Record the start of a pass and report any preceding gap retrospectively."""
+        self.evaluate(SweepFacts(_FLEET, 0, (), None, self._heartbeat_age(now), now))
+        self._record_heartbeat(now)
 
     def _tier1(self, facts: SweepFacts, kind: str, active: bool, inhibited: bool) -> tuple[WakeEnvelope | None, str]:
         row = self._get(facts.repo, kind)

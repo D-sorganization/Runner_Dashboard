@@ -444,20 +444,11 @@ def test_observe_still_alarms_for_the_pilot_repo(tmp_path: Path, monkeypatch: py
 
 @pytest.mark.unit
 @pytest.mark.parametrize("extra_healthy_sweep", [False, True])
-def test_two_heartbeat_outages_each_notify_the_operator(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_healthy_sweep: bool
-) -> None:
-    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+def test_two_heartbeat_outages_each_notify_the_operator(tmp_path: Path, extra_healthy_sweep: bool) -> None:
     ctrl, _latch, _wakes, notes = _controller(tmp_path)
 
     def sweep(hour: int, minute: int) -> None:
-        ctrl.observe(
-            "D-sorganization/UpstreamDrift",
-            0,
-            (),
-            now=datetime(2026, 12, 1, hour, minute, tzinfo=UTC),
-            quota_fraction=0.1,
-        )
+        ctrl.observe_heartbeat(now=datetime(2026, 12, 1, hour, minute, tzinfo=UTC))
 
     sweep(12, 0)
     sweep(13, 0)

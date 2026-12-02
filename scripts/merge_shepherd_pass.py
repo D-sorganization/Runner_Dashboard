@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +30,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     OPEN_PR_MAX_PAGES,
     OPEN_PR_PAGE_LADDER,
     REMOVAL_CHECKS_QUERY,
+    SHEPHERD_REPOS,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
@@ -57,13 +59,22 @@ log = logging.getLogger("merge_shepherd_pass")
 def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
     """Read-only ISA-18.2 sweep (#4857). Failures stay off the arm/disarm path."""
     try:
-        from datetime import UTC, datetime
+        from staff.isa18_abnormal_alarms import default_controller, in_pilot
 
-        from staff.isa18_abnormal_alarms import default_controller
-
-        default_controller().observe(repo, queue_depth, nodes, now=datetime.now(UTC))
+        if in_pilot(repo):
+            default_controller().observe(repo, queue_depth, nodes, now=datetime.now(UTC))
     except Exception:
         log.exception("isa18 alarm observer failed for %s", repo)
+
+
+def _record_isa18_heartbeat() -> None:
+    try:
+        from staff.isa18_abnormal_alarms import default_controller, in_pilot
+
+        if any(in_pilot(repo) for repo in SHEPHERD_REPOS):
+            default_controller().observe_heartbeat(now=datetime.now(UTC))
+    except Exception:
+        log.exception("isa18 shepherd heartbeat failed")
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -582,6 +593,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 
+    _record_isa18_heartbeat()
     repo_root = args.repo_root.resolve()
     config = PassConfig(
         live=live,
