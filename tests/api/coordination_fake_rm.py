@@ -14,6 +14,7 @@ roster (``AGENT_IDS``) the API reads once via ``python -c``.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from collections.abc import Iterator
 from pathlib import Path
@@ -22,6 +23,7 @@ from typing import Any
 import identity
 import pytest
 
+TEST_FLEET_TOKEN = "coord-test-fleet-token"  # pragma: allowlist secret
 SCRIPTS = ("agent_communicate", "check_agent_claim", "post_agent_lease", "release_agent_lease")
 ROSTER = ("user", "orchestrator", "claude", "codex", "jules", "night-watch", "gemini")
 
@@ -106,6 +108,25 @@ def patch_gh_list_fetch(monkeypatch: pytest.MonkeyPatch, fetch: Any) -> None:
     monkeypatch.setattr(gh_cli, "gh_api_json", single_json)
 
 
+def _inject_fleet_bearer(monkeypatch: pytest.MonkeyPatch, token: str) -> None:
+    """Attach the harness fleet token to TestClient calls that omit Authorization.
+
+    Coordination reads fail closed without a bearer (#4850). An explicit request
+    Authorization header still replaces this default.
+    """
+    from fastapi.testclient import TestClient
+
+    original = TestClient.__init__
+
+    def _init(self: TestClient, *args: Any, **kwargs: Any) -> None:
+        headers = dict(kwargs.get("headers") or {})
+        headers.setdefault("Authorization", f"Bearer {token}")
+        kwargs["headers"] = headers
+        original(self, *args, **kwargs)
+
+    monkeypatch.setattr(TestClient, "__init__", _init)
+
+
 def install(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, principals: dict[str, identity.Principal], repos: str
 ) -> Iterator[FakeRM]:
@@ -133,7 +154,13 @@ def install(
     monkeypatch.setenv("STAFF_HOLDS_FILE", str(tmp_path / "holds.json"))
     monkeypatch.setenv("COORDINATION_REPOS", repos)
     monkeypatch.setenv("DASHBOARD_LOOPBACK_AUTH", "0")
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    # Coordination reads fail closed without a bearer (#4850). Present the harness
+    # token the way a spoke would, unless the test already configured one.
+    token = os.environ.get("HUB_FLEET_TOKEN", "").strip()
+    if not token:
+        token = TEST_FLEET_TOKEN
+        monkeypatch.setenv("HUB_FLEET_TOKEN", token)
+    _inject_fleet_bearer(monkeypatch, token)
     monkeypatch.setattr(staff_fleet, "peer_nodes", lambda: {})
     monkeypatch.setattr(identity.identity_manager, "verify_token", lambda raw: principals.get(raw))
     from coordination import claims_check_cache as claims_cache_mod  # noqa: PLC0415

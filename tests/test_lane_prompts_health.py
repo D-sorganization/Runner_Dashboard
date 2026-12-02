@@ -120,7 +120,7 @@ def test_health_endpoint_returns_summary(tmp_path: Path, monkeypatch) -> None:
 
     test_app = FastAPI()
     test_app.include_router(coordination_router.router)
-    test_app.dependency_overrides[coordination_router.require_fleet_peer] = lambda: "test-peer"
+    test_app.dependency_overrides[coordination_router.require_coordination_reader] = lambda: "test-peer"
 
     client = TestClient(test_app)
     resp = client.get("/api/coordination/lane-prompts/health")
