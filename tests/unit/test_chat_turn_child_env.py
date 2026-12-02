@@ -19,14 +19,14 @@ from staff.chat import ChatTurnRunner
 from staff.conversations import ConversationStore, get_conversation_store, reset_conversation_store
 from staff.thread_bus import reset_thread_bus
 
-_PARENT_SECRETS = {
-    "GITHUB_TOKEN": "ghs_parent_secret",
-    "GH_TOKEN": "ghs_parent_secret_2",
-    "DASHBOARD_API_KEY": "dash-secret",
-    "SESSION_SECRET": "session-secret",
-    "AWS_SECRET_ACCESS_KEY": "aws-secret",
-    "MAXWELL_API_TOKEN": "maxwell-secret",
-}
+_PARENT_SECRETS = (
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "DASHBOARD_API_KEY",
+    "SESSION_SECRET",
+    "AWS_SECRET_ACCESS_KEY",
+    "MAXWELL_API_TOKEN",
+)
 
 
 @pytest.fixture
@@ -70,8 +70,8 @@ async def _captured_child_env(conv_store: ConversationStore, provider: str) -> d
 async def test_chat_child_env_drops_parent_secrets(
     conv_store: ConversationStore, monkeypatch: pytest.MonkeyPatch, provider: str
 ) -> None:
-    for key, value in _PARENT_SECRETS.items():
-        monkeypatch.setenv(key, value)
+    for key in _PARENT_SECRETS:
+        monkeypatch.setenv(key, f"parent-sentinel-{key.lower()}")
 
     env = await _captured_child_env(conv_store, provider)
 
@@ -83,11 +83,12 @@ async def test_chat_child_env_drops_parent_secrets(
 async def test_chat_child_env_keeps_subscription_login_and_runtime_basics(
     conv_store: ConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "sk-ant-oat-subscription")
-    monkeypatch.setenv("GITHUB_TOKEN", "ghs_parent_secret")
+    login = "subscription-login-sentinel"
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", login)
+    monkeypatch.setenv("GITHUB_TOKEN", "parent-sentinel")
 
     env = await _captured_child_env(conv_store, "claude")
 
-    assert env.get("CLAUDE_CODE_OAUTH_TOKEN") == "sk-ant-oat-subscription"
+    assert env.get("CLAUDE_CODE_OAUTH_TOKEN") == login
     assert "PATH" in env or "Path" in env
     assert "GITHUB_TOKEN" not in env
