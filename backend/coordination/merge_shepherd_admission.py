@@ -1,6 +1,8 @@
 """Per-head merge shepherd admission logs and the */20 two-sweep (~40m) stall alert.
 
-Panel th_72c8d05beb3c. Incomplete or unknown evidence stays fail-closed.
+Panel th_72c8d05beb3c. Observability only: incomplete or unknown evidence is
+recorded conservatively on the eligibility event and arming behaviour matches main.
+Streak state is per-runner, so the alert assumes consecutive sweeps share a runner.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ from typing import Any
 from coordination.merge_shepherd import PRCandidate, ShepherdAction, ShepherdDecision
 
 log = logging.getLogger("merge_shepherd.admission")
+Events = Sequence[Mapping[str, Any]]
 
 ELIGIBILITY_EVENT = "eligibility_decision"
 ENQUEUE_EVENT = "enqueue_acknowledgement"
@@ -27,14 +30,7 @@ _SLACK = timedelta(minutes=5)
 _MAX_GAP = timedelta(minutes=WINDOW_MINUTES) + _SLACK
 _ALERT_AFTER = timedelta(minutes=WINDOW_MINUTES) - _SLACK
 _MERGE_GROUP_STARTED = frozenset({"AWAITING_CHECKS", "MERGEABLE", "UNMERGEABLE"})
-_INCOMPLETE = frozenset(
-    {
-        "incomplete_queue_history",
-        "incomplete_comment_history",
-        "incomplete_check_page",
-        "files_incomplete",
-    }
-)
+_INCOMPLETE = ("incomplete_queue_history", "incomplete_comment_history", "incomplete_check_page", "files_incomplete")
 
 
 def _head(event: str, repo: str, pr: int, head_sha: str, **fields: object) -> dict[str, Any]:
@@ -82,17 +78,13 @@ def skipped_eligibility(*, repo: str, pr: int, head_sha: str, reason: str) -> di
 
 def merge_group_start_event(*, repo: str, pr: int, head_sha: str, entry: object) -> dict[str, Any]:
     """Missing entry or QUEUED has not started. Unrecognized state is unknown."""
-    state = ""
-    started = False
-    evidence = "complete"
-    if not isinstance(entry, Mapping) and entry is not None:
-        evidence = "unknown"
-    elif isinstance(entry, Mapping):
-        state = str(entry.get("state") or "").strip().upper()
-        if state in _MERGE_GROUP_STARTED:
-            started = True
-        elif state != "QUEUED":
-            evidence = "unknown"
+    if entry is None:
+        return _head(MERGE_GROUP_EVENT, repo, pr, head_sha, started=False, evidence="complete", state="")
+    if not isinstance(entry, Mapping):
+        return _head(MERGE_GROUP_EVENT, repo, pr, head_sha, started=False, evidence="unknown", state="")
+    state = str(entry.get("state") or "").strip().upper()
+    started = state in _MERGE_GROUP_STARTED
+    evidence = "complete" if started or state == "QUEUED" else "unknown"
     return _head(MERGE_GROUP_EVENT, repo, pr, head_sha, started=started, evidence=evidence, state=state)
 
 
@@ -107,45 +99,30 @@ def emit_admission_event(event: Mapping[str, Any]) -> None:
 
 
 def _verified(event: Mapping[str, Any]) -> bool:
-    return (
-        event.get("event") == ELIGIBILITY_EVENT
-        and event.get("eligible") is True
-        and event.get("evidence") == "complete"
-    )
+    return (event.get("event"), event.get("eligible"), event.get("evidence")) == (ELIGIBILITY_EVENT, True, "complete")
 
 
-def verified_eligible_demand(events: Sequence[Mapping[str, Any]]) -> bool:
+def verified_eligible_demand(events: Events) -> bool:
     return any(_verified(event) for event in events)
 
 
-def admission_progress(events: Sequence[Mapping[str, Any]]) -> bool:
-    for event in events:
-        if event.get("event") == ENQUEUE_EVENT and event.get("acknowledged") is True:
-            return True
-        if (
-            event.get("event") == MERGE_GROUP_EVENT
-            and event.get("started") is True
-            and event.get("evidence") == "complete"
-        ):
-            return True
-    return False
+def admission_progress(events: Events) -> bool:
+    return any(
+        (event.get("event"), event.get("acknowledged")) == (ENQUEUE_EVENT, True)
+        or (event.get("event"), event.get("started"), event.get("evidence")) == (MERGE_GROUP_EVENT, True, "complete")
+        for event in events
+    )
 
 
-def spare_queue_capacity(
-    events: Sequence[Mapping[str, Any]],
-    repo_rows: Sequence[Mapping[str, Any]],
-    backoff: Sequence[str],
-    *,
-    threshold: int,
-) -> bool:
+def spare_queue_capacity(events: Events, repo_rows: Events, backoff: Sequence[str], *, threshold: int) -> bool:
     demanded = {str(event.get("repo") or "") for event in events if _verified(event)}
     rows = {str(row.get("repo") or ""): row for row in repo_rows}
     blocked = set(backoff)
     for repo in demanded:
         row = rows.get(repo)
-        if row is None or repo in blocked:
+        if row is None or repo in blocked or row.get("armed_count") is None or row.get("queue_depth") is None:
             continue
-        if int(row.get("armed_count") or 0) + int(row.get("queue_depth") or 0) <= threshold:
+        if int(row["armed_count"]) + int(row["queue_depth"]) <= threshold:
             return True
     return False
 
@@ -157,9 +134,7 @@ def _parse_utc(value: object) -> datetime | None:
         parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(UTC)
+    return parsed.astimezone(UTC) if parsed.tzinfo else None
 
 
 def advance_admission_stall(
@@ -168,7 +143,7 @@ def advance_admission_stall(
     qualifying: bool,
     observed_at: datetime,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Alert once a qualifying streak reaches two */20 intervals. A gap resets it."""
+    """Alert on every qualifying sweep once the streak passes two */20 intervals; a gap resets it."""
     observed = observed_at.astimezone(UTC)
     stamp = observed.isoformat()
     fresh = {"qualifying": True, "observed_at": stamp, "streak_started_at": stamp, "sweeps": 1}
@@ -195,6 +170,7 @@ def advance_admission_stall(
 
 
 def admission_state_path() -> Path | None:
+    """Per-runner tool-cache path; a sweep on another runner restarts the streak."""
     override = os.environ.get("MERGE_SHEPHERD_ADMISSION_STATE", "").strip()
     if override:
         return Path(override)
@@ -221,5 +197,4 @@ def save_admission_state(path: Path, state: Mapping[str, Any]) -> None:
 
 def observed_at() -> datetime:
     raw = os.environ.get("MERGE_SHEPHERD_OBSERVED_AT", "").strip()
-    parsed = _parse_utc(raw) if raw else None
-    return parsed if parsed is not None else datetime.now(UTC)
+    return _parse_utc(raw) or datetime.now(UTC)

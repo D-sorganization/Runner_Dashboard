@@ -16,6 +16,7 @@ for _entry in (_REPO_ROOT / "backend", _REPO_ROOT / "scripts"):
         sys.path.insert(0, str(_entry))
 
 import merge_shepherd_pass as msp  # noqa: E402
+from coordination.merge_shepherd_admission import ELIGIBILITY_EVENT, spare_queue_capacity  # noqa: E402
 from coordination.merge_shepherd_exact_head import HeadReviewPass  # noqa: E402
 
 _REPO = "D-sorganization/Runner_Dashboard"
@@ -101,7 +102,7 @@ def capjson(capsys: pytest.CaptureFixture[str]):
     return run
 
 
-def test_main_separates_events_and_fail_closes_incomplete_or_unknown(monkeypatch, tmp_path, capjson) -> None:
+def test_main_separates_events_and_marks_incomplete_or_unknown_evidence(monkeypatch, tmp_path, capjson) -> None:
     truncated = _node(700, timelineItems={"pageInfo": {"hasPreviousPage": True, "hasNextPage": False}, "nodes": []})
     _install(monkeypatch, tmp_path, [truncated, _node(701, mergeable="UNKNOWN"), _node(702)], arm_ok=False)
     code, payload = capjson(tmp_path)
@@ -117,11 +118,11 @@ def test_main_separates_events_and_fail_closes_incomplete_or_unknown(monkeypatch
     assert (by_pr[700]["evidence"], by_pr[700]["eligible"]) == ("incomplete", False)
     assert (by_pr[701]["evidence"], by_pr[701]["eligible"]) == ("unknown", False)
     assert (by_pr[702]["evidence"], by_pr[702]["eligible"]) == ("complete", True)
-    assert {row["pr"] for row in payload["armed"]} == {702}
-    assert len(acks) == 1
-    ack = acks[0]
-    assert ack["event"] == "enqueue_acknowledgement" and ack["repo"] == _REPO and ack["pr"] == 702
-    assert ack["head_sha"] == "sha702" and ack["acknowledged"] is False and ack["exit_code"] == 1
+    assert {row["pr"] for row in payload["armed"]} == {701, 702}
+    assert len(acks) == 2
+    ack = next(row for row in acks if row["pr"] == 701)
+    assert ack["event"] == "enqueue_acknowledgement" and ack["repo"] == _REPO and ack["head_sha"] == "sha701"
+    assert ack["acknowledged"] is False and ack["exit_code"] == 1
     assert next(row for row in starts if row["pr"] == 702)["started"] is False
     assert payload["admission_stall"] is None
     assert code == 1
@@ -139,6 +140,15 @@ def test_stall_alert_fires_after_two_cron_intervals(monkeypatch, tmp_path, capjs
     assert stall["window_minutes"] == 40
     assert stall["sweeps"] >= 2
     assert code == 2
+    _at(monkeypatch, 60)
+    assert capjson(tmp_path)[1]["admission_stall"] is not None  # re-alerts every sweep while stalled
+
+
+def test_spare_capacity_fails_closed_without_queue_metrics() -> None:
+    demand = [{"event": ELIGIBILITY_EVENT, "repo": _REPO, "eligible": True, "evidence": "complete"}]
+    assert spare_queue_capacity(demand, [{"repo": _REPO}], [], threshold=5) is False
+    assert spare_queue_capacity(demand, [{"repo": _REPO, "armed_count": 2}], [], threshold=5) is False
+    assert spare_queue_capacity(demand, [{"repo": _REPO, "armed_count": 1, "queue_depth": 1}], [], threshold=5) is True
 
 
 def test_stall_stays_closed_when_admission_makes_progress(monkeypatch, tmp_path, capjson) -> None:

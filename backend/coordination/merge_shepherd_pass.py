@@ -1228,7 +1228,6 @@ def plan_repo_pass(
     """Plan arm actions for one repo. Returns actions, skip audit rows, backoff flag.
 
     With ``drained`` only PRs exempt from drain mode (CI, security, red-main, runner) are armed.
-    Incomplete or unknown evidence never becomes an arm (#4853).
     """
     if armed_count + queue_depth > QUEUE_BACKOFF_THRESHOLD:
         return [], [], True
@@ -1283,9 +1282,6 @@ def plan_repo_pass(
         decision_event = eligibility_event(cand, gate, posture)
         _note(decision_event)
         _note(merge_group_start_event(repo=repo, pr=number, head_sha=head, entry=node.get("mergeQueueEntry")))
-        if posture != "complete" and gate.action == ShepherdAction.AUTO_ARM:
-            skip_rows.append({"repo": repo, "pr": number, "reason": f"evidence_{posture}"})
-            continue
         if checks_pre and gate.reason != IneligibleReason.FIX_PASS_CAP:
             decision_event["eligible"] = False
             decision_event["action"] = "skip"
