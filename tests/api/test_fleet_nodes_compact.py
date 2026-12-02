@@ -13,8 +13,10 @@ import sys
 from pathlib import Path
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -50,7 +52,7 @@ _FULL_PAYLOAD = {
 }
 
 
-def _client() -> TestClient:
+def _client(monkeypatch) -> TestClient:
     from routers.orchestration_node_routes import OrchestrationNodeDeps, orchestration_node_deps
 
     app = FastAPI()
@@ -60,21 +62,21 @@ def _client() -> TestClient:
         get_system_metrics_snapshot=AsyncMock(),
     )
     app.dependency_overrides[orchestration_node_deps] = lambda: deps
-    return TestClient(app)
+    return TestClient(app, headers=fleet_read_headers(monkeypatch))
 
 
-def test_fleet_nodes_default_response_is_unchanged() -> None:
+def test_fleet_nodes_default_response_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
     """No `fields` param must keep serving the full payload (existing consumers)."""
-    resp = _client().get("/api/fleet/nodes")
+    resp = _client(monkeypatch).get("/api/fleet/nodes")
     assert resp.status_code == 200
     data = resp.json()
     assert data["nodes"][0]["hardware_specs"] == {"cpu_model": "big"}
     assert data["nodes"][0]["health"]["status"] == "healthy"
 
 
-def test_fleet_nodes_compact_strips_heavy_fields() -> None:
+def test_fleet_nodes_compact_strips_heavy_fields(monkeypatch: pytest.MonkeyPatch) -> None:
     """`?fields=compact` keeps only what the mobile Fleet view reads."""
-    resp = _client().get("/api/fleet/nodes", params={"fields": "compact"})
+    resp = _client(monkeypatch).get("/api/fleet/nodes", params={"fields": "compact"})
     assert resp.status_code == 200
     data = resp.json()
     node = data["nodes"][0]

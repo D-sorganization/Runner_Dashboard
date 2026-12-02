@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "backend"))
 
@@ -25,8 +26,10 @@ def profile_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentProfi
 
 
 @pytest.fixture
-def client(mock_auth: object, profile_store: AgentProfileStore) -> TestClient:  # noqa: ARG001
-    return TestClient(app, headers={"X-Requested-With": "XMLHttpRequest"})
+def client(
+    mock_auth: object, profile_store: AgentProfileStore, monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
+) -> TestClient:
+    return TestClient(app, headers={**fleet_read_headers(monkeypatch), "X-Requested-With": "XMLHttpRequest"})
 
 
 def test_list_agent_profiles_with_provider_availability(client: TestClient) -> None:

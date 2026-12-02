@@ -11,6 +11,7 @@ import identity
 import pytest
 from coordination_fake_rm import FakeRM, board, bot, claim_status, install, lease_result, release_result, session
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 from staff import scheduler as scheduler_mod
 from staff.workspace import FLEET_RULES
 
@@ -38,8 +39,12 @@ def _client(peer: tuple[str, int] = _REMOTE) -> TestClient:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
-    return _client()
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from server import app  # noqa: PLC0415
+
+    return TestClient(
+        app, raise_server_exceptions=False, client=_REMOTE, headers=fleet_read_headers(monkeypatch)
+    )
 
 
 def _scripts(rm: FakeRM) -> list[str]:

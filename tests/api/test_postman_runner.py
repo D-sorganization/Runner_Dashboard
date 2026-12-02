@@ -118,9 +118,15 @@ def test_reports_route_is_read_only_and_never_live(tmp_path: Path, monkeypatch: 
     for _ in install(tmp_path, monkeypatch, {}, repos="Tools"):
         monkeypatch.setenv(postman_runner.DATA_DIR_ENV, str(tmp_path / "postman"))
         run(tmp_path / "postman", ReadOnlyBoard(sessions_reader=sessions_ok, inbox_reader=inbox_with(message())))
+        from fleet_test_auth import fleet_read_headers  # noqa: PLC0415
         from server import app  # noqa: PLC0415
 
-        client = TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+        client = TestClient(
+            app,
+            raise_server_exceptions=False,
+            client=("100.64.0.9", 51000),
+            headers=fleet_read_headers(monkeypatch),
+        )
         body = client.get("/api/coordination/postman/reports?limit=5").json()
         assert body["live"] is False and len(body["reports"]) == 1
         assert body["reports"][0]["counts"]["message"] == 1

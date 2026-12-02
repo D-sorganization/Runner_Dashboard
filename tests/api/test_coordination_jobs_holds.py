@@ -11,6 +11,7 @@ from coordination import claims as claims_mod
 from coordination_fake_rm import FakeRM, bot, claim_status, install, patch_gh_list_fetch
 from coordination_fake_rm import issue as _issue
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 from staff.holds import Hold, HoldsList
 
 _REMOTE = ("100.64.0.9", 51000)
@@ -33,10 +34,10 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from server import app  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=_REMOTE)
+    return TestClient(app, raise_server_exceptions=False, client=_REMOTE, headers=fleet_read_headers(monkeypatch))
 
 
 def _schedule_hold(hold_id: str, text: str) -> Hold:

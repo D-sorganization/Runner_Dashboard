@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -269,7 +270,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[TestClie
     from routers import projects as projects_router
 
     monkeypatch.setenv("STAFF_RUNS_DB", str(tmp_path / "runs.sqlite3"))
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    headers = fleet_read_headers(monkeypatch)
     config = tmp_path / "projects.json"
     config.write_text(json.dumps({"repos": ["Alpha", "Beta"]}), encoding="utf-8")
     monkeypatch.setattr(service, "_CONFIG_PATH", config)
@@ -277,7 +278,7 @@ def client(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[TestClie
     cache_clear()
     app = FastAPI()
     app.include_router(projects_router.router)
-    yield TestClient(app, raise_server_exceptions=False)
+    yield TestClient(app, raise_server_exceptions=False, headers=headers)
     cache_clear()
     store_mod.reset_store()
 

@@ -18,6 +18,7 @@ from coordination import board as board_mod
 from coordination.models import normalize_scope_path
 from coordination_fake_rm import FakeRM, board, bot, claim_status, install, session
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 from staff import runner as runner_mod
 from staff import store as store_mod
@@ -33,10 +34,15 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from server import app  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    return TestClient(
+        app,
+        raise_server_exceptions=False,
+        client=("100.64.0.9", 51000),
+        headers=fleet_read_headers(monkeypatch),
+    )
 
 
 def _argv(rm: FakeRM, script: str) -> list[list[str]]:

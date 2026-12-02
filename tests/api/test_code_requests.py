@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 sys.path.insert(0, str(Path(__file__).parent.parent.parent / "backend"))
 
@@ -60,8 +61,10 @@ def cr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path,
 
 
 @pytest.fixture
-def client(mock_auth: object, cr_env: tuple[Path, Path, Path]) -> TestClient:  # noqa: ARG001
-    return TestClient(app, headers={"X-Requested-With": "XMLHttpRequest"})
+def client(
+    mock_auth: object, cr_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
+) -> TestClient:
+    return TestClient(app, headers={**fleet_read_headers(monkeypatch), "X-Requested-With": "XMLHttpRequest"})
 
 
 def test_scope_presets_and_aliases() -> None:

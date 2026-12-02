@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from coordination_fake_rm import FakeRM, board, install, session
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 from routers import coordination as coordination_router
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,10 +43,15 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from server import app  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    return TestClient(
+        app,
+        raise_server_exceptions=False,
+        client=("100.64.0.9", 51000),
+        headers=fleet_read_headers(monkeypatch),
+    )
 
 
 @pytest.mark.unit

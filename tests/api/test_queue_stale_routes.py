@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -34,7 +35,7 @@ def queue_route_context(tmp_path, monkeypatch):
     def make_client(role: str = "operator") -> TestClient:
         principal = Principal(id=f"test-{role}", type="bot", name=f"Test {role}", roles=[role])
         app.dependency_overrides[require_principal] = lambda: principal
-        return TestClient(app, raise_server_exceptions=False)
+        return TestClient(app, raise_server_exceptions=False, headers=fleet_read_headers(monkeypatch))
 
     yield app, queue_router, StaleRun, make_client
     app.dependency_overrides.clear()

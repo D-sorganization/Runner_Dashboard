@@ -17,6 +17,7 @@ from typing import Any
 import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -113,16 +114,17 @@ def projects_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pa
 def client(projects_env: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:  # noqa: ARG001
     """Bare app with only the projects router (the staff tests do the same).
 
-    ``HUB_FLEET_TOKEN`` is unset so ``require_fleet_peer`` is a no-op; the
-    structural perimeter is covered by ``test_structural_auth_perimeter.py``.
+    Fleet reads present the fleet bearer: since #4850 ``require_fleet_peer``
+    fails closed when no token is configured (the unset-token no-op retired);
+    the structural perimeter is covered by ``test_structural_auth_perimeter.py``.
     """
     from fastapi import FastAPI
     from routers import projects as projects_router
 
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    headers = fleet_read_headers(monkeypatch)
     app = FastAPI()
     app.include_router(projects_router.router)
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=False, headers=headers)
 
 
 # ── Contract pins ─────────────────────────────────────────────────────────────

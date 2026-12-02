@@ -15,6 +15,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 from identity import Principal
 from routers import orchestration
 from routers.orchestration import FLEET_CONTROL_CALLER, OrchestrationDeps, orchestration_deps
@@ -110,7 +111,7 @@ def test_fanout_node_refusal_never_echoes_the_token(
 
 
 def _hub_client(monkeypatch: pytest.MonkeyPatch, remote_result: dict[str, Any]) -> TestClient:
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    fleet_headers = fleet_read_headers(monkeypatch)
     monkeypatch.setattr(orchestration, "MACHINE_ROLE", "hub")
     monkeypatch.setattr(orchestration, "FLEET_NODES", {"node-a": _NODE_URL})
     deps = OrchestrationDeps(
@@ -125,7 +126,7 @@ def _hub_client(monkeypatch: pytest.MonkeyPatch, remote_result: dict[str, Any]) 
         id="test-operator", type="user", name="Test Operator", scopes={"fleet.control"}
     )
     app.include_router(orchestration.router)
-    return TestClient(app, raise_server_exceptions=True)
+    return TestClient(app, raise_server_exceptions=True, headers=fleet_headers)
 
 
 def test_upstream_node_failure_is_not_reported_as_200(monkeypatch: pytest.MonkeyPatch) -> None:

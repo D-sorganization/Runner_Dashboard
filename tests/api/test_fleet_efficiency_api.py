@@ -11,6 +11,7 @@ import pytest
 pytest.importorskip("fcntl", reason="coordination_fake_rm requires fcntl on POSIX")
 from coordination_fake_rm import FakeRM, board, bot, install, session
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 BACKEND_DIR = Path(__file__).resolve().parents[2] / "backend"
 if str(BACKEND_DIR) not in sys.path:
@@ -27,10 +28,15 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from server import app  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=("100.64.0.9", 51000))
+    return TestClient(
+        app,
+        raise_server_exceptions=False,
+        client=("100.64.0.9", 51000),
+        headers=fleet_read_headers(monkeypatch),
+    )
 
 
 def test_messages_rejects_invalid_status_brief(rm: FakeRM, client: TestClient) -> None:
