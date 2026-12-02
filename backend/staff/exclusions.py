@@ -17,6 +17,12 @@ entry (it cannot be shown to touch the lane).
 
 Persistence mirrors ``staff.holds``: one JSON file under the dashboard config dir
 (``STAFF_EXCLUSIONS_FILE`` overrides), atomic replace, process-wide RLock.
+
+Fail closed (#4880): a store that exists but cannot be read or validated is not
+"no exclusions". ``blocking`` then refuses every target with a synthetic
+``STORE_UNREADABLE_ID`` entry, and ``add``/``remove`` raise
+``ExclusionsStoreUnreadable`` instead of overwriting the corrupt file. A missing
+file is still an empty store.
 """
 
 from __future__ import annotations
@@ -40,6 +46,11 @@ log = logging.getLogger("dashboard.staff.exclusions")
 EXCLUSIONS_FILE = "staff_exclusions.json"
 MAX_TEXT = 500
 MAX_EXCLUSIONS = 500
+STORE_UNREADABLE_ID = "excl-store-unreadable"
+
+
+class ExclusionsStoreUnreadable(ValueError):
+    """The exclusions file exists but cannot be read or validated (#4880)."""
 
 
 def exclusions_path() -> Path:
@@ -161,7 +172,12 @@ class ExclusionsList:
     def path(self) -> Path:
         return self._path or exclusions_path()
 
-    def load(self) -> list[Exclusion]:
+    def load_strict(self) -> list[Exclusion]:
+        """Every stored exclusion. A missing file is empty.
+
+        Raises ``ExclusionsStoreUnreadable`` when the file exists but cannot be
+        read, parsed or validated; gate and write paths must not treat that as empty.
+        """
         with self._lock:
             path = self.path
             if not path.exists():
@@ -173,8 +189,18 @@ class ExclusionsList:
                 ]
                 return [Exclusion.from_dict(e) for e in items]
             except (OSError, ValueError) as exc:
-                log.warning("staff: exclusions file %s unreadable (%s); treating as empty", path, exc)
-                return []
+                raise ExclusionsStoreUnreadable(f"exclusions file {path} unreadable: {exc}") from exc
+
+    def load(self) -> list[Exclusion]:
+        """Display-only lenient read: an unreadable store is logged and listed as empty.
+
+        Never use this for a dispatch decision; ``blocking`` fails closed instead.
+        """
+        try:
+            return self.load_strict()
+        except ExclusionsStoreUnreadable as exc:
+            log.warning("staff: %s; listing as empty (dispatch gates fail closed)", exc)
+            return []
 
     def active(self, now: datetime | None = None) -> list[Exclusion]:
         return [e for e in self.load() if e.is_active(now)]
@@ -185,7 +211,7 @@ class ExclusionsList:
             {k: v for k, v in data.items() if k not in ("created_by", "created_at")}, created_by
         )
         with self._lock:
-            items = [e for e in self.load() if e.id != entry.id]
+            items = [e for e in self.load_strict() if e.id != entry.id]
             if len(items) >= MAX_EXCLUSIONS:
                 raise ValueError(f"more than {MAX_EXCLUSIONS} exclusions")
             items.append(entry)
@@ -194,7 +220,7 @@ class ExclusionsList:
 
     def remove(self, exclusion_id: str) -> bool:
         with self._lock:
-            items = self.load()
+            items = self.load_strict()
             kept = [e for e in items if e.id != exclusion_id]
             if len(kept) == len(items):
                 return False
@@ -208,9 +234,18 @@ class ExclusionsList:
         paths: Iterable[str] = (),
         now: datetime | None = None,
     ) -> Exclusion | None:
-        """First active exclusion covering (repo, issue, paths), or None."""
+        """First active exclusion covering (repo, issue, paths), or None.
+
+        Fails closed: an unreadable store yields a synthetic ``STORE_UNREADABLE_ID``
+        exclusion that covers every target, so dispatch is refused, never waved through.
+        """
         paths = list(paths)
-        return next((e for e in self.load() if matches(e, repo, issue, paths, now)), None)
+        try:
+            entries = self.load_strict()
+        except ExclusionsStoreUnreadable as exc:
+            log.error("staff: %s; refusing dispatch of %s#%s (fail closed)", exc, repo, issue)
+            return _store_unreadable_exclusion(repo, exc)
+        return next((e for e in entries if matches(e, repo, issue, paths, now)), None)
 
     def _write(self, items: list[Exclusion]) -> None:
         path = self.path
@@ -219,6 +254,17 @@ class ExclusionsList:
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
         os.replace(tmp, path)
+
+
+def _store_unreadable_exclusion(repo: str, exc: ExclusionsStoreUnreadable) -> Exclusion:
+    """The fail-closed stand-in returned by ``blocking`` when the store is unreadable."""
+    return Exclusion(
+        id=STORE_UNREADABLE_ID,
+        repo=repo,
+        owner="staff.exclusions",
+        reason=f"exclusions store unreadable; dispatch refused until repaired ({exc})"[:MAX_TEXT],
+        created_at=_now(),
+    )
 
 
 def refusal_detail(entry: Exclusion) -> dict[str, Any]:
