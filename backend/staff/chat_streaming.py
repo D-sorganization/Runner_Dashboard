@@ -152,19 +152,35 @@ def spawn_cli_process(
         bufsize=1,
     )
     if stdin_text is not None and proc.stdin is not None:
-        try:
-            proc.stdin.write(stdin_text)
-        except OSError:  # the CLI exited early; its exit code and stderr carry the failure
-            pass
-        finally:
-            try:
-                proc.stdin.close()
-            except OSError:
-                pass
-            # Popen.communicate() re-flushes self.stdin if it is still set, which raises on an
-            # already-closed file; clear the attribute now that stdin has been fully delivered.
-            proc.stdin = None
+        stdin = proc.stdin
+        # Popen.communicate() re-flushes self.stdin if it is still set, which raises on a file the
+        # writer thread closes; the writer thread owns stdin from here on.
+        proc.stdin = None
+        # Write from a thread: a synchronous write blocks the event loop and deadlocks once the
+        # child fills stdout before LiveProcessReader starts draining it (th_4d15783fb4dd).
+        threading.Thread(
+            target=_deliver_stdin,
+            args=(stdin, stdin_text),
+            name="chat-stdin-writer",
+            daemon=True,
+        ).start()
     return proc
+
+
+def _deliver_stdin(stdin: Any, text: str) -> None:
+    """Write ``text`` to the child's stdin and close it; an early child exit is not an error here.
+
+    Post: stdin is closed (or closing it failed because the pipe is already broken).
+    """
+    try:
+        stdin.write(text)
+    except (OSError, ValueError):  # the CLI exited early; its exit code and stderr carry the failure
+        pass
+    finally:
+        try:
+            stdin.close()
+        except (OSError, ValueError):
+            pass
 
 
 class LiveProcessReader:

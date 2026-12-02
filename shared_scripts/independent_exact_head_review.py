@@ -58,7 +58,8 @@ _VERDICT_AT_SHA = re.compile(
     re.IGNORECASE,
 )
 _REVIEWER_MODEL = re.compile(
-    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
+    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -192,7 +193,10 @@ def parse_independent_review_comment(
     if idx < 0:
         return None
     segment = body[idx:]
-    model_match = _REVIEWER_MODEL.search(segment)
+    # The last marker block alone declares the reviewer, so a quoted earlier
+    # heading cannot lend its model and a later case-variant heading cannot
+    # hijack one (match anchors at the block start, unlike search).
+    model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
     verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
@@ -466,9 +470,7 @@ def latest_independent_verdict_at_head(
     author_model: str,
 ) -> tuple[str | None, str]:
     """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
-    row, detail = latest_independent_verdict_record_at_head(
-        reviews, head_sha=head_sha, author_model=author_model
-    )
+    row, detail = latest_independent_verdict_record_at_head(reviews, head_sha=head_sha, author_model=author_model)
     return (row.verdict if row is not None else None), detail
 
 

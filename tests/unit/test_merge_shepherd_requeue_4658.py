@@ -9,6 +9,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _sub in ("backend", "scripts"):
     if str(_REPO_ROOT / _sub) not in sys.path:
@@ -856,7 +858,9 @@ def test_append_check_run_page_clears_the_backward_cursor_of_the_stitched_page()
 def test_removal_queries_expose_the_run_cursor_and_the_suite_id() -> None:
     """Without endCursor (or an id) on page one, no follower could ever page the runs."""
     for query in (REMOVAL_CHECKS_QUERY, CHECK_SUITES_PAGE_QUERY):
-        assert re.search(r"checkRuns\(first: 20\)\s*\{\s*pageInfo\s*\{\s*hasNextPage\s+endCursor\s*\}", query), query
+        assert re.search(
+            r"checkRuns\(first: 20\)\s*\{\s*totalCount\s+pageInfo\s*\{\s*hasNextPage\s+endCursor\s*\}", query
+        ), query
         assert re.search(r"nodes\s*\{\s*id\b", query), query
 
 
@@ -864,7 +868,7 @@ def test_check_runs_page_query_shape_and_node_budget() -> None:
     assert "node(id: $id)" in CHECK_RUNS_PAGE_QUERY
     assert "checkRuns(first: 20, after: $after)" in CHECK_RUNS_PAGE_QUERY
     assert "hasNextPage endCursor" in CHECK_RUNS_PAGE_QUERY
-    for field in ("name", "conclusion", "title", "summary"):
+    for field in ("name", "conclusion", "title", "summary", "totalCount"):
         assert re.search(rf"\b{field}\b", CHECK_RUNS_PAGE_QUERY), field
     assert graphql_connection_node_count(CHECK_RUNS_PAGE_QUERY) <= GRAPHQL_NODE_LIMIT
 
@@ -878,12 +882,17 @@ class _ShepherdGhStub:
         self._run_page = run_page
         self.seen: list[str] = []
         self.slept: list[float] = []
+        self.run_pages: dict[str, dict[str, Any]] = {}
+        self.run_cursors: list[str] = []
 
     def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         query = next(part[len("query=") :] for part in cmd if part.startswith("query="))
         if "node(id: $id)" in query:
             self.seen.append("run_page")
-            data: dict[str, Any] = {"data": {"node": {"checkRuns": self._run_page}}}
+            cursor = next(part.removeprefix("after=") for part in cmd if part.startswith("after="))
+            self.run_cursors.append(cursor)
+            page = self.run_pages[cursor] if self.run_pages else self._run_page
+            data: dict[str, Any] = {"data": {"node": {"checkRuns": page}}}
         elif "pullRequest(number: $number)" in query:
             self.seen.append("removals")
             data = {"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": self._removal_events}}}}}
@@ -919,3 +928,67 @@ def test_script_graphql_walks_check_run_pages_offline() -> None:
     assert stub.seen == ["snapshot", "removals", "run_page"]
     assert stub.slept == []
     assert evidence_from_node(nodes[0])["checks_truncated"] is False
+
+
+def _paged_run_replay(pr: int, count: int, *, manual_removal: bool = False) -> _ShepherdGhStub:
+    runs = _green_runs(count)
+    runs[-1] = _check("quality-gate", "SUCCESS")
+    pages = [
+        {
+            "totalCount": count,
+            "nodes": runs[start : start + 20],
+            "pageInfo": {"hasNextPage": start + 20 < count, "endCursor": f"after-{start + 20}"},
+        }
+        for start in range(0, count, 20)
+    ]
+    snapshot = _bare_16080_node()
+    snapshot["number"] = pr
+    events: list[dict[str, Any]] = _16080_events()
+    events[0]["beforeCommit"]["checkSuites"]["nodes"][0]["checkRuns"] = pages[0]
+    if manual_removal:
+        removal = {"createdAt": "2026-11-30T16:00:00Z", "reason": "manual", "beforeCommit": None}
+        snapshot["timelineItems"]["nodes"].append(removal.copy())
+        events.append(removal)
+    stub = _ShepherdGhStub(snapshot_node=snapshot, removal_events=events, run_page={})
+    stub.run_pages = {f"after-{i * 20}": page for i, page in enumerate(pages[1:], start=1)}
+    return stub
+
+
+@pytest.mark.parametrize(("pr", "count"), [(15582, 94), (15632, 56)])
+def test_large_check_run_history_with_commitless_manual_dequeue(pr: int, count: int) -> None:
+    stub = _paged_run_replay(pr, count, manual_removal=True)
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=stub))
+    assert stub.run_cursors == [f"after-{i}" for i in range(20, count, 20)]
+    removal = nodes[0]["timelineItems"]["nodes"][0]
+    runs = removal["beforeCommit"]["checkSuites"]["nodes"][0]["checkRuns"]["nodes"]
+    assert runs == [*_green_runs(count)[:-1], _check("quality-gate", "SUCCESS")]
+    assert evidence_from_node(nodes[0])["checks_truncated"] is False
+    assert [action.pr_number for action in _plan(nodes)[0]] == [pr]
+
+
+@pytest.mark.parametrize("invalid_page", ["short", "missing_flag", "cursor_cycle", "api_failure", "invalid_json"])
+def test_incomplete_check_run_walk_stays_fail_closed(invalid_page: str) -> None:
+    stub = _paged_run_replay(15582, 94)
+    if invalid_page == "cursor_cycle":
+        stub.run_pages["after-40"]["pageInfo"]["endCursor"] = "after-20"
+    else:
+        last_page = stub.run_pages["after-80"]
+        if invalid_page == "short":
+            last_page["nodes"].pop()
+        elif invalid_page == "missing_flag":
+            del last_page["pageInfo"]["hasNextPage"]
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "after=after-80" in cmd:
+            if invalid_page == "api_failure":
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+            if invalid_page == "invalid_json":
+                return subprocess.CompletedProcess(cmd, 0, '{"data":', "")
+        return stub(cmd)
+
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=runner, sleep=stub._sleep))
+    if invalid_page == "cursor_cycle":
+        assert stub.run_cursors == ["after-20", "after-40"]
+    candidate = node_to_candidate(REPO, nodes[0], is_drained=False, head_sha=HEAD)
+    assert evaluate_pr_shepherd_eligibility(candidate).reason == IneligibleReason.INCOMPLETE_CHECK_PAGE
+    assert _plan(nodes)[0] == []

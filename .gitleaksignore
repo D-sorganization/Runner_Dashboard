@@ -1,5 +1,5 @@
 # Audited synthetic Drive ingestion fixture, replaced in issue #3598.
 e58de906b6288e439b106e43524064181e7ed6d0:tests/library/test_gdrive_ingest.py:generic-api-key:114
 
-# Synthetic payload in the original missing signing key test for #4850.
+# Synthetic library intake fixture used to test missing signing key refusal (#4871, #4850).
 3ce3d646a6699323a86a2ee6cbacc1864220be8a:tests/library/test_library_intake.py:stripe-access-token:130
