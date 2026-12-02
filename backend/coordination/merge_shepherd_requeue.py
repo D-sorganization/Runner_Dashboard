@@ -224,10 +224,31 @@ def _explicit_merge_group(suite: Mapping[str, Any]) -> bool:
     return _text(workflow.get("event")).casefold() == _MERGE_GROUP_EVENT
 
 
+def _check_run_page_nodes(page: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
+    """Return the run nodes of a well-formed page, or None for a partial payload."""
+    nodes = page.get("nodes")
+    return nodes if isinstance(nodes, list) and all(isinstance(run, Mapping) for run in nodes) else None
+
+
 def _check_runs_truncated(suite: Mapping[str, Any]) -> bool:
-    """True when this suite's check runs report another page."""
+    """True when this suite's check runs report more pages or a short read."""
     runs = suite.get("checkRuns")
-    return isinstance(runs, Mapping) and _page_truncated(runs.get("pageInfo"))
+    if not isinstance(runs, Mapping):
+        return True
+    if _page_truncated(runs.get("pageInfo")):
+        return True
+    if "totalCount" not in runs:
+        return False
+    info = runs.get("pageInfo")
+    count = runs["totalCount"]
+    nodes = _check_run_page_nodes(runs)
+    return (
+        not isinstance(info, Mapping)
+        or info.get("hasNextPage") is not False
+        or type(count) is not int
+        or nodes is None
+        or count != len(nodes)
+    )
 
 
 # One removal is fetched on its own, then suite pages are followed. Five extra
@@ -327,23 +348,30 @@ def append_check_run_page(connection: Mapping[str, Any], page: Mapping[str, Any]
     """Return ``connection`` with ``page`` runs appended and a forward-only ``pageInfo``.
 
     Pre: both arguments are check-run connections.
-    Post: runs already on ``connection`` stay first. The result holds every run
-    since the connection head, so ``hasPreviousPage`` is cleared — it would
-    otherwise make a completed walk look truncated forever. A page with no
-    ``pageInfo`` is unread: nothing is appended and the prior ``pageInfo``
-    stands, keeping the removal fail-closed.
+    Post: a valid page advances the connection, with earlier runs first.
+    An unread page or inconsistent total leaves the prior connection intact.
+    A terminal page can close a counted connection only at its advertised size.
     """
-    nodes = [run for run in (connection.get("nodes") or []) if isinstance(run, Mapping)]
-    raw_info = page.get("pageInfo") if isinstance(page, Mapping) else None
-    if not isinstance(raw_info, Mapping):
-        return {"nodes": nodes, "pageInfo": dict(connection.get("pageInfo") or {})}
-    extra = page.get("nodes") or ()
-    nodes.extend(run for run in extra if isinstance(run, Mapping))
+    nodes = _check_run_page_nodes(connection)
+    info = page.get("pageInfo")
+    extra = _check_run_page_nodes(page)
+    if nodes is None or not extra or not isinstance(info, Mapping) or not isinstance(info.get("hasNextPage"), bool):
+        return dict(connection)
+    has_next = info["hasNextPage"]
+    if "totalCount" in connection or "totalCount" in page:
+        total = connection.get("totalCount")
+        page_total = page.get("totalCount")
+        size = len(nodes) + len(extra)
+        if type(total) is not int or type(page_total) is not int or total != page_total:
+            return dict(connection)
+        if size > total or (size < total) != has_next:
+            return dict(connection)
     return {
-        "nodes": nodes,
+        **connection,
+        "nodes": [*nodes, *extra],
         "pageInfo": {
-            "hasNextPage": bool(raw_info.get("hasNextPage")),
-            "endCursor": raw_info.get("endCursor"),
+            "hasNextPage": has_next,
+            "endCursor": info.get("endCursor"),
             "hasPreviousPage": False,
         },
     }
@@ -358,10 +386,9 @@ def complete_check_runs(
     Pre: ``fetch_page(suite_id, end_cursor)`` returns one check-run connection
     for the global CheckSuite id.
     Post: a suite with no truncation is returned untouched, so a non-merge-group
-    or already-complete suite costs no request. A suite without ``id``, without
-    ``endCursor``, or with an unreadable page keeps ``hasNextPage`` set, so the
-    removal fails closed exactly as before #4817. At most ``MAX_CHECK_RUN_PAGES``
-    extra fetches per suite.
+    or already-complete suite costs no request. Missing or repeated cursors
+    and unreadable pages leave the connection incomplete. At most
+    ``MAX_CHECK_RUN_PAGES`` extra fetches per suite.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -385,17 +412,22 @@ def complete_check_runs(
             continue
         suite_id = _text(suite.get("id"))
         current = dict(runs)
+        seen_cursors: set[str] = set()
         for _ in range(MAX_CHECK_RUN_PAGES):
             info = current.get("pageInfo")
             if not isinstance(info, Mapping) or not info.get("hasNextPage"):
                 break
             cursor = _text(info.get("endCursor"))
-            if not suite_id or not cursor:
+            if not suite_id or not cursor or cursor in seen_cursors:
                 break
+            seen_cursors.add(cursor)
             page = fetch_page(suite_id, cursor)
-            if not isinstance(page, Mapping) or not isinstance(page.get("pageInfo"), Mapping):
+            if not isinstance(page, Mapping):
                 break
-            current = append_check_run_page(current, page)
+            updated_runs = append_check_run_page(current, page)
+            if updated_runs == current:
+                break
+            current = updated_runs
         updated = dict(suite)
         updated["checkRuns"] = current
         new_suites.append(updated)
@@ -412,7 +444,8 @@ def attach_removal_checks(
     """Copy per-PR ``checkSuites`` onto snapshot removals with the same ``createdAt``.
 
     Pre: ``detail_events`` are ``RemovedFromMergeQueueEvent`` nodes.
-    Post: snapshot events with no matching detail keep their own ``beforeCommit``.
+    Post: two explicit nulls on a manual removal preserve the absence of a
+    merge-group commit. An unread check connection on a real commit stays incomplete.
     """
     by_at: dict[str, Mapping[str, Any]] = {}
     for event in detail_events:
@@ -431,8 +464,17 @@ def attach_removal_checks(
             merged_events.append(dict(event))
             continue
         merged = dict(event)
-        before = dict(merged.get("beforeCommit") or {})
         detail_before = detail.get("beforeCommit")
+        if (
+            _text(event.get("reason")).casefold() == "manual"
+            and "beforeCommit" in event
+            and event["beforeCommit"] is None
+            and "beforeCommit" in detail
+            and detail_before is None
+        ):
+            merged_events.append(merged)
+            continue
+        before = dict(merged.get("beforeCommit") or {})
         if isinstance(detail_before, Mapping) and isinstance(detail_before.get("checkSuites"), Mapping):
             before["checkSuites"] = detail_before["checkSuites"]
             oid = _text(detail_before.get("oid"))

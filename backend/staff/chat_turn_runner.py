@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 import subprocess
 import time
 from typing import TYPE_CHECKING, Any
@@ -28,6 +27,7 @@ from staff.availability import (
     record_successful_turn,
     resolve_provider_chain,
 )
+from staff.chat_child_env import chat_child_env
 from staff.chat_context_budget import cap_chat_context
 from staff.chat_failures import (
     chat_read_only_tools,
@@ -384,16 +384,8 @@ class ChatTurnRunner:
                 remediation=remediation,
                 error=str(exc),
             )
-        from security import safe_subprocess_env  # noqa: PLC0415
-
-        env = (
-            safe_subprocess_env()
-            if adapter.provider_id == "deepseek-api"
-            else {key: value for key, value in os.environ.items() if key != "DEEPSEEK_API_KEY"}
-        )
-        if adapter.provider_id == "deepseek-api":
-            env.pop("ANTHROPIC_CUSTOM_HEADERS", None)
-            env["CLAUDE_CONFIG_DIR"] = os.path.join(scratch_dir, "deepseek-claude-config")
+        # Never hand dashboard secrets to a model-driven child (th_4d15783fb4dd).
+        env = chat_child_env(adapter.provider_id, scratch_dir)
         env.update(adapter.runtime_env())
 
         # chat_stdin() is non-None only when the prompt is too long for argv (#2744).

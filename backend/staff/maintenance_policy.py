@@ -26,6 +26,10 @@ class MaintenancePreconditionError(MaintenanceError):
     """Raised when safety preconditions are violated."""
 
 
+class MaintenanceNotWiredError(MaintenanceError):
+    """Raised by an operation that has no real backend yet."""
+
+
 @dataclass(frozen=True)
 class MaintenancePolicy:
     """Safety contract for one maintenance action.
