@@ -200,14 +200,14 @@ def count_queue_bounces(node: Mapping[str, Any]) -> int:
     Post: ejections at or before the head commit time belong to an older head and are
     not counted, so a new push clears the count. With no head commit time every
     ejection counts (fail closed). A reason in ``NOT_A_BOUNCE`` never counts.
-    A ``manual`` removal the guard logged with its dequeue marker is not an ejection
-    of this head (#4831).
+    Manual removals never spend the failed-build budget (#4852). Their separate
+    manual-dequeue gate still requires a guard audit note or superseding PASS;
+    losing an older audit comment must not turn a guard action into a CI failure.
     """
     events = (node.get("timelineItems") or {}).get("nodes") or []
     commits = (node.get("commits") or {}).get("nodes") or []
     last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
     head_at = str((last.get("commit") or {}).get("committedDate") or "")
-    hygiene_comments = _comment_triples(node)
     bounces = 0
     for event in events:
         if not isinstance(event, Mapping) or not event.get("createdAt"):
@@ -217,7 +217,7 @@ def count_queue_bounces(node: Mapping[str, Any]) -> int:
         if head_at and str(event["createdAt"]) <= head_at:
             continue
         reason = str(event.get("reason") or "").casefold()
-        if reason in _MANUAL_DEQUEUE_REASONS and removal_is_guard_hygiene(str(event["createdAt"]), hygiene_comments):
+        if reason in _MANUAL_DEQUEUE_REASONS:
             continue
         bounces += 1
     return bounces
