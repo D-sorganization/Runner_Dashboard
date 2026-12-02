@@ -19,7 +19,9 @@ Persistence mirrors ``staff.holds``: one JSON file under the dashboard config di
 (``STAFF_EXCLUSIONS_FILE`` overrides), atomic replace, process-wide RLock.
 
 Fail closed (#4880): a store that exists but cannot be read or validated is not
-"no exclusions". ``blocking`` then refuses every target with a synthetic
+"no exclusions". Invalid shapes (a collection that is not a JSON list, or an
+entry that is not a JSON object) and unresolvable symlinks count as unreadable.
+``blocking`` then refuses every target with a synthetic
 ``STORE_UNREADABLE_ID`` entry, and ``add``/``remove`` raise
 ``ExclusionsStoreUnreadable`` instead of overwriting the corrupt file. A missing
 file is still an empty store.
@@ -161,6 +163,29 @@ def matches(
     return True
 
 
+def _unreadable(path: Path, why: object) -> ExclusionsStoreUnreadable:
+    """The one failure message for every way a present store can be unusable."""
+    return ExclusionsStoreUnreadable(f"exclusions file {path} unreadable: {why}")
+
+
+def _store_present(path: Path) -> bool:
+    """True when something sits at ``path``, including an unresolvable symlink.
+
+    ``Path.exists()`` swallows the ENOENT of a dangling link and the ELOOP of a
+    symlink loop and reports both as missing, which would send a store that is
+    present-but-unreadable down the missing-file→empty branch (#4880). lstat
+    sees the link itself; any other OS error (e.g. EACCES) becomes an
+    ``ExclusionsStoreUnreadable`` here instead of escaping ``blocking`` raw.
+    """
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise _unreadable(path, exc) from exc
+    return True
+
+
 class ExclusionsList:
     """JSON-file-backed exclusions list with process-wide locking."""
 
@@ -176,20 +201,32 @@ class ExclusionsList:
         """Every stored exclusion. A missing file is empty.
 
         Raises ``ExclusionsStoreUnreadable`` when the file exists but cannot be
-        read, parsed or validated; gate and write paths must not treat that as empty.
+        read or parsed, or holds an invalid shape (a collection that is not a
+        JSON list, or an entry that is not a JSON object); gate and write paths
+        must not treat any of that as empty. Silently dropping bad entries would
+        let a corrupt store dispatch as if clean while the next ``add``
+        overwrote it.
         """
         with self._lock:
             path = self.path
-            if not path.exists():
+            if not _store_present(path):
                 return []
             try:
                 raw = json.loads(path.read_text(encoding="utf-8"))
-                items = [
-                    e for e in (raw.get("exclusions", []) if isinstance(raw, dict) else raw) if isinstance(e, dict)
-                ]
-                return [Exclusion.from_dict(e) for e in items]
             except (OSError, ValueError) as exc:
-                raise ExclusionsStoreUnreadable(f"exclusions file {path} unreadable: {exc}") from exc
+                raise _unreadable(path, exc) from exc
+            entries = raw.get("exclusions", []) if isinstance(raw, dict) else raw
+            if not isinstance(entries, list):
+                raise _unreadable(path, "store is not a JSON list of objects")
+            items: list[Exclusion] = []
+            for pos, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    raise _unreadable(path, f"entry #{pos} is not a JSON object")
+                try:
+                    items.append(Exclusion.from_dict(entry))
+                except ValueError as exc:
+                    raise _unreadable(path, exc) from exc
+            return items
 
     def load(self) -> list[Exclusion]:
         """Display-only lenient read: an unreadable store is logged and listed as empty.
