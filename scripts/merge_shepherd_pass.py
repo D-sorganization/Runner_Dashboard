@@ -56,23 +56,69 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
 log = logging.getLogger("merge_shepherd_pass")
 
 
-def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
-    """Read-only ISA-18.2 sweep (#4857). Failures stay off the arm/disarm path."""
-    try:
-        from staff.isa18_abnormal_alarms import default_controller, in_pilot
+def _post_isa18_event(payload: Mapping[str, Any]) -> None:
+    """Forward one sweep event to the hub (``POST /api/v1/staff/isa18/sweep``, #4857).
 
-        if in_pilot(repo):
-            default_controller().observe(repo, queue_depth, nodes, now=datetime.now(UTC))
+    The controller must evaluate hub-side where the live agent-bus store, the push
+    transport and the ``BudgetGuard`` live; a pool job's sqlite is unreachable. Missing
+    hub config is logged and skipped; failures never break the arm/disarm pass.
+    """
+    import urllib.error
+    import urllib.request
+
+    url = os.environ.get("RUNNER_DASHBOARD_URL", "").strip()
+    token = hub_fleet_token_for_holds()
+    if not url or not token:
+        log.warning("isa18 sweep not posted: hub not configured")
+        return
+    req = urllib.request.Request(
+        f"{url}/api/v1/staff/isa18/sweep",
+        data=json.dumps(dict(payload)).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+            log.info("isa18 %s accepted by hub (HTTP %s)", payload.get("event"), resp.getcode())
+    except urllib.error.HTTPError as exc:
+        log.warning("isa18 %s rejected by hub: http_%s", payload.get("event"), exc.code)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log.warning("isa18 %s not delivered: %s", payload.get("event"), exc)
+
+
+def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
+    """Classify pilot pulls and post them to the hub. Failures stay off the arm/disarm path."""
+    try:
+        from dataclasses import asdict
+
+        from staff.isa18_abnormal_alarms import in_pilot, pull_from_node
+
+        if not in_pilot(repo):
+            return
+        pulls = [asdict(pull_from_node(node)) for node in nodes if isinstance(node, Mapping)]
+        _post_isa18_event(
+            {
+                "event": "repo_sweep",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "repo": repo,
+                "queue_depth": queue_depth,
+                "pulls": pulls,
+            }
+        )
     except Exception:
         log.exception("isa18 alarm observer failed for %s", repo)
 
 
 def _record_isa18_heartbeat() -> None:
     try:
-        from staff.isa18_abnormal_alarms import default_controller, in_pilot
+        from staff.isa18_abnormal_alarms import in_pilot
 
         if any(in_pilot(repo) for repo in SHEPHERD_REPOS):
-            default_controller().observe_heartbeat(now=datetime.now(UTC))
+            _post_isa18_event({"event": "heartbeat", "observed_at": datetime.now(UTC).isoformat()})
     except Exception:
         log.exception("isa18 shepherd heartbeat failed")
 

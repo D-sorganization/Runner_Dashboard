@@ -3,9 +3,18 @@
 Panel ``th_9b7c1f410c8d``. Tier-1 wakes Barb for read-only diagnosis. Tier-2 notifies
 the operator. Nothing here merges, requeues, or releases a hold.
 
-The caller invokes :meth:`Isa18AlarmController.evaluate` once per 20-minute shepherd
+The merge shepherd runs as an Actions job on the bulk pool, so it must not evaluate
+alarms in its own process: its sqlite, push transport and budget state are host-local
+and unreachable from Barb and the operator (#4857 exact-head review). The job instead
+classifies PR nodes with :func:`pull_from_node` and POSTs the compact sweep facts to the
+hub (``POST /api/v1/staff/isa18/sweep``, :mod:`routers.staff_isa18`), which runs the
+controller here against the live agent-bus store, the initialized push transport, the
+``BudgetGuard`` and one state directory.
+
+The hub invokes :meth:`Isa18AlarmController.evaluate` once per 20-minute shepherd
 sweep (``SWEEP_INTERVAL_S``). Two consecutive unhealthy sweeps confirm a tier-1
-incident; two consecutive healthy sweeps re-arm it.
+incident; two consecutive healthy sweeps re-arm it. A budget refusal defers the same
+incident to the next sweep instead of swallowing it.
 """
 
 from __future__ import annotations
@@ -268,9 +277,12 @@ class Isa18AlarmController:
                 if alarm is not None:
                     operator.append(alarm)
         result = SweepResult(tuple(wakes), tuple(operator), tuple(skips))
-        assert len(result.wakes) <= 1
-        assert all(item.alarm_tier == "tier1" and item.to == _RD_BARB and "#" not in item.to for item in result.wakes)
-        assert all(item.alarm_tier == "tier2" for item in result.operator)
+        if len(result.wakes) > 1:
+            raise RuntimeError("postcondition: at most one tier-1 wake per sweep")
+        if not all(item.alarm_tier == "tier1" and item.to == _RD_BARB and "#" not in item.to for item in result.wakes):
+            raise RuntimeError("postcondition: tier-1 wakes address rd-barb only")
+        if not all(item.alarm_tier == "tier2" for item in result.operator):
+            raise RuntimeError("postcondition: tier-2 alarms never publish to the bus")
         return result
 
     def observe(
@@ -285,13 +297,32 @@ class Isa18AlarmController:
         """Evaluate a fresh repository snapshot. Non-pilot repos mutate nothing."""
         if not in_pilot(repo):
             return SweepResult((), (), ((repo, "outside pilot"),))
-        facts = facts_from_nodes(
+        pulls = tuple(pull_from_node(node) for node in nodes if isinstance(node, Mapping))
+        return self.observe_facts(repo, queue_depth, pulls, now=now, quota_fraction=quota_fraction)
+
+    def observe_facts(
+        self,
+        repo: str,
+        queue_depth: int,
+        pulls: tuple[PullFacts, ...],
+        *,
+        now: datetime,
+        quota_fraction: float | None = None,
+    ) -> SweepResult:
+        """Evaluate pre-classified pull facts (hub ingest, #4857 review).
+
+        Pre: ``pulls`` came from :func:`pull_from_node`. The live quota is read here,
+        in the hub process, when the caller does not supply one.
+        """
+        if not in_pilot(repo):
+            return SweepResult((), (), ((repo, "outside pilot"),))
+        facts = SweepFacts(
             repo,
             queue_depth,
-            nodes,
-            quota_fraction=quota_fraction if quota_fraction is not None else _read_quota(now),
-            heartbeat_age_s=0.0,
-            now=now,
+            pulls,
+            quota_fraction if quota_fraction is not None else _read_quota(now),
+            0.0,
+            now,
         )
         return self.evaluate(facts)
 
@@ -315,41 +346,64 @@ class Isa18AlarmController:
             self._put(row)
             return None, "healthy"
         row["good"] = 0
-        if row["incident"]:
+        incident = str(row["incident"])
+        if incident and not str(row["skip"]).startswith("budget:"):
             row["skip"] = "coalesced"
             self._put(row)
             return None, "coalesced"
-        row["bad"] = int(row["bad"]) + 1
-        row["skip"] = "pending confirmation"
-        self._put(row)
-        if int(row["bad"]) < _CONFIRM:
-            return None, "pending confirmation"
+        if not incident:
+            row["bad"] = int(row["bad"]) + 1
+            row["skip"] = "pending confirmation"
+            self._put(row)
+            if int(row["bad"]) < _CONFIRM:
+                return None, "pending confirmation"
+            blocked = self._blocked_note(facts, inhibited)
+            if blocked:
+                row["skip"] = blocked
+                self._put(row)
+                return None, blocked
+            incident = self._next_id(facts.repo, kind)
+            _outbox_id, created = self._latch.acquire_incident_latch(
+                incident_id=incident, repo=_bare(facts.repo), alarm_tier="tier1"
+            )
+            row["incident"] = incident
+            row["skip"] = "latched"
+            self._put(row)
+            if not created:
+                return None, "coalesced"
+        else:
+            # A prior sweep latched this incident but the budget refused it: retry it
+            # rather than coalescing the alarm away forever (#4857 exact-head review).
+            blocked = self._blocked_note(facts, inhibited)
+            if blocked:
+                row["skip"] = blocked
+                self._put(row)
+                return None, blocked
+        return self._issue_tier1(facts, kind, row, incident)
+
+    def _blocked_note(self, facts: SweepFacts, inhibited: bool) -> str:
+        """The cap/inhibit reason that blocks issuing, or ``""`` when unblocked."""
         if self._wakes_on(_day(facts.now)) >= MAX_WAKES_PER_DAY:
-            row["skip"] = "daily cap"
-            self._put(row)
-            return None, "daily cap"
+            return "daily cap"
         if inhibited:
-            row["skip"] = "quota inhibit"
-            self._put(row)
-            return None, "quota inhibit"
-        incident = self._next_id(facts.repo, kind)
-        bare = _bare(facts.repo)
-        _outbox_id, created = self._latch.acquire_incident_latch(incident_id=incident, repo=bare, alarm_tier="tier1")
-        row["incident"] = incident
-        row["skip"] = "latched"
-        self._put(row)
-        if not created:
-            return None, "coalesced"
+            return "quota inhibit"
+        return ""
+
+    def _issue_tier1(
+        self, facts: SweepFacts, kind: str, row: dict[str, Any], incident: str
+    ) -> tuple[WakeEnvelope | None, str]:
+        """Spend the budget only when the wake really publishes; a refusal stays retryable."""
         ok, reason = self._can_run()
         if not ok:
             row["skip"] = f"budget:{reason}"
             self._put(row)
+            log.warning("ISA-18.2 tier-1 wake %s deferred by budget: %s", incident, reason)
             return None, row["skip"]
         self._reserve(_day(facts.now))
         numbers = self._numbers(kind, facts)
         env = WakeEnvelope(
             incident_id=incident,
-            repo=bare,
+            repo=_bare(facts.repo),
             alarm_tier="tier1",
             kind=kind,
             work_number=min(numbers),
@@ -359,6 +413,8 @@ class Isa18AlarmController:
             ),
         )
         self._publish(env)
+        row["skip"] = "latched"
+        self._put(row)
         return env, ""
 
     def _tier2(self, facts: SweepFacts, kind: str, active: bool) -> OperatorAlarm | None:
@@ -603,23 +659,28 @@ _CONTROLLERS: dict[str, Isa18AlarmController] = {}
 
 
 def default_controller() -> Isa18AlarmController:
-    """Process-wide controller. Tests inject their own rather than calling this."""
+    """Process-wide controller for the hub process. Sweep tests inject their own.
+
+    Delivery must reach the hub's live seams: the agent-bus singleton (same sqlite the
+    inbox APIs and the OpenBot drainer read), the conversation store's live outbox, and
+    ``push.notify`` over the transport ``server.py`` initialized (#4857 exact-head review).
+    """
     key = str(state_dir())
     existing = _CONTROLLERS.get(key)
     if existing is not None:
         return existing
     import push
-    from staff.conversations import ConversationStore
+    from staff.conversations import get_conversation_store
 
     root = state_dir()
-    conversations = ConversationStore(root / "conversations.sqlite3")
+    conversations = get_conversation_store()
     bus_holder: dict[str, AgentBusWakePublisher] = {}
 
     def publish(env: WakeEnvelope) -> None:
         if "publisher" not in bus_holder:
-            from agent_bus.store import AgentBusStore
+            from agent_bus.store import get_store
 
-            bus_holder["publisher"] = AgentBusWakePublisher(AgentBusStore(root / "agent_bus.sqlite3"))
+            bus_holder["publisher"] = AgentBusWakePublisher(get_store())
         bus_holder["publisher"].publish(env)
 
     ctrl = Isa18AlarmController(

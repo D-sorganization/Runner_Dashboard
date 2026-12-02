@@ -1,9 +1,9 @@
 ---
 issue: 4857
-summary: "ISA-18.2 abnormal-condition alarms wake Barb read-only for UpstreamDrift queue starvation and stale changes_requested, and notify operators for holds, quota, and a missing shepherd heartbeat. Repository alarms are scoped to ISA18_PILOT_REPOS (default UpstreamDrift only). Each pass records a heartbeat before fetching snapshots, reports any preceding gap, and re-arms the latch."
+summary: "ISA-18.2 abnormal-condition alarms wake Barb read-only for UpstreamDrift queue starvation and stale changes_requested, and notify operators for holds, quota, and a missing shepherd heartbeat. Repository alarms are scoped to ISA18_PILOT_REPOS (default UpstreamDrift only). The merge shepherd job classifies pulls into compact sweep facts and POSTs them to the hub (POST /api/v1/staff/isa18/sweep, staff.relay.write), where the controller evaluates against the live agent-bus store, the initialized push transport, the BudgetGuard and one state directory. Each pass records a heartbeat before fetching snapshots, reports any preceding gap, and re-arms the latch; a budget refusal defers the same incident to the next sweep instead of swallowing the wake."
 dl_state: "in_review"
-next_step: "Independent exact-head re-review of the repaired head, then the 1-week pilot."
+next_step: "Independent exact-head re-review of the repaired head by a non-Qwen provider, then the 1-week pilot."
 title: "ISA-18.2 abnormal-condition alarms"
 branch: "feat/rd-4857-isa18-abnormal-alarms"
-paths: "backend/staff/isa18_abnormal_alarms.py"
+paths: "backend/staff/isa18_abnormal_alarms.py, backend/routers/staff_isa18.py"
 ---

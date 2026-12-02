@@ -179,16 +179,84 @@ def test_starvation_wakes_once_latch_before_budget_and_coalesces(tmp_path: Path)
 
 
 @pytest.mark.unit
-def test_denied_budget_latches_without_burning_later_sweeps(tmp_path: Path) -> None:
-    def deny() -> tuple[bool, str]:
-        return False, "spent"
+def test_denied_budget_defers_the_same_incident_and_publishes_after_recovery(tmp_path: Path) -> None:
+    """A refused budget must not swallow the wake (#4857 review): retry, then publish once."""
+    allowed = {"ok": False}
 
-    ctrl, latch, wakes, _notes = _controller(tmp_path, can_run=deny)
-    ctrl.evaluate(_starve())
-    ctrl.evaluate(_starve())
-    assert wakes == [] and latch.events.count("budget") == 1
-    ctrl.evaluate(_starve())
-    assert latch.events.count("budget") == 1 and latch.events.count("publish") == 0
+    def can_run() -> tuple[bool, str]:
+        return allowed["ok"], "ok" if allowed["ok"] else "budget unavailable"
+
+    ctrl, latch, wakes, _notes = _controller(tmp_path, can_run=can_run)
+    assert ctrl.evaluate(_starve()).wakes == ()  # sweep 1: pending confirmation
+    deferred = ctrl.evaluate(_starve())  # sweep 2: latch created, budget refuses
+    assert deferred.wakes == ()
+    assert any(kind == "queue_starvation" and skip.startswith("budget:") for kind, skip in deferred.skips)
+    assert latch.events.count("latch") == 1 and latch.events.count("budget") == 1 and wakes == []
+    incident = str(ctrl._get(_REPO, "queue_starvation")["incident"])
+    assert incident
+
+    ctrl.evaluate(_starve())  # sweep 3: the same incident retries, not coalesced
+    assert latch.events.count("budget") == 2 and latch.events.count("latch") == 1 and wakes == []
+
+    allowed["ok"] = True
+    result = ctrl.evaluate(_starve())  # budget returns: the deferred wake goes out
+    assert len(result.wakes) == 1 and len(wakes) == 1
+    assert wakes[0].incident_id == incident
+    assert wakes[0].to == "rd-barb" and wakes[0].alarm_tier == "tier1"
+    assert ctrl._wakes_on("2026-12-01") == 1  # refusals never burned the daily budget
+    assert ctrl.evaluate(_starve()).wakes == ()  # published incidents coalesce again
+    assert latch.events.count("publish") == 1
+
+
+@pytest.mark.unit
+def test_default_controller_targets_live_hub_seams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """``default_controller`` must use the live bus, the live conversation store and ``push.notify``."""
+    import os
+
+    import push
+
+    from staff import isa18_abnormal_alarms as mod
+
+    monkeypatch.setattr(mod, "_CONTROLLERS", {})
+
+    sent: list[Any] = []
+
+    class _FakeBus:
+        def send(self, body: Any) -> None:
+            sent.append(body)
+
+        def get_principal(self, _session: str) -> None:
+            return None
+
+        def register(self, **_kw: Any) -> None:
+            return None
+
+    monkeypatch.setattr("agent_bus.store.get_store", lambda: _FakeBus())
+
+    latched: list[dict[str, Any]] = []
+
+    class _FakeOutbox:
+        def acquire_incident_latch(self, **kwargs: Any) -> tuple[str, bool]:
+            latched.append(kwargs)
+            return f"o{len(latched)}", True
+
+    class _FakeConversations:
+        def barb_outbox(self) -> Any:
+            return _FakeOutbox()
+
+    monkeypatch.setattr("staff.conversations.get_conversation_store", lambda: _FakeConversations())
+
+    notes: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(push, "notify", lambda topic, title, body: notes.append((topic, title, body)))
+
+    ctrl = mod.default_controller()
+    ctrl._publish(wakes_env())
+    assert len(sent) == 1 and sent[0].alarm_tier == "tier1" and sent[0].to == "rd-barb"
+    ctrl._notify("staff.escalation", "ISA-18.2 missing heartbeat", "detail")
+    assert notes == [("staff.escalation", "ISA-18.2 missing heartbeat", "detail")]
+    ctrl._latch.acquire_incident_latch(incident_id="i-1", repo="r", alarm_tier="tier1")
+    assert latched == [{"incident_id": "i-1", "repo": "r", "alarm_tier": "tier1"}]
+    assert not (Path(os.environ["ISA18_STATE_DIR"]) / "agent_bus.sqlite3").exists()
 
 
 @pytest.mark.unit
