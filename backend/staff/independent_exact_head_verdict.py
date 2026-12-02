@@ -166,6 +166,37 @@ def mint_runner_dashboard_verdict_token(repo: str) -> StaffGithubToken:
     return StaffGithubToken(token=token, expires_at=float(minted.expires_at), source="github_app")
 
 
+_BOUND_MODEL = re.compile(
+    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    re.IGNORECASE,
+)
+_BOUND_VERDICT = re.compile(
+    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
+
+
+def parse_bound_marker(body: str) -> tuple[str, str, str] | None:
+    """``(model, verdict, head)`` from the last marker block, or None.
+
+    The three fields come from that one block. A quoted earlier heading cannot
+    supply the model for a later verdict. Pinned to
+    ``shared_scripts.independent_exact_head_review.parse_independent_review_comment``.
+    """
+    idx = str(body or "").rfind(INDEPENDENT_REVIEW_MARKER)
+    if idx < 0:
+        return None
+    segment = body[idx:]
+    model_match = _BOUND_MODEL.search(segment)
+    verdict_match = _BOUND_VERDICT.search(segment)
+    if model_match is None or verdict_match is None:
+        return None
+    model = model_match.group("model").strip()
+    if not model:
+        return None
+    return (model, verdict_match.group("verdict").upper(), verdict_match.group("sha").lower())
+
+
 def build_independent_verdict_comment_body(
     *,
     verdict: str,

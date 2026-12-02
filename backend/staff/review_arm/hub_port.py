@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Callable, Coroutine, Iterable, Mapping
 from dataclasses import replace
 from typing import Any, TypeVar
@@ -120,93 +119,6 @@ def review_prompt(c: Candidate, round_no: int) -> str:
         "Read only: do not comment on, approve or merge the PR (the hub relays your final message). "
         f"End with 'STAFF_RESULT: review approve|changes|escalate #{c.pr} @{c.head_sha[:7]}'."
     )
-
-
-#: Seat the hub files a relayed verdict under, so the comment says the model reviewed it, not the hub.
-RELAY_SEAT = "review-arm"
-
-
-def relay_marker(*, head: str, outcome: RunOutcome, reviewer_model: str) -> str:
-    """The Signal 5 marker block for a relayed approve, or ``""`` when the relay proves nothing.
-
-    A reviewer's ``STAFF_RESULT: review approve #<pr> @<head7>`` is the verdict review-arm arms
-    on, but Signal 5 (``shared_scripts/independent_exact_head_review.py``, read by
-    ``scripts/automerge_guard.py --arm``) parses only the marker heading. So the verbatim relay
-    RD #4821 made veto-free carried no approval either, and an arm on that head refused with
-    ``no independent exact-head verdict at current head`` (RM #3140, RD #4813 head
-    ``894254811d``) although a cross-provider reviewer had approved it at that exact commit.
-
-    Post: the marker binds only what this run stated — no marker for a non-approve outcome, for
-    a verdict pinned to a head other than ``head``, or for a run that recorded no model. The
-    last of those is deliberate: ``build_independent_verdict_comment_body`` falls back to the
-    literal ``"unknown"``, and ``models_are_independent`` is plain string inequality, so a
-    fabricated token would be independent of every author and make a relay a self-service PASS.
-    """
-    if outcome.kind != "verdict" or outcome.verdict != "approve":
-        return ""
-    full = (head or "").strip().lower()
-    pin = (outcome.verdict_head or "").strip().lower()
-    if len(full) < 7 or len(pin) < 7 or not full.startswith(pin):
-        return ""
-    model = (reviewer_model or "").strip()
-    if not model:
-        return ""
-    from staff.independent_exact_head_verdict import build_independent_verdict_comment_body  # noqa: PLC0415
-
-    return build_independent_verdict_comment_body(verdict="PASS", head_sha=full, reviewer_model=model, seat=RELAY_SEAT)
-
-
-def build_relay_body(*, run_id: str, head: str, text: str, outcome: RunOutcome, reviewer_model: str) -> str:
-    """The findings-relay comment: the reviewer's output verbatim, then its bindable marker.
-
-    The marker is appended rather than prefixed because Signal 5 scans the raw body and keeps
-    the *last* verdict token: a round-2 relay quotes the objection its push resolved
-    (``FIX-NEEDED@<old head>``), and a marker above that prose loses the comment to it — the
-    same arm refusal, reproduced on the head the reviewer just approved. The verbatim text is
-    shortened instead, so the cap cannot truncate away the only part any gate can read.
-    """
-    relay = f"Exact-head review relay ({run_id}) at `{head[:8]}`; the reviewer's final output verbatim:\n\n{text}"
-    marker = relay_marker(head=head, outcome=outcome, reviewer_model=reviewer_model)
-    if not marker:
-        return relay[:COMMENT_LIMIT]
-    return f"{relay[: max(0, COMMENT_LIMIT - len(marker) - 2)]}\n\n{marker}"
-
-
-#: Owner-facing reason a relayed marker reached the thread without binding anything.
-RELAY_PUBLISHER_REASON = "relay_publisher_mismatch"
-
-
-class RelayPublisherMismatch(RuntimeError):
-    """A relay was sent with a marker that the stored comment does not actually carry.
-
-    Post: raised only for a relay that carried a marker, so a prose-only relay — which binds nothing
-    by design, and is what RD #4821 protects — never reaches this error.
-    """
-
-
-def relay_publish_defect(stored: Mapping[str, Any], *, head: str, marker: str) -> str:
-    """``""`` when GitHub's stored relay comment really binds ``marker``; else why it binds nothing.
-
-    Signal 5 (``shared_scripts/independent_exact_head_review.py``) drops a comment whose author is
-    outside ``TRUSTED_INDEPENDENT_REVIEWER_LOGINS``, while ``gh_client`` falls back to the hub's
-    ``GH_TOKEN`` whenever its App token exchange fails. So the same write can land as a personal login
-    and leave an inert PASS on the thread: RD #4836 comment 7320368722 carries this relay's
-    ``review-arm`` marker yet GitHub credits ``dieterolson``, and ``automerge_guard --arm`` still
-    refuses that head. A POST's 201 says nothing about the author; the stored record gets certified.
-
-    Pre: ``stored`` is one GitHub issue-comment payload (it carries ``user`` and ``body``).
-    """
-    if not marker:
-        return ""
-    from staff.independent_exact_head_verdict import INDEPENDENT_REVIEW_MARKER  # noqa: PLC0415
-    from staff.staff_github_pr_review import is_runner_dashboard_bot_review, review_user_login  # noqa: PLC0415
-
-    if not is_runner_dashboard_bot_review(stored):
-        return f"published as {review_user_login(stored) or 'an unreadable login'}, not the hub App bot"
-    body = str(stored.get("body") or "")
-    if INDEPENDENT_REVIEW_MARKER not in body or f"PASS @{head.strip().lower()}" not in body:
-        return "stored comment carries no PASS marker at the reviewed head"
-    return ""
 
 
 class RDHubPort:
@@ -383,48 +295,23 @@ class RDHubPort:
         return self.armer.arm(repo, pr, head, holds=holds)
 
     def post_findings(self, repo: str, pr: int, head: str, run_id: str, text: str) -> None:
-        import gh_client  # noqa: PLC0415
+        from staff.review_arm.relay_publish import RelayPublishError, publish_review_relay  # noqa: PLC0415
 
         run = self._store.get_run(run_id)
-        reviewer_model = str(getattr(run, "model", "") or "")
-        outcome = self.run_outcome(run_id)
-        marker = relay_marker(head=head, outcome=outcome, reviewer_model=reviewer_model)
-        body = build_relay_body(run_id=run_id, head=head, text=text, outcome=outcome, reviewer_model=reviewer_model)
-        created = self._await(gh_client.post(f"/repos/{ORG}/{repo}/issues/{pr}/comments", json={"body": body}))
-        if not marker:
-            return
-        defect = self._certify_relay(repo, pr, head, marker, created)
-        if defect:
-            self.send_escalation(repo, pr, head, RELAY_PUBLISHER_REASON, f"{run_id} relay {defect}")
-            raise RelayPublisherMismatch(f"{repo}#{pr} @{head[:8]}: relayed marker binds nothing — {defect}")
-
-    def _certify_relay(self, repo: str, pr: int, head: str, marker: str, created: Any) -> str:
-        """Read the stored relay back from GitHub until it proves its publisher; "" when it does.
-
-        A read straight after a write can miss it, so the record gets the hub's own verdict read-back
-        budget (#4249, reused rather than a second tuned constant). A relay that cannot be read back
-        at all is uncertified, never certified; the last defect seen is what the caller reports.
-        """
-        import gh_client  # noqa: PLC0415
-        from staff.independent_exact_head_verdict import READ_BACK_ATTEMPTS, READ_BACK_DELAY_SECONDS  # noqa: PLC0415
-
-        comment_id = created.get("id") if isinstance(created, Mapping) else None
-        if not isinstance(comment_id, int) or comment_id <= 0:
-            return "post returned no comment id, so the stored relay cannot be read back"
-        defect = "stored relay could not be read back"
-        for attempt in range(READ_BACK_ATTEMPTS):
-            if attempt:
-                time.sleep(READ_BACK_DELAY_SECONDS)
-            try:
-                stored = self._await(gh_client.get(f"/repos/{ORG}/{repo}/issues/comments/{comment_id}"))
-            except Exception:  # noqa: BLE001 — an unreadable relay proves nothing
-                continue
-            if not isinstance(stored, Mapping):
-                continue
-            defect = relay_publish_defect(stored, head=head, marker=marker)
-            if not defect:
-                return ""
-        return defect
+        reviewer_model = str(getattr(run, "model", "") or "") if run is not None else ""
+        try:
+            publish_review_relay(
+                repo=repo,
+                pr=pr,
+                head=head,
+                run_id=run_id,
+                text=text,
+                outcome=self.run_outcome(run_id),
+                reviewer_model=reviewer_model,
+            )
+        except RelayPublishError as exc:
+            self.send_escalation(repo, pr, head, "relay_publisher_mismatch", f"{run_id}: {exc}")
+            raise
 
 
 class ProcessorAdapter:

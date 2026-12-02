@@ -101,6 +101,64 @@ def _retired_reviewer_models(rows: Sequence[HeadReviewPass]) -> set[str]:
     return retired
 
 
+def utc_stamp(value: str) -> str:
+    """Return ``value`` as a second-precision UTC ``Z`` stamp, or ``""`` when unparseable.
+
+    Pre: ``value`` is ISO-8601 with an explicit offset, or empty.
+    Post: GraphQL timeline stamps pass through unchanged; a run-store ``+02:00`` row is
+    rebased so text order matches real order against those stamps. Sub-second precision is
+    dropped, so a verdict that lands fractions after an event reads as "not later" and the
+    event keeps its hold (#4831).
+    """
+    parsed = _parse_recorded_at(value)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") if parsed is not None else ""
+
+
+def governing_pass_at_head(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> tuple[HeadReviewPass | None, str]:
+    """Return the fresh approve that governs ``head_sha``, else ``None`` with the reason.
+
+    Pre: ``passes`` are verdict rows already filtered for reviewer independence.
+    Post: the row is returned only with detail ``"exact_head_pass"``. A reject recorded
+    against this head holds it until the head moves, so a later approve cannot retire it by
+    arriving second; only that reviewer's own withdrawal clears it, and only one recorded
+    after the objection (#4778, #4782).
+    """
+    known_shas = tuple(row.head_sha for row in passes)
+    at_head = [
+        row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
+    ]
+    if not at_head:
+        return None, "missing_pass_at_head"
+    withdrawn = _retired_reviewer_models(at_head)
+    vetoed = [
+        row
+        for row in at_head
+        if row.verdict not in {"approve", "withdraw"} and row.reviewer_model.strip().lower() not in withdrawn
+    ]
+    if vetoed:
+        return None, "rejected_at_head"
+    approved = [row for row in at_head if row.verdict == "approve"]
+    if not approved:
+        return None, "missing_pass_at_head"
+    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
+    if any(stamp is None for _, stamp in dated):
+        return None, "pass_timestamp_unparseable"
+    winner, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
+    if recorded is None:
+        return None, "pass_timestamp_unparseable"
+    clock = now if now is not None else datetime.now(tz=UTC)
+    if clock - recorded > timedelta(hours=max(1, ttl_hours)):
+        return None, "stale_unverified"
+    return winner, "exact_head_pass"
+
+
 def pass_at_head(
     passes: Sequence[HeadReviewPass],
     *,
@@ -109,39 +167,68 @@ def pass_at_head(
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
 ) -> tuple[bool, str]:
-    """Whether the governing verdict at ``head_sha`` is a fresh approve.
+    """Whether the governing verdict at ``head_sha`` is a fresh approve."""
+    row, detail = governing_pass_at_head(
+        passes,
+        pr=pr,
+        head_sha=head_sha,
+        now=now,
+        ttl_hours=ttl_hours,
+    )
+    return row is not None, detail
 
-    A reject recorded against this head holds it until the head moves, so a later approve
-    cannot retire it by arriving second; only that reviewer's own withdrawal clears it,
-    and only one recorded after the objection (#4778, #4782).
+
+def superseding_pass_stamp(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """Sortable UTC stamp of the fresh independent approve at ``head_sha``, ``""`` when none.
+
+    Post: a missing, vetoed, undated or expired approve all yield ``""``, so a caller can
+    never read an unverdicted head as a release of an earlier event (#4831).
+    """
+    row, _ = governing_pass_at_head(passes, pr=pr, head_sha=head_sha, now=now, ttl_hours=ttl_hours)
+    return utc_stamp(row.recorded_at) if row is not None else ""
+
+
+def latest_approve_stamp(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """UTC stamp of the newest fresh approve at ``head_sha``, even when a veto also binds.
+
+    Pre: ``passes`` are already filtered for reviewer independence.
+    Post: ``""`` when no approve at this head is dated and inside the TTL. A standing
+    reject does not blank the stamp: :func:`pass_at_head` still refuses the arm, but a
+    dequeue comparison can see that the approve postdates the removal (#4831). An
+    undated approve yields ``""``, the same fail-closed rule as :func:`governing_pass_at_head`.
     """
     known_shas = tuple(row.head_sha for row in passes)
-    at_head = [
-        row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
-    ]
-    if not at_head:
-        return False, "missing_pass_at_head"
-    withdrawn = _retired_reviewer_models(at_head)
-    vetoed = [
+    approved = [
         row
-        for row in at_head
-        if row.verdict not in {"approve", "withdraw"} and row.reviewer_model.strip().lower() not in withdrawn
+        for row in passes
+        if row.pr == pr and row.verdict == "approve" and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
     ]
-    if vetoed:
-        return False, "rejected_at_head"
-    approved = [row for row in at_head if row.verdict == "approve"]
     if not approved:
-        return False, "missing_pass_at_head"
+        return ""
     dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
     if any(stamp is None for _, stamp in dated):
-        return False, "pass_timestamp_unparseable"
-    _, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
+        return ""
+    winner, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
     if recorded is None:
-        return False, "pass_timestamp_unparseable"
+        return ""
     clock = now if now is not None else datetime.now(tz=UTC)
     if clock - recorded > timedelta(hours=max(1, ttl_hours)):
-        return False, "stale_unverified"
-    return True, "exact_head_pass"
+        return ""
+    return utc_stamp(winner.recorded_at)
 
 
 def _provider_family(provider: str) -> str:
@@ -153,11 +240,19 @@ def _provider_family(provider: str) -> str:
 
 
 def _login_provider(login: str) -> str:
-    """Only known authenticated fleet App logins carry provider provenance."""
-    lower = login.lower()
-    if lower == "d-sorggeneralagent[bot]":
+    """Provider provenance of a fleet App account, in either API shape.
+
+    Only known authenticated fleet App logins carry provider provenance. GitHub
+    renders one bot account as ``name[bot]`` on REST and bare ``name`` on GraphQL,
+    and the shepherd reads its verdict surfaces through GraphQL, so both forms
+    must resolve: a bare login named no provider, every independent approval at
+    RD#4807's head failed the independence test, and the #4678 hold outlived the
+    PASS that was supposed to supersede it (#4831).
+    """
+    stem = login.strip().lower().removesuffix("[bot]")
+    if stem == "d-sorggeneralagent":
         return "fleet"
-    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent\[bot\]", lower)
+    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent", stem)
     return {"agy": "antigravity", "cursor": "cursor-agent"}.get(match[1], match[1]) if match else ""
 
 

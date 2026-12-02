@@ -37,10 +37,11 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
-    from server import app  # noqa: PLC0415
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=_REMOTE)
+    del rm
+    return open_tailnet_client(monkeypatch, _REMOTE)
 
 
 @pytest.mark.unit
@@ -79,7 +80,15 @@ def test_release_with_stale_fence_refused(
     assert claimed.status_code == 200, claimed.text
     fence = claimed.json()["fence"]
     rm.respond("check_agent_claim", {**claim_status(True, "codex", "active lease"), "session": "codex-58"})
-    stale = {"session": "codex-58", "repo": "Tools", "issue": 58, "agent": "codex", "fence": fence + 99, "reason": "done"}
+    stale = {
+        "session": "codex-58",
+        "repo": "Tools",
+        "issue": 58,
+        "agent": "codex",
+        "fence": fence + 99,
+        "reason": "done",
+    }
     assert client.post("/api/coordination/jobs/release", json=stale, headers=_BOT).status_code == 409
     rm.respond("release_agent_lease", release_result())
-    assert client.post("/api/coordination/jobs/release", json={**stale, "fence": fence}, headers=_BOT).status_code == 200
+    current = {**stale, "fence": fence}
+    assert client.post("/api/coordination/jobs/release", json=current, headers=_BOT).status_code == 200

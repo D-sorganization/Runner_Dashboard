@@ -43,6 +43,7 @@ from coordination.merge_shepherd_exact_head import (
     collect_review_passes_from_comments,
     collect_review_passes_from_github_reviews,
     collect_review_passes_from_store,
+    latest_approve_stamp,
 )
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
 from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_low_risk_line_cap
@@ -213,14 +214,18 @@ _OPEN_PR_NODE_SELECTION = """        number
           }
         }
         comments(last: 10) {
-          pageInfo { hasPreviousPage hasNextPage }
+          totalCount
+          pageInfo { hasPreviousPage hasNextPage startCursor }
           nodes {
+            id
             body
             createdAt
             author { login }
           }
         }
         reviews(last: 10) {
+          totalCount
+          pageInfo { hasPreviousPage hasNextPage }
           nodes {
             state
             body
@@ -952,6 +957,27 @@ def hub_hold_blocks_pr(
     return ""
 
 
+def _only_older_head_change_requests(node: Mapping[str, Any]) -> bool:
+    """Prove aggregate CHANGES_REQUESTED is entirely older-head state (#4852).
+
+    Missing or truncated evidence is never supersession. This only lets the
+    candidate reach the existing independent exact-head PASS and veto gates;
+    it neither dismisses GitHub reviews nor supplies an approval.
+    """
+    head = str(node.get("headRefOid") or "")
+    reviews = node.get("reviews") or {}
+    rows = reviews.get("nodes") or []
+    info = reviews.get("pageInfo")
+    if not head or not isinstance(info, Mapping):
+        return False
+    if info.get("hasPreviousPage") or info.get("hasNextPage") or reviews.get("totalCount") != len(rows):
+        return False
+    requests = [r for r in rows if isinstance(r, Mapping) and r.get("state") == "CHANGES_REQUESTED"]
+    return bool(requests) and all(
+        isinstance(r.get("commit"), Mapping) and r["commit"].get("oid") and r["commit"]["oid"] != head for r in requests
+    )
+
+
 def pre_filter_skip_reason(
     node: Mapping[str, Any],
     *,
@@ -965,7 +991,9 @@ def pre_filter_skip_reason(
     label_hold = label_blocks_shepherd(node)
     if label_hold:
         return label_hold
-    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED":
+    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED" and not _only_older_head_change_requests(
+        node
+    ):
         return "changes_requested"
     merge_state = str(node.get("mergeStateStatus") or "").upper()
     if merge_state and merge_state != "CLEAN":
@@ -1024,6 +1052,13 @@ def node_to_candidate(
         comments,
         head_sha=head_sha,
         head_committed_at=head_committed_at,
+        superseding_pass_at=latest_approve_stamp(
+            review_passes,
+            pr=number,
+            head_sha=head_sha,
+            now=now,
+            ttl_hours=review_pass_ttl_hours,
+        ),
     )
     return PRCandidate(
         repo=repo,
