@@ -5,3 +5,25 @@ tests/contracts/maxwell_openapi.json
 # Machine-generated assessment output (A-O assessment JSON and `gh` issue dumps).
 docs/assessments/*.json
 docs/archive/**/assessments/*.json
+
+# Recorded test fixtures (captured API payloads, vendored skill files): kept
+# byte-for-byte as captured, so tests read exactly what the source produced.
+# Reformatting them shifts the line anchors stored in .secrets.baseline and
+# made every push range containing one prettier-red (#4393).
+tests/fixtures/
+tests/deploy/fixtures/
+frontend/src/**/__fixtures__/
+
+# Regenerated verbatim by `python scripts/codemap_refresh.py`, which
+# freshness-checks these paths; prettier edits fight the next regeneration
+# and move .secrets.baseline anchors in the report (#4393).
+docs/codemap/
+docs/codemap.md
+
+# Label taxonomy dump consumed by scripts/apply_rd_issue_labels.sh (jq).
+# Hand-maintained rows are issue-numbered maps, not prose (#4393).
+scripts/rd_unlabeled_issue_labels.json
+
+# Live state file with a single machine writer (rd-barb rewrites it whole via
+# tmp+rename); a prettier pass is reverted by the next state write (#4393).
+docs/agents/rd-barb-state.md

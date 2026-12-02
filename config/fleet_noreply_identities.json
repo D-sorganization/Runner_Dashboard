@@ -1,7 +1,7 @@
 {
   "identities": [
     { "id": "289268526", "login": "d-sorggeneralagent[bot]" },
-    { "id": "289268158", "login": "d-sorgclaudeagent[bot]" },
+    { "id": "289268093", "login": "d-sorgclaudeagent[bot]" },
     { "id": "289268460", "login": "d-sorgcodexagent[bot]" },
     { "id": "289268162", "login": "d-sorggeminiagent[bot]" },
     { "id": "277936729", "login": "d-sorg-jules[bot]" },

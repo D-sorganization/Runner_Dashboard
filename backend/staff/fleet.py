@@ -401,7 +401,17 @@ def local_board(runner: Any) -> dict[str, Any]:
     active = store.active_runs()
     recent = store.list_runs(limit=20)
     now = datetime.now(UTC)
-    liveness = staff_liveness.compute_liveness(runner.roles(), store, staff_liveness.load_scheduler_state(), now)
+    from routers.staff_schedule import schedule_snapshot  # noqa: PLC0415
+
+    # The snapshot already resolves scheduler enablement and placements (#3901); reuse
+    # it so liveness stays quiet on nodes/roles this machine does not schedule (#4808).
+    snap = schedule_snapshot()
+    suppressed = staff_liveness.alert_suppressed_roles(
+        runner.roles(), runner.machine, snap["enabled"], snap["placements"]
+    )
+    liveness = staff_liveness.compute_liveness(
+        runner.roles(), store, staff_liveness.load_scheduler_state(), now, alert_suppressed=suppressed
+    )
     staff_liveness.notify_dead(liveness, runner.machine)
     try:
         from staff.availability import get_availability_metrics  # noqa: PLC0415
@@ -418,7 +428,6 @@ def local_board(runner: Any) -> dict[str, Any]:
         from staff.provider_auth_preflight import run_preflight_and_cache  # noqa: PLC0415
 
         provider_auth = run_preflight_and_cache(runner.machine)
-    from routers.staff_schedule import schedule_snapshot  # noqa: PLC0415
     from staff.resource_admission import sample_dispatch_resources  # noqa: PLC0415
 
     return {
@@ -433,7 +442,7 @@ def local_board(runner: Any) -> dict[str, Any]:
         "chat_only_providers": chat_only_providers(),
         "availability": avail_stats,
         "liveness": liveness,
-        "scheduler": schedule_snapshot(),
+        "scheduler": snap,
         "rm_source": getattr(sys.modules.get("routers.staff"), "source_status", source_status)(),
         "provider_auth": provider_auth,
         "dispatch_resources": sample_dispatch_resources().to_dict(),

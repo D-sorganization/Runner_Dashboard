@@ -11,7 +11,7 @@ paths: "scripts/merge_shepherd_pass.py,tests/unit"
 # Merge shepherd went red disarming pull requests that were already clear
 
 #4737 made the executor honour every planned disarm reason, which is right — but the
-executor decides *how* to honour one only after `automerge_guard.disarm_for_shepherd` has
+executor decides _how_ to honour one only after `automerge_guard.disarm_for_shepherd` has
 already read the hold state and revalidated the whole repository through GraphQL. The
 disposition that decides whether anything has to happen at all is the first thing that
 function reads, so for a pull request that is neither armed nor queued the pass spent a

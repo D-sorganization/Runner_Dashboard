@@ -39,7 +39,7 @@ _VALID_PARENT_CMDLINE = [
 
 
 def _alive(pid: int):
-    return patch("os.kill", side_effect=lambda p, sig: None if p == pid else (_ for _ in ()).throw(ProcessLookupError))
+    return patch.object(spawn, "pid_alive", side_effect=lambda p: p == pid)
 
 
 def _with_parent_and_own(parent_cmdline, own_cmdline):

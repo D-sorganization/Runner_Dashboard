@@ -24,6 +24,11 @@ Ageing runs on the role's clock, not wall clock: ``age_seconds`` counts only the
 its ``window`` was open, since :mod:`staff.scheduler` deliberately skips slots outside it
 (#4760). A role that finished its last in-window slot on time stays ``ok`` while paused
 and still turns ``late``/``dead`` once it misses slots it was actually allowed to run.
+
+A node that does not own a role's schedule must not page from its history: with
+``STAFF_SCHEDULER_ENABLED=0`` the whole node, or with a placement pinning the role's
+schedule home to a peer just that role, is excluded via ``alert_suppressed_roles``
+passed to ``compute_liveness(alert_suppressed=...)`` (#4808).
 """
 
 from __future__ import annotations
@@ -32,6 +37,7 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +45,7 @@ from typing import Any, Final, Protocol
 
 from fleet_events import FleetEvent, get_event_store
 from staff.schedule import DEFAULT_TZ, next_fire, open_seconds, parse_cron
+from staff.schedule_placement import schedule_host_for_role
 from staff.scheduler import state_path
 from staff.store import ACTIVE_STATUSES, RunRecord
 
@@ -175,20 +182,50 @@ def role_liveness(
     )
 
 
+def alert_suppressed_roles(
+    roles: Mapping[str, RoleSpec],
+    machine: str,
+    scheduler_enabled: bool,
+    placements: Mapping[str, str],
+) -> frozenset[str]:
+    """Roles whose late/dead alerts ``machine`` must not emit (#4808).
+
+    A worker runs with ``STAFF_SCHEDULER_ENABLED=0`` because another host owns its
+    schedules; a placement can also pin a single role's schedule home to a peer on an
+    otherwise enabled node. This node's run store then holds only history for those
+    roles, so their ageing rows are phantom alerts. Pre: ``placements`` maps role name
+    to schedule-home host (``staff.schedule_placement.load_placements`` shape).
+    Post: subset of the dispatchable scheduled roles — the whole set when the node's
+    scheduler is off, else exactly the roles whose placement home is another machine.
+    """
+    scheduled = {name for name, role in roles.items() if role.schedule and role.dispatchable}
+    if not scheduler_enabled:
+        return frozenset(scheduled)
+    return frozenset(name for name in scheduled if schedule_host_for_role(name, placements, machine) != machine)
+
+
 def compute_liveness(
     roles: dict[str, RoleSpec],
     store: RunLookup,
     scheduler_state: dict[str, dict[str, Any]],
     now: datetime,
     tz: str = DEFAULT_TZ,
+    *,
+    alert_suppressed: Collection[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    """One row per dispatchable scheduled role, sorted by name. Pure: no I/O beyond ``store``."""
+    """One row per dispatchable scheduled role, sorted by name. Pure: no I/O beyond ``store``.
+
+    Roles in ``alert_suppressed`` (from :func:`alert_suppressed_roles`) get no row at all:
+    this node neither fires their schedule nor owns their schedule home, so reporting its
+    stale history would only manufacture ``late``/``dead`` alerts (#4808).
+    """
     rows = [
         role_liveness(role, store, scheduler_state.get(name, {}), now, tz).to_dict()
         for name, role in sorted(roles.items())
-        if role.schedule and role.dispatchable
+        if role.schedule and role.dispatchable and name not in alert_suppressed
     ]
     assert all(r["status"] in LIVENESS_STATUSES for r in rows)  # noqa: S101
+    assert not any(r["role"] in alert_suppressed for r in rows)  # noqa: S101
     return rows
 
 

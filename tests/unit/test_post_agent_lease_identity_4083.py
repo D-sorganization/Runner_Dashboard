@@ -209,6 +209,7 @@ def test_rm_env_resolves_local_bin_and_fleet_gh_bin(tmp_path: Path, monkeypatch:
 
     monkeypatch.setenv("FLEET_GH_BIN", str(fleet_gh))
     monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    monkeypatch.delenv("FLEET_GH_APP", raising=False)
 
     env = _rm_env()
     assert env.get("FLEET_GH_APP") == "general"

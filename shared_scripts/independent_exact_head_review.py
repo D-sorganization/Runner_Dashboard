@@ -58,7 +58,8 @@ _VERDICT_AT_SHA = re.compile(
     re.IGNORECASE,
 )
 _REVIEWER_MODEL = re.compile(
-    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
+    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -186,13 +187,18 @@ def parse_independent_review_comment(
     html_url: str = "",
     reviewer_login: str = "",
 ) -> IndependentHeadReview | None:
-    if INDEPENDENT_REVIEW_MARKER not in body:
+    # Model, verdict, and head are one block. A quoted earlier marker must not
+    # lend its model to a later PASS (RM #3140, the RD #4836 relay).
+    idx = body.rfind(INDEPENDENT_REVIEW_MARKER)
+    if idx < 0:
         return None
-    model_match = _REVIEWER_MODEL.search(body)
+    segment = body[idx:]
+    # The last marker block alone declares the reviewer, so a quoted earlier
+    # heading cannot lend its model and a later case-variant heading cannot
+    # hijack one (match anchors at the block start, unlike search).
+    model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = None
-    for match in _VERDICT_AT_SHA.finditer(body):
-        verdict_match = match
+    verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
     return IndependentHeadReview(
@@ -428,16 +434,21 @@ def unresolved_veto_at_head(
     return min(vetoes, key=lambda row: row.created_at or "")
 
 
-def latest_independent_verdict_at_head(
+def latest_independent_verdict_record_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
     author_model: str,
-) -> tuple[str | None, str]:
-    """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
+) -> tuple[IndependentHeadReview | None, str]:
+    """The verdict row governing ``head_sha``, or ``None`` with the reason.
+
+    Same selection as :func:`latest_independent_verdict_at_head` (a standing
+    objection outranks a later PASS), but returns the row itself so an arm gate
+    can cite *when* the verdict was recorded (#4831).
+    """
     veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
-        return veto.verdict, veto.html_url
+        return veto, veto.html_url
     eligible = [
         row
         for row in reviews
@@ -449,7 +460,18 @@ def latest_independent_verdict_at_head(
     if not eligible:
         return None, "no_independent_verdict_at_head"
     latest = max(eligible, key=lambda row: row.created_at or "")
-    return latest.verdict, latest.html_url
+    return latest, latest.html_url
+
+
+def latest_independent_verdict_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+) -> tuple[str | None, str]:
+    """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
+    row, detail = latest_independent_verdict_record_at_head(reviews, head_sha=head_sha, author_model=author_model)
+    return (row.verdict if row is not None else None), detail
 
 
 def _unbound_fix_needed_reasons(
