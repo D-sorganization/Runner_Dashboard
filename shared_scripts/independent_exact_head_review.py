@@ -186,13 +186,15 @@ def parse_independent_review_comment(
     html_url: str = "",
     reviewer_login: str = "",
 ) -> IndependentHeadReview | None:
-    if INDEPENDENT_REVIEW_MARKER not in body:
+    # Model, verdict, and head are one block. A quoted earlier marker must not
+    # lend its model to a later PASS (RM #3140, the RD #4836 relay).
+    idx = body.rfind(INDEPENDENT_REVIEW_MARKER)
+    if idx < 0:
         return None
-    model_match = _REVIEWER_MODEL.search(body)
+    segment = body[idx:]
+    model_match = _REVIEWER_MODEL.search(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = None
-    for match in _VERDICT_AT_SHA.finditer(body):
-        verdict_match = match
+    verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
     return IndependentHeadReview(
