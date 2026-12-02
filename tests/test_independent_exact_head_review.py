@@ -360,3 +360,17 @@ def test_a_retraction_with_no_recorded_publisher_still_retires_by_model_only() -
     ]
     assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is None
     assert withdrawn_reviewer_models(reviews, head_sha=_RD4805_HEAD) == frozenset({_CLAUDE_MODEL})
+
+
+def test_quoted_marker_does_not_split_model_from_verdict_and_head() -> None:
+    """Model, verdict, and head come from the same marker block (RM #3140 / RD #4836).
+
+    A relay that quotes an earlier canonical review and then appends PASS used to
+    keep the first model and the last verdict, so Signal 5 attributed the PASS to
+    the quoted model and refused the head.
+    """
+    quoted = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `qwen3.8-flash`) — Verdict: `FIX-NEEDED @{_OLD_HEAD}`\n"
+    appended = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `{_REVIEWER}`) — Verdict: `PASS @{_HEAD}`\n"
+    parsed = parse_independent_review_comment(f"relay prose\n\n{quoted}\n\n{appended}")
+    assert parsed is not None
+    assert (parsed.reviewer_model, parsed.verdict, parsed.head_sha) == (_REVIEWER, "PASS", _HEAD)

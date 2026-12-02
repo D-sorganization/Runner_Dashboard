@@ -55,18 +55,16 @@ def test_verdict_module_imports_and_builds_body_without_repo_root_on_path() -> N
 
 
 def test_backend_marker_equals_shared_scripts_original() -> None:
-    from staff import independent_exact_head_verdict as backend_copy
-
     from shared_scripts import independent_exact_head_review as original
+    from staff import independent_exact_head_verdict as backend_copy
 
     assert backend_copy.INDEPENDENT_REVIEW_MARKER == original.INDEPENDENT_REVIEW_MARKER
 
 
 @pytest.mark.parametrize(("recorded", "head"), _SHA_PAIRS)
 def test_backend_head_sha_matches_agrees_with_shared_scripts_original(recorded: str, head: str) -> None:
-    from staff import independent_exact_head_verdict as backend_copy
-
     from shared_scripts import independent_exact_head_review as original
+    from staff import independent_exact_head_verdict as backend_copy
 
     assert backend_copy.head_sha_matches(recorded, head) is original.head_sha_matches(recorded, head)
 
@@ -81,3 +79,19 @@ def test_backend_comment_body_is_parsed_by_shared_scripts_reader() -> None:
 
     assert parsed is not None
     assert (parsed.verdict, parsed.head_sha, parsed.reviewer_model) == ("PASS", _FULL, "model-x")
+
+
+def test_backend_bound_marker_matches_shared_parser_when_an_earlier_marker_is_quoted() -> None:
+    from staff.independent_exact_head_verdict import parse_bound_marker
+
+    from shared_scripts.independent_exact_head_review import (
+        INDEPENDENT_REVIEW_MARKER,
+        parse_independent_review_comment,
+    )
+
+    quoted = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `qwen3.8-flash`) — Verdict: `FIX-NEEDED @{_FULL}`"
+    live = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `claude-sonnet-4-6`) — Verdict: `PASS @{_FULL}`"
+    body = f"{quoted}\n\n{live}"
+    parsed = parse_independent_review_comment(body)
+    assert parsed is not None
+    assert parse_bound_marker(body) == (parsed.reviewer_model, parsed.verdict, parsed.head_sha.lower())
