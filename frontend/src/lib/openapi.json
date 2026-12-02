@@ -16963,7 +16963,7 @@
     },
     "/api/fleet/status": {
       "get": {
-        "description": "Get full system metrics state for all machines in the fleet network.\n\nGated by require_fleet_peer (#922): when HUB_FLEET_TOKEN is set on this node,\ncallers must present a valid principal or the fleet bearer token; otherwise\n(no token configured) fleet reads remain tailnet-public.",
+        "description": "Get full system metrics state for all machines in the fleet network.\n\nGated by require_fleet_peer (#922, fail-closed since #4850): callers must\npresent a valid principal or the fleet bearer token; with no\nHUB_FLEET_TOKEN configured the route answers 401 \u2014 fleet reads are no\nlonger tailnet-public.",
         "operationId": "get_fleet_status_api_fleet_status_get",
         "parameters": [
           {

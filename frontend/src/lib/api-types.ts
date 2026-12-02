@@ -2873,9 +2873,10 @@ export interface paths {
          * Get Fleet Status
          * @description Get full system metrics state for all machines in the fleet network.
          *
-         *     Gated by require_fleet_peer (#922): when HUB_FLEET_TOKEN is set on this node,
-         *     callers must present a valid principal or the fleet bearer token; otherwise
-         *     (no token configured) fleet reads remain tailnet-public.
+         *     Gated by require_fleet_peer (#922, fail-closed since #4850): callers must
+         *     present a valid principal or the fleet bearer token; with no
+         *     HUB_FLEET_TOKEN configured the route answers 401 — fleet reads are no
+         *     longer tailnet-public.
          */
         get: operations["get_fleet_status_api_fleet_status_get"];
         put?: never;
