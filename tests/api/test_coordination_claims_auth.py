@@ -11,8 +11,9 @@ import identity
 import pytest
 from coordination_fake_rm import FakeRM, board, bot, claim_status, install, lease_result, release_result, session
 from fastapi.testclient import TestClient
-from staff import scheduler as scheduler_mod
 from staff.workspace import FLEET_RULES
+
+from staff import scheduler as scheduler_mod
 
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
 _BOT = {"Authorization": "Bearer bot-token", **_XHR}
@@ -31,15 +32,16 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
     yield from install(tmp_path, monkeypatch, principals, repos="Tools")
 
 
-def _client(peer: tuple[str, int] = _REMOTE) -> TestClient:
-    from server import app  # noqa: PLC0415
+def _client(monkeypatch: pytest.MonkeyPatch, peer: tuple[str, int] = _REMOTE) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=peer)
+    return open_tailnet_client(monkeypatch, peer)
 
 
 @pytest.fixture
-def client(rm: FakeRM) -> TestClient:
-    return _client()
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    del rm
+    return _client(monkeypatch)
 
 
 def _scripts(rm: FakeRM) -> list[str]:
@@ -156,7 +158,7 @@ def test_write_without_csrf_header_is_403_even_with_bearer(rm: FakeRM, client: T
 def test_loopback_orchestrator_peer_may_write(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DASHBOARD_LOOPBACK_AUTH", "1")
     rm.respond("agent_communicate:release", {"ok": True})
-    resp = _client(("127.0.0.1", 50000)).post(
+    resp = _client(monkeypatch, ("127.0.0.1", 50000)).post(
         "/api/coordination/presence/release", json={"session": "s-1", "repo": "Tools"}, headers=_XHR
     )
     assert resp.status_code == 200, resp.text
@@ -236,7 +238,7 @@ def test_briefing_survives_a_broken_priorities_service(rm: FakeRM, client: TestC
 def test_write_without_agent_needs_a_bot_principal(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("DASHBOARD_LOOPBACK_AUTH", "1")
     body = {"repo": "Tools", "issue": 12, "session": "s-12"}
-    resp = _client(("127.0.0.1", 50000)).post("/api/coordination/claims", json=body, headers=_XHR)
+    resp = _client(monkeypatch, ("127.0.0.1", 50000)).post("/api/coordination/claims", json=body, headers=_XHR)
     assert resp.status_code == 422
     assert "agent is required" in resp.json()["detail"]
     assert rm.calls() == []

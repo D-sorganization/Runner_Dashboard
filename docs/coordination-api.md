@@ -38,10 +38,10 @@ Code: `backend/routers/coordination.py` (routes), `backend/coordination/` (logic
 
 ## Authentication
 
-| Kind   | Dependency                    | Accepted callers                                                                                                                                      |
-| ------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reads  | `require_fleet_peer`          | Any principal; the `HUB_FLEET_TOKEN` bearer when set; anyone on the tailnet when it is not set.                                                       |
-| Writes | `require_coordination_writer` | A principal with scope `coordination.write` (presets `bot`, `operator`, `admin`), or the loopback orchestrator peer when `DASHBOARD_LOOPBACK_AUTH=1`. |
+| Kind   | Dependency                    | Accepted callers                                                                                                                                            |
+| ------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reads  | `require_coordination_reader` | A fleet-read principal, the `HUB_FLEET_TOKEN` bearer when set, or an enabled loopback reader. An unset token fails closed (401); the tailnet is not public. |
+| Writes | `require_coordination_writer` | A principal with scope `coordination.write` (presets `bot`, `operator`, `admin`), or the loopback orchestrator peer when `DASHBOARD_LOOPBACK_AUTH=1`.       |
 
 - The shared `HUB_FLEET_TOKEN` is **not** a write credential. Mint one bot service token per agent so every
   write is attributable.

@@ -36,9 +36,12 @@ hub-reachable fleet-read routes via the `require_fleet_peer` dependency
 When `HUB_FLEET_TOKEN` is **set** on the hub, an unauthenticated caller to a
 gated fleet route receives `401`. When it is **unset** (single-node and
 token-less deployments), fleet reads are tailnet-public and the dependency is a
-no-op — preserving backward compatibility. To enforce the fleet trust boundary,
-set `HUB_FLEET_TOKEN` on the hub (and on every spoke, so their proxied calls
-carry it).
+no-op — preserving backward compatibility for that telemetry. Coordination
+reads (`/api/coordination/*`, `require_coordination_reader`) are the exception:
+an unset token fails closed, and an unauthenticated tailnet caller receives
+`401` (#4850). To enforce the fleet trust boundary on the remaining telemetry
+routes, set `HUB_FLEET_TOKEN` on the hub (and on every spoke, so their proxied
+calls carry it).
 
 > Currently gated: `GET /api/fleet/status`. Additional hub-reachable read routes
 > are being brought under the same dependency; see issue #924 for the structural
@@ -63,4 +66,5 @@ configured to accept both tokens during the transition window if needed.
   (which is excluded by `.gitignore`).
 - Fleet-token comparison uses a constant-time digest comparison.
 - If not set, no `Authorization` header is injected for intra-fleet calls and
-  fleet-read routes remain tailnet-public.
+  non-coordination fleet-read routes remain tailnet-public. Coordination reads
+  still fail closed.
