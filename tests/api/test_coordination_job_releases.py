@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 from coordination_fake_rm import FakeRM, bot, claim_status, install, lease_result, release_result
 from fastapi.testclient import TestClient
-from fleet_test_auth import fleet_read_headers
 
 _REMOTE = ("100.64.0.9", 51000)
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
@@ -38,9 +37,10 @@ def activity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):  # noqa: AN
 
 @pytest.fixture
 def client(rm: FakeRM, activity_store: Any, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    from server import app  # noqa: PLC0415
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=_REMOTE, headers=fleet_read_headers(monkeypatch))
+    del rm, activity_store
+    return open_tailnet_client(monkeypatch, _REMOTE)
 
 
 @pytest.mark.unit

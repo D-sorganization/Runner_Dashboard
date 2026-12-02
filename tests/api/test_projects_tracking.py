@@ -29,6 +29,7 @@ os.environ.setdefault("DASHBOARD_API_KEY", "test-key")
 from cache_utils import cache_clear  # noqa: E402
 from projects import coverage, priorities, rollup, service  # noqa: E402
 from projects.charter import Feature  # noqa: E402
+
 from staff import store as store_mod  # noqa: E402
 
 PRIORITIES_YAML = """

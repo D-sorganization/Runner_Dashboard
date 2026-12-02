@@ -3,7 +3,7 @@
 Contract lives in ``coordination.claims_mirror`` (store, parse, reconcile).
 Auth: the webhook authenticates itself with ``X-Hub-Signature-256`` against
 ``GITHUB_WEBHOOK_SECRET`` (fail closed when unset) and is listed in the
-middleware's CSRF exemption; it never runs ``gh``. Reads are ``require_fleet_peer``.
+middleware's CSRF exemption; it never runs ``gh``. Reads are ``require_coordination_reader``.
 The periodic reconcile is off unless ``CLAIMS_MIRROR_RECONCILE_ENABLED`` and is
 the only surface that touches GitHub (background, off the request path).
 """
@@ -23,7 +23,7 @@ from coordination import claims_check_cache, claims_mirror
 from coordination.claims_mirror import SOURCE_WEBHOOK, reconcile_once
 from coordination.models import REPO_PATTERN
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
-from identity import require_fleet_peer
+from identity import require_coordination_reader
 from replay_store import ReplayStore
 from routers.repo_query import bare_repo_query as _repo
 
@@ -95,7 +95,7 @@ async def claims_webhook(
 async def get_claim_mirror(
     repo: str = Query(pattern=REPO_PATTERN),
     issue: int = Query(gt=0),
-    _peer: str = Depends(require_fleet_peer),  # noqa: B008
+    _peer: str = Depends(require_coordination_reader),  # noqa: B008
 ) -> dict[str, Any]:
     """One mirror row (``found`` + agent/session/source/version/as_of), never a live GitHub read."""
     bare = _repo(repo) or ""
@@ -105,7 +105,7 @@ async def get_claim_mirror(
 
 @router.get("/mirror/health")
 async def get_claim_mirror_health(
-    _peer: str = Depends(require_fleet_peer),  # noqa: B008
+    _peer: str = Depends(require_coordination_reader),  # noqa: B008
 ) -> dict[str, Any]:
     """Freshness view for #4597 consumers and monitors: lag/failure alerts beyond stated bounds."""
     return claims_mirror.get_store().status()

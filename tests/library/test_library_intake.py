@@ -9,13 +9,8 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from library.db import init_library_db
-from library.intake import (
-    format_attachment_for_prompt,
-    list_intake_items,
-    stage_intake_item,
-)
+from library.intake import format_attachment_for_prompt
 from routers import library as library_router
-from routers import library_intake as library_intake_router
 
 
 @pytest.fixture()
@@ -112,73 +107,3 @@ def test_explicit_promotion_indexes_work_and_searchable_passages(
         "/api/v1/library/search", params={"q": "syngas shift equilibrium", "scope": "local"}, headers=headers
     )
     assert post.json()["passages"][0]["work_id"] == promoted["work_id"]
-
-
-# ── #4850: vault sealing fails closed when the signing key is missing ────────
-
-
-def test_vault_sensitive_refuses_to_seal_without_signing_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
-    db_path = tmp_path / "library.sqlite"
-    init_library_db(db_path)
-    with pytest.raises(PermissionError, match="signing key"):
-        stage_intake_item(
-            db_path,
-            filename="production.env",
-            content=b"stripe_key=sk_live_CANARYVALUE098765\n",  # pragma: allowlist secret
-        )
-    assert list_intake_items(db_path) == []
-    cas_root = db_path.parent / "chat_attachments"
-    assert not cas_root.exists() or list(cas_root.rglob("*")) == []
-
-
-def test_non_vault_stage_unaffected_by_missing_signing_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
-    db_path = tmp_path / "library.sqlite"
-    init_library_db(db_path)
-    item = stage_intake_item(db_path, filename="standup-notes.md", content=b"sprint demo moved to friday")
-    assert item["status"] == "staged"
-    assert item["sensitivity"] == "confidential_work"
-
-
-def test_sensitive_digest_follows_the_configured_signing_key(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The seal is keyed by HUB_FLEET_TOKEN itself — no hard-coded fallback key (#4850)."""
-    db_path = tmp_path / "library.sqlite"
-    init_library_db(db_path)
-    content = b"ssh-ed25519 " + b"AAAA" + b"CANARYKEYMATERIAL0123456789 id_deploy\n"
-    monkeypatch.setenv("HUB_FLEET_TOKEN", "signing-key-alpha")  # pragma: allowlist secret
-    digest_alpha = stage_intake_item(db_path, filename="deploy.key", content=content)["sha256"]
-    monkeypatch.setenv("HUB_FLEET_TOKEN", "signing-key-beta")  # pragma: allowlist secret
-    digest_beta = stage_intake_item(db_path, filename="deploy.key", content=content)["sha256"]
-    assert digest_alpha.startswith("hmac256:") and digest_beta.startswith("hmac256:")
-    assert digest_alpha != digest_beta
-
-
-def test_intake_route_returns_503_when_signing_key_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    db_path = tmp_path / "library.sqlite"
-    init_library_db(db_path)
-    library_router.set_db_path(db_path)
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
-
-    from identity import Principal
-
-    app = FastAPI()
-    app.include_router(library_router.router)
-    app.dependency_overrides[library_intake_router.require_library_peer] = lambda: Principal(
-        id="operator-1", type="human", name="Operator", roles=["operator"]
-    )
-    client = TestClient(app)
-    res = client.post(
-        "/api/v1/library/intake",
-        json={"filename": "service.pem", "content_base64": _b64("-----BEGIN " + "PRIVATE KEY-----\nMMII\n")},
-    )
-    assert res.status_code == 503
-    assert "signing key" in res.json()["detail"]

@@ -25,6 +25,7 @@ if str(_BACKEND) not in sys.path:
 os.environ.setdefault("DASHBOARD_API_KEY", "test-key")
 
 from projects import charter, service  # noqa: E402
+
 from staff import store as store_mod  # noqa: E402
 
 CHARTER = """# Project Charter

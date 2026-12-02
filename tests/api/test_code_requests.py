@@ -62,7 +62,9 @@ def cr_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path,
 
 @pytest.fixture
 def client(
-    mock_auth: object, cr_env: tuple[Path, Path, Path], monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
+    mock_auth: object,
+    cr_env: tuple[Path, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,  # noqa: ARG001
 ) -> TestClient:
     return TestClient(app, headers={**fleet_read_headers(monkeypatch), "X-Requested-With": "XMLHttpRequest"})
 

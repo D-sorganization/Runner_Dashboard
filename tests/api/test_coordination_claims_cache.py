@@ -10,7 +10,6 @@ from coordination import claims as claims_mod
 from coordination import claims_check_cache as cache_mod
 from coordination_fake_rm import FakeRM, bot, claim_status, install, lease_result
 from fastapi.testclient import TestClient
-from fleet_test_auth import fleet_read_headers
 
 _BOT = {"Authorization": "Bearer bot-token", "X-Requested-With": "XMLHttpRequest"}
 _CLAIM = {"repo": "Tools", "issue": 12, "agent": "codex", "session": "codex-12", "intent": "ship"}
@@ -21,15 +20,16 @@ def rm(tmp_path, monkeypatch) -> FakeRM:
     yield from install(tmp_path, monkeypatch, {"bot-token": bot("agent-codex")}, "Tools,GauGuru")
 
 
-def _client(peer: tuple[str, int] = ("100.64.0.9", 51000), headers: dict[str, str] | None = None) -> TestClient:
-    from server import app  # noqa: PLC0415
+def _client(monkeypatch: pytest.MonkeyPatch, peer: tuple[str, int] = ("100.64.0.9", 51000)) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=peer, headers=headers or {})
+    return open_tailnet_client(monkeypatch, peer)
 
 
 @pytest.fixture()
 def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    return _client(headers=fleet_read_headers(monkeypatch))
+    del rm
+    return _client(monkeypatch)
 
 
 def test_get_claims_includes_cache_metadata(rm: FakeRM, client: TestClient) -> None:

@@ -781,12 +781,7 @@ def require_fleet_peer(
       - it is a credential-free GET/HEAD from a real loopback peer with the
         existing loopback-auth flag enabled and a fleet-readable principal.
 
-    Security policy (#4850, retires the #922 unset-token bypass): the gate
-    always fails closed. When ``HUB_FLEET_TOKEN`` is unset no bearer can
-    authenticate, so every unauthenticated caller gets 401 — fleet and
-    coordination data are never tailnet-public. Set ``HUB_FLEET_TOKEN`` on the
-    hub and every spoke (docs/runbooks/hub-credentials.md), or run single-node
-    development with ``DASHBOARD_LOOPBACK_AUTH=1``.
+    Unauthenticated callers receive 401 even when the fleet token is unset.
 
     Returns a short principal/peer label for logging; never the token itself.
     """
@@ -809,14 +804,21 @@ def require_fleet_peer(
     if loopback_principal is not None:
         return f"principal:{loopback_principal.id}"
 
-    # Token configured → require a constant-time match of the fleet bearer
-    # token; token unset → nothing can match, and the caller is rejected below.
     if hub_token and header_token and header_token.startswith("Bearer "):
         presented = header_token[len("Bearer ") :]
         if hmac.compare_digest(presented, hub_token):
             return "fleet-peer"
 
     raise HTTPException(status_code=401, detail="Fleet authentication required")
+
+
+def require_coordination_reader(
+    request: Request,
+    header_token: str | None = Depends(auth_header),
+    cookie_token: str | None = Depends(auth_cookie),
+) -> str:
+    """Authenticate a coordination read using the fleet-read policy."""
+    return require_fleet_peer(request, header_token, cookie_token)
 
 
 def require_orchestrator_peer(

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from coordination_fake_rm import FakeRM, board, install, session
 from fastapi.testclient import TestClient
-from fleet_test_auth import fleet_read_headers
 from routers import coordination as coordination_router
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -39,19 +38,17 @@ def _documented_coordination_paths() -> set[str]:
 
 @pytest.fixture
 def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    yield from install(tmp_path, monkeypatch, {"bot-token": __import__("coordination_fake_rm", fromlist=["bot"]).bot("agent-codex")}, repos="Tools")
+    from coordination_fake_rm import bot
+
+    yield from install(tmp_path, monkeypatch, {"bot-token": bot("agent-codex")}, repos="Tools")
 
 
 @pytest.fixture
 def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    from server import app  # noqa: PLC0415
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(
-        app,
-        raise_server_exceptions=False,
-        client=("100.64.0.9", 51000),
-        headers=fleet_read_headers(monkeypatch),
-    )
+    del rm
+    return open_tailnet_client(monkeypatch)
 
 
 @pytest.mark.unit

@@ -27,7 +27,9 @@ def profile_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AgentProfi
 
 @pytest.fixture
 def client(
-    mock_auth: object, profile_store: AgentProfileStore, monkeypatch: pytest.MonkeyPatch  # noqa: ARG001
+    mock_auth: object,
+    profile_store: AgentProfileStore,
+    monkeypatch: pytest.MonkeyPatch,  # noqa: ARG001
 ) -> TestClient:
     return TestClient(app, headers={**fleet_read_headers(monkeypatch), "X-Requested-With": "XMLHttpRequest"})
 

@@ -56,19 +56,24 @@ def classify_sensitivity(filename: str, content: bytes, requested: str | None = 
     return base
 
 
-def _keyed_sensitive_digest(content: bytes) -> str:
-    """HMAC-seal vault-sensitive bytes with the configured signing key (#4850).
+class IntakeSigningKeyMissing(RuntimeError):
+    """Vault-sensitive intake cannot be sealed because no signing key is configured."""
 
-    Precondition: ``HUB_FLEET_TOKEN`` is configured. Without a signing key the
-    seal would be a public constant, so intake refuses rather than pretending
-    to protect the bytes — the hard-coded fallback key is retired.
+
+def _intake_signing_key() -> str:
+    """Return the intake HMAC key.
+
+    Precondition: ``HUB_FLEET_TOKEN`` is a non-empty secret.
+    Postcondition: the result is that secret. There is no built-in fallback.
     """
-    secret = os.environ.get("HUB_FLEET_TOKEN", "").strip()
+    secret = (os.environ.get("HUB_FLEET_TOKEN") or "").strip()
     if not secret:
-        raise PermissionError(
-            "intake signing key (HUB_FLEET_TOKEN) is not configured; refusing to seal vault_sensitive bytes"
-        )
-    mac = hmac.new(secret.encode("utf-8"), content, hashlib.sha256).hexdigest()
+        raise IntakeSigningKeyMissing("library intake signing key is not configured")
+    return secret
+
+
+def _keyed_sensitive_digest(content: bytes) -> str:
+    mac = hmac.new(_intake_signing_key().encode("utf-8"), content, hashlib.sha256).hexdigest()
     return f"hmac256:{mac}"
 
 

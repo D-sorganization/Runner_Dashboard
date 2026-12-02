@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from identity import Principal
 from library.intake import (
+    IntakeSigningKeyMissing,
     decode_base64_payload,
     list_intake_items,
     promote_intake_item,
@@ -59,13 +60,10 @@ def library_intake_stage_route(
             thread_id=payload.thread_id,
             uploaded_by=principal.id,
         )
+    except IntakeSigningKeyMissing as exc:
+        raise HTTPException(status_code=503, detail="Library intake signing key is not configured") from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except PermissionError as exc:
-        raise HTTPException(
-            status_code=503,
-            detail=f"vault_sensitive intake unavailable: {exc} (configure HUB_FLEET_TOKEN as the signing key)",
-        ) from exc
 
 
 @intake_router.get("/intake")
