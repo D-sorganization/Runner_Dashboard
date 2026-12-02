@@ -25,6 +25,7 @@ from staff.audit import record_audit
 from staff.maintenance_policy import (
     MAINTENANCE_POLICY,
     MaintenanceError,
+    MaintenanceNotWiredError,
     MaintenancePolicy,
     MaintenancePreconditionError,
     check_maintenance_policy,
@@ -44,10 +45,6 @@ DEFAULT_COOLDOWN_SECONDS = 30.0
 
 class MaintenanceCooldownError(MaintenanceError):
     """Raised when an action is executed within its cooldown period."""
-
-
-class MaintenanceNotWiredError(MaintenanceError):
-    """Raised by an operation that has no real backend yet."""
 
 
 def _not_wired(operation: str) -> MaintenanceNotWiredError:
