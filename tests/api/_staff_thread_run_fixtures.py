@@ -45,7 +45,6 @@ def conv_store(tmp_path: Path) -> Any:
 
 @pytest.fixture(name="client")
 def client(run_store: RunStore, conv_store: Any, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
-    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     app = FastAPI()
     app.include_router(staff_router)
     app.include_router(staff_local_runs_router)
