@@ -39,10 +39,11 @@ def app():
 
 
 @pytest_asyncio.fixture
-async def client(app, mock_auth):  # noqa: ARG001
+async def client(app, mock_auth, monkeypatch: pytest.MonkeyPatch):  # noqa: ARG001
     """Async HTTP client wired directly to the ASGI app."""
     from httpx import ASGITransport, AsyncClient  # noqa: PLC0415
 
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-key")
     headers = {
         "Authorization": "Bearer test-key",
         "X-Requested-With": "XMLHttpRequest",
@@ -208,10 +209,7 @@ async def test_credentials_endpoint_includes_linear_probe(client, monkeypatch) -
     assert resp.status_code == 200
     data = resp.json()
     probes = data.get("probes", []) if isinstance(data, dict) else []
-    assert any(
-        isinstance(probe, dict) and str(probe.get("id", "")).startswith("linear:")
-        for probe in probes
-    )
+    assert any(isinstance(probe, dict) and str(probe.get("id", "")).startswith("linear:") for probe in probes)
 
 
 @pytest.mark.asyncio

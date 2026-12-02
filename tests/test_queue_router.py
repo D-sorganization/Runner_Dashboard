@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.api.fleet_test_auth import fleet_read_headers
+
 _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
@@ -19,6 +21,16 @@ os.environ.setdefault("DASHBOARD_API_KEY", "test-key")
 import server  # noqa: E402
 from identity import Principal  # noqa: E402
 from queue_cleanup import StaleRun  # noqa: E402
+
+
+@pytest.fixture
+def fleet_headers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    return fleet_read_headers(monkeypatch)
+
+
+@pytest.fixture
+def client(mock_auth: Any, fleet_headers: dict[str, str]) -> TestClient:  # noqa: ARG001
+    return TestClient(server.app, headers=fleet_headers)
 
 
 @pytest.fixture
@@ -44,10 +56,9 @@ class TestGetStaleQueue:
 
     def test_get_stale_queue_success(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_find_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_find_stale_runs.return_value = [
             StaleRun(
                 repo="test-repo",
@@ -76,10 +87,9 @@ class TestGetStaleQueue:
 
     def test_get_stale_queue_parameters(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_find_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_find_stale_runs.return_value = []
 
         response = client.get("/api/queue/stale?min_age_minutes=90&repo=test-repo&reason=abandoned-agent-run")
@@ -93,18 +103,16 @@ class TestGetStaleQueue:
 
     def test_get_stale_queue_invalid_repo(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
     ) -> None:
-        client = TestClient(server.app)
         response = client.get("/api/queue/stale?repo=invalid/repo/format")
         assert response.status_code == 422
 
     def test_get_stale_queue_error_handling(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_find_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_find_stale_runs.side_effect = RuntimeError("GH Connection Error")
 
         response = client.get("/api/queue/stale")
@@ -118,6 +126,7 @@ class TestPurgeStaleQueue:
     def test_purge_stale_queue_authorization(
         self,
         make_authed_client: Any,
+        fleet_headers: dict[str, str],
         mock_purge_stale_runs: AsyncMock,
     ) -> None:
         mock_purge_stale_runs.return_value = {
@@ -133,18 +142,21 @@ class TestPurgeStaleQueue:
         # 1. Admin should be authorized
         admin = Principal(id="test-admin", type="bot", name="Test Admin", roles=["admin"])
         client = make_authed_client(admin)
+        client.headers.update(fleet_headers)
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
         assert response.status_code == 200
 
         # 2. Operator should be authorized
         operator = Principal(id="test-operator", type="bot", name="Test Operator", roles=["operator"])
         client = make_authed_client(operator)
+        client.headers.update(fleet_headers)
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
         assert response.status_code == 200
 
         # 3. Viewer should be forbidden (403)
         viewer = Principal(id="test-viewer", type="bot", name="Test Viewer", roles=["viewer"])
         client = make_authed_client(viewer)
+        client.headers.update(fleet_headers)
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
         assert response.status_code == 403
 
@@ -156,10 +168,9 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_dry_run_default(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.return_value = {"dry_run": True}
 
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
@@ -178,10 +189,9 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_parameters_query(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.return_value = {"dry_run": False}
 
         response = client.post(
@@ -203,10 +213,9 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_parameters_body(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.return_value = {"dry_run": False}
 
         response = client.post(
@@ -234,11 +243,10 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_cache_invalidation_on_purge(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
         mock_cache_delete: MagicMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.return_value = {
             "dry_run": False,
             "cancelled_count": 5,
@@ -256,11 +264,10 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_no_cache_invalidation_on_dry_run(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
         mock_cache_delete: MagicMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.return_value = {
             "dry_run": True,
             "cancelled_count": 5,
@@ -275,9 +282,8 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_invalid_repo(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
     ) -> None:
-        client = TestClient(server.app)
         response = client.post(
             "/api/queue/purge-stale?repo=invalid/repo/format",
             headers={"X-Requested-With": "XMLHttpRequest"},
@@ -286,10 +292,9 @@ class TestPurgeStaleQueue:
 
     def test_purge_stale_queue_error_handling(
         self,
-        mock_auth: Any,  # noqa: ARG001
+        client: TestClient,
         mock_purge_stale_runs: AsyncMock,
     ) -> None:
-        client = TestClient(server.app)
         mock_purge_stale_runs.side_effect = RuntimeError("Failed to cancel")
 
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
