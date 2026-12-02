@@ -1,0 +1,410 @@
+"""ISA-18.2 abnormal-condition alarms for the UpstreamDrift pilot (#4857, th_9b7c1f410c8d)."""
+
+from __future__ import annotations
+
+import random
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+from staff.barb_outbox import OutboxConflictError, OutboxStore
+from staff.conversations import ConversationStore
+from staff.isa18_abnormal_alarms import (
+    HEARTBEAT_STALE_S,
+    MAX_WAKES_PER_DAY,
+    SWEEP_INTERVAL_S,
+    AgentBusWakePublisher,
+    Isa18AlarmController,
+    PullFacts,
+    SweepFacts,
+    facts_from_nodes,
+)
+
+_REPO = "D-sorganization/Runner_Dashboard"
+
+
+def _now(hours: int = 0) -> datetime:
+    return datetime(2026, 12, 1, 12, 0, tzinfo=UTC) + timedelta(hours=hours)
+
+
+def _outbox(tmp_path: Path) -> OutboxStore:
+    store = ConversationStore(tmp_path / "node.sqlite3")
+    return store.barb_outbox(max_entries=50, max_bytes=1_000_000, max_entry_bytes=10_000, rng=random.Random(1))
+
+
+def _facts(
+    *,
+    repo: str = _REPO,
+    queue_depth: int = 0,
+    pulls: tuple[PullFacts, ...] = (),
+    quota: float | None = 0.1,
+    heartbeat: float | None = 0.0,
+    hours: int = 0,
+) -> SweepFacts:
+    return SweepFacts(
+        repo=repo,
+        queue_depth=queue_depth,
+        pulls=pulls,
+        quota_fraction=quota,
+        heartbeat_age_s=heartbeat,
+        now=_now(hours),
+    )
+
+
+def _starve(repo: str = _REPO, **kw: Any) -> SweepFacts:
+    pulls = kw.pop("pulls", (PullFacts(number=11, eligible_unheld=True),))
+    return _facts(repo=repo, pulls=pulls, **kw)
+
+
+class _Latch:
+    def __init__(self, inner: OutboxStore) -> None:
+        self.inner = inner
+        self.events: list[str] = []
+
+    def acquire_incident_latch(self, **kwargs: Any) -> tuple[str, bool]:
+        self.events.append("latch")
+        return self.inner.acquire_incident_latch(**kwargs)
+
+    def incident_latch_payload(self, **kwargs: Any) -> dict[str, Any] | None:
+        return self.inner.incident_latch_payload(**kwargs)
+
+    def depth(self) -> int:
+        return self.inner.depth()
+
+
+def _controller(
+    tmp_path: Path,
+    *,
+    can_run: Any = None,
+    publish: Any = None,
+    notify: Any = None,
+) -> tuple[Isa18AlarmController, _Latch, list[Any], list[Any]]:
+    latch = _Latch(_outbox(tmp_path))
+    wakes: list[Any] = []
+    notes: list[Any] = []
+
+    def _can() -> tuple[bool, str]:
+        latch.events.append("budget")
+        return (True, "ok") if can_run is None else can_run()
+
+    def _pub(env: Any) -> None:
+        latch.events.append("publish")
+        wakes.append(env)
+        if publish is not None:
+            publish(env)
+
+    def _note(topic: str, title: str, body: str) -> None:
+        notes.append((topic, title, body))
+        if notify is not None:
+            notify(topic, title, body)
+
+    ctrl = Isa18AlarmController(
+        latch, state_path=tmp_path / "isa18.sqlite3", can_run=_can, publish_wake=_pub, notify_operator=_note
+    )
+    return ctrl, latch, wakes, notes
+
+
+@pytest.mark.unit
+def test_constants_match_the_pilot_contract() -> None:
+    assert SWEEP_INTERVAL_S == 20 * 60
+    assert HEARTBEAT_STALE_S == 45 * 60
+    assert MAX_WAKES_PER_DAY == 3
+
+
+@pytest.mark.unit
+def test_module_cannot_merge_requeue_or_release_holds() -> None:
+    text = (Path(__file__).resolve().parents[2] / "backend" / "staff" / "isa18_abnormal_alarms.py").read_text(
+        encoding="utf-8"
+    )
+    for banned in ("automerge_guard", "gh pr merge", "run_merge_shepherd_pass", "requeue_suppression"):
+        assert banned not in text
+
+
+@pytest.mark.unit
+def test_latch_is_immutable_delivered_and_depth_neutral(tmp_path: Path) -> None:
+    box = _outbox(tmp_path)
+    before = box.depth()
+    oid, created = box.acquire_incident_latch(
+        incident_id="isa18-queue_starvation-Runner_Dashboard-1", repo="Runner_Dashboard", alarm_tier="tier1"
+    )
+    again, created_again = box.acquire_incident_latch(
+        incident_id="isa18-queue_starvation-Runner_Dashboard-1", repo="Runner_Dashboard", alarm_tier="tier1"
+    )
+    assert created and not created_again and oid == again
+    assert box.depth() == before
+    payload = box.incident_latch_payload(
+        incident_id="isa18-queue_starvation-Runner_Dashboard-1", repo="Runner_Dashboard"
+    )
+    assert payload == {
+        "incident_id": "isa18-queue_starvation-Runner_Dashboard-1",
+        "repo": "Runner_Dashboard",
+        "alarm_tier": "tier1",
+    }
+    with pytest.raises(OutboxConflictError):
+        box.enqueue(
+            "isa18_incident",
+            "Runner_Dashboard",
+            "isa18-queue_starvation-Runner_Dashboard-1",
+            1,
+            {
+                "incident_id": "isa18-queue_starvation-Runner_Dashboard-1",
+                "repo": "Runner_Dashboard",
+                "alarm_tier": "tier1",
+                "skip": "later",
+            },
+            terminal=True,
+        )
+
+
+@pytest.mark.unit
+def test_starvation_wakes_once_latch_before_budget_and_coalesces(tmp_path: Path) -> None:
+    ctrl, latch, wakes, _notes = _controller(tmp_path)
+    assert ctrl.evaluate(_starve()).wakes == ()
+    assert "budget" not in latch.events
+    result = ctrl.evaluate(_starve())
+    env = result.wakes[0]
+    assert [e for e in latch.events if e in {"latch", "budget", "publish"}] == ["latch", "budget", "publish"]
+    assert env.to == "rd-barb" and "#" not in env.to and env.alarm_tier == "tier1"
+    assert "read-only" in env.body.lower() and "do not merge" in env.body.lower()
+    assert env.work_number == 11
+    for _ in range(4):
+        assert ctrl.evaluate(_starve()).wakes == ()
+    assert latch.events.count("budget") == 1 and latch.events.count("publish") == 1 and len(wakes) == 1
+    payload = latch.incident_latch_payload(incident_id=env.incident_id, repo="Runner_Dashboard")
+    assert payload == {"incident_id": env.incident_id, "repo": "Runner_Dashboard", "alarm_tier": "tier1"}
+    assert any(kind == "queue_starvation" and reason == "coalesced" for kind, reason in ctrl.evaluate(_starve()).skips)
+
+
+@pytest.mark.unit
+def test_denied_budget_latches_without_burning_later_sweeps(tmp_path: Path) -> None:
+    def deny() -> tuple[bool, str]:
+        return False, "spent"
+
+    ctrl, latch, wakes, _notes = _controller(tmp_path, can_run=deny)
+    ctrl.evaluate(_starve())
+    ctrl.evaluate(_starve())
+    assert wakes == [] and latch.events.count("budget") == 1
+    ctrl.evaluate(_starve())
+    assert latch.events.count("budget") == 1 and latch.events.count("publish") == 0
+
+
+@pytest.mark.unit
+def test_daily_cap_blocks_the_fourth_incident_until_the_next_day(tmp_path: Path) -> None:
+    ctrl, latch, wakes, _notes = _controller(tmp_path)
+    for i, repo in enumerate(("A", "B", "C", "D")):
+        ctrl.evaluate(_starve(repo, hours=0))
+        ctrl.evaluate(_starve(repo, hours=0))
+        assert len(wakes) == min(i + 1, 3)
+    assert latch.events.count("budget") == 3
+    ctrl.evaluate(_starve("D"))
+    assert latch.events.count("budget") == 3 and len(wakes) == 3
+    ctrl.evaluate(_starve("D", hours=24))
+    assert len(wakes) == 4
+
+
+@pytest.mark.unit
+def test_rearm_requires_two_healthy_sweeps(tmp_path: Path) -> None:
+    ctrl, _latch, wakes, _notes = _controller(tmp_path)
+    ctrl.evaluate(_starve())
+    ctrl.evaluate(_starve())
+    ctrl.evaluate(_facts())
+    ctrl.evaluate(_starve())
+    assert len(wakes) == 1
+    ctrl.evaluate(_facts())
+    ctrl.evaluate(_facts())
+    ctrl.evaluate(_starve())
+    ctrl.evaluate(_starve())
+    assert len(wakes) == 2 and wakes[0].incident_id != wakes[1].incident_id
+
+
+@pytest.mark.unit
+def test_quota_hysteresis_inhibits_tier1_until_below_60(tmp_path: Path) -> None:
+    ctrl, latch, wakes, notes = _controller(tmp_path)
+    ctrl.evaluate(_starve(quota=0.8))
+    ctrl.evaluate(_starve(quota=0.7))
+    assert wakes == [] and latch.events.count("budget") == 0
+    assert any(topic == "staff.escalation" and "quota" in title.lower() for topic, title, _body in notes)
+    assert len(notes) == 1
+    ctrl.evaluate(_starve(quota=0.59))
+    assert len(wakes) == 1 and latch.events.count("budget") == 1
+    assert latch.events[0] == "latch"
+
+
+@pytest.mark.unit
+def test_stale_heartbeat_suppresses_queue_health_until_telemetry_is_fresh(tmp_path: Path) -> None:
+    ctrl, latch, wakes, notes = _controller(tmp_path)
+    stale = _starve(
+        heartbeat=HEARTBEAT_STALE_S + 1, pulls=(PullFacts(number=4, eligible_unheld=True, manual_hold=True),)
+    )
+    ctrl.evaluate(stale)
+    ctrl.evaluate(stale)
+    assert wakes == [] and latch.events.count("budget") == 0
+    assert any("heartbeat" in title.lower() for _t, title, _b in notes)
+    assert not any("manual hold" in title.lower() or "queue" in title.lower() for _t, title, _b in notes)
+    ctrl.evaluate(_starve())
+    assert wakes == []
+    ctrl.evaluate(_starve())
+    assert len(wakes) == 1
+
+
+@pytest.mark.unit
+def test_tier2_operator_alarms_do_not_publish_to_the_bus(tmp_path: Path) -> None:
+    ctrl, latch, wakes, notes = _controller(tmp_path)
+    pulls = (
+        PullFacts(number=7, manual_hold=True),
+        PullFacts(number=8, manual_dequeue=True),
+        PullFacts(number=9, bounce_limit=True),
+    )
+    first = ctrl.evaluate(_facts(pulls=pulls))
+    second = ctrl.evaluate(_facts(pulls=pulls))
+    assert wakes == [] and "publish" not in latch.events and "budget" not in latch.events
+    assert {alarm.kind for alarm in first.operator} == {"manual_hold", "manual_dequeue", "bounce_limit"}
+    assert all(alarm.alarm_tier == "tier2" for alarm in first.operator)
+    assert len(notes) == 3 and len(second.operator) == 3 and len(notes) == 3
+    cleared = ctrl.evaluate(_facts())
+    assert cleared.operator == ()
+
+
+@pytest.mark.unit
+def test_node_classifier_matches_starvation_and_sole_stale_review() -> None:
+    clean = {
+        "number": 11,
+        "state": "OPEN",
+        "isDraft": False,
+        "title": "ready",
+        "mergeable": "MERGEABLE",
+        "headRefOid": "head",
+        "labels": {"nodes": []},
+        "mergeQueueEntry": None,
+        "reviewDecision": "APPROVED",
+        "reviews": {"nodes": [{"state": "APPROVED", "commit": {"oid": "head"}}]},
+        "commits": {
+            "nodes": [{"commit": {"committedDate": "2026-12-01T00:00:00Z", "statusCheckRollup": {"state": "SUCCESS"}}}]
+        },
+        "timelineItems": {"nodes": []},
+    }
+    stale = {
+        **clean,
+        "number": 12,
+        "headRefOid": "new",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "reviews": {"nodes": [{"state": "CHANGES_REQUESTED", "commit": {"oid": "old"}}]},
+    }
+    blocked = {
+        **stale,
+        "number": 13,
+        "commits": {
+            "nodes": [{"commit": {"committedDate": "2026-12-01T00:00:00Z", "statusCheckRollup": {"state": "FAILURE"}}}]
+        },
+    }
+    held = {**clean, "number": 14, "title": "held", "labels": {"nodes": [{"name": "hold"}]}}
+    dequeued = {
+        **clean,
+        "number": 15,
+        "timelineItems": {"nodes": [{"createdAt": "2026-12-01T01:00:00Z", "reason": "MANUAL"}]},
+    }
+    bounced = {
+        **clean,
+        "number": 16,
+        "timelineItems": {
+            "nodes": [
+                {"createdAt": "2026-12-01T01:00:00Z", "reason": "FAILED_CHECKS"},
+                {"createdAt": "2026-12-01T02:00:00Z", "reason": "FAILED_CHECKS"},
+            ]
+        },
+    }
+    empty = facts_from_nodes(
+        _REPO, 0, [clean, stale, blocked, held, dequeued, bounced], quota_fraction=0.1, heartbeat_age_s=0.0, now=_now()
+    )
+    by_number = {pull.number: pull for pull in empty.pulls}
+    assert by_number[11].eligible_unheld and not by_number[12].eligible_unheld
+    assert by_number[12].stale_changes_requested_sole and not by_number[13].stale_changes_requested_sole
+    assert by_number[14].manual_hold and by_number[15].manual_dequeue and by_number[16].bounce_limit
+    queued = facts_from_nodes(_REPO, 2, [clean], quota_fraction=None, heartbeat_age_s=None, now=_now())
+    assert queued.queue_depth == 2 and queued.pulls[0].eligible_unheld
+
+
+@pytest.mark.unit
+def test_publisher_addresses_rd_barb_once_and_timeout_does_not_repost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_bus.inbox_webhook import _post_once
+    from agent_bus.store import AgentBusStore
+    from identity import Principal
+
+    calls = {"n": 0}
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        calls["n"] += 1
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("agent_bus.inbox_webhook.urlopen", boom)
+    _post_once("https://example.test/hook", b"{}")
+    assert calls["n"] == 1
+
+    seen: list[tuple[str, dict[str, Any]]] = []
+    monkeypatch.setattr(
+        "agent_bus.inbox_webhook.schedule_inbox_webhooks",
+        lambda address, message, *, store: seen.append((address, message)),
+    )
+    monkeypatch.setenv("STAFF_RUNS_DB", str(tmp_path / "runs.sqlite3"))
+    from staff.conversations import reset_conversation_store
+
+    from staff import store as staff_store_mod
+
+    staff_store_mod.reset_store()
+    reset_conversation_store()
+    bus = AgentBusStore(tmp_path / "bus.sqlite3")
+    bus.register(
+        session_id="isa18-sweep",
+        role="isa18-sweep",
+        provider="runner-dashboard",
+        node="hub",
+        principal=Principal(id="agent-isa18-sweep", type="bot", name="isa18", roles=["bot"]),
+        lease_seconds=600,
+        mint_token=False,
+    )
+    publisher = AgentBusWakePublisher(bus)
+    env = wakes_env()
+    publisher.publish(env)
+    publisher.publish(env)
+    assert len(seen) == 1
+    assert seen[0][0] == "rd-barb"
+    assert seen[0][1]["to"] == "rd-barb" and seen[0][1]["alarm_tier"] == "tier1" and "#" not in seen[0][1]["to"]
+
+
+def wakes_env() -> Any:
+    from staff.isa18_abnormal_alarms import WakeEnvelope
+
+    return WakeEnvelope(
+        incident_id="isa18-queue_starvation-Runner_Dashboard-1",
+        repo="Runner_Dashboard",
+        alarm_tier="tier1",
+        kind="queue_starvation",
+        work_number=11,
+        body="Read-only diagnosis. Do not merge, requeue, or release holds.",
+        to="rd-barb",
+    )
+
+
+@pytest.mark.unit
+def test_shepherd_pass_invokes_the_observer() -> None:
+    from coordination.merge_shepherd_pass import PassConfig, run_merge_shepherd_pass
+
+    seen: list[tuple[str, int]] = []
+
+    def fetch(_owner: str, _name: str) -> dict[str, Any]:
+        return {
+            "repository": {
+                "mergeQueue": {"entries": {"totalCount": 0}},
+                "armedPullRequests": {"totalCount": 0, "nodes": []},
+                "pullRequests": {"nodes": []},
+            }
+        }
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(live=False, isa18_observer=lambda repo, depth, _nodes: seen.append((repo, depth))),
+        fetch_graphql=fetch,
+    )
+    assert summary.repos and seen and all(depth == 0 for _repo, depth in seen)

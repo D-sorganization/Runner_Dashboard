@@ -10,6 +10,7 @@
 import { AlarmPanel } from "../components/AlarmPanel";
 import { EventLog } from "../primitives/EventLog";
 import { useFleetEvents } from "../hooks/useFleetEvents";
+import { isa18OperatorAlerts, type Isa18OperatorAlarm } from "../lib/isa18Alarms";
 import type { FleetAlert } from "../lib/fleetAlerts";
 
 export interface EventsTabProps {
@@ -19,10 +20,19 @@ export interface EventsTabProps {
    * event-derived alerts are shown.
    */
   rollupAlerts?: ReadonlyArray<FleetAlert>;
+  /** Tier-2 ISA-18.2 operator alarms. They never carry an agent wake. */
+  isa18Alarms?: ReadonlyArray<Isa18OperatorAlarm>;
   onNavigate?: (alertId: FleetAlert["id"]) => void;
 }
 
 /** Merge rollup + event-derived alerts, de-duplicated by id (rollup wins). */
+function panelAlerts(
+  rollup: ReadonlyArray<FleetAlert>,
+  isa18Alarms: ReadonlyArray<Isa18OperatorAlarm>,
+): FleetAlert[] {
+  return [...rollup, ...isa18OperatorAlerts(isa18Alarms)];
+}
+
 function unifyAlerts(
   rollup: ReadonlyArray<FleetAlert>,
   derived: ReadonlyArray<FleetAlert>,
@@ -33,9 +43,9 @@ function unifyAlerts(
   return Array.from(byId.values());
 }
 
-export function EventsTab({ rollupAlerts = [], onNavigate }: EventsTabProps) {
+export function EventsTab({ rollupAlerts = [], isa18Alarms = [], onNavigate }: EventsTabProps) {
   const { events, alerts: derivedAlerts, error } = useFleetEvents();
-  const alerts = unifyAlerts(rollupAlerts, derivedAlerts);
+  const alerts = unifyAlerts(panelAlerts(rollupAlerts, isa18Alarms), derivedAlerts);
 
   return (
     <div className="events-tab">
@@ -62,10 +72,11 @@ export function EventsTab({ rollupAlerts = [], onNavigate }: EventsTabProps) {
  */
 export function OverviewEventSection({
   rollupAlerts = [],
+  isa18Alarms = [],
   onNavigate,
 }: EventsTabProps) {
   const { events, alerts: derivedAlerts } = useFleetEvents();
-  const alerts = unifyAlerts(rollupAlerts, derivedAlerts);
+  const alerts = unifyAlerts(panelAlerts(rollupAlerts, isa18Alarms), derivedAlerts);
 
   return (
     <div className="overview-event-section">

@@ -54,6 +54,18 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
 log = logging.getLogger("merge_shepherd_pass")
 
 
+def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
+    """Read-only ISA-18.2 sweep (#4857). Failures stay off the arm/disarm path."""
+    try:
+        from datetime import UTC, datetime
+
+        from staff.isa18_abnormal_alarms import default_controller
+
+        default_controller().observe(repo, queue_depth, nodes, now=datetime.now(UTC))
+    except Exception:
+        log.exception("isa18 alarm observer failed for %s", repo)
+
+
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
     return subprocess.run(list(cmd), capture_output=True, text=True, check=False)
 
@@ -577,6 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=repo_root,
         hold_reason=_hold_reason,
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
+        isa18_observer=_isa18_observer,
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:

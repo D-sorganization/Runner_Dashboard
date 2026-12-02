@@ -30,6 +30,9 @@ from typing import Any
 from staff.barb_db import env_positive_int, immediate_txn
 
 COALESCING_KINDS = frozenset({"run_card"})
+#: Synthetic ISA-18.2 incident latch (#4857). Not a run-card delivery.
+LATCH_KIND = "isa18_incident"
+_LATCH_TIERS = frozenset({"tier1", "tier2"})
 DEFAULT_MAX_ENTRIES = 5000
 DEFAULT_MAX_BYTES = 64 * 1024 * 1024
 DEFAULT_MAX_ENTRY_BYTES = 256 * 1024
@@ -165,6 +168,43 @@ class OutboxStore:
                 (outbox_id, kind, thread_id, run_id, version, 1 if terminal else 0, data, size, self.clock()),
             )
             return outbox_id
+
+    def acquire_incident_latch(self, *, incident_id: str, repo: str, alarm_tier: str) -> tuple[str, bool]:
+        """Durable incident latch. Payload is exactly ``incident_id``, ``repo``, ``alarm_tier``.
+
+        Pre: all three fields non-empty and ``alarm_tier`` is ``tier1`` or ``tier2``.
+        Post: the row is ``delivered`` so :meth:`depth` is unchanged; a repeat with the same
+        payload returns ``(id, False)``; a different payload raises :class:`OutboxConflictError`.
+        """
+        if not incident_id or not repo or alarm_tier not in _LATCH_TIERS:
+            raise ValueError("incident_id, repo and alarm_tier tier1|tier2 are required")
+        payload = {"alarm_tier": alarm_tier, "incident_id": incident_id, "repo": repo}
+        row = self._latch_row(repo, incident_id)
+        if row is not None:
+            if json.loads(row["payload"]) != payload:
+                raise OutboxConflictError(f"{LATCH_KIND}/{repo}/{incident_id} v1 payload differs")
+            if row["status"] != "delivered":
+                self.mark_delivered(str(row["outbox_id"]))
+            return str(row["outbox_id"]), False
+        before = self.depth()
+        outbox_id = self.enqueue(LATCH_KIND, repo, incident_id, 1, payload, terminal=True)
+        self.mark_delivered(outbox_id)
+        if self.depth() != before:
+            raise RuntimeError("synthetic latch must not change OutboxStore.depth()")
+        return outbox_id, True
+
+    def incident_latch_payload(self, *, incident_id: str, repo: str) -> dict[str, Any] | None:
+        """Return the latched envelope, including delivered rows, or ``None``."""
+        row = self._latch_row(repo, incident_id)
+        return None if row is None else json.loads(row["payload"])
+
+    def _latch_row(self, repo: str, incident_id: str) -> sqlite3.Row | None:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT outbox_id, payload, status FROM barb_outbox WHERE kind = ? AND thread_id = ? "
+                "AND run_id = ? AND version = 1",
+                (LATCH_KIND, repo, incident_id),
+            ).fetchone()
 
     # ── drainer ──────────────────────────────────────────────────────────────
     def claim_due(self, *, limit: int, now: float | None = None) -> list[OutboxEntry]:
