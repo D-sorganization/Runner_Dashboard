@@ -212,10 +212,12 @@ _MAINTENANCE_ACTIONS = frozenset(
 
 def check_role_permission(
     action: ActionDefinition | None,
-    role_name: str,
+    role_name: str | None,
     role_spec: RoleSpec | None = None,
 ) -> bool:
     """Return True if role_name is authorized to propose/trigger the action."""
+    if role_name is None:
+        return False
     if not role_name or role_name.lower() in ("barb", "user", "operator", "owner"):
         return True
 
@@ -297,14 +299,19 @@ def _post_result(s: ConversationStore, thread_id: str, *, body_md: str, meta: di
     get_thread_bus().publish_message_sync(thread_id, msg.to_dict())
 
 
-def proposing_role_of(s: ConversationStore, prop: ActionProposalRecord) -> str:
-    """The role that proposed ``prop`` ("" when a human or unknown); shared by execution and the preview."""
-    proposing_role = str(prop.params.get("proposing_role") or "")
-    if not proposing_role and prop.message_id:
-        msg = s.get_message(prop.message_id)
-        if msg and msg.author_kind == "role":
-            proposing_role = msg.author
-    return proposing_role
+def proposing_role_of(s: ConversationStore, prop: ActionProposalRecord) -> str | None:
+    """Resolve stored authorship. None means an unattributable conversation proposal."""
+    msg = s.get_message(prop.message_id)
+    if msg is None:
+        # The assistant mirrors operator approvals without a conversation thread.
+        return None if prop.thread_id else ""
+    if msg.thread_id != prop.thread_id or not msg.author.strip():
+        return None
+    if msg.author_kind == "user":
+        return ""
+    if msg.author_kind == "role":
+        return msg.author
+    return None
 
 
 def stored_params_hash(s: ConversationStore, proposal_id: str) -> str:
@@ -398,14 +405,15 @@ def execute_proposal(
         )
 
     proposing_role = proposing_role_of(s, prop)
-    if proposing_role and not check_role_permission(action_def, proposing_role):
+    if not check_role_permission(action_def, proposing_role):
+        reason = f"Role '{proposing_role or 'unknown'}' is not permitted to invoke '{prop.action}'"
         s.transition_proposal_state(
             proposal_id,
             "failed",
-            reason=f"Role '{proposing_role}' not permitted for action '{prop.action}'",
+            reason=reason,
             audit_store=a_store,
         )
-        raise RolePermissionDeniedError(f"Role '{proposing_role}' is not permitted to invoke '{prop.action}'")
+        raise RolePermissionDeniedError(reason)
 
     check_approval_policy(action_def, prop, approver)
     if prop.state == "proposed":
@@ -422,7 +430,7 @@ def execute_proposal(
         thread_id=prop.thread_id,
         message_id=prop.message_id,
         proposal_id=prop.id,
-        proposing_role=proposing_role,
+        proposing_role=proposing_role or "",
         caller=approver,
         store=s,
         audit_store=a_store,

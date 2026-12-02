@@ -22,7 +22,6 @@ from unittest.mock import patch
 
 import pytest
 from identity import Principal
-from staff import maintenance, maintenance_policy
 from staff.actions import (
     ACTION_REGISTRY,
     ActionContext,
@@ -47,6 +46,7 @@ from staff.maintenance_policy import (
     MaintenancePreconditionError,
 )
 
+from staff import maintenance, maintenance_policy
 from tests.staff_proposal_hash import reviewed_hash
 
 APPROVER = Principal(
@@ -133,7 +133,7 @@ def _propose(action: str, params: dict[str, Any], role: str = "maintenance") -> 
     store = get_conversation_store()
     thread = store.create_thread(title="Maintenance", kind="direct", participants=["maintenance", "user"])
     prop = store.create_proposal(
-        message_id=f"msg-{action}",
+        message_id=store.add_message(thread.id, author_kind="role", author=role).id,
         thread_id=thread.id,
         action=action,
         params={**params, "proposing_role": role},

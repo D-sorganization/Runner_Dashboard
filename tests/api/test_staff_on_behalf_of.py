@@ -11,11 +11,13 @@ import json
 import sys
 import time
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from identity import Principal
+
 from staff import adapters as adapters_mod
 from staff import audit as audit_mod
 from staff import fleet as fleet_mod
@@ -66,6 +68,37 @@ def client(tmp_path: Any, monkeypatch: pytest.MonkeyPatch, tmp_audit_db: store_m
 
 
 # ── 1. Pure unit tests for signing & verification ────────────────────────────
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [None, ""])
+def test_delegation_requires_a_key(monkeypatch: pytest.MonkeyPatch, secret: str | None) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    with pytest.raises(ValueError, match="signing key"):
+        fleet_mod.sign_on_behalf_of("test-principal", secret=secret)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("secret", [None, ""])
+def test_keyless_verification_stops_before_hmac(monkeypatch: pytest.MonkeyPatch, secret: str | None) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("SESSION_SECRET", raising=False)
+    with patch("staff.on_behalf_of.hmac.new") as mac:
+        assert fleet_mod.verify_on_behalf_of("payload.signature", secret=secret) is None
+    mac.assert_not_called()
+
+
+@pytest.mark.unit
+def test_session_key_fallback_for_delegation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    session_key = "session-test-key"  # pragma: allowlist secret
+    monkeypatch.setenv("SESSION_SECRET", session_key)
+    header = fleet_mod.sign_on_behalf_of("test-principal")
+    assert fleet_mod.verify_on_behalf_of(header, secret=session_key) is not None
+    assert fleet_mod.verify_on_behalf_of(header, secret="") is None
+    with pytest.raises(ValueError, match="signing key"):
+        fleet_mod.sign_on_behalf_of("test-principal", secret="")
 
 
 @pytest.mark.unit

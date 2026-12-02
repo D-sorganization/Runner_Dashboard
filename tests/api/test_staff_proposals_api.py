@@ -58,7 +58,7 @@ def test_list_and_decide_proposals_endpoints(client: TestClient) -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Test", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg_1",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="runner.restart",
         params={"runner_name": "node-b"},
@@ -216,7 +216,7 @@ def test_execute_proposal_permission_denial(client: TestClient) -> None:
         message_id=msg.id,
         thread_id=th.id,
         action="maintenance.runner_stop",
-        params={"runner_name": "node-b", "proposing_role": "restricted_bot"},
+        params={"runner_name": "node-b", "proposing_role": "maintenance"},
         risk="high",
         principal="restricted_bot",
     )
@@ -268,7 +268,7 @@ def test_execute_proposal_expiry_and_replay_protection(client: TestClient) -> No
     store = get_conversation_store()
     th = store.create_thread(title="Replay Flow", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg_r",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="maintenance.diagnose",
         params={},
