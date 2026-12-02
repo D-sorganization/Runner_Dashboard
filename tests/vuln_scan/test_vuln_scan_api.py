@@ -22,6 +22,8 @@ from vuln_scan import findings as findings_mod
 from vuln_scan import github_alerts
 from vuln_scan.findings import validate_finding
 
+from tests.api.fleet_test_auth import fleet_read_headers
+
 ORG = "D-sorganization"
 PROJECT = "repo: https://github.com/D-sorganization/Alpha\nprimary_contact: sec@example.org\n"
 FINDING = {
@@ -87,13 +89,12 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Any]:
 def _client(monkeypatch: pytest.MonkeyPatch, roles: list[str]) -> TestClient:
     from routers import security_scan
 
-    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
     app = FastAPI()
     app.include_router(security_scan.router)
     app.dependency_overrides[require_principal] = lambda: Principal(
         id="tester", type="human", name="Tester", roles=roles
     )
-    return TestClient(app, raise_server_exceptions=False)
+    return TestClient(app, raise_server_exceptions=False, headers=fleet_read_headers(monkeypatch))
 
 
 async def test_alert_counts_map_severity_and_unavailable() -> None:
@@ -121,9 +122,9 @@ def test_contracts_route_reports_each_repo_without_5xx(env: Any, monkeypatch: py
 
 def test_contract_reads_are_cached(env: Any, monkeypatch: pytest.MonkeyPatch) -> None:
     client = _client(monkeypatch, ["viewer"])
-    client.get("/api/v1/security/contracts/Alpha")
+    assert client.get("/api/v1/security/contracts/Alpha").status_code == 200
     first = len(env.calls)
-    client.get("/api/v1/security/contracts/Alpha")
+    assert client.get("/api/v1/security/contracts/Alpha").status_code == 200
     assert len(env.calls) == first
 
 
