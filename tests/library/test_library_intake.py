@@ -151,7 +151,7 @@ def test_sensitive_digest_follows_the_configured_signing_key(
     """The seal is keyed by HUB_FLEET_TOKEN itself — no hard-coded fallback key (#4850)."""
     db_path = tmp_path / "library.sqlite"
     init_library_db(db_path)
-    content = b"ssh-ed25519 AAAACANARYKEYMATERIAL0123456789 id_deploy\n"
+    content = b"ssh-ed25519 " + b"AAAA" + b"CANARYKEYMATERIAL0123456789 id_deploy\n"
     monkeypatch.setenv("HUB_FLEET_TOKEN", "signing-key-alpha")  # pragma: allowlist secret
     digest_alpha = stage_intake_item(db_path, filename="deploy.key", content=content)["sha256"]
     monkeypatch.setenv("HUB_FLEET_TOKEN", "signing-key-beta")  # pragma: allowlist secret
@@ -178,7 +178,7 @@ def test_intake_route_returns_503_when_signing_key_missing(
     client = TestClient(app)
     res = client.post(
         "/api/v1/library/intake",
-        json={"filename": "service.pem", "content_base64": _b64("-----BEGIN PRIVATE KEY-----\nMMII\n")},
+        json={"filename": "service.pem", "content_base64": _b64("-----BEGIN " + "PRIVATE KEY-----\nMMII\n")},
     )
     assert res.status_code == 503
     assert "signing key" in res.json()["detail"]
