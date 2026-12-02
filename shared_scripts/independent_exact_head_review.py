@@ -187,14 +187,18 @@ def parse_independent_review_comment(
     html_url: str = "",
     reviewer_login: str = "",
 ) -> IndependentHeadReview | None:
-    if INDEPENDENT_REVIEW_MARKER not in body:
+    # Model, verdict, and head are one block. A quoted earlier marker must not
+    # lend its model to a later PASS (RM #3140, the RD #4836 relay).
+    idx = body.rfind(INDEPENDENT_REVIEW_MARKER)
+    if idx < 0:
         return None
-    # Multiple identity headings cannot bind an unambiguous reviewer to the verdict.
-    model_match = _REVIEWER_MODEL.search(body) if body.lower().count(INDEPENDENT_REVIEW_MARKER.lower()) == 1 else None
+    segment = body[idx:]
+    # The last marker block alone declares the reviewer, so a quoted earlier
+    # heading cannot lend its model and a later case-variant heading cannot
+    # hijack one (match anchors at the block start, unlike search).
+    model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = None
-    for match in _VERDICT_AT_SHA.finditer(body):
-        verdict_match = match
+    verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
     return IndependentHeadReview(

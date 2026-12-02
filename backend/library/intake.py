@@ -56,9 +56,24 @@ def classify_sensitivity(filename: str, content: bytes, requested: str | None = 
     return base
 
 
+class IntakeSigningKeyMissing(RuntimeError):
+    """Vault-sensitive intake cannot be sealed because no signing key is configured."""
+
+
+def _intake_signing_key() -> str:
+    """Return the intake HMAC key.
+
+    Precondition: ``HUB_FLEET_TOKEN`` is a non-empty secret.
+    Postcondition: the result is that secret. There is no built-in fallback.
+    """
+    secret = (os.environ.get("HUB_FLEET_TOKEN") or "").strip()
+    if not secret:
+        raise IntakeSigningKeyMissing("library intake signing key is not configured")
+    return secret
+
+
 def _keyed_sensitive_digest(content: bytes) -> str:
-    secret = os.environ.get("HUB_FLEET_TOKEN") or "runner-dashboard-intake-hmac-v1"
-    mac = hmac.new(secret.encode("utf-8"), content, hashlib.sha256).hexdigest()
+    mac = hmac.new(_intake_signing_key().encode("utf-8"), content, hashlib.sha256).hexdigest()
     return f"hmac256:{mac}"
 
 

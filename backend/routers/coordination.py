@@ -20,7 +20,7 @@ Routes (all under ``/api/coordination``):
   GET  /postman/reports     Newest postman dry-run reports (what it would deliver; nothing is sent).
   POST /lane-prompts/force-release  Operator/admin release of a live checkout without its fence (#4677).
 
-Auth: reads ``require_fleet_peer``; writes ``require_coordination_writer``
+Auth: reads ``require_coordination_reader``; writes ``require_coordination_writer``
 (scope ``coordination.write`` or the loopback orchestrator peer) plus the
 CSRF header. Force-release uses ``require_priorities_writer`` (operator/admin).
 A bot principal ``agent-<name>`` may only act as ``<name>`` on
@@ -70,7 +70,7 @@ from coordination.models import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from identity import require_fleet_peer
+from identity import require_coordination_reader
 from pydantic import BaseModel, Field
 from routers.repo_query import bare_repo_query as _repo
 from staff.barb_runtime import local_node_name
@@ -120,7 +120,7 @@ async def _write(action: Callable[[], dict[str, Any]], caller: Caller, what: str
 @router.get("/sessions")
 async def get_sessions(
     repo: str | None = Query(default=None, pattern=REPO_PATTERN),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await service.sessions(_repo(repo))
 
@@ -135,7 +135,7 @@ async def post_sessions_register(body: HubSessionRegisterBody, caller: Caller = 
 async def get_inbox(
     session: str = Query(pattern=SESSION_PATTERN),
     repo: str = Query(default=BOARD_REPO, pattern=REPO_PATTERN),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await _bounded(run_in_threadpool(service.inbox, session, _repo(repo) or BOARD_REPO))
 
@@ -166,7 +166,7 @@ async def post_message_ack(body: AckBody, caller: Caller = WRITER) -> dict[str, 
 async def get_claim(
     repo: str = Query(pattern=REPO_PATTERN),
     issue: int = Query(gt=0),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     try:
         return await run_in_threadpool(service.check_claim, _repo(repo) or "", issue)
@@ -194,7 +194,7 @@ async def get_jobs(
     repo: str | None = Query(default=None, pattern=REPO_PATTERN),
     limit: int = Query(default=50, ge=1, le=200),
     include_excluded: bool = Query(default=False),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await _bounded(
         run_in_threadpool(
@@ -226,7 +226,7 @@ async def post_jobs_heartbeat(body: JobHeartbeatBody, caller: Caller = WRITER) -
 async def get_job_releases(
     since: str | None = Query(default=None, max_length=64),
     limit: int = Query(default=100, ge=1, le=500),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     try:
         job_releases_mod.parse_since(since)
@@ -237,7 +237,7 @@ async def get_job_releases(
 
 @router.get("/fleet-efficiency")
 async def get_fleet_efficiency(
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     """Read-only fleet efficiency knobs: wake coalescing, brief cap, planned reset (#4562)."""
     from coordination.service import now_iso
@@ -249,7 +249,7 @@ async def get_fleet_efficiency(
 async def get_briefing(
     repo: str | None = Query(default=None, pattern=REPO_PATTERN),
     agent: str | None = Query(default=None, pattern=AGENT_PATTERN),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await _bounded(run_in_threadpool(lambda: asyncio.run(build_briefing(_repo(repo), agent))))
 
@@ -257,7 +257,7 @@ async def get_briefing(
 @router.get("/postman/reports")
 async def get_postman_reports(
     limit: int = Query(default=10, ge=1, le=postman_runner.REPORT_KEEP),
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     """Read-only: the postman runs in dry run only, so ``live`` is always False."""
     reports = await run_in_threadpool(postman_runner.read_reports, None, limit)
@@ -307,7 +307,7 @@ def _check_lane_session(caller: Caller, session_id: str) -> None:
 
 @router.get("/lane-prompts/catalog")
 async def get_lane_prompt_catalog(
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     lanes = await run_in_threadpool(lane_prompts_mod.get_lane_prompt_store().list_catalog)
     return {"lanes": lanes}
@@ -318,7 +318,7 @@ async def get_lane_prompt_health(
     stall_heartbeat_sec: int = 900,
     stall_progress_sec: int = 1800,
     expired_window_sec: int = 86400,
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await run_in_threadpool(
         lane_prompts_mod.get_lane_prompt_store().health_summary,
@@ -417,7 +417,7 @@ class ProviderMarkerSetBody(BaseModel):
 
 @router.get("/provider-markers")
 async def get_provider_markers(
-    _peer: str = Depends(require_fleet_peer),
+    _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     markers = await run_in_threadpool(provider_markers_mod.list_active_markers)
     return {"markers": markers}

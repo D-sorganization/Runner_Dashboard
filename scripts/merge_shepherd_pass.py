@@ -18,6 +18,7 @@ _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from coordination.merge_shepherd_comments import COMMENTS_PAGE_QUERY, complete_comments  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
     CHECK_RUNS_PAGE_QUERY,
@@ -308,9 +309,20 @@ def _graphql(
             return {}
         return _check_runs_page(payload)
 
+    def fetch_comment_page(pr_number: int, cursor: str) -> Mapping[str, Any]:
+        payload = _graphql_query(COMMENTS_PAGE_QUERY, owner, name, number=pr_number, after=cursor, runner=runner)
+        repo = payload.get("repository") if isinstance(payload, Mapping) else None
+        pull = repo.get("pullRequest") if isinstance(repo, Mapping) else None
+        block = pull.get("comments") if isinstance(pull, Mapping) else None
+        return block if isinstance(block, Mapping) else {}
+
     refreshed = dict(stitch_connection_pages(pages))
     refreshed["nodes"] = enrich_open_pr_nodes(
-        [node for node in (refreshed.get("nodes") or []) if isinstance(node, Mapping)],
+        [
+            complete_comments(node, fetch_comment_page)
+            for node in (refreshed.get("nodes") or [])
+            if isinstance(node, Mapping)
+        ],
         fetch_checks=fetch_checks,
         fetch_suite_page=fetch_suite_page,
         fetch_run_page=fetch_run_page,
@@ -408,10 +420,7 @@ def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path) ->
     nodes, _, _ = graphql_nodes(_graphql(owner, name))
     passes = collect_review_passes_from_store(store=resolve_merge_shepherd_review_store(repo_root=repo_root), repo=name)
     actions = plan_repo_disarms(repo, nodes, skip_list=frozenset(), holds=(), live=True, review_passes=passes)
-    return any(
-        action.pr_number == pr and action.head_sha == head_sha
-        for action in actions
-    )
+    return any(action.pr_number == pr and action.head_sha == head_sha for action in actions)
 
 
 def _disarm_via_guard(repo: str, pr: int, *, repo_root: Path, head_sha: str, detail: str = "") -> dict[str, Any]:

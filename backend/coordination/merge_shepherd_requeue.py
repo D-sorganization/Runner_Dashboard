@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 # GitHub's dequeue reason for a failing queue check. ``failed_checks`` stays a
@@ -18,6 +19,12 @@ from typing import Any
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"manual", "manual_dequeue", "manually_removed"})
+# Same token ``scripts/automerge_guard.py`` writes on a dequeue it performed.
+# The note says the removal is not a hold; GitHub still records reason ``manual``.
+GUARD_DEQUEUE_MARKER = "<!-- automerge-guard:dequeue -->"
+_GUARD_DEQUEUE_LOGIN = "d-sorggeneralagent"
+# The audit comment lands a couple of seconds after ``dequeuePullRequest``.
+_HYGIENE_WINDOW = timedelta(seconds=120)
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -67,6 +74,47 @@ _OWNER_UNARMED = re.compile(
 
 def _text(value: object) -> str:
     return str(value or "").strip()
+
+
+def _stamp(value: str) -> datetime | None:
+    """UTC instant of an ISO-8601 stamp, or ``None`` when it cannot order events."""
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _guard_login(login: str) -> bool:
+    return login.casefold().removesuffix("[bot]").strip() == _GUARD_DEQUEUE_LOGIN
+
+
+def removal_is_guard_hygiene(created_at: str, comments: Sequence[tuple[str, str, str]]) -> bool:
+    """True when ``created_at`` is a dequeue the merge guard itself just logged.
+
+    Pre: each comment is ``(created_at, author, body)``.
+    Post: only a ``d-sorggeneralagent`` comment carrying :data:`GUARD_DEQUEUE_MARKER`
+    within :data:`_HYGIENE_WINDOW` after the removal matches. An owner removal with
+    no such note stays a manual dequeue, and a later note cannot launder an older one.
+    """
+    removed = _stamp(created_at)
+    if removed is None:
+        return False
+    for comment_at, author, body in comments:
+        if GUARD_DEQUEUE_MARKER not in body or not _guard_login(author):
+            continue
+        noted = _stamp(comment_at)
+        if noted is None:
+            continue
+        delta = noted - removed
+        if timedelta(0) <= delta <= _HYGIENE_WINDOW:
+            return True
+    return False
 
 
 def _after_head(stamp: str, head_at: str) -> bool:
@@ -587,13 +635,17 @@ def _manual_dequeue_without_authorization(
     independent PASS at the live head, empty when the head has none.
     Post: an unauthorized later ``retry authorized`` comment leaves this True. A PASS
     recorded after the newest dequeue supersedes it, because the reviewer then has the
-    last word on that head; the PASS never overrules an owner unarmed instruction, which
-    :func:`suppression_detail` still checks after this returns False (#4831).
+    last word on that head. A removal the guard logged with :data:`GUARD_DEQUEUE_MARKER`
+    is its own audit entry, not a dequeue that needs superseding (#4831). The PASS never
+    overrules an owner unarmed instruction, which :func:`suppression_detail` still checks
+    after this returns False.
     """
     manual_at = [
         created_at
         for created_at, reason in removals
-        if _after_head(created_at, head_committed_at) and reason in MANUAL_REASONS
+        if _after_head(created_at, head_committed_at)
+        and reason in MANUAL_REASONS
+        and not removal_is_guard_hygiene(created_at, comments)
     ]
     if not manual_at:
         return False

@@ -55,15 +55,34 @@ def test_plain_model_cannot_self_approve(reader: SimpleNamespace, seat: str, mod
         "(antigravity / gemini",
         "(antigravity / )\nModel: gemini",
         "(antigravity /\ngemini)",
-        f"(antigravity / `gemini`)\n### {MARKER} (codex / `gpt-6.1-sol`)",
         f"(antigravity / `gemini`)\n### {MARKER} (codex / )",
-        f"(antigravity / `gemini`)\n### {MARKER.lower()} (codex / `gpt-6.1-sol`)",
     ],
 )
 def test_ambiguous_or_malformed_model_fails_closed(reader: SimpleNamespace, heading: str) -> None:
     review = _review(reader, heading)
     assert review.reviewer_model == ""
     assert reader.independent_review_hold_reason([review], head_sha=HEAD, author_model="gemini")
+
+
+def test_duplicate_headings_bind_the_last_marker_block(reader: SimpleNamespace) -> None:
+    """RM #3140 / RD #4848: model, verdict, and head come from one marker block.
+
+    A quoted earlier heading must not lend its model to the appended PASS, so
+    the last marker block governs instead of the whole comment failing closed.
+    """
+    quoted = f"### {MARKER} (antigravity / `gemini`) — Verdict: `FIX-NEEDED @{'b' * 40}`"
+    appended = f"### {MARKER} (codex / `gpt-6.1-sol`) — Verdict: `PASS @{HEAD}`"
+    review = reader.parse_independent_review_comment(f"{quoted}\n\n{appended}")
+    assert review is not None
+    assert (review.reviewer_model, review.verdict, review.head_sha) == ("gpt-6.1-sol", "PASS", HEAD)
+
+
+def test_case_variant_duplicate_heading_cannot_hijack_the_model(reader: SimpleNamespace) -> None:
+    """A lowercased marker line is not a marker block and cannot declare the reviewer."""
+    lowered = f"### {MARKER.lower()} (codex / `gpt-6.1-sol`)"
+    review = reader.parse_independent_review_comment(f"### {MARKER} (antigravity / `gemini`)\n{lowered}\nPASS @{HEAD}")
+    assert review is not None
+    assert (review.reviewer_model, review.verdict, review.head_sha) == ("gemini", "PASS", HEAD)
 
 
 def test_plain_model_preserves_unknown_author_and_stale_head_holds(reader: SimpleNamespace) -> None:

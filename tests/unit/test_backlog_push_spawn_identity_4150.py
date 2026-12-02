@@ -30,7 +30,7 @@ _PPID = 500
 
 
 def _alive(pid: int):
-    return patch("os.kill", side_effect=lambda p, sig: None if p == pid else (_ for _ in ()).throw(ProcessLookupError))
+    return patch.object(spawn, "pid_alive", side_effect=lambda p: p == pid)
 
 
 def _with_parent(ppid: int | None, parent_cmdline):
@@ -116,7 +116,7 @@ def test_exact_session_without_entrypoint_rejected() -> None:
 
 
 def test_dead_process_rejected_before_ppid_lookup() -> None:
-    with patch("os.kill", side_effect=ProcessLookupError):
+    with patch.object(spawn, "pid_alive", return_value=False):
         assert spawn._verify_process_identity(_PID, "sup-reuse") is False
 
 
