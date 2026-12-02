@@ -781,11 +781,12 @@ def require_fleet_peer(
       - it is a credential-free GET/HEAD from a real loopback peer with the
         existing loopback-auth flag enabled and a fleet-readable principal.
 
-    Policy decision (documented in docs/runbooks/hub-credentials.md): when
-    ``HUB_FLEET_TOKEN`` is UNSET on this node, fleet reads are tailnet-public —
-    the dependency is a no-op so single-node and token-less deployments keep
-    working. When the token IS set, the fleet trust boundary is enforced and
-    an unauthenticated caller gets 401.
+    Security policy (#4850, retires the #922 unset-token bypass): the gate
+    always fails closed. When ``HUB_FLEET_TOKEN`` is unset no bearer can
+    authenticate, so every unauthenticated caller gets 401 — fleet and
+    coordination data are never tailnet-public. Set ``HUB_FLEET_TOKEN`` on the
+    hub and every spoke (docs/runbooks/hub-credentials.md), or run single-node
+    development with ``DASHBOARD_LOOPBACK_AUTH=1``.
 
     Returns a short principal/peer label for logging; never the token itself.
     """
@@ -808,12 +809,9 @@ def require_fleet_peer(
     if loopback_principal is not None:
         return f"principal:{loopback_principal.id}"
 
-    # No token configured → fleet reads are tailnet-public (backward compatible).
-    if not hub_token:
-        return "anonymous:tailnet"
-
-    # Token configured → require a constant-time match of the fleet bearer token.
-    if header_token and header_token.startswith("Bearer "):
+    # Token configured → require a constant-time match of the fleet bearer
+    # token; token unset → nothing can match, and the caller is rejected below.
+    if hub_token and header_token and header_token.startswith("Bearer "):
         presented = header_token[len("Bearer ") :]
         if hmac.compare_digest(presented, hub_token):
             return "fleet-peer"

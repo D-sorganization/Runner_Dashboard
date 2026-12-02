@@ -57,7 +57,17 @@ def classify_sensitivity(filename: str, content: bytes, requested: str | None = 
 
 
 def _keyed_sensitive_digest(content: bytes) -> str:
-    secret = os.environ.get("HUB_FLEET_TOKEN") or "runner-dashboard-intake-hmac-v1"
+    """HMAC-seal vault-sensitive bytes with the configured signing key (#4850).
+
+    Precondition: ``HUB_FLEET_TOKEN`` is configured. Without a signing key the
+    seal would be a public constant, so intake refuses rather than pretending
+    to protect the bytes — the hard-coded fallback key is retired.
+    """
+    secret = os.environ.get("HUB_FLEET_TOKEN", "").strip()
+    if not secret:
+        raise PermissionError(
+            "intake signing key (HUB_FLEET_TOKEN) is not configured; refusing to seal vault_sensitive bytes"
+        )
     mac = hmac.new(secret.encode("utf-8"), content, hashlib.sha256).hexdigest()
     return f"hmac256:{mac}"
 

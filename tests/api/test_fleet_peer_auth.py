@@ -5,9 +5,11 @@ spokes sent into the void — the hub never validated it, and proxied fleet-read
 routes had no auth dependency at all, so the fleet trust boundary did not exist
 in code.
 
-`require_fleet_peer` enforces: when HUB_FLEET_TOKEN is set, a caller must present
-either a valid principal OR `Authorization: Bearer <HUB_FLEET_TOKEN>` (constant-
-time compare); when the token is unset, fleet reads stay tailnet-public.
+`require_fleet_peer` enforces: a caller must present either a valid principal,
+`Authorization: Bearer <HUB_FLEET_TOKEN>` (constant-time compare), or an enabled
+loopback GET. When HUB_FLEET_TOKEN is unset no bearer can authenticate, so fleet
+and coordination reads fail closed with 401 instead of falling open to
+tailnet-public (#4850).
 """
 
 from __future__ import annotations
@@ -15,6 +17,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -35,13 +38,46 @@ def _request(*, session: dict | None = None) -> MagicMock:
     return req
 
 
-# ── No token configured → tailnet-public (no-op) ─────────────────────────────
+# ── No token configured → fail closed (#4850) ────────────────────────────────
 
 
-def test_no_token_configured_allows_anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_token_configured_rejects_anonymous_caller(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
-    label = require_fleet_peer(_request(), header_token=None)
-    assert label == "anonymous:tailnet"
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    with pytest.raises(HTTPException) as exc:
+        require_fleet_peer(_request(), header_token=None)
+    assert exc.value.status_code == 401
+
+
+def test_no_token_configured_rejects_blank_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Bearer ` with an empty token must never match an unset hub token."""
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    with pytest.raises(HTTPException) as exc:
+        require_fleet_peer(_request(), header_token="Bearer ", cookie_token=None)
+    assert exc.value.status_code == 401
+
+
+def test_no_token_configured_accepts_authenticated_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    import identity
+
+    prin = Principal(id="alice", type="human", name="Alice", roles=["operator"])
+    monkeypatch.setitem(identity.identity_manager.principals, "alice", prin)
+    monkeypatch.setattr(identity.sm, "touch_session", lambda sid: True)
+
+    req = _request(session={"principal_id": "alice", "session_id": "sess1"})
+    label = require_fleet_peer(req, header_token=None)
+    assert label == "principal:alice"
+
+
+def test_no_token_configured_accepts_enabled_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.setenv("DASHBOARD_LOOPBACK_AUTH", "1")
+    req = _request()
+    req.method = "GET"
+    req.client = SimpleNamespace(host="127.0.0.1")
+    label = require_fleet_peer(req, header_token=None, cookie_token=None)
+    assert label == "principal:__loopback__"
 
 
 # ── Token configured → unauthenticated caller rejected ───────────────────────
@@ -161,3 +197,23 @@ def test_fleet_status_route_accepts_fleet_token(monkeypatch: pytest.MonkeyPatch)
     # Not 401/403 — the auth gate passed (handler may still 5xx on gh calls in
     # this minimal harness, but the perimeter is what we assert).
     assert resp.status_code not in (401, 403)
+
+
+def test_fleet_status_route_rejects_anonymous_when_token_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4850: with no HUB_FLEET_TOKEN the route fails closed (401), not tailnet-public."""
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    monkeypatch.setenv("MACHINE_ROLE", "hub")
+
+    import routers.fleet as fleet_mod
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.middleware.sessions import SessionMiddleware
+
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="test-secret-key")  # pragma: allowlist secret
+    app.include_router(fleet_mod.router)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    resp = client.get("/api/fleet/status")
+    assert resp.status_code == 401

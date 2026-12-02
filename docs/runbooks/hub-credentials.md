@@ -32,13 +32,17 @@ hub-reachable fleet-read routes via the `require_fleet_peer` dependency
 - it presents `Authorization: Bearer <HUB_FLEET_TOKEN>` matching the hub's
   configured token, compared with `hmac.compare_digest` (constant-time).
 
-**Policy — fleet reads are token-gated only when a token is configured.**
-When `HUB_FLEET_TOKEN` is **set** on the hub, an unauthenticated caller to a
-gated fleet route receives `401`. When it is **unset** (single-node and
-token-less deployments), fleet reads are tailnet-public and the dependency is a
-no-op — preserving backward compatibility. To enforce the fleet trust boundary,
-set `HUB_FLEET_TOKEN` on the hub (and on every spoke, so their proxied calls
-carry it).
+**Policy — fleet reads always fail closed (#4850).** An unauthenticated caller
+to a gated fleet route receives `401`, whether or not `HUB_FLEET_TOKEN` is
+configured: when the token is **set** a caller can present it as the fleet
+bearer; when it is **unset** no bearer can authenticate, so fleet and
+coordination reads are simply refused — they are never tailnet-public. The
+retired #922 fallback ("no token → dependency is a no-op") let any tailnet
+caller read coordination data from token-less nodes. Set `HUB_FLEET_TOKEN` on
+the hub **and every spoke** (spokes then carry it on proxied and peer calls via
+`proxy_utils.fleet_auth_headers`). Single-node development can keep working
+without a token by setting `DASHBOARD_LOOPBACK_AUTH=1`, which admits only
+credential-free GET/HEAD from a real loopback peer.
 
 > Currently gated: `GET /api/fleet/status`. Additional hub-reachable read routes
 > are being brought under the same dependency; see issue #924 for the structural
@@ -63,4 +67,7 @@ configured to accept both tokens during the transition window if needed.
   (which is excluded by `.gitignore`).
 - Fleet-token comparison uses a constant-time digest comparison.
 - If not set, no `Authorization` header is injected for intra-fleet calls and
-  fleet-read routes remain tailnet-public.
+  every gated fleet-read route answers `401` to unauthenticated callers (#4850)
+  — configure the token on every hub and spoke.
+- The same token doubles as the **library intake signing key**: vault-sensitive
+  intake refuses to seal (`503`) while `HUB_FLEET_TOKEN` is unset (#4850).
