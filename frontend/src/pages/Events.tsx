@@ -20,12 +20,16 @@ export interface EventsTabProps {
    * event-derived alerts are shown.
    */
   rollupAlerts?: ReadonlyArray<FleetAlert>;
-  /** Tier-2 ISA-18.2 operator alarms. They never carry an agent wake. */
+  /**
+   * Tier-2 ISA-18.2 operator alarms (#4857). Caller-supplied exactly like
+   * rollupAlerts; they never carry an agent wake. No shell passes them yet —
+   * a live feed needs the hub read surface the follow-up for #4857 will add.
+   */
   isa18Alarms?: ReadonlyArray<Isa18OperatorAlarm>;
   onNavigate?: (alertId: FleetAlert["id"]) => void;
 }
 
-/** Merge rollup + event-derived alerts, de-duplicated by id (rollup wins). */
+/** Rollup alerts + mapped ISA-18.2 operator alarms, merged into one list. */
 function panelAlerts(
   rollup: ReadonlyArray<FleetAlert>,
   isa18Alarms: ReadonlyArray<Isa18OperatorAlarm>,
@@ -33,6 +37,7 @@ function panelAlerts(
   return [...rollup, ...isa18OperatorAlerts(isa18Alarms)];
 }
 
+/** Merge rollup + event-derived alerts, de-duplicated by id (rollup wins). */
 function unifyAlerts(
   rollup: ReadonlyArray<FleetAlert>,
   derived: ReadonlyArray<FleetAlert>,

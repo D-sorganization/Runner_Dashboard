@@ -114,6 +114,13 @@ def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, An
 
 
 def _record_isa18_heartbeat() -> None:
+    """Report shepherd liveness to the hub (#4857).
+
+    A dry run counts as liveness: the alarm measures whether the scheduled job
+    reaches the hub at all, not whether it mutates. A pass that runs in dry-run
+    mode has fetched and is alive, so suppressing it would raise a false
+    ``missing_heartbeat`` tier-2 alarm for a healthy shepherd.
+    """
     try:
         from staff.isa18_abnormal_alarms import in_pilot
 

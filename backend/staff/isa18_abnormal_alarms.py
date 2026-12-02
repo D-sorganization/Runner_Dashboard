@@ -285,21 +285,6 @@ class Isa18AlarmController:
             raise RuntimeError("postcondition: tier-2 alarms never publish to the bus")
         return result
 
-    def observe(
-        self,
-        repo: str,
-        queue_depth: int,
-        nodes: Sequence[Mapping[str, Any]],
-        *,
-        now: datetime,
-        quota_fraction: float | None = None,
-    ) -> SweepResult:
-        """Evaluate a fresh repository snapshot. Non-pilot repos mutate nothing."""
-        if not in_pilot(repo):
-            return SweepResult((), (), ((repo, "outside pilot"),))
-        pulls = tuple(pull_from_node(node) for node in nodes if isinstance(node, Mapping))
-        return self.observe_facts(repo, queue_depth, pulls, now=now, quota_fraction=quota_fraction)
-
     def observe_facts(
         self,
         repo: str,
@@ -312,7 +297,10 @@ class Isa18AlarmController:
         """Evaluate pre-classified pull facts (hub ingest, #4857 review).
 
         Pre: ``pulls`` came from :func:`pull_from_node`. The live quota is read here,
-        in the hub process, when the caller does not supply one.
+        in the hub process, when the caller does not supply one. A repository sweep
+        carries no telemetry measurement: the synthetic ``fleet`` sweep in
+        :meth:`observe_heartbeat` owns heartbeat-gap detection, so the queue-health
+        suppression applies to sweeps that do carry an age (#4857 review reword).
         """
         if not in_pilot(repo):
             return SweepResult((), (), ((repo, "outside pilot"),))
@@ -321,7 +309,7 @@ class Isa18AlarmController:
             queue_depth,
             pulls,
             quota_fraction if quota_fraction is not None else _read_quota(now),
-            0.0,
+            None,
             now,
         )
         return self.evaluate(facts)

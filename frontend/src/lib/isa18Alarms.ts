@@ -18,9 +18,10 @@ export function isa18OperatorAlerts(alarms: readonly Isa18OperatorAlarm[]): Flee
       ? `ISA-18.2 ${alarms[0].kind.replace(/_/g, " ")}`
       : `${alarms.length} ISA-18.2 operator alarms`;
   const detail = alarms.map((alarm) => `${alarm.repo} ${alarm.kind}: ${alarm.detail}`).join("; ");
-  const base = {
-    id: "isa18-operator" as unknown as FleetAlert["id"],
-    level: "warning" as const,
+  // Contextually typed: the id must exist in the AlertId union — no cast.
+  const base: Omit<FleetAlert, "contentHash"> = {
+    id: "isa18-operator",
+    level: "warning",
     title,
     detail,
   };

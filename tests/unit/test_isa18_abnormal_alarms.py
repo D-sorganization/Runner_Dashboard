@@ -495,7 +495,7 @@ def test_observe_records_nothing_outside_the_pilot(tmp_path: Path, monkeypatch: 
     """The pilot is one repo for one week: a non-pilot sweep must not latch, wake or notify."""
     monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
     ctrl, latch, wakes, notes = _controller(tmp_path)
-    result = ctrl.observe("D-sorganization/Runner_Dashboard", 0, (), now=_now(), quota_fraction=0.9)
+    result = ctrl.observe_facts("D-sorganization/Runner_Dashboard", 0, (), now=_now(), quota_fraction=0.9)
     assert result.wakes == () and result.operator == ()
     assert wakes == [] and notes == [] and latch.events == []
     assert result.skips == (("D-sorganization/Runner_Dashboard", "outside pilot"),)
@@ -505,7 +505,7 @@ def test_observe_records_nothing_outside_the_pilot(tmp_path: Path, monkeypatch: 
 def test_observe_still_alarms_for_the_pilot_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
     ctrl, _latch, _wakes, notes = _controller(tmp_path)
-    result = ctrl.observe("D-sorganization/UpstreamDrift", 0, (), now=_now(), quota_fraction=0.9)
+    result = ctrl.observe_facts("D-sorganization/UpstreamDrift", 0, (), now=_now(), quota_fraction=0.9)
     assert [alarm.kind for alarm in result.operator] == ["quota_pressure"]
     assert any("quota pressure" in title.lower() for _topic, title, _body in notes)
 
