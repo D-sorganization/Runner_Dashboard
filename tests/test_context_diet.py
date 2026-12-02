@@ -47,6 +47,18 @@ def test_agent_surfaces_under_token_budget() -> None:
     assert token_count < TOKEN_BUDGET, f"Token count {token_count:.1f} exceeds budget of {TOKEN_BUDGET} tokens"
 
 
+AGENTS_MD_TOKEN_BUDGET = 4000
+
+
+def test_agents_md_under_4000_tokens() -> None:
+    """RM#3125 Lever 4 (#4830): AGENTS.md alone must fit the 4k-token budget."""
+    text = AGENTS_MD.read_text(encoding="utf-8")
+    token_count = (len(text) + 3) // 4
+    assert token_count <= AGENTS_MD_TOKEN_BUDGET, (
+        f"AGENTS.md is ~{token_count} tokens, over the {AGENTS_MD_TOKEN_BUDGET}-token budget (#4830)"
+    )
+
+
 def test_claude_md_is_exact_stub() -> None:
     """CLAUDE.md must be the exact import stub without fleet sections or notes."""
     content = CLAUDE_MD.read_text(encoding="utf-8")
