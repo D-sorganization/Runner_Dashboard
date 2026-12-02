@@ -317,7 +317,7 @@ def _graphql(
                 backoff_sec=backoff_sec,
                 sleep=sleep,
             )
-        except OSError as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             log.warning("merge shepherd could not read a check-run page of %s: %s", suite_id, exc)
             return {}
         return _check_runs_page(payload)
