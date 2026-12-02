@@ -443,8 +443,10 @@ def test_observe_still_alarms_for_the_pilot_repo(tmp_path: Path, monkeypatch: py
 
 
 @pytest.mark.unit
-def test_two_heartbeat_outages_each_notify_the_operator(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A recovered heartbeat re-arms the latch, so the next outage is reported too."""
+@pytest.mark.parametrize("extra_healthy_sweep", [False, True])
+def test_two_heartbeat_outages_each_notify_the_operator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_healthy_sweep: bool
+) -> None:
     monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
     ctrl, _latch, _wakes, notes = _controller(tmp_path)
 
@@ -461,7 +463,9 @@ def test_two_heartbeat_outages_each_notify_the_operator(tmp_path: Path, monkeypa
     sweep(13, 0)
     first = [title for _topic, title, _body in notes if "heartbeat" in title.lower()]
     assert len(first) == 1
-    sweep(13, 20)
+    if extra_healthy_sweep:
+        sweep(13, 20)
+        assert len(notes) == 1
     sweep(14, 20)
     second = [title for _topic, title, _body in notes if "heartbeat" in title.lower()]
     assert len(second) == 2

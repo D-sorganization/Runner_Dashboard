@@ -284,16 +284,15 @@ class Isa18AlarmController:
     ) -> SweepResult:
         """Shepherd entry: one pilot-scoped sweep of a fresh snapshot.
 
-        Post: a repo outside :func:`pilot_repos` mutates nothing. The synthetic
-        ``fleet`` sweep runs on every call so a refreshed heartbeat releases the
-        tier-2 latch; otherwise only the first outage of the pilot is ever
-        reported (#4857).
+        Post: a repo outside :func:`pilot_repos` mutates nothing. The first
+        sweep after a heartbeat gap reports the outage retrospectively and
+        records recovery, so the next gap can raise a new incident.
         """
         if not in_pilot(repo):
             return SweepResult((), (), ((repo, "outside pilot"),))
         age = self._heartbeat_age(now)
         self.evaluate(SweepFacts(_FLEET, 0, (), None, age, now))
-        self._meta_set("heartbeat", now.isoformat())
+        self._record_heartbeat(now)
         facts = facts_from_nodes(
             repo,
             queue_depth,
@@ -460,6 +459,19 @@ class Isa18AlarmController:
         if not raw:
             return None
         return (now - datetime.fromisoformat(raw)).total_seconds()
+
+    def _record_heartbeat(self, now: datetime) -> None:
+        """Persist the resumed heartbeat and re-arm its incident together."""
+        with self._conn() as conn:
+            conn.execute(
+                "INSERT INTO meta (k, v) VALUES ('heartbeat', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+                (now.isoformat(),),
+            )
+            conn.execute(
+                "UPDATE cond SET incident = '', skip = 'healthy' "
+                "WHERE repo = ? AND kind = 'missing_heartbeat' AND incident <> ''",
+                (_FLEET,),
+            )
 
     def _blank(self, repo: str, kind: str, *, skip: str) -> dict[str, Any]:
         return {"repo": repo, "kind": kind, "bad": 0, "good": 0, "incident": "", "skip": skip}
