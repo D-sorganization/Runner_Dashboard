@@ -12,6 +12,8 @@ from coordination.merge_shepherd_exact_head import (
     shepherd_arm_eligibility,
 )
 
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
+
 
 def _pass(pr: int, sha: str, *, recorded_at: str = "2026-11-10T12:00:00+00:00") -> HeadReviewPass:
     return HeadReviewPass(
@@ -181,6 +183,7 @@ def test_collect_review_passes_from_github_reviews() -> None:
     reviews = [
         {
             "state": "APPROVED",
+            "body": explicit_pass_body("000033334444"),
             "submittedAt": "2026-11-10T12:10:00Z",
             "author": {"login": "d-sorgcodexagent[bot]"},
             "commit": {"oid": "000033334444"},  # pragma: allowlist secret

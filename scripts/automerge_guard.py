@@ -642,7 +642,7 @@ def _independent_review_state(
         commit_shas = []
     known_shas = [pull.head_sha, *commit_shas] if commit_shas else []
     author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
-    reviews = [*parse_issue_comments(comments), *parse_github_reviews(review_rows)]
+    reviews = [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(review_rows)]
     reasons = independent_review_hold_reason(
         reviews,
         head_sha=pull.head_sha,
