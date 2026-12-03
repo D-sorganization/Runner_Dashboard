@@ -23,7 +23,7 @@ from shared_scripts.independent_exact_head_review import (
 )
 
 REPO = "D-sorganization/Gasification_Model"
-HEAD = "c9c48dd4d64d02a5f9887c385928c55daec65a9e"
+HEAD = "c9c48dd4d64d02a5f9887c385928c55daec65a9e"  # pragma: allowlist secret (public GM#5994 head SHA)
 OLD_HEAD = "b" * 40
 AUTHOR_MODEL = "claude-opus-5-5"
 GENERAL_BOT = "d-sorggeneralagent[bot]"
