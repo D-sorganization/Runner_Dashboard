@@ -16,7 +16,7 @@ from coordination.merge_shepherd_exact_head import (
 )
 from staff.review import parse_outcome, parse_review_verdict
 
-from tests.unit.exact_head_review_bodies import explicit_pass_body
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 
 HEAD = "a" * 40
 NOW = datetime(2026, 11, 20, 13, tzinfo=UTC)

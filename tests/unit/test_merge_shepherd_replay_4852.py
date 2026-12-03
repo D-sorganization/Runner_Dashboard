@@ -10,7 +10,7 @@ import pytest
 from coordination.merge_shepherd import count_queue_bounces
 from coordination.merge_shepherd_pass import OPEN_PRS_QUERY, plan_repo_pass
 
-from tests.unit.exact_head_review_bodies import explicit_pass_body
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 from tests.unit.test_merge_shepherd_hygiene_dequeue_4831 import (
     AD,
     RD,

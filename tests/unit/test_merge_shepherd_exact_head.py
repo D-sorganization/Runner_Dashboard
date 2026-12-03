@@ -12,7 +12,7 @@ from coordination.merge_shepherd_exact_head import (
     shepherd_arm_eligibility,
 )
 
-from tests.unit.exact_head_review_bodies import explicit_pass_body
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 
 
 def _pass(pr: int, sha: str, *, recorded_at: str = "2026-11-10T12:00:00+00:00") -> HeadReviewPass:

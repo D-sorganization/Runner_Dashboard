@@ -1,6 +1,6 @@
 ---
 issue: 4884
-summary: "Merge Shepherd and automerge_guard accept one exact-head verdict rule: an explicit, authenticated, independent marker PASS@<commit> (spaced model names such as Gemini 4 Neon High included); a plain GitHub APPROVED binds neither, and standing vetoes still hold (AD#5933, UD#16154, RD#4805)"
+summary: "Merge Shepherd and automerge_guard accept one exact-head verdict rule: an explicit, authenticated, independent marker PASS pinned to the reviewed commit (spaced model names such as Gemini 4 Neon High included); a plain GitHub APPROVED binds neither, and standing vetoes still hold (AD#5933, UD#16154, RD#4805)"
 dl_state: "in_review"
 next_step: "independent non-Qwen, non-Claude exact-head review, then arm"
 branch: "qwen/rd-4884-parser-alignment"

@@ -49,6 +49,15 @@ def reader(request: pytest.FixtureRequest) -> SimpleNamespace:
     return SimpleNamespace(**runpy.run_path(str(path)))
 
 
+def explicit_pass_body(sha: str, model: str = "claude-sonnet-4-6") -> str:
+    """The canonical marker body of an independent exact-head PASS at ``sha`` (#4885).
+
+    A GitHub ``APPROVED`` state alone is not an exact-head verdict for the merge shepherd
+    or ``automerge_guard``; fixtures that model an approval carry this body.
+    """
+    return f"## {MARKER} (desk-review / `{model}`)\n\nVERDICT: PASS@{sha}\n"
+
+
 def _comment(login: str, body: str, at: str) -> dict[str, object]:
     return {"body": body, "created_at": at, "user": {"login": login}}
 

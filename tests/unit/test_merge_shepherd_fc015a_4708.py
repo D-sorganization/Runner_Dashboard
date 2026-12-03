@@ -22,7 +22,7 @@ from coordination.merge_shepherd_exact_head import (
 )
 from coordination.merge_shepherd_pass import plan_repo_disarms, plan_repo_pass
 
-from tests.unit.exact_head_review_bodies import explicit_pass_body
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 
 REPO = "D-sorganization/Runner_Dashboard"
 HEAD = "d" * 40
