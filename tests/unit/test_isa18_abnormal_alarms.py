@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -206,6 +207,71 @@ def test_denied_budget_defers_the_same_incident_and_publishes_after_recovery(tmp
     assert ctrl._wakes_on("2026-12-01") == 1  # refusals never burned the daily budget
     assert ctrl.evaluate(_starve()).wakes == ()  # published incidents coalesce again
     assert latch.events.count("publish") == 1
+
+
+@pytest.mark.unit
+def test_budget_deferred_incident_survives_a_quota_inhibit_and_publishes_after_release(tmp_path: Path) -> None:
+    """budget -> inhibit -> release must still publish the latched wake (#4859 exact-head review, finding 1)."""
+    allowed = {"ok": False}
+
+    def can_run() -> tuple[bool, str]:
+        return allowed["ok"], "ok" if allowed["ok"] else "exhausted"
+
+    ctrl, latch, wakes, _notes = _controller(tmp_path, can_run=can_run)
+    ctrl.evaluate(_starve())  # pending confirmation
+    ctrl.evaluate(_starve())  # latched, budget refuses
+    incident = str(ctrl._get(_REPO, "queue_starvation")["incident"])
+    inhibited = ctrl.evaluate(_starve(quota=0.85))  # quota inhibit overwrites the skip note
+    assert ("queue_starvation", "quota inhibit") in inhibited.skips and wakes == []
+
+    allowed["ok"] = True
+    released = ctrl.evaluate(_starve(quota=0.10))  # inhibit released, budget OK
+    assert len(released.wakes) == 1 and released.wakes[0].incident_id == incident  # same tier-1 latch
+    assert latch.events.count("publish") == 1
+    assert ctrl._wakes_on("2026-12-01") == 1
+    assert ctrl.evaluate(_starve(quota=0.10)).wakes == ()  # delivered: coalesces from now on
+
+
+@pytest.mark.unit
+def test_budget_deferred_incident_survives_the_daily_cap_and_publishes_next_day(tmp_path: Path) -> None:
+    """A deferred incident blocked by the daily cap retries once the LA day rolls over."""
+    ctrl, _latch, wakes, _notes = _controller(tmp_path, can_run=lambda: (False, "exhausted"))
+    ctrl.evaluate(_starve())
+    ctrl.evaluate(_starve())  # latched, budget refuses
+    incident = str(ctrl._get(_REPO, "queue_starvation")["incident"])
+    ctrl._meta_set("wakes:2026-12-01", str(MAX_WAKES_PER_DAY))  # other incidents spent the day's cap
+    capped = ctrl.evaluate(_starve())
+    assert ("queue_starvation", "daily cap") in capped.skips and wakes == []
+
+    ctrl._can_run = lambda: (True, "ok")
+    next_day = ctrl.evaluate(_starve(hours=24))
+    assert len(next_day.wakes) == 1 and next_day.wakes[0].incident_id == incident
+
+
+@pytest.mark.unit
+def test_publish_failure_keeps_the_cap_slot_and_retries_the_same_incident(tmp_path: Path) -> None:
+    """A raising publish must not burn a daily-cap slot or drop the incident (#4859 review, finding 2)."""
+    failures = {"left": 1}
+
+    def publish(_env: Any) -> None:
+        if failures["left"]:
+            failures["left"] -= 1
+            raise sqlite3.OperationalError("database is locked")
+
+    ctrl, latch, wakes, _notes = _controller(tmp_path, publish=publish)
+    ctrl.evaluate(_starve())
+    failed = ctrl.evaluate(_starve())  # publish raises: contained, nothing spent
+    assert failed.wakes == ()
+    assert any(kind == "queue_starvation" and skip.startswith("publish:") for kind, skip in failed.skips)
+    assert ctrl._wakes_on("2026-12-01") == 0
+    incident = str(ctrl._get(_REPO, "queue_starvation")["incident"])
+
+    retried = ctrl.evaluate(_starve())  # same incident retried, not coalesced
+    assert len(retried.wakes) == 1 and retried.wakes[0].incident_id == incident
+    assert latch.events.count("latch") == 1 and latch.events.count("publish") == 2
+    assert ctrl._wakes_on("2026-12-01") == 1
+    assert ctrl.evaluate(_starve()).wakes == ()
+    assert len(wakes) == 2  # the recorder saw both attempts; only the second was delivered
 
 
 @pytest.mark.unit

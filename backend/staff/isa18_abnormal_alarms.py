@@ -335,7 +335,10 @@ class Isa18AlarmController:
             return None, "healthy"
         row["good"] = 0
         incident = str(row["incident"])
-        if incident and not str(row["skip"]).startswith("budget:"):
+        # Delivery is its own fact, never inferred from the mutable skip note: a cap,
+        # inhibit or budget block overwrites ``skip`` but must not coalesce away a
+        # latched wake that was never published (#4859 exact-head review).
+        if incident and self._meta_get(self._delivered_key(facts.repo, kind)) == incident:
             row["skip"] = "coalesced"
             self._put(row)
             return None, "coalesced"
@@ -360,8 +363,8 @@ class Isa18AlarmController:
             if not created:
                 return None, "coalesced"
         else:
-            # A prior sweep latched this incident but the budget refused it: retry it
-            # rather than coalescing the alarm away forever (#4857 exact-head review).
+            # A prior sweep latched this incident but did not deliver it (budget refusal,
+            # cap, inhibit or publish failure): retry it rather than coalescing it away.
             blocked = self._blocked_note(facts, inhibited)
             if blocked:
                 row["skip"] = blocked
@@ -380,14 +383,15 @@ class Isa18AlarmController:
     def _issue_tier1(
         self, facts: SweepFacts, kind: str, row: dict[str, Any], incident: str
     ) -> tuple[WakeEnvelope | None, str]:
-        """Spend the budget only when the wake really publishes; a refusal stays retryable."""
+        """Spend the cap slot only after the wake really publishes; any failure stays retryable.
+
+        Post: on return with an envelope, the cap slot is reserved and the incident is
+        marked delivered; otherwise neither happened and the next unhealthy sweep retries
+        the same incident id (the bus ``idempotency_key`` makes a re-publish safe).
+        """
         ok, reason = self._can_run()
         if not ok:
-            row["skip"] = f"budget:{reason}"
-            self._put(row)
-            log.warning("ISA-18.2 tier-1 wake %s deferred by budget: %s", incident, reason)
-            return None, row["skip"]
-        self._reserve(_day(facts.now))
+            return self._defer(row, incident, f"budget:{reason}")
         numbers = self._numbers(kind, facts)
         env = WakeEnvelope(
             incident_id=incident,
@@ -400,10 +404,26 @@ class Isa18AlarmController:
                 "Read-only diagnosis and escalation only. Do not merge, requeue, or release holds."
             ),
         )
-        self._publish(env)
+        try:
+            self._publish(env)
+        except Exception as exc:  # noqa: BLE001 - one failed publish must not abort the sweep or drop the incident
+            return self._defer(row, incident, f"publish:{type(exc).__name__}")
+        self._reserve(_day(facts.now))
+        self._meta_set(self._delivered_key(facts.repo, kind), incident)
         row["skip"] = "latched"
         self._put(row)
         return env, ""
+
+    def _defer(self, row: dict[str, Any], incident: str, note: str) -> tuple[None, str]:
+        """Keep a latched, undelivered incident retryable under ``note``."""
+        row["skip"] = note
+        self._put(row)
+        log.warning("ISA-18.2 tier-1 wake %s deferred: %s", incident, note)
+        return None, note
+
+    @staticmethod
+    def _delivered_key(repo: str, kind: str) -> str:
+        return f"delivered:{repo}:{kind}"
 
     def _tier2(self, facts: SweepFacts, kind: str, active: bool) -> OperatorAlarm | None:
         row = self._get(facts.repo, kind)
