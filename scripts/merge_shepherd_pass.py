@@ -19,6 +19,18 @@ _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from coordination.merge_shepherd_admission import (  # noqa: E402
+    admission_progress,
+    admission_state_path,
+    advance_admission_stall,
+    emit_admission_event,
+    enqueue_acknowledgement_event,
+    load_admission_state,
+    observed_at,
+    save_admission_state,
+    spare_queue_capacity,
+    verified_eligible_demand,
+)
 from coordination.merge_shepherd_comments import COMMENTS_PAGE_QUERY, complete_comments  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
@@ -29,6 +41,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     DEFAULT_PAGE_ATTEMPTS,
     OPEN_PR_MAX_PAGES,
     OPEN_PR_PAGE_LADDER,
+    QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
     SHEPHERD_REPOS,
     PassConfig,
@@ -380,7 +393,7 @@ def _graphql(
                 backoff_sec=backoff_sec,
                 sleep=sleep,
             )
-        except OSError as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             log.warning("merge shepherd could not read a check-run page of %s: %s", suite_id, exc)
             return {}
         return _check_runs_page(payload)
@@ -693,6 +706,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=config.repo_root,
             )
             executed.append({"repo": row["repo"], "pr": row["pr"], **result})
+            ack = enqueue_acknowledgement_event(
+                repo=str(row["repo"]),
+                pr=int(row["pr"]),
+                head_sha=str(row.get("head_sha") or ""),
+                acknowledged=bool(result.get("armed")),
+                exit_code=int(result.get("exit_code") or 0),
+            )
+            summary.admission.append(ack)
+            emit_admission_event(ack)
     for ex in executed_disarms:
         log.info(
             "merge shepherd disarm repo=%s pr=%s disarmed=%s exit_code=%s",
@@ -709,16 +731,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             ex.get("armed"),
             ex.get("exit_code"),
         )
+    qualifying = (
+        live
+        and verified_eligible_demand(summary.admission)
+        and spare_queue_capacity(
+            summary.admission,
+            summary.repos,
+            summary.backoff,
+            threshold=QUEUE_BACKOFF_THRESHOLD,
+        )
+        and not admission_progress(summary.admission)
+    )
+    alert: dict[str, Any] | None = None
+    state_path = admission_state_path()
+    if state_path is not None:
+        streak, alert = advance_admission_stall(
+            load_admission_state(state_path),
+            qualifying=qualifying,
+            observed_at=observed_at(),
+        )
+        try:
+            save_admission_state(state_path, streak)
+        except OSError as exc:
+            log.warning("merge shepherd could not persist admission streak: %s", exc)
+    if alert:
+        emit_admission_event(alert)
+        print(
+            "::error title=Merge shepherd admission stall::"
+            "verified eligible demand and spare capacity made no admission progress "
+            f"for {alert['window_minutes']} minutes ({alert['sweeps']} sweeps)",
+            file=sys.stderr,
+        )
     payload = summary_to_json(summary)
     payload["live"] = live
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
+    payload["admission_stall"] = alert
     _write_step_summary(payload)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     arm_failed = any(not ex.get("armed") for ex in executed)
     disarm_failed = any(not ex.get("disarmed") for ex in executed_disarms)
-    return 1 if summary.errors or arm_failed or disarm_failed else 0
+    if summary.errors or disarm_failed:
+        return 1
+    if alert:
+        return 2
+    return 1 if arm_failed else 0
 
 
 if __name__ == "__main__":

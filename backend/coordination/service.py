@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from activity_producers import emit_activity
-from coordination import board, claims, claims_check_cache, hub_sessions, roster
+from coordination import board, claims, claims_check_cache, claims_read, hub_sessions, roster
 from coordination import jobs as jobs_mod
 from coordination.auth import Caller, ImpersonationError, MissingAgentError
 from coordination.fleet_efficiency import enrich_hub_session, validate_lane_brief
@@ -334,6 +334,14 @@ def ack_message(body: AckBody, caller: Caller) -> dict[str, Any]:
 
 
 def check_claim(repo: str, issue: int) -> dict[str, Any]:
+    """Default claim read: the read model when cut over (#4597), else the live RM check."""
+    if claims_read.source() == claims_read.SOURCE_MIRROR:
+        return _stamp(claims_read.read(repo, issue))
+    return check_claim_live(repo, issue)
+
+
+def check_claim_live(repo: str, issue: int) -> dict[str, Any]:
+    """Explicit live refresh through RM ``check_agent_claim`` (may raise ``ClaimCheckUnavailable``)."""
     return _stamp(claims_check_cache.read(repo, issue))
 
 

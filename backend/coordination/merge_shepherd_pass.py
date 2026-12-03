@@ -30,6 +30,13 @@ from coordination.merge_shepherd import (
     has_deterministic_failure_or_unauthorized_requeue,
     rank_candidates_for_shepherding,
 )
+from coordination.merge_shepherd_admission import (
+    eligibility_event,
+    emit_admission_event,
+    evidence_posture,
+    merge_group_start_event,
+    skipped_eligibility,
+)
 from coordination.merge_shepherd_carry_forward import (
     FIX_PASS_ESCALATION_AUDIENCE,
     FIX_PASS_ESCALATION_MARK,
@@ -193,7 +200,7 @@ _OPEN_PR_NODE_SELECTION = """        number
           nodes { path }
         }
         autoMergeRequest { enabledAt }
-        mergeQueueEntry { position }
+        mergeQueueEntry { position state }
         commits(last: 20) {
           nodes {
             commit {
@@ -224,6 +231,8 @@ _OPEN_PR_NODE_SELECTION = """        number
           }
         }
         reviews(last: 10) {
+          totalCount
+          pageInfo { hasPreviousPage hasNextPage }
           nodes {
             state
             body
@@ -323,6 +332,7 @@ query($owner: String!, $name: String!, $number: Int!) {
                   conclusion
                   workflowRun { event databaseId }
                   checkRuns(first: 20) {
+                    totalCount
                     pageInfo { hasNextPage endCursor }
                     nodes { name conclusion title summary }
                   }
@@ -349,6 +359,7 @@ query($owner: String!, $name: String!, $oid: GitObjectID!, $after: String) {
             conclusion
             workflowRun { event databaseId }
             checkRuns(first: 20) {
+              totalCount
               pageInfo { hasNextPage endCursor }
               nodes { name conclusion title summary }
             }
@@ -368,6 +379,7 @@ query($id: ID!, $after: String) {
   node(id: $id) {
     ... on CheckSuite {
       checkRuns(first: 20, after: $after) {
+        totalCount
         pageInfo { hasNextPage endCursor }
         nodes { name conclusion title summary }
       }
@@ -543,6 +555,8 @@ class PassSummary:
     #: One row per configured repo: outcome, ``scanned_at`` and reason when unreadable (#4779).
     scan_ledger: list[dict[str, Any]] = field(default_factory=list)
     escalations: list[dict[str, Any]] = field(default_factory=list)
+    #: Per-head eligibility and merge_group start events (#4853). Enqueue acks are added by the CLI.
+    admission: list[dict[str, Any]] = field(default_factory=list)
 
 
 def default_skip_path(repo_root: Path) -> Path:
@@ -958,6 +972,27 @@ def hub_hold_blocks_pr(
     return ""
 
 
+def _only_older_head_change_requests(node: Mapping[str, Any]) -> bool:
+    """Prove aggregate CHANGES_REQUESTED is entirely older-head state (#4852).
+
+    Missing or truncated evidence is never supersession. This only lets the
+    candidate reach the existing independent exact-head PASS and veto gates;
+    it neither dismisses GitHub reviews nor supplies an approval.
+    """
+    head = str(node.get("headRefOid") or "")
+    reviews = node.get("reviews") or {}
+    rows = reviews.get("nodes") or []
+    info = reviews.get("pageInfo")
+    if not head or not isinstance(info, Mapping):
+        return False
+    if info.get("hasPreviousPage") or info.get("hasNextPage") or reviews.get("totalCount") != len(rows):
+        return False
+    requests = [r for r in rows if isinstance(r, Mapping) and r.get("state") == "CHANGES_REQUESTED"]
+    return bool(requests) and all(
+        isinstance(r.get("commit"), Mapping) and r["commit"].get("oid") and r["commit"]["oid"] != head for r in requests
+    )
+
+
 def pre_filter_skip_reason(
     node: Mapping[str, Any],
     *,
@@ -971,7 +1006,9 @@ def pre_filter_skip_reason(
     label_hold = label_blocks_shepherd(node)
     if label_hold:
         return label_hold
-    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED":
+    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED" and not _only_older_head_change_requests(
+        node
+    ):
         return "changes_requested"
     merge_state = str(node.get("mergeStateStatus") or "").upper()
     if merge_state and merge_state != "CLEAN":
@@ -1192,6 +1229,7 @@ def plan_repo_pass(
     hold_reason: HoldReasonFn | None = None,
     drained: bool = False,
     now: datetime | None = None,
+    admission_events: list[dict[str, Any]] | None = None,
 ) -> tuple[list[PassAction], list[dict[str, Any]], bool]:
     """Plan arm actions for one repo. Returns actions, skip audit rows, backoff flag.
 
@@ -1204,17 +1242,27 @@ def plan_repo_pass(
     candidates: list[PRCandidate] = []
     skip_rows: list[dict[str, Any]] = []
     eligibility_by_pr: dict[int, str] = {}
+    fresh: list[dict[str, Any]] = []
+    by_pr: dict[int, dict[str, Any]] = {}
+
+    def _note(event: dict[str, Any]) -> None:
+        fresh.append(event)
+        if event.get("event") == "eligibility_decision":
+            by_pr[int(event["pr"])] = event
+
     for node in nodes:
+        number = int(node["number"])
+        head = str(node.get("headRefOid") or "")
         if node.get("isDraft"):
             continue
         pre = pre_filter_skip_reason(node, repo=repo, skip_list=skip_list, holds=holds)
         checks_pre = pre if pre in {"checks_failed", "checks_error"} else ""
         if pre and not checks_pre:
-            skip_rows.append({"repo": repo, "pr": int(node["number"]), "reason": pre})
+            skip_rows.append({"repo": repo, "pr": number, "reason": pre})
+            _note(skipped_eligibility(repo=repo, pr=number, head_sha=head, reason=pre))
+            _note(merge_group_start_event(repo=repo, pr=number, head_sha=head, entry=node.get("mergeQueueEntry")))
             continue
         paths, additions, deletions, files_complete = _pr_file_metadata(node)
-        number = int(node["number"])
-        head = str(node.get("headRefOid") or "")
         node_comments = (node.get("comments") or {}).get("nodes") or []
         author_login = str((node.get("author") or {}).get("login") or "")
         comment_passes = collect_review_passes_from_comments(node_comments, pr=number, author_login=author_login)
@@ -1236,7 +1284,14 @@ def plan_repo_pass(
             now=now,
         )
         gate = evaluate_pr_shepherd_eligibility(cand)
+        posture = evidence_posture(cand, gate)
+        decision_event = eligibility_event(cand, gate, posture)
+        _note(decision_event)
+        _note(merge_group_start_event(repo=repo, pr=number, head_sha=head, entry=node.get("mergeQueueEntry")))
         if checks_pre and gate.reason != IneligibleReason.FIX_PASS_CAP:
+            decision_event["eligible"] = False
+            decision_event["action"] = "skip"
+            decision_event["reason"] = checks_pre
             skip_rows.append({"repo": repo, "pr": number, "reason": checks_pre})
             continue
         if gate.action != ShepherdAction.AUTO_ARM:
@@ -1260,6 +1315,11 @@ def plan_repo_pass(
                 )
             continue
         if len(actions) >= cap:
+            recorded = by_pr.get(decision.pr_number)
+            if recorded is not None:
+                recorded["eligible"] = False
+                recorded["action"] = "skip"
+                recorded["reason"] = "per_pass_cap"
             skip_rows.append({"repo": repo, "pr": decision.pr_number, "reason": "per_pass_cap"})
             continue
         head = ""
@@ -1270,6 +1330,11 @@ def plan_repo_pass(
         if hold_reason is not None:
             hold = hold_reason(repo, decision.pr_number)
             if hold:
+                recorded = by_pr.get(decision.pr_number)
+                if recorded is not None:
+                    recorded["eligible"] = False
+                    recorded["action"] = "skip"
+                    recorded["reason"] = f"merge_hold:{hold}"
                 skip_rows.append(
                     {
                         "repo": repo,
@@ -1291,6 +1356,10 @@ def plan_repo_pass(
                 eligibility=eligibility_by_pr.get(decision.pr_number, ""),
             )
         )
+    if admission_events is not None:
+        admission_events.extend(fresh)
+        for event in fresh:
+            emit_admission_event(event)
     return actions, skip_rows, False
 
 
@@ -1412,6 +1481,7 @@ def run_merge_shepherd_pass(
             review_pass_ttl_hours=config.review_pass_ttl_hours,
             hold_reason=config.hold_reason,
             drained=drained,
+            admission_events=summary.admission,
         )
         repo_row = {
             "repo": full,
@@ -1475,4 +1545,5 @@ def summary_to_json(summary: PassSummary) -> dict[str, Any]:
         "scanned_repos": scanned_repos_from_ledger(ledger),
         "unreadable_repos": unreadable_repos_from_ledger(ledger),
         "escalations": summary.escalations,
+        "admission": summary.admission,
     }

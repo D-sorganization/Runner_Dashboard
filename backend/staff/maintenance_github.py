@@ -21,7 +21,7 @@ import gh_client
 from fastapi import HTTPException
 from security import validate_repo_slug
 from staff.loop_bridge import BridgeUnavailableError, run_on_loop
-from staff.maintenance_policy import MaintenanceError, MaintenancePreconditionError
+from staff.maintenance_policy import MaintenanceError, MaintenanceNotWiredError, MaintenancePreconditionError
 from staff.workspace import ORG
 
 POLL_INTERVAL_SECONDS = 2.0
@@ -218,9 +218,31 @@ def run_service_command(target: str, cmd: str) -> tuple[int, str, str]:
     return 1, "", "Invalid service response"
 
 
+LOCAL_HOST_ALIASES = frozenset({"", "local", "localhost"})
+
+
+def is_local_host(host: str) -> bool:
+    """True when ``host`` names this machine (an alias or this node's ``HOSTNAME``, any case)."""
+    import dashboard_config
+
+    name = str(host or "").strip().lower()
+    return name in LOCAL_HOST_ALIASES or name == str(dashboard_config.HOSTNAME or "").strip().lower()
+
+
 def fleet_control(action: str, host: str = "local") -> dict[str, Any]:
-    """Scale or control runners on the target host."""
+    """Scale or control runners on the target host.
+
+    Precondition: ``host`` names this machine. A remote host is refused with
+    ``MaintenanceNotWiredError`` before any dispatch -- only local control is wired
+    here, and running it for a remote request would scale the wrong node.
+    Postcondition: local control ran exactly once and the echoed ``host`` is local.
+    """
     from routers import fleet as fleet_router
+
+    if not is_local_host(host):
+        raise MaintenanceNotWiredError(
+            f"fleet_control for remote host '{host}' is not wired; only this node can be controlled here"
+        )
 
     act = str(action or "up").strip().lower()
     action_map = {

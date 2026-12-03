@@ -1,16 +1,25 @@
-"""Version-controlled fleet CLI inventory script (issue #4843).
+"""Version-controlled fleet CLI inventory script (issues #4843, #4866).
 
 Regression/contract coverage for the three defects that made the untracked
 OpenBot copy stall the lane-keeper check: unbounded probes (now hardened ssh
 argv + wall-clock kill), oversized -EncodedCommand (now a stdin ScriptBlock
 bootstrap), and partial probes clobbering fleet-cli-inventory-last.json (the
-snapshot only refreshes when every host answered). Static contract tests run
-everywhere; behaviour tests drive the real script through pwsh with a python
-ssh stub (no network) and skip when PowerShell is absent.
+snapshot only refreshes when every host answered).
+
+#4866 ported the live transport fix: OpenSSH-for-Windows intermittently fails
+to deliver stdin EOF to a PowerShell-default host, so the stdin bootstrap hung
+probes until the wall-clock deadline. The default transport is now stdin-free
+(gzip+base64 payload inlined into -EncodedCommand, launched with ssh -n); the
+148-char stdin bootstrap survives only as the fallback when the inline remote
+command would exceed the remote shell's character budget. Static contract
+tests run everywhere; behaviour tests drive the real script through pwsh with
+a python ssh stub (no network) and skip when PowerShell is absent.
 """
 
 from __future__ import annotations
 
+import base64
+import gzip
 import json
 import os
 import re
@@ -33,6 +42,8 @@ CMD_EXE_LIMIT = 8191
 
 PWSH = shutil.which("pwsh") or shutil.which("powershell")
 needs_pwsh = pytest.mark.skipif(PWSH is None, reason="PowerShell not available on this host")
+PS51 = shutil.which("powershell")
+needs_ps51 = pytest.mark.skipif(PS51 is None, reason="Windows PowerShell 5.1 not available on this host")
 
 FAKE_SSH = """
 import json
@@ -41,16 +52,18 @@ import sys
 import time
 
 argv = sys.argv[1:]
-host = encoded = prev = ""
-for tok in argv:
-    if tok == "-EncodedCommand":
-        encoded = "NEXT"
-    elif encoded == "NEXT":
-        encoded = tok
-    elif not tok.startswith("-") and "=" not in tok and prev != "-o":
-        host = tok
-        break
-    prev = tok
+host = ""
+rest = []
+prev = ""
+for i, tok in enumerate(argv):
+    if tok.startswith("-") or "=" in tok or prev == "-o":
+        prev = tok
+        continue
+    host = tok
+    rest = argv[i + 1:]
+    break
+command = " ".join(rest)
+encoded = command.split("-EncodedCommand", 1)[1].strip() if "-EncodedCommand" in command else ""
 stdin = sys.stdin.read()
 record = os.environ.get("FAKE_SSH_RECORD")
 if record:
@@ -72,6 +85,16 @@ print('FCLI_JSON:{"claude": true, "codex": true, "gemini": false, "agy": true, '
 def _script_text() -> str:
     assert SCRIPT_PATH.is_file(), f"{SCRIPT_PATH} must be version-controlled (issue #4843)"
     return SCRIPT_PATH.read_text(encoding="utf-8")
+
+
+def _decode_encoded_command(encoded: str) -> str:
+    return base64.b64decode(encoded).decode("utf-16-le")
+
+
+def _inline_payload(bootstrap: str) -> str:
+    match = re.search(r"FromBase64String\('([^']+)'\)", bootstrap)
+    assert match, "inline bootstrap must embed the base64 gzip payload"
+    return gzip.decompress(base64.b64decode(match.group(1))).decode("utf-8")
 
 
 def _pwsh_run(*args: str, input_text: str | None = None, check: bool = False) -> subprocess.CompletedProcess[str]:
@@ -108,7 +131,9 @@ def _run_inventory(
         f"{sys.executable},{stub}",
         *extra_args,
     ]
-    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env)
+    # stdin is closed for the pwsh process itself: the inline transport must not
+    # depend on it, and the fallback path only feeds the stub's own stdin pipe.
+    return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, input="")
 
 
 def _report_from(stdout: str) -> dict[str, Any]:
@@ -134,10 +159,27 @@ def test_script_uses_bounded_process_waits_with_kill() -> None:
 
 
 @pytest.mark.unit
-def test_script_delivers_payload_over_stdin_not_argv() -> None:
+def test_script_keeps_stdin_bootstrap_as_fallback() -> None:
     text = _script_text()
-    assert "[Console]::In.ReadToEnd()" in text, "remote bootstrap must read the probe script from stdin"
+    assert "[Console]::In.ReadToEnd()" in text, (
+        "the 148-char stdin bootstrap must survive as the budget-constrained fallback (#4866)"
+    )
     assert "-EncodedCommand" in text
+
+
+@pytest.mark.unit
+def test_script_defaults_to_stdin_free_inline_transport() -> None:
+    text = _script_text()
+    for marker in ("GZipStream", "FromBase64String", "'-n'", "RemoteArgvCharBudget"):
+        assert marker in text, f"#4866 inline transport marker {marker!r} missing from {SCRIPT_PATH.name}"
+
+
+@pytest.mark.unit
+def test_script_bounds_inline_command_below_remote_shell_limit() -> None:
+    text = _script_text()
+    default_budget = re.search(r"\[int\]\$RemoteArgvCharBudget\s*=\s*(\d+)", text)
+    assert default_budget, "script must declare a default remote-command character budget"
+    assert int(default_budget.group(1)) <= CMD_EXE_LIMIT
 
 
 @pytest.mark.unit
@@ -215,8 +257,13 @@ def test_probe_sends_hardened_argv_and_refreshes_snapshot(tmp_path: Path) -> Non
         assert option in argv, f"ssh argv lost hardening flag {option!r}"
     assert any(tok.startswith("ConnectTimeout=") for tok in argv)
     assert record["host"] == "node-alpha"
+
+    # #4866 default transport: stdin-free inline command, launched with ssh -n.
+    assert "-n" in argv, "inline probes must launch with ssh -n (never await stdin EOF)"
+    assert record["stdin"] == "", "the default probe must not depend on stdin delivery at all"
+    bootstrap = _decode_encoded_command(record["encoded_command"])
     assert len(record["encoded_command"]) < CMD_EXE_LIMIT
-    assert "Get-Command" in record["stdin"], "probe payload must travel over stdin, not argv"
+    assert "Get-Command" in _inline_payload(bootstrap), "payload must travel gzip+base64 inside the argv"
 
     assert snapshot.is_file()
     assert json.loads(snapshot.read_text(encoding="utf-8"))["complete"] is True
@@ -262,3 +309,89 @@ def test_partial_probe_preserves_snapshot_and_reports_warnings(tmp_path: Path) -
     assert "node-alpha" in report["probe_warnings"][0]
     assert report["hosts"]["node-beta"]["online"] is True
     assert snapshot.read_text(encoding="utf-8") == '{"sentinel": true}'
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_inline_bootstrap_executes_payload_without_stdin() -> None:
+    payload = "Set-Variable -Name answer -Value (40 + 2); Write-Output $answer"
+    encoded = _pwsh_run(
+        "-Command",
+        f". '{SCRIPT_PATH}'; Get-FleetCliInlineEncodedCommand -Payload '{payload}'",
+        check=True,
+    ).stdout.strip()
+    assert len(encoded) < CMD_EXE_LIMIT
+    # stdin arrives already closed: an EOF-dependent transport cannot pass this.
+    got = _pwsh_run("-EncodedCommand", encoded, input_text="", check=True)
+    assert got.stdout.strip() == "42"
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_tight_argv_budget_falls_back_to_stdin_bootstrap(tmp_path: Path) -> None:
+    snapshot = tmp_path / "fleet-cli-inventory-last.json"
+    done = _run_inventory(
+        tmp_path,
+        ["-Hosts", "node-alpha", "-RemoteArgvCharBudget", "200", "-OutFile", str(snapshot)],
+    )
+    assert done.returncode == 0, done.stderr
+    record = json.loads((tmp_path / "ssh-record.json").read_text(encoding="utf-8"))
+    assert "-n" not in record["argv"], "the stdin fallback must not add the -n flag"
+    bootstrap = _decode_encoded_command(record["encoded_command"])
+    assert bootstrap == "& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))"
+    assert "Get-Command" in record["stdin"], "budget-constrained hosts still receive the payload on stdin"
+    assert _report_from(done.stdout)["complete"] is True
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_probe_payload_never_scans_session_directories() -> None:
+    payload = _pwsh_run(
+        "-Command",
+        f". '{SCRIPT_PATH}'; New-FleetCliProbePayload -Clis @('claude')",
+        check=True,
+    ).stdout
+    for banned in ("Get-CimInstance", "session.log", "Get-Content", ".rd-sessions"):
+        assert banned not in payload, (
+            f"#4866 root cause 1: {banned!r} must not re-enter the version-controlled probe payload"
+        )
+
+
+@pytest.mark.unit
+def test_script_ships_windows_powershell_51_argv_fallback() -> None:
+    assert "Set-FleetCliArgumentList" in _script_text(), (
+        "#4866: 5.1 hosts have no ProcessStartInfo.ArgumentList; the builder must fall back"
+    )
+
+
+@needs_ps51
+@pytest.mark.unit
+def test_probe_start_survives_windows_powershell_51() -> None:
+    # The hub ships powershell.exe 5.1 where $psi.ArgumentList is null; a probe
+    # start there must build argv via the quoted fallback, not crash.
+    assert PS51 is not None
+    command = (
+        f". '{SCRIPT_PATH}'; "
+        "if (-not (Get-Command ssh -ErrorAction SilentlyContinue)) { Write-Output 'SKIP'; exit };"
+        "$probe = [System.Diagnostics.ProcessStartInfo]::new(); "
+        "Set-FleetCliArgumentList -StartInfo $probe -Arguments @('a','b c'); "
+        "$rendered = if ($null -ne $probe.ArgumentList) { ($probe.ArgumentList -join '~') } else { $probe.Arguments }; "
+        "Write-Output ('ARGS:' + $rendered); "
+        "$plan = New-FleetCliSshArgv -HostName 'node-unreachable.invalid' -SshCommand @('ssh') "
+        "-ConnectTimeoutSec 2 -RemoteShell 'powershell' -Payload 'Write-Output 1' -RemoteArgvCharBudget 8191; "
+        "try { [void](Start-FleetCliProbe -HostName 'node-unreachable.invalid' -Plan $plan); Write-Output 'STARTED' } "
+        "catch { Write-Output ('START-FAIL: ' + $_.Exception.Message) }"
+    )
+    got = subprocess.run(
+        [PS51, "-NoProfile", "-NonInteractive", "-Command", command],
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert got.returncode == 0, got.stderr
+    if "SKIP" in got.stdout:
+        pytest.skip("ssh client not available on this host")
+    assert "START-FAIL" not in got.stdout, got.stdout
+    assert "STARTED" in got.stdout
+    assert "ARGS:" in got.stdout
+    assert ('"b c"' in got.stdout) or ("b~c" in got.stdout), f"argv fallback mangled quoting: {got.stdout!r}"

@@ -82,8 +82,22 @@ def approved_chain_for_role(role_name: str) -> tuple[str, ...] | None:
     return tuple(str(p).strip() for p in raw if str(p).strip())
 
 
-def failover_steps_for_providers(providers: tuple[str, ...]) -> tuple[FailoverStep, ...]:
-    return tuple(FailoverStep(p, provider_default_model(p)) for p in providers)
+def role_provider_model(role_name: str, provider: str) -> str | None:
+    """Model for ``provider`` in ``role_name``: a ``role_provider_models`` override, else the provider default.
+
+    Reviewer routing (#4888) pins models only the review role uses (Gemini 4 Neon, Grok 4.7
+    backup), so the override is per role and never changes ``provider_models`` for other roles.
+    """
+    overrides = _config().get("role_provider_models") or {}
+    role_models = overrides.get((role_name or "").strip().lower()) if isinstance(overrides, dict) else None
+    raw = role_models.get(provider) if isinstance(role_models, dict) else None
+    if raw not in (None, "", "default"):
+        return str(raw).strip() or None
+    return provider_default_model(provider)
+
+
+def failover_steps_for_providers(providers: tuple[str, ...], role_name: str = "") -> tuple[FailoverStep, ...]:
+    return tuple(FailoverStep(p, role_provider_model(role_name, p)) for p in providers)
 
 
 def antigravity_restricted_repo_bases() -> frozenset[str]:
@@ -166,7 +180,8 @@ def enrich_role_provider_policy(data: dict[str, Any]) -> dict[str, Any]:
     out = dict(data)
     out["providers"] = list(chain)
     steps = [
-        {"provider": s.provider, **({"model": s.model} if s.model else {})} for s in failover_steps_for_providers(chain)
+        {"provider": s.provider, **({"model": s.model} if s.model else {})}
+        for s in failover_steps_for_providers(chain, name)
     ]
     retry = dict(out["retry"]) if isinstance(out.get("retry"), dict) else {}
     retry.setdefault("max_attempts", 3)

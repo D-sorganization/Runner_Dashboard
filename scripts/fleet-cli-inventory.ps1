@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-fleet-cli-inventory.ps1 - Bounded parallel fleet CLI inventory over SSH (#4843).
+fleet-cli-inventory.ps1 - Bounded parallel fleet CLI inventory over SSH (#4843, #4866).
 
 .DESCRIPTION
 Probes every fleet host in parallel for installed fleet CLI agents and prints
@@ -10,10 +10,17 @@ missing host would later read as a false went_offline transition.
 
 Hardening this replaces (the untracked OpenBot copy stalled a lane-keeper run):
 ssh runs BatchMode/ConnectTimeout/ServerAlive* so no auth prompt or half-open
-link blocks forever; the probe script travels over STDIN to a tiny
-powershell -EncodedCommand bootstrap, keeping the argv far below cmd.exe's
-8,191-character limit; every child is a System.Diagnostics.Process bounded by
-a shared wall-clock deadline and killed when it passes.
+link blocks forever; every child is a System.Diagnostics.Process bounded by a
+shared wall-clock deadline and killed when it passes.
+
+Transport (#4866): OpenSSH-for-Windows intermittently fails to deliver stdin
+EOF to a PowerShell-default remote shell, so the #4843 stdin ScriptBlock
+bootstrap hung probes until the deadline. The default transport is now
+stdin-free: the probe script travels gzip+base64 inside -EncodedCommand and
+ssh is launched with -n. Hosts whose remote command would exceed the remote
+shell's character budget keep the 148-char stdin bootstrap. Windows PowerShell
+5.1 has no ProcessStartInfo.ArgumentList, so argv falls back to a quoted
+.Arguments string there (measured live: hub probe start crashed without it).
 
 Hosts are NOT baked in (private-topology gate): pass -Hosts or -HostsFile
 (JSON array, {"hosts": [...]}, or one host per line).
@@ -34,6 +41,9 @@ param(
     [int]$RemoteTimeoutSec = 30,
     [int]$ConnectTimeoutSec = 8,
     [string]$RemoteShell = 'powershell',
+    # cmd.exe refuses remote command lines above 8,191 characters; inline
+    # transport is only chosen while the remote command stays within budget.
+    [int]$RemoteArgvCharBudget = 8191,
     # argv prefix for the ssh launcher; override in tests to inject a stub.
     [string[]]$SshCommand = @('ssh'),
     [string]$OutFile = ''
@@ -46,6 +56,51 @@ function Get-FleetCliBootstrap {
 
 function Get-FleetCliEncodedBootstrap {
     return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((Get-FleetCliBootstrap)))
+}
+
+function Get-FleetCliGzipBase64 {
+    <# #4866: compact transport for the probe payload (keeps the inline remote
+       command far below budget even with large -Clis sets). #>
+    param([string]$Text)
+    $ms = [System.IO.MemoryStream]::new()
+    $gz = [System.IO.Compression.GZipStream]::new($ms, [System.IO.Compression.CompressionMode]::Compress)
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+    $gz.Write($bytes, 0, $bytes.Length)
+    $gz.Dispose()
+    $encoded = [Convert]::ToBase64String($ms.ToArray())
+    $ms.Dispose()
+    return $encoded
+}
+
+function New-FleetCliInlineBootstrap {
+    <# Self-contained remote script: decompresses and executes the embedded
+       payload without ever awaiting stdin (#4866). #>
+    param([string]$Payload)
+    $b64 = Get-FleetCliGzipBase64 -Text $Payload
+    return "`$d=[Convert]::FromBase64String('$b64');" +
+           "`$m=[System.IO.MemoryStream]::new(`$d);" +
+           "`$g=[System.IO.Compression.GZipStream]::new(`$m,[System.IO.Compression.CompressionMode]::Decompress);" +
+           "`$r=[System.IO.StreamReader]::new(`$g,[System.Text.Encoding]::UTF8);" +
+           "& ([ScriptBlock]::Create(`$r.ReadToEnd()))"
+}
+
+function Get-FleetCliInlineEncodedCommand {
+    param([string]$Payload)
+    return [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes((New-FleetCliInlineBootstrap -Payload $Payload)))
+}
+
+function Set-FleetCliArgumentList {
+    <# Windows PowerShell 5.1 on .NET < 4.8 exposes no ProcessStartInfo.ArgumentList
+       (it reads as $null); those hosts get a CommandLineToArgvW-safe quoted
+       .Arguments string instead. #>
+    param($StartInfo, [string[]]$Arguments)
+    if ($null -ne $StartInfo.ArgumentList) {
+        foreach ($a in $Arguments) { $StartInfo.ArgumentList.Add($a) }
+        return
+    }
+    $StartInfo.Arguments = ($Arguments | ForEach-Object {
+        if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ }
+    }) -join ' '
 }
 
 function New-FleetCliProbePayload {
@@ -62,28 +117,49 @@ foreach ($cli in @(__CLIS__)) {
 }
 
 function New-FleetCliSshArgv {
-    param([string]$HostName, [string[]]$SshCommand, [int]$ConnectTimeoutSec, [string]$RemoteShell)
-    return @($SshCommand) + @(
+    <# Picks the probe transport per #4866: stdin-free inline (gzip+base64
+       -EncodedCommand + ssh -n) while the remote command stays inside the
+       shell's character budget; otherwise the 148-char stdin bootstrap of
+       #4843. Returns @{ argv = ...; stdin_payload = ... } — stdin_payload is
+       $null for inline, so no stdin write (and no EOF dependency) ever occurs. #>
+    param([string]$HostName, [string[]]$SshCommand, [int]$ConnectTimeoutSec, [string]$RemoteShell,
+          [string]$Payload, [int]$RemoteArgvCharBudget)
+    $options = @(
         '-o', 'BatchMode=yes', '-o', "ConnectTimeout=$ConnectTimeoutSec",
-        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2',
-        $HostName, $RemoteShell, '-NoProfile', '-NonInteractive',
-        '-EncodedCommand', (Get-FleetCliEncodedBootstrap)
+        '-o', 'ServerAliveInterval=5', '-o', 'ServerAliveCountMax=2'
     )
+    $inlineCommand = "$RemoteShell -NoProfile -NonInteractive -EncodedCommand " +
+        (Get-FleetCliInlineEncodedCommand -Payload $Payload)
+    if ($inlineCommand.Length -le $RemoteArgvCharBudget) {
+        return @{ argv = @($SshCommand) + $options + @('-n', $HostName, $inlineCommand); stdin_payload = $null }
+    }
+    return @{
+        argv = @($SshCommand) + $options + @(
+            $HostName, $RemoteShell, '-NoProfile', '-NonInteractive',
+            '-EncodedCommand', (Get-FleetCliEncodedBootstrap)
+        )
+        stdin_payload = $Payload
+    }
 }
 
 function Start-FleetCliProbe {
     <# Launches one bounded ssh probe; the wall-clock deadline is enforced by Complete-FleetCliProbe. #>
-    param([string]$HostName, [string[]]$SshArgv, [string]$Payload)
+    param([string]$HostName, $Plan)
+    $argv = $Plan.argv
     $psi = [System.Diagnostics.ProcessStartInfo]::new()
-    $psi.FileName = $SshArgv[0]
-    for ($i = 1; $i -lt $SshArgv.Count; $i++) { $psi.ArgumentList.Add($SshArgv[$i]) }
-    $psi.RedirectStandardInput = $psi.RedirectStandardOutput = $psi.RedirectStandardError = $true
+    $psi.FileName = $argv[0]
+    Set-FleetCliArgumentList -StartInfo $psi -Arguments @($argv[1..($argv.Count - 1)])
+    $usesStdin = $null -ne $Plan.stdin_payload
+    $psi.RedirectStandardOutput = $psi.RedirectStandardError = $true
+    $psi.RedirectStandardInput = $usesStdin
     $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
     $proc = [System.Diagnostics.Process]::new()
     $proc.StartInfo = $psi
     [void]$proc.Start()
-    $proc.StandardInput.Write($Payload)
-    $proc.StandardInput.Close()
+    if ($usesStdin) {
+        $proc.StandardInput.Write($Plan.stdin_payload)
+        $proc.StandardInput.Close()
+    }
     return @{ host = $HostName; proc = $proc; stdoutTask = $proc.StandardOutput.ReadToEndAsync(); stderrTask = $proc.StandardError.ReadToEndAsync() }
 }
 
@@ -134,16 +210,17 @@ function Complete-FleetCliProbe {
 
 function Invoke-FleetCliInventory {
     param([string[]]$Hosts, [string[]]$Clis, [int]$RemoteTimeoutSec, [int]$ConnectTimeoutSec,
-          [string]$RemoteShell, [string[]]$SshCommand)
+          [string]$RemoteShell, [string[]]$SshCommand, [int]$RemoteArgvCharBudget)
     $payload = New-FleetCliProbePayload -Clis $Clis
     $deadline = (Get-Date).AddSeconds($RemoteTimeoutSec)
     $hostsMap = [ordered]@{}
     $warnings = [System.Collections.Generic.List[string]]::new()
     $running = [ordered]@{}
     foreach ($h in $Hosts) {
-        $argv = New-FleetCliSshArgv -HostName $h -SshCommand $SshCommand -ConnectTimeoutSec $ConnectTimeoutSec -RemoteShell $RemoteShell
+        $plan = New-FleetCliSshArgv -HostName $h -SshCommand $SshCommand -ConnectTimeoutSec $ConnectTimeoutSec `
+            -RemoteShell $RemoteShell -Payload $payload -RemoteArgvCharBudget $RemoteArgvCharBudget
         try {
-            $running[$h] = Start-FleetCliProbe -HostName $h -SshArgv $argv -Payload $payload
+            $running[$h] = Start-FleetCliProbe -HostName $h -Plan $plan
         } catch {
             $hostsMap[$h] = @{ online = $false; error = "probe of '$h' could not start: $($_.Exception.Message)" }
             $warnings.Add("probe of '$h' could not start: $($_.Exception.Message)")
@@ -206,7 +283,8 @@ if (-not $hostList) {
 }
 
 $report = Invoke-FleetCliInventory -Hosts $hostList -Clis $Clis -RemoteTimeoutSec $RemoteTimeoutSec `
-    -ConnectTimeoutSec $ConnectTimeoutSec -RemoteShell $RemoteShell -SshCommand $SshCommand
+    -ConnectTimeoutSec $ConnectTimeoutSec -RemoteShell $RemoteShell -SshCommand $SshCommand `
+    -RemoteArgvCharBudget $RemoteArgvCharBudget
 
 $reportJson = ConvertTo-Json -InputObject $report -Compress -Depth 6
 Write-Output $reportJson

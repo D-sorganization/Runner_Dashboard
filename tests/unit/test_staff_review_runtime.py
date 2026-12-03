@@ -26,6 +26,14 @@ from staff.review import (
 from staff.store import RunRecord, RunStore
 
 
+def _symlink_or_skip(alias: Path, target: Path) -> None:
+    """Create ``alias`` -> ``target``; skip where the OS refuses symlinks (Windows without the privilege)."""
+    try:
+        alias.symlink_to(target)
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable on this host: {exc}")
+
+
 def _run(run_id: str, **kwargs: Any) -> RunRecord:
     defaults: dict[str, Any] = {
         "id": run_id,
@@ -427,7 +435,7 @@ def test_auto_review_dedupe_uses_database_identity_across_path_aliases(tmp_path:
     _add(seed_store, _run("run-author"), pr_number=42)
     seed_store._conn.close()
     alias = tmp_path / "runs-alias.sqlite3"
-    alias.symlink_to(db)
+    _symlink_or_skip(alias, db)
     context = multiprocessing.get_context("spawn")
     with context.Pool(2, initializer=_set_review_start_barrier, initargs=(context.Barrier(2),)) as pool:
         attempts = pool.map(_review_in_subprocess, [str(db), str(alias)])
@@ -453,7 +461,7 @@ def test_run_store_canonicalizes_alias_to_not_yet_created_database(tmp_path: Pat
     target = tmp_path / "nested" / "runs.sqlite3"
     target.parent.mkdir()
     alias = tmp_path / "runs-alias.sqlite3"
-    alias.symlink_to(target)
+    _symlink_or_skip(alias, target)
 
     store = RunStore(alias)
     try:
@@ -486,7 +494,7 @@ def test_auto_review_fails_closed_when_runner_persists_to_another_store(
 def test_auto_review_allows_distinct_store_handles_for_same_database(tmp_path: Path, auto_on: None) -> None:
     db = tmp_path / "runs.sqlite3"
     alias = tmp_path / "runs-alias.sqlite3"
-    alias.symlink_to(db)
+    _symlink_or_skip(alias, db)
     verification_store = RunStore(db)
     runner_store = RunStore(alias)
     author = _add(verification_store, _run("run-author"), pr_number=42)

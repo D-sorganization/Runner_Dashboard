@@ -21,6 +21,7 @@ from coordination.merge_shepherd_pass import plan_repo_pass
 
 from scripts import automerge_guard
 from tests.test_automerge_guard import FakeGh
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 from tests.unit.test_merge_shepherd_guard_pass_supersede_4831 import _guard_gh
 from tests.unit.test_merge_shepherd_pass import _open_pr_node
 
@@ -71,7 +72,7 @@ def _approval(at: str, head: str) -> dict[str, Any]:
         "submittedAt": at,
         "author": {"login": REVIEWER},
         "commit": {"oid": head},
-        "body": "",
+        "body": explicit_pass_body(head),
     }
 
 

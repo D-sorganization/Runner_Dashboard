@@ -57,8 +57,20 @@ _VERDICT_AT_SHA = re.compile(
     r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
     re.IGNORECASE,
 )
+#: Structured backend verdict line, mirroring ``staff.review.parse_review_verdict``.
+#: The hub relay publishes objections this way without the marker header, so a
+#: marker-only read misses a standing veto (RD#4805 replay, #4884).
+_STAFF_RESULT = re.compile(
+    r"STAFF_RESULT:\s*(?:review\s+(?P<word>approve|changes|escalate)"
+    r"|independent_review\s+(?P<std>PASS|FIX-NEEDED))"
+    r"\s+#(?P<pr>\d+)\s+@(?P<sha>[0-9a-fA-F]{7,40})\b",
+    re.IGNORECASE,
+)
+_FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
+_QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 _REVIEWER_MODEL = re.compile(
-    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}\s*\([^)]*/\s*`(?P<model>[^`]+)`",
+    rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
+    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -192,7 +204,10 @@ def parse_independent_review_comment(
     if idx < 0:
         return None
     segment = body[idx:]
-    model_match = _REVIEWER_MODEL.search(segment)
+    # The last marker block alone declares the reviewer, so a quoted earlier
+    # heading cannot lend its model and a later case-variant heading cannot
+    # hijack one (match anchors at the block start, unlike search).
+    model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
     verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
@@ -207,21 +222,94 @@ def parse_independent_review_comment(
     )
 
 
-def parse_issue_comments(comments: Sequence[Mapping[str, Any]]) -> list[IndependentHeadReview]:
+def parse_staff_result_comment(
+    body: str,
+    *,
+    pr_number: int | None = None,
+    created_at: str = "",
+    html_url: str = "",
+    reviewer_login: str = "",
+) -> IndependentHeadReview | None:
+    """Structured ``STAFF_RESULT`` verdict line without a marker header (#4884, RD#4805).
+
+    Pre: ``body`` is the comment text of an already-trusted publisher; fenced blocks
+    and quoted lines are excluded, so a relayed quotation cannot bind a verdict.
+    Post: an objection (``changes`` / ``FIX-NEEDED``) yields a blocking row whose model
+    token is the publisher's login, matching the shepherd's comment gate; an approval
+    yields a PASS row only when the App login authenticates a provider family (the hub
+    relay republishes another provider, so its bare approvals name no reviewer).
+    ``escalate`` and a line for another PR number yield nothing.
+    """
+    text = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", body or ""))
+    match = None
+    for line in reversed(text.splitlines()):
+        match = _STAFF_RESULT.search(line)
+        if match is not None:
+            break
+    if match is None:
+        return None
+    if pr_number is not None and int(match.group("pr")) != int(pr_number):
+        return None
+    word = (match.group("word") or match.group("std") or "").lower()
+    if word == "escalate":
+        return None
+    sha = match.group("sha").lower()
+    if word in {"changes", "fix-needed"}:
+        return IndependentHeadReview(
+            verdict="FIX-NEEDED",
+            head_sha=sha,
+            reviewer_model=reviewer_login,
+            created_at=created_at,
+            html_url=html_url,
+            reviewer_login=reviewer_login,
+        )
+    if not reviewer_login_family(reviewer_login):
+        return None
+    return IndependentHeadReview(
+        verdict=ACCEPT_VERDICT,
+        head_sha=sha,
+        reviewer_model=reviewer_login,
+        created_at=created_at,
+        html_url=html_url,
+        reviewer_login=reviewer_login,
+    )
+
+
+def parse_issue_comments(
+    comments: Sequence[Mapping[str, Any]], *, pr_number: int | None = None
+) -> list[IndependentHeadReview]:
     rows: list[IndependentHeadReview] = []
     for item in comments:
         if not is_trusted_independent_reviewer_comment(item):
             continue
         body = str(item.get("body") or "")
-        parsed = parse_independent_review_comment(
-            body,
-            created_at=str(item.get("created_at") or ""),
-            html_url=str(item.get("html_url") or ""),
-            reviewer_login=comment_author_login(item),
-        )
+        kwargs = {
+            "created_at": str(item.get("created_at") or ""),
+            "html_url": str(item.get("html_url") or ""),
+            "reviewer_login": comment_author_login(item),
+        }
+        parsed = parse_independent_review_comment(body, **kwargs)
+        if parsed is None:
+            parsed = parse_staff_result_comment(body, pr_number=pr_number, **kwargs)
         if parsed is not None:
             rows.append(parsed)
     return rows
+
+
+def verdict_is_independent(row: IndependentHeadReview, author_model: str) -> bool:
+    """Whether a verdict row stands independent of the PR's declared author lane.
+
+    The model string first (#4249). When the marker carries no parseable model token
+    (for example a spaced display name such as ``Gemini 4 Neon High``), the reviewer's
+    authenticated App login family decides, which is the same unforgeable axis the
+    merge shepherd gates on; a hub relay names no provider, so its unparseable-model
+    rows stay inert (AD#5933 replay, #4884).
+    """
+    if models_are_independent(author_model, row.reviewer_model):
+        return True
+    reviewer_family = reviewer_login_family(row.reviewer_login)
+    author_family = author_provider_family(author_model)
+    return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
 def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[IndependentHeadReview]:
@@ -423,7 +511,7 @@ def unresolved_veto_at_head(
         if row.verdict in VETO_VERDICTS
         and not _veto_is_retired(row, withdrawals)
         and head_sha_matches(row.head_sha, head_sha)
-        and (not author_model or models_are_independent(author_model, row.reviewer_model))
+        and (not author_model or verdict_is_independent(row, author_model))
     ]
     if not vetoes:
         return None
@@ -449,7 +537,7 @@ def latest_independent_verdict_record_at_head(
         row
         for row in reviews
         if row.verdict == ACCEPT_VERDICT
-        and models_are_independent(author_model, row.reviewer_model)
+        and verdict_is_independent(row, author_model)
         and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
         and head_sha_matches(row.head_sha, head_sha)
     ]
@@ -466,9 +554,7 @@ def latest_independent_verdict_at_head(
     author_model: str,
 ) -> tuple[str | None, str]:
     """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
-    row, detail = latest_independent_verdict_record_at_head(
-        reviews, head_sha=head_sha, author_model=author_model
-    )
+    row, detail = latest_independent_verdict_record_at_head(reviews, head_sha=head_sha, author_model=author_model)
     return (row.verdict if row is not None else None), detail
 
 

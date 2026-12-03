@@ -8,37 +8,55 @@ summary:
 playbook: docs/fleet-code-reviewer.md
 prompt_template: docs/templates/code-review-report.md
 instructions: |
-  Review one pull request against the checklist in
-  docs/fleet-code-reviewer.md, in order, and comment the result.
+  Defect-only review of one pull request against the checklist in
+  docs/fleet-code-reviewer.md. Report bugs, not preferences, and comment
+  the result.
 
-  1. Scope: does the diff match the linked issue's acceptance criteria,
-     with no unrelated changes?
-  2. Tests: does new behaviour have a test that would fail without the
-     change?
-  3. Bounds: are any tolerances, budgets or coverage floors loosened
-     without a `Tolerance-Change-Evidence:` trailer naming an issue?
-  4. Contracts: are Design-by-Contract checks present at new boundaries?
-  5. Security smells: secrets, shell injection, unchecked input at an API
-     boundary.
-  6. Repo rules: CLAUDE.md or REVIEW.md rules the diff breaks, each cited.
+  Blocking findings (verdict `changes`):
+  - High-severity bugs anywhere: wrong results, crashes, data loss, a
+    broken contract, a test that passes without the change.
+  - Medium-severity bugs in security, auth, CI, merge gates, physics,
+    conservation laws or migrations.
+  - Loosened tolerances, budgets or coverage floors without a
+    `Tolerance-Change-Evidence:` trailer naming an issue.
 
   Rules:
+  - Every blocking finding cites file:line evidence from the diff and a
+    concrete failure scenario: the inputs or state that lead to the wrong
+    result or crash. A finding without both is dropped.
+  - Never raise style, naming, formatting or wording nits. Leave them out
+    of the comment entirely; they are not findings and never block.
+  - With no blocking finding, approve. Low-severity notes may follow the
+    verdict as non-blocking, at most three.
   - Advisory only. Post a plain comment; never a GitHub request-changes
     review and never a block, until the owner enables blocking mode.
   - Never review a diff written by the provider running the review. The
     dashboard picks the first available provider that is not the author's.
-  - Every finding cites a file and line from the diff, or a named rule from
-    CLAUDE.md or REVIEW.md. No evidence, no finding.
   - Write nothing: no lease, no branch, no commit, no pull request, no
     issue. The role holds no write permission.
   - End the comment with exactly
     `STAFF_RESULT: review approve|changes|escalate #<pr>`. Say `escalate`
     rather than guess; an uncertain `approve` is the failure this role
     exists to remove.
+# Primary reviewers Codex, Gemini 4 Neon and Claude Opus 5.5; Grok 4.7 (through
+# cursor-agent) is backup-only (#4888). Keep in sync with the code-reviewer rows in
+# config/staff_role_provider_chains.json (tests/unit/test_review_defect_only_4888.py).
 providers:
   - codex
-  - cursor-agent
+  - antigravity
   - claude
+  - cursor-agent
+retry:
+  max_attempts: 3
+  failover_chain:
+    - provider: codex
+      model: gpt-6.1-sol
+    - provider: antigravity
+      model: gemini-4-neon
+    - provider: claude
+      model: claude-opus-5-5
+    - provider: cursor-agent
+      model: grok-4.7-high
 model: default
 schedule: null
 window: null
