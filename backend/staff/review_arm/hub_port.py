@@ -185,7 +185,7 @@ class RDHubPort:
     def _context(self, c: Candidate) -> Candidate:
         from staff import review  # noqa: PLC0415
 
-        blocked, approved = self.ledger.state(c.repo, c.pr, c.head_sha)
+        blocked, approved, approval_expired = self.ledger.approval_state(c.repo, c.pr, c.head_sha)
         attempts = self.ledger.attempts_at(c.repo, c.pr, c.head_sha)
         runs = self._store.list_runs_for_target(role=REVIEWER_ROLE, repo=c.repo, target_ref=f"PR #{c.pr}")
         other_review = review._already_reviewed(self._store, c.repo, c.pr, head_sha=c.head_sha)
@@ -195,6 +195,7 @@ class RDHubPort:
             held=(c.repo, c.pr) in self.holds(),
             blocked=blocked,
             approved=approved,
+            approval_expired=approval_expired,
             queued=attempts["pending"] > 0 or other_review,
             reviewed=attempts["done"] > 0 or attempts["failed"] >= 2,
             prior_runs=max(self.ledger.rounds(c.repo, c.pr), len(runs)),

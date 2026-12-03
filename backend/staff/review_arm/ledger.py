@@ -17,7 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from coordination.merge_shepherd_exact_head import HeadReviewPass
+from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head
 from staff.review_arm.policy import Candidate
 
 
@@ -141,6 +141,19 @@ class Ledger:
             return ()
         model = str(data.get("model") or "")
         return (HeadReviewPass(pr=pr, head_sha=head, verdict="approve", recorded_at=row[1], reviewer_model=model),)
+
+    def approval_state(self, repo: str, pr: int, head: str, *, now: datetime | None = None) -> tuple[bool, bool, bool]:
+        """(blocked, approved, approval_expired) at ``head``, with the armer's PASS TTL applied.
+
+        Post: ``approved`` is True only when :meth:`state` approves ``head`` and the governing
+        exact-head pass is inside the TTL, so intake never decides "arm" on evidence the
+        armer will refuse (#4807). ``approval_expired`` marks a ledger approve that aged out.
+        """
+        blocked, approved = self.state(repo, pr, head)
+        if blocked or not approved:
+            return blocked, False, False
+        fresh, _ = pass_at_head(self.review_passes(repo, pr, head), pr=pr, head_sha=head, now=now)
+        return False, fresh, not fresh
 
     def is_blocked(self, repo: str, pr: int, head: str) -> bool:
         return self.state(repo, pr, head)[0]

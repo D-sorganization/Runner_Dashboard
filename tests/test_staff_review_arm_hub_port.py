@@ -216,3 +216,27 @@ def test_hub_arm_head_with_ledger_approve_reaches_the_arm_mutation(port: tuple[R
     out = hub.arm_head("Tools", 7, HEAD, holds=frozenset())
     assert "no_exact_head_pass" not in out.detail
     assert any(call.startswith("mutation") for call in fake.calls)
+
+
+# --- RD#4807 review: an aged-out ledger approve must not loop on arm refusals ---
+
+
+def _age_verdicts(hub: RDHubPort, hours: int) -> None:
+    import sqlite3
+    from datetime import UTC, datetime, timedelta
+
+    stamp = (datetime.now(UTC) - timedelta(hours=hours)).isoformat()
+    with sqlite3.connect(hub.ledger.path) as db:
+        db.execute("UPDATE review_arm_events SET created_at=? WHERE kind='verdict'", (stamp,))
+
+
+def test_context_expires_ledger_approval_past_pass_ttl(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    from staff.review_arm.ledger import Verdict
+
+    hub, _fake = port
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "claude", "run-1", "m", summary="ok a.py:1"))
+    fresh = hub._context(Candidate("Tools", 7, HEAD))
+    assert (fresh.approved, fresh.approval_expired) == (True, False)
+    _age_verdicts(hub, 73)
+    stale = hub._context(Candidate("Tools", 7, HEAD))
+    assert (stale.approved, stale.approval_expired) == (False, True)
