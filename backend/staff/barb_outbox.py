@@ -173,25 +173,48 @@ class OutboxStore:
         """Durable incident latch. Payload is exactly ``incident_id``, ``repo``, ``alarm_tier``.
 
         Pre: all three fields non-empty and ``alarm_tier`` is ``tier1`` or ``tier2``.
-        Post: the row is ``delivered`` so :meth:`depth` is unchanged; a repeat with the same
-        payload returns ``(id, False)``; a different payload raises :class:`OutboxConflictError`.
+        Post: one transaction inserts the row already ``delivered`` (it never sits in
+        ``pending``, so :meth:`claim_due` cannot take it) and :meth:`depth` is unchanged;
+        a repeat with the same payload returns ``(id, False)``; a different payload raises
+        :class:`OutboxConflictError`.
         """
         if not incident_id or not repo or alarm_tier not in _LATCH_TIERS:
             raise ValueError("incident_id, repo and alarm_tier tier1|tier2 are required")
         payload = {"alarm_tier": alarm_tier, "incident_id": incident_id, "repo": repo}
-        row = self._latch_row(repo, incident_id)
-        if row is not None:
-            if json.loads(row["payload"]) != payload:
-                raise OutboxConflictError(f"{LATCH_KIND}/{repo}/{incident_id} v1 payload differs")
-            if row["status"] != "delivered":
-                self.mark_delivered(str(row["outbox_id"]))
-            return str(row["outbox_id"]), False
-        before = self.depth()
-        outbox_id = self.enqueue(LATCH_KIND, repo, incident_id, 1, payload, terminal=True)
-        self.mark_delivered(outbox_id)
-        if self.depth() != before:
-            raise RuntimeError("synthetic latch must not change OutboxStore.depth()")
-        return outbox_id, True
+        data = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        size = len(data.encode("utf-8"))
+        now = self.clock()
+        with immediate_txn(self._conn, self._lock) as conn:
+            row = conn.execute(
+                "SELECT outbox_id, payload, status FROM barb_outbox WHERE kind = ? AND thread_id = ? "
+                "AND run_id = ? AND version = 1",
+                (LATCH_KIND, repo, incident_id),
+            ).fetchone()
+            if row is not None:
+                if json.loads(row["payload"]) != payload:
+                    raise OutboxConflictError(f"{LATCH_KIND}/{repo}/{incident_id} v1 payload differs")
+                if row["status"] != "delivered":
+                    conn.execute(
+                        "UPDATE barb_outbox SET status = 'delivered', delivered_at = ? WHERE outbox_id = ?",
+                        (now, row["outbox_id"]),
+                    )
+                return str(row["outbox_id"]), False
+            before = int(
+                conn.execute("SELECT COUNT(*) AS n FROM barb_outbox WHERE status != 'delivered'").fetchone()["n"]
+            )
+            outbox_id = f"obx_{uuid.uuid4().hex[:16]}"
+            conn.execute(
+                "INSERT INTO barb_outbox (outbox_id, kind, thread_id, run_id, version, terminal, payload, size_bytes, "
+                "status, attempts, next_attempt_at, last_error, created_at, delivered_at) "
+                "VALUES (?, ?, ?, ?, 1, 1, ?, ?, 'delivered', 0, 0, '', ?, ?)",
+                (outbox_id, LATCH_KIND, repo, incident_id, data, size, now, now),
+            )
+            after = int(
+                conn.execute("SELECT COUNT(*) AS n FROM barb_outbox WHERE status != 'delivered'").fetchone()["n"]
+            )
+            if after != before:
+                raise RuntimeError("synthetic latch must not change OutboxStore.depth()")
+            return outbox_id, True
 
     def incident_latch_payload(self, *, incident_id: str, repo: str) -> dict[str, Any] | None:
         """Return the latched envelope, including delivered rows, or ``None``."""
@@ -213,12 +236,13 @@ class OutboxStore:
         with immediate_txn(self._conn, self._lock) as conn:
             rows = conn.execute(
                 "SELECT * FROM barb_outbox o WHERE o.status = 'pending' AND o.next_attempt_at <= ? "
+                "AND o.kind != ? "
                 "AND NOT EXISTS (SELECT 1 FROM barb_outbox d WHERE d.kind = o.kind AND d.thread_id = o.thread_id "
                 "AND d.run_id = o.run_id AND d.status = 'delivering') "
                 "AND NOT EXISTS (SELECT 1 FROM barb_outbox p WHERE p.kind = o.kind AND p.thread_id = o.thread_id "
                 "AND p.run_id = o.run_id AND p.status = 'pending' AND p.version < o.version) "
                 "ORDER BY o.created_at, o.version LIMIT ?",
-                (at, limit),
+                (at, LATCH_KIND, limit),
             ).fetchall()
             for r in rows:
                 conn.execute("UPDATE barb_outbox SET status = 'delivering' WHERE outbox_id = ?", (r["outbox_id"],))

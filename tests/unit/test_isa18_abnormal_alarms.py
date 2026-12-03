@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from staff.barb_outbox import OutboxConflictError, OutboxStore
+from staff.barb_outbox import LATCH_KIND, OutboxConflictError, OutboxStore
 from staff.conversations import ConversationStore
 from staff.isa18_abnormal_alarms import (
     HEARTBEAT_STALE_S,
@@ -594,3 +594,78 @@ def test_two_heartbeat_outages_each_notify_the_operator(tmp_path: Path, extra_he
     sweep(14, 20)
     second = [title for _topic, title, _body in notes if "heartbeat" in title.lower()]
     assert len(second) == 2
+
+
+@pytest.mark.unit
+def test_two_tier1_conditions_publish_one_wake_and_retry_the_other(tmp_path: Path) -> None:
+    """Both confirmed tier-1 conditions in one sweep must not publish twice or crash.
+
+    The second incident stays latched and unpublished so the next sweep can deliver it.
+    """
+    ctrl, _latch, wakes, _notes = _controller(tmp_path)
+    facts = _facts(
+        pulls=(
+            PullFacts(number=11, eligible_unheld=True),
+            PullFacts(number=12, stale_changes_requested_sole=True),
+        )
+    )
+    assert ctrl.evaluate(facts).wakes == ()
+    result = ctrl.evaluate(facts)
+    assert len(result.wakes) == 1
+    assert result.wakes[0].kind == "queue_starvation"
+    assert any(kind == "stale_changes_requested" and reason == "one wake per sweep" for kind, reason in result.skips)
+    retried = ctrl.evaluate(facts)
+    assert len(retried.wakes) == 1
+    assert retried.wakes[0].kind == "stale_changes_requested"
+    assert [wake.kind for wake in wakes] == ["queue_starvation", "stale_changes_requested"]
+
+
+@pytest.mark.unit
+def test_replayed_earlier_heartbeat_does_not_raise_or_rewind(tmp_path: Path) -> None:
+    """A clock-skewed or replayed heartbeat is idempotent: age clamps at 0 and the stamp stays put."""
+    ctrl, _latch, _wakes, _notes = _controller(tmp_path)
+    later = datetime(2026, 12, 1, 13, 0, tzinfo=UTC)
+    earlier = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    ctrl.observe_heartbeat(now=later)
+    ctrl.observe_heartbeat(now=earlier)
+    assert ctrl._meta_get("heartbeat") == later.isoformat()
+
+
+@pytest.mark.unit
+def test_claim_due_does_not_deliver_a_pending_incident_latch(tmp_path: Path) -> None:
+    """A synthetic latch is not a Barb run-card, even while it is still pending."""
+    box = _outbox(tmp_path)
+    incident = "isa18-queue_starvation-Runner_Dashboard-9"
+    box.enqueue(
+        LATCH_KIND,
+        "Runner_Dashboard",
+        incident,
+        1,
+        {"alarm_tier": "tier1", "incident_id": incident, "repo": "Runner_Dashboard"},
+        terminal=True,
+    )
+    assert box.claim_due(limit=5) == []
+
+
+@pytest.mark.unit
+def test_latch_acquire_survives_a_run_card_enqueued_before_delivery(tmp_path: Path) -> None:
+    """Delivering the latch must not raise when another card lands before the depth check."""
+    box = _outbox(tmp_path)
+    deliver = box.mark_delivered
+
+    def interleave(outbox_id: str, **kwargs: Any) -> None:
+        box.enqueue("run_card", "thread-1", "run-1", 1, {"n": 1})
+        deliver(outbox_id, **kwargs)
+
+    box.mark_delivered = interleave  # type: ignore[method-assign]
+    before = box.depth()
+    incident = "isa18-queue_starvation-Runner_Dashboard-2"
+    _outbox_id, created = box.acquire_incident_latch(incident_id=incident, repo="Runner_Dashboard", alarm_tier="tier1")
+    assert created is True
+    assert box.depth() == before
+    assert box.pending_for("Runner_Dashboard", incident) == []
+    assert box.incident_latch_payload(incident_id=incident, repo="Runner_Dashboard") == {
+        "alarm_tier": "tier1",
+        "incident_id": incident,
+        "repo": "Runner_Dashboard",
+    }

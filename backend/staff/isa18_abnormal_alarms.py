@@ -48,6 +48,7 @@ _FLEET = "fleet"
 _PILOT_ENV = "ISA18_PILOT_REPOS"
 _PILOT_DEFAULT = "UpstreamDrift"
 _TIER1 = frozenset({"queue_starvation", "stale_changes_requested"})
+_DEFER_ONE_WAKE = "one wake per sweep"
 _QUEUE_HEALTH = frozenset(
     {"queue_starvation", "stale_changes_requested", "manual_hold", "manual_dequeue", "bounce_limit"}
 )
@@ -267,7 +268,7 @@ class Isa18AlarmController:
                 skips.append((kind, "telemetry suppressed"))
                 continue
             if kind in _TIER1:
-                wake, skip = self._tier1(facts, kind, flags[kind], inhibited)
+                wake, skip = self._tier1(facts, kind, flags[kind], inhibited, defer_issue=bool(wakes))
                 if wake is not None:
                     wakes.append(wake)
                 if skip:
@@ -319,7 +320,9 @@ class Isa18AlarmController:
         self.evaluate(SweepFacts(_FLEET, 0, (), None, self._heartbeat_age(now), now))
         self._record_heartbeat(now)
 
-    def _tier1(self, facts: SweepFacts, kind: str, active: bool, inhibited: bool) -> tuple[WakeEnvelope | None, str]:
+    def _tier1(
+        self, facts: SweepFacts, kind: str, active: bool, inhibited: bool, *, defer_issue: bool = False
+    ) -> tuple[WakeEnvelope | None, str]:
         row = self._get(facts.repo, kind)
         if not active:
             row["bad"] = 0
@@ -370,6 +373,18 @@ class Isa18AlarmController:
                 row["skip"] = blocked
                 self._put(row)
                 return None, blocked
+        return self._publish_or_defer_tier1(facts, kind, row, incident, defer_issue=defer_issue)
+
+    def _publish_or_defer_tier1(
+        self, facts: SweepFacts, kind: str, row: dict[str, Any], incident: str, *, defer_issue: bool
+    ) -> tuple[WakeEnvelope | None, str]:
+        """Issue one tier-1 wake. A second confirmed condition stays latched for the next sweep.
+
+        Pre: ``incident`` is already stored on ``row``. Post: at most the caller publishes one
+        wake per sweep; a deferred incident is not marked delivered.
+        """
+        if defer_issue:
+            return self._defer(row, incident, _DEFER_ONE_WAKE)
         return self._issue_tier1(facts, kind, row, incident)
 
     def _blocked_note(self, facts: SweepFacts, inhibited: bool) -> str:
@@ -519,14 +534,25 @@ class Isa18AlarmController:
         raw = self._meta_get("heartbeat")
         if not raw:
             return None
-        return (now - datetime.fromisoformat(raw)).total_seconds()
+        age = (now - datetime.fromisoformat(raw)).total_seconds()
+        return 0.0 if age < 0 else age
 
     def _record_heartbeat(self, now: datetime) -> None:
-        """Persist the resumed heartbeat and re-arm its incident together."""
+        """Persist the resumed heartbeat and re-arm its incident together.
+
+        Post: the stored stamp is ``max(existing, now)``. A replayed or clock-skewed
+        earlier observation does not move it backward.
+        """
         with self._conn() as conn:
+            row = conn.execute("SELECT v FROM meta WHERE k = 'heartbeat'").fetchone()
+            stamp = now
+            if row is not None:
+                stored = datetime.fromisoformat(str(row["v"]))
+                if now <= stored:
+                    stamp = stored
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES ('heartbeat', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                (now.isoformat(),),
+                (stamp.isoformat(),),
             )
             conn.execute(
                 "UPDATE cond SET incident = '', skip = 'healthy' "
