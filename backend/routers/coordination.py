@@ -9,6 +9,8 @@ Routes (all under ``/api/coordination``):
   POST /messages            Send to a session or ``*`` (RM ``send``).
   POST /messages/ack        Acknowledge receipt (RM ``ack``).
   GET  /claims              Is ``?repo=&issue=`` leased (RM ``check_agent_claim``)?
+                           A read-only mirror shadow compare is logged beside that
+                           answer and never replaces it (#4597).
   POST /claims              Check then lease; 409 when another agent holds it.
   POST /claims/release      Release the lease (RM ``release_agent_lease``).
   GET  /jobs                Claimable work (``?repo=&limit=&include_excluded=``); read-only (epic #2781 S1).
@@ -40,10 +42,10 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from coordination import claims_shadow, postman_runner, service
 from coordination import job_releases as job_releases_mod
 from coordination import jobs as jobs_mod
 from coordination import lane_prompts as lane_prompts_mod
-from coordination import postman_runner, service
 from coordination import provider_down_markers as provider_markers_mod
 from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
@@ -168,8 +170,9 @@ async def get_claim(
     issue: int = Query(gt=0),
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
+    bare = _repo(repo) or ""
     try:
-        return await run_in_threadpool(service.check_claim, _repo(repo) or "", issue)
+        result = await run_in_threadpool(service.check_claim, bare, issue)
     except ClaimCheckUnavailable as exc:
         retry = max(1, int(exc.retry_after))
         raise HTTPException(
@@ -177,6 +180,8 @@ async def get_claim(
             detail=exc.to_detail(),
             headers={"Retry-After": str(retry)},
         ) from exc
+    await claims_shadow.observe(bare, issue, result)
+    return result
 
 
 @router.post("/claims")
