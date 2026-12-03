@@ -19,6 +19,7 @@ Replays three receipts from policy revision ``8c13ebe2``:
 from __future__ import annotations
 
 import runpy
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -228,3 +229,90 @@ def test_rd4805_staff_result_approve_from_familyless_hub_does_not_clear(reader: 
         author_model="qwen-rd-4804-review-trust",
     )
     assert reasons and "no independent exact-head verdict" in reasons[0]
+
+
+# ------------------------------------- #4885: one verdict rule for shepherd and guard
+
+AUTHOR_BOT = "d-sorgcursoragent[bot]"
+
+
+def _shepherd_ok(reviews: list[dict[str, object]], head: str, *, pr: int = 5933) -> bool:
+    """The shepherd's decision on REST-shaped reviews, translated to its GraphQL shape."""
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews, pass_at_head
+
+    graphql = [
+        {
+            "state": str(r["state"]),
+            "body": str(r["body"]),
+            "commit": {"oid": str(r["commit_id"])},
+            "submittedAt": str(r["submitted_at"]),
+            "author": {"login": str((r["user"] or {}).get("login"))},  # type: ignore[union-attr]
+        }
+        for r in reviews
+    ]
+    passes = collect_review_passes_from_github_reviews(graphql, pr, author_login=AUTHOR_BOT)
+    ok, _ = pass_at_head(passes, pr=pr, head_sha=head, now=_NOW)
+    return ok
+
+
+def _guard_ok(reader: SimpleNamespace, reviews: list[dict[str, object]], head: str) -> bool:
+    rows = reader.parse_github_reviews(reviews)
+    return reader.independent_review_hold_reason(rows, head_sha=head, author_model="cursor") == []
+
+
+def _rest_review(state: str, body: str, login: str, *, sha: str = AD_HEAD) -> dict[str, object]:
+    return {
+        "state": state,
+        "body": body,
+        "commit_id": sha,
+        "submitted_at": "2026-12-02T18:40:00Z",
+        "user": {"login": login},
+    }
+
+
+_NOW = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
+SPACED_EXPLICIT_PASS = f"## {MARKER} (Antigravity WSL / Gemini 4 Neon High)\n\n- **Verdict:** PASS@{AD_HEAD}\n"
+
+
+def test_spaced_model_explicit_pass_review_clears_both(reader: SimpleNamespace) -> None:
+    reviews = [_rest_review("APPROVED", SPACED_EXPLICIT_PASS, GEMINI_BOT)]
+    assert _shepherd_ok(reviews, AD_HEAD) is True
+    assert _guard_ok(reader, reviews, AD_HEAD) is True
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["", "Looks good to me", "**Independent review: accepted at exact head**", f"LGTM, PASS@{AD_HEAD}"],
+)
+def test_plain_github_approval_clears_neither(reader: SimpleNamespace, body: str) -> None:
+    """An APPROVED state is not evidence; only the marker verdict pinned to a commit is."""
+    reviews = [_rest_review("APPROVED", body, CLAUDE_BOT)]
+    assert _shepherd_ok(reviews, AD_HEAD) is False
+    assert _guard_ok(reader, reviews, AD_HEAD) is False
+
+
+def test_explicit_pass_pinned_to_another_commit_clears_neither(reader: SimpleNamespace) -> None:
+    body = f"## {MARKER} (desk / `claude-sonnet-4-6`)\n\nVERDICT: PASS@{'f' * 40}\n"
+    reviews = [_rest_review("APPROVED", body, CLAUDE_BOT)]
+    assert _shepherd_ok(reviews, AD_HEAD) is False
+    assert _guard_ok(reader, reviews, AD_HEAD) is False
+
+
+def test_unauthenticated_explicit_pass_clears_neither(reader: SimpleNamespace) -> None:
+    reviews = [_rest_review("APPROVED", SPACED_EXPLICIT_PASS, "random-contributor")]
+    assert _shepherd_ok(reviews, AD_HEAD) is False
+    assert _guard_ok(reader, reviews, AD_HEAD) is False
+
+
+def test_quoted_explicit_pass_clears_neither(reader: SimpleNamespace) -> None:
+    quoted = "\n".join(f"> {line}" for line in SPACED_EXPLICIT_PASS.splitlines())
+    reviews = [_rest_review("APPROVED", quoted, GEMINI_BOT)]
+    assert _shepherd_ok(reviews, AD_HEAD) is False
+
+
+def test_standing_veto_outranks_a_later_explicit_pass_in_both(reader: SimpleNamespace) -> None:
+    veto = _rest_review("CHANGES_REQUESTED", f"## {MARKER} (desk / `gpt-5.2`)\n\nFIX-NEEDED@{AD_HEAD}\n", CODEX_BOT)
+    veto["submitted_at"] = "2026-12-02T17:00:00Z"
+    reviews = [veto, _rest_review("APPROVED", SPACED_EXPLICIT_PASS, GEMINI_BOT)]
+    assert _shepherd_ok(reviews, AD_HEAD) is False
+    assert _guard_ok(reader, reviews, AD_HEAD) is False

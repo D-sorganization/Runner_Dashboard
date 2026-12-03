@@ -22,6 +22,8 @@ from coordination.merge_shepherd_exact_head import (
 )
 from coordination.merge_shepherd_pass import plan_repo_disarms, plan_repo_pass
 
+from tests.unit.exact_head_review_bodies import explicit_pass_body
+
 REPO = "D-sorganization/Runner_Dashboard"
 HEAD = "d" * 40
 AUTHOR = "d-sorgagyagent[bot]"
@@ -31,6 +33,7 @@ REVIEWER = "d-sorgcodexagent[bot]"
 def _approve_review() -> dict:
     return {
         "state": "APPROVED",
+        "body": explicit_pass_body(HEAD),
         "commit": {"oid": HEAD},
         "author": {"login": REVIEWER},
         "submittedAt": "2026-11-21T17:10:00Z",

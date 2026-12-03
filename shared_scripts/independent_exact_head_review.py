@@ -354,20 +354,6 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             html_url=html_url,
             reviewer_login=comment_author_login(item),
         )
-        if parsed is None and state == "APPROVED" and reviewer_login_family(comment_author_login(item)):
-            # A formal GitHub approval from a fleet reviewer App bot binds the shepherd
-            # even without a parseable marker body; a comment-only read contradicted it
-            # on AD#5933, where three cross-family APPROVED reviews sat on the head.
-            head_sha = str(item.get("commit_id") or "").strip()
-            if head_sha:
-                parsed = IndependentHeadReview(
-                    verdict=ACCEPT_VERDICT,
-                    head_sha=head_sha,
-                    reviewer_model=comment_author_login(item),
-                    created_at=created_at,
-                    html_url=html_url,
-                    reviewer_login=comment_author_login(item),
-                )
         if parsed is not None:
             rows.append(parsed)
     return rows

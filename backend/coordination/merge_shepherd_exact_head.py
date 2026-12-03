@@ -529,6 +529,31 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     return False
 
 
+# MIRRORED from shared_scripts.independent_exact_head_review._VERDICT_AT_SHA (#4359).
+_MARKER_VERDICT_AT_SHA = re.compile(
+    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
+
+
+def _approved_review_is_explicit_pass(body: str, commit_sha: str) -> bool:
+    """Whether an APPROVED review body carries the explicit exact-head PASS for its commit.
+
+    Pre: ``commit_sha`` is the review's own commit. Post: true only when the last
+    unquoted ``Independent Exact-Head Acceptance Review`` block's first verdict is
+    ``PASS@<sha>`` and that SHA is ``commit_sha``. A plain GitHub approval, a bare
+    ``PASS@`` without the marker, a quoted verdict or a verdict for another commit
+    proves nothing, which is the same rule ``automerge_guard`` applies through
+    ``parse_independent_review_comment`` (#4884/#4885).
+    """
+    unquoted = _strip_quoted_text(body)
+    idx = unquoted.rfind("Independent Exact-Head Acceptance Review")
+    if idx < 0:
+        return False
+    match = _MARKER_VERDICT_AT_SHA.search(unquoted[idx:])
+    return bool(match and match.group("verdict").upper() == "PASS" and head_sha_matches(match.group("sha"), commit_sha))
+
+
 def collect_review_passes_from_github_reviews(
     reviews: Sequence[Mapping[str, Any]],
     pr: int,
@@ -548,6 +573,8 @@ def collect_review_passes_from_github_reviews(
         if not sha:
             continue
         if state == "APPROVED":
+            if not _approved_review_is_explicit_pass(str(r.get("body") or ""), sha):
+                continue
             mapped = "approve"
         elif state == "CHANGES_REQUESTED":
             mapped = "reject"

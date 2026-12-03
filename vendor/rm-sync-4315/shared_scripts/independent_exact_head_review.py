@@ -100,6 +100,10 @@ def models_are_independent(author_model: str, reviewer_model: str) -> bool:
     return author != reviewer
 
 
+#: The hub App relays other providers' verdicts; trusted to publish, names no provider.
+_HUB_RELAY_LOGIN = "d-sorg-runner-dashboard[bot]"
+
+
 def reviewer_login_family(login: str) -> str:
     """Provider family of a fleet reviewer App bot; ``""`` for any other login."""
     return FLEET_REVIEWER_PROVIDER_FAMILIES.get((login or "").strip().lower(), "")
@@ -290,9 +294,12 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             continue
         if state not in {"COMMENTED", "APPROVED"} or not head_sha:
             continue
+        if not reviewer_login_family(login) and login.lower() != _HUB_RELAY_LOGIN:
+            # Only an authenticated fleet App publishes a verdict (#4885), as in the live copy.
+            continue
+        # A plain APPROVED state is not evidence: only the explicit marker verdict pinned
+        # to a commit binds, the same rule the merge shepherd applies (#4885).
         parsed = parse_independent_review_comment(body, **kwargs)
-        if parsed is None and state == "APPROVED" and reviewer_login_family(login):
-            parsed = IndependentHeadReview(verdict=ACCEPT_VERDICT, head_sha=head_sha, reviewer_model=login, **kwargs)
         if parsed is not None:
             rows.append(parsed)
     return rows
