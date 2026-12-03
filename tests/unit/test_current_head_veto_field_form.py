@@ -13,7 +13,11 @@ by ``d-sorggeneralagent[bot]``, a fleet App the guard did not trust for any verd
 
 from __future__ import annotations
 
-from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+import pytest
+from coordination.merge_shepherd_exact_head import (
+    collect_review_passes_from_comments,
+    collect_review_passes_from_github_reviews,
+)
 from coordination.merge_shepherd_pass import plan_repo_disarms
 
 from shared_scripts.independent_exact_head_review import (
@@ -168,3 +172,91 @@ def test_shepherd_ignores_field_form_veto_citing_other_commit() -> None:
 def test_shepherd_field_form_pass_is_not_a_rejection() -> None:
     passes = collect_review_passes_from_github_reviews([_graphql_review(_field_form_body(verdict="PASS"))], 5994)
     assert passes == ()
+
+
+# --- #4887 exact-head review: incidental inline mentions must not override the field form ---
+
+
+def _field_form_with_history(verdict: str = "FIX-NEEDED") -> str:
+    """A current-head field-form veto whose prose cites an earlier inline approval/retraction."""
+    return (
+        _field_form_body(verdict=verdict)
+        + "\nThe earlier review was\nPASS @"
+        + OLD_HEAD
+        + "\nand a later note read\nWITHDRAWN @"
+        + OLD_HEAD
+        + "\n"
+    )
+
+
+_GEMINI_PASS_AT_HEAD = {
+    "body": f"## Independent Exact-Head Acceptance Review (`seat` / `gemini-4-neon`) — Verdict: `PASS @{HEAD}`",
+    "created_at": "2026-12-02T16:56:48Z",
+    "user": {"login": "d-sorggeminiagent[bot]"},
+}
+
+
+@pytest.mark.parametrize("publisher", [GENERAL_BOT, "d-sorgcodexagent[bot]"])
+@pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
+def test_historical_inline_mention_cannot_hide_a_current_field_form_veto_in_a_comment(
+    publisher: str, verdict: str
+) -> None:
+    comment = {
+        "body": _field_form_with_history(verdict),
+        "created_at": "2026-12-02T17:09:17Z",
+        "user": {"login": publisher},
+    }
+    rows = [*parse_issue_comments([_GEMINI_PASS_AT_HEAD]), *parse_issue_comments([comment])]
+    assert (verdict, HEAD) in [(r.verdict, r.head_sha) for r in rows]
+    reasons = independent_review_hold_reason(rows, head_sha=HEAD, author_model=AUTHOR_MODEL)
+    assert reasons and verdict in reasons[0]
+
+
+@pytest.mark.parametrize("publisher", [GENERAL_BOT, "d-sorgcodexagent[bot]"])
+def test_historical_inline_mention_cannot_hide_a_current_field_form_veto_in_a_review(publisher: str) -> None:
+    rows = [
+        *parse_issue_comments([_GEMINI_PASS_AT_HEAD]),
+        *parse_github_reviews([_rest_review(_field_form_with_history(), login=publisher)]),
+    ]
+    reasons = independent_review_hold_reason(rows, head_sha=HEAD, author_model=AUTHOR_MODEL)
+    assert reasons and "FIX-NEEDED" in reasons[0]
+
+
+def test_shepherd_review_veto_survives_a_historical_inline_mention() -> None:
+    body = _field_form_body() + f"\nFIX-NEEDED @{OLD_HEAD} was the earlier pass.\n"
+    passes = collect_review_passes_from_github_reviews([_graphql_review(body)], 5994)
+    assert [(p.verdict, p.head_sha) for p in passes] == [("reject", HEAD)]
+
+
+# --- #4887 exact-head review: an issue-comment field-form veto must dequeue a queued PR ---
+
+
+def _graphql_comment(body: str, *, login: str = "d-sorggeneralagent") -> dict:
+    return {"body": body, "author": {"login": login}, "createdAt": "2026-12-02T17:09:17Z"}
+
+
+@pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
+def test_shepherd_binds_field_form_comment_as_rejection(verdict: str) -> None:
+    comments = [_graphql_comment(_field_form_with_history(verdict))]
+    passes = collect_review_passes_from_comments(comments, 5994, author_login="d-sorgclaudeagent")
+    assert [(p.verdict, p.head_sha) for p in passes] == [("reject", HEAD)]
+
+
+@pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
+def test_shepherd_dequeues_queued_pr_with_field_form_comment_veto(verdict: str) -> None:
+    node = _queued_node([])
+    node["comments"] = {"nodes": [_graphql_comment(_field_form_body(verdict=verdict))]}
+    disarms = plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False)
+    assert [(a.pr_number, a.kind) for a in disarms] == [(5994, "disarm")]
+
+
+def test_shepherd_field_form_comment_citing_other_commit_does_not_dequeue() -> None:
+    node = _queued_node([])
+    node["comments"] = {"nodes": [_graphql_comment(_field_form_body(sha=OLD_HEAD))]}
+    assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []
+
+
+def test_shepherd_field_form_comment_from_unauthenticated_login_does_not_dequeue() -> None:
+    node = _queued_node([])
+    node["comments"] = {"nodes": [_graphql_comment(_field_form_body(), login="someone-else")]}
+    assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []

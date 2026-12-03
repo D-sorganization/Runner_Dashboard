@@ -447,6 +447,21 @@ def collect_review_passes_from_comments(
         # This is the publisher's visible comment format, not a STAFF_RESULT line.
         if "Independent Exact-Head Acceptance Review" in unquoted:
             marker_model = _reviewer_model_from_body(unquoted)
+            # A field-form veto is the declared verdict and outranks inline prose mentions
+            # (#4887). Only an authenticated fleet App may file one on this surface.
+            field_sha = _field_form_veto_sha(unquoted)
+            if field_sha:
+                if _login_provider(reviewer_login):
+                    rows.append(
+                        HeadReviewPass(
+                            pr=pr,
+                            head_sha=field_sha,
+                            verdict="reject",
+                            recorded_at=str(c.get("createdAt") or ""),
+                            reviewer_model=marker_model or reviewer_login,
+                        )
+                    )
+                continue
             # Bold heading form (#4708): ``**Independent ... — FIX-NEEDED** @sha``.
             match = _HOLD_VERDICT_RE.search(unquoted)
             if match:
@@ -522,6 +537,10 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
 
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
+        # The field form is the declared verdict; an inline ``@sha`` in prose is narrative (#4887).
+        field_sha = _field_form_veto_sha(unquoted)
+        if field_sha:
+            return head_sha_matches(field_sha, commit_sha)
         match = re.search(
             r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
             unquoted,
@@ -529,9 +548,6 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         )
         if match:
             return head_sha_matches(match.group(1), commit_sha)
-        field_sha = _field_form_veto_sha(unquoted)
-        if field_sha:
-            return head_sha_matches(field_sha, commit_sha)
     verdict = parse_review_verdict(unquoted)
     if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)

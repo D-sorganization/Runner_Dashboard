@@ -225,7 +225,9 @@ def parse_independent_review_comment(
     # hijack one (match anchors at the block start, unlike search).
     model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = _VERDICT_AT_SHA.search(segment) or _field_form_veto(segment)
+    # The structured field-form veto is the block's declared verdict; an inline ``PASS @old``
+    # in its prose is narrative and must not outrank it (#4887 exact-head review).
+    verdict_match = _field_form_veto(segment) or _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
     verdict = verdict_match.group("verdict").upper()
