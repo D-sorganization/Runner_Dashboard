@@ -239,6 +239,23 @@ def _provider_family(provider: str) -> str:
     return PROVIDER_FAMILY.get(value, value if value in known else "")
 
 
+_HUB_RELAY_STEM = "d-sorg-runner-dashboard"
+
+
+def _authenticated_field_veto_publisher(login: str) -> bool:
+    """Whether this login may file a field-form veto on the comment surface.
+
+    Pre: ``login`` is the author in REST (``name[bot]``) or GraphQL (bare name) form.
+    Post: true for a provider App, the shared fleet App, or the hub relay. The hub names
+    no provider, so :func:`_login_provider` is empty, but admission trusts that App and a
+    veto it relays must dequeue (RD #4897). A human login is false. This does not make
+    the hub an independent approver.
+    """
+    if _login_provider(login):
+        return True
+    return login.strip().lower().removesuffix("[bot]") == _HUB_RELAY_STEM
+
+
 def _login_provider(login: str) -> str:
     """Provider provenance of a fleet App account, in either API shape.
 
@@ -451,7 +468,7 @@ def collect_review_passes_from_comments(
             # (#4887). Only an authenticated fleet App may file one on this surface.
             field_sha = _field_form_veto_sha(unquoted)
             if field_sha:
-                if _login_provider(reviewer_login):
+                if _authenticated_field_veto_publisher(reviewer_login):
                     rows.append(
                         HeadReviewPass(
                             pr=pr,
@@ -510,9 +527,10 @@ def collect_review_passes_from_comments(
     return tuple(rows)
 
 
-# MIRRORED from shared_scripts.independent_exact_head_review._FIELD_COMMIT/_FIELD_VETO: the
-# deploy artifact does not put shared_scripts on sys.path (#4359). Field-list vetoes
+# MIRRORED from shared_scripts.independent_exact_head_review._FIELD_COMMIT/_FIELD_VETO/_FIELD_META:
+# the deploy artifact does not put shared_scripts on sys.path (#4359). Field-list vetoes
 # (``- Commit: <sha>`` / ``- Verdict: FIX-NEEDED``) carry no ``@sha`` token (RM#3152, GM#5994).
+# Keep this state machine aligned with ``_paired_field_veto`` (#4897).
 _FIELD_COMMIT = re.compile(
     r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
     re.IGNORECASE | re.MULTILINE,
@@ -521,10 +539,20 @@ _FIELD_VETO = re.compile(
     r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?:FIX-NEEDED|BLOCKED)`?[ 	]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+_FIELD_META = re.compile(
+    r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*(?:[ \t_-][A-Za-z0-9]+)*[ \t]*:",
+    re.MULTILINE,
+)
 
 
 def _field_form_veto_sha(text: str) -> str:
-    """SHA of the first same-list blocking field form, ignoring fences and quotes (#4887)."""
+    """SHA of the first same-list blocking field form, ignoring fences and quotes (#4887).
+
+    Pre: fences and quotes in ``text`` are stripped before pairing.
+    Post: the commit SHA when one field list pairs ``Commit`` with ``FIX-NEEDED`` or
+    ``BLOCKED`` in either order. Metadata keys with spaces, hyphens, or underscores do
+    not split the list. Empty when the list breaks or names no blocking verdict.
+    """
     visible = _strip_quoted_text(text)
     commit = ""
     veto = False
@@ -533,13 +561,18 @@ def _field_form_veto_sha(text: str) -> str:
         if commit_match:
             if commit and veto:
                 return commit
-            commit = commit_match.group("sha")
+            sha = commit_match.group("sha")
+            # Verdict may be listed before Commit in the same field list (#4897).
+            if veto and not commit:
+                commit = sha
+                continue
+            commit = sha
             veto = False
             continue
         if _FIELD_VETO.match(line):
             veto = True
             continue
-        if not line.strip() or re.match(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", line):
+        if not line.strip() or _FIELD_META.match(line):
             continue
         if commit and veto:
             return commit

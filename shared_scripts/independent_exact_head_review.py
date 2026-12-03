@@ -306,11 +306,22 @@ def parse_staff_result_comment(
     )
 
 
-_FIELD_META = re.compile(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", re.MULTILINE)
+# A metadata key may contain spaces, hyphens, or underscores (``Reviewer model``,
+# ``Review-Pass``, ``reviewer_model``). Those fields stay inside the list (#4897).
+_FIELD_META = re.compile(
+    r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*(?:[ \t_-][A-Za-z0-9]+)*[ \t]*:",
+    re.MULTILINE,
+)
 
 
 def _paired_field_veto(segment: str) -> tuple[str, str] | None:
-    """First same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887)."""
+    """First same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887).
+
+    Pre: ``segment`` is one marker block; fenced and quoted text is discarded before pairing.
+    Post: ``(verdict, sha)`` when that list contains both a commit SHA and a blocking verdict,
+    in either order. Metadata keys stay inside the list. A non-metadata line ends it, and a
+    later commit does not borrow an earlier list's verdict.
+    """
     visible = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", segment))
     commit = ""
     verdict = ""
@@ -319,12 +330,18 @@ def _paired_field_veto(segment: str) -> tuple[str, str] | None:
         if commit_match:
             if commit and verdict:
                 return verdict, commit
-            commit = commit_match.group("sha")
+            sha = commit_match.group("sha")
+            # Verdict may be listed before Commit in the same field list (#4897).
+            if verdict and not commit:
+                commit = sha
+                continue
+            commit = sha
             verdict = ""
             continue
         veto_match = _FIELD_VETO.match(line)
         if veto_match:
-            verdict = veto_match.group("verdict").upper()
+            if not verdict:
+                verdict = veto_match.group("verdict").upper()
             continue
         if not line.strip() or _FIELD_META.match(line):
             continue

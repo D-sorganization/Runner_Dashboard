@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 from coordination.merge_shepherd_exact_head import (
+    _commented_review_is_fix_needed,
     collect_review_passes_from_comments,
     collect_review_passes_from_github_reviews,
 )
@@ -321,3 +322,85 @@ def test_veto_only_publisher_can_withdraw_its_own_veto() -> None:
     later["createdAt"] = "2026-12-02T18:09:17Z"
     node["comments"] = {"nodes": [_graphql_comment(_field_form_body()), later]}
     assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []
+
+
+# --- #4897 exact-head review: field order, metadata keys, and the hub relay ---
+
+HUB_GRAPHQL = "d-sorg-runner-dashboard"
+HUB_REST = "d-sorg-runner-dashboard[bot]"
+
+
+def _verdict_before_commit(sha: str = HEAD, verdict: str = "FIX-NEEDED") -> str:
+    """Blocking verdict listed before Commit, with only a single-word metadata field between them."""
+    return (
+        "## Independent Exact-Head Acceptance Review (gemini / `gemini-4-neon-high`)\n\n"
+        f"- Verdict: {verdict}\n"
+        "- Pass: 1\n"
+        f"- Commit: `{sha}`\n"
+    )
+
+
+def _metadata_between_fields(sha: str = HEAD, verdict: str = "FIX-NEEDED") -> str:
+    """Commit before Verdict, split by spaced, hyphenated, and underscored metadata keys."""
+    return (
+        "## Independent Exact-Head Acceptance Review (gemini / `gemini-4-neon-high`)\n\n"
+        f"- Commit: `{sha}`\n"
+        "- Reviewer model: gemini-4-neon-high\n"
+        "- Base branch: main\n"
+        "- Review-Pass: 2\n"
+        "- reviewer_model: gemini-4-neon-high\n"
+        f"- Verdict: {verdict}\n"
+    )
+
+
+def _hub_relay_field_form(sha: str = HEAD, pr: int = 5994) -> str:
+    """Hub-relayed field-form veto that also carries the inline and STAFF_RESULT lines."""
+    return (
+        "## Independent Exact-Head Acceptance Review (gemini / `gemini-4-neon-high`)\n\n"
+        f"- Commit: `{sha}`\n"
+        "- Verdict: FIX-NEEDED\n"
+        f"FIX-NEEDED @{sha}\n"
+        f"STAFF_RESULT: review changes #{pr} @{sha}\n"
+    )
+
+
+@pytest.mark.parametrize("body_for", [_verdict_before_commit, _metadata_between_fields])
+@pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
+def test_field_list_order_and_metadata_still_block_admission(body_for, verdict: str) -> None:
+    body = body_for(verdict=verdict)
+    rows = parse_github_reviews([_rest_review(body)])
+    assert [(r.verdict, r.head_sha) for r in rows] == [(verdict, HEAD)]
+    reasons = independent_review_hold_reason(rows, head_sha=HEAD, author_model=AUTHOR_MODEL)
+    assert reasons and verdict in reasons[0]
+
+
+@pytest.mark.parametrize("body_for", [_verdict_before_commit, _metadata_between_fields])
+def test_field_list_order_and_metadata_dequeue_on_both_shepherd_surfaces(body_for) -> None:
+    body = body_for()
+    assert _commented_review_is_fix_needed(body, HEAD) is True
+    passes = collect_review_passes_from_comments([_graphql_comment(body)], 5994, author_login="d-sorgclaudeagent")
+    assert [(p.verdict, p.head_sha) for p in passes] == [("reject", HEAD)]
+    review_passes = collect_review_passes_from_github_reviews([_graphql_review(body)], 5994)
+    assert [(p.verdict, p.head_sha) for p in review_passes] == [("reject", HEAD)]
+
+
+@pytest.mark.parametrize("login", [HUB_GRAPHQL, HUB_REST])
+def test_hub_relay_field_form_comment_dequeues(login: str) -> None:
+    """The hub App names no provider, but admission trusts it, so its veto must dequeue too."""
+    body = _hub_relay_field_form()
+    comment = {"body": body, "created_at": "2026-12-03T18:15:42Z", "user": {"login": HUB_REST}}
+    admitted = parse_issue_comments([comment])
+    assert [(r.verdict, r.head_sha) for r in admitted] == [("FIX-NEEDED", HEAD)]
+    passes = collect_review_passes_from_comments(
+        [_graphql_comment(body, login=login)], 5994, author_login="d-sorgclaudeagent"
+    )
+    assert [(p.verdict, p.head_sha) for p in passes] == [("reject", HEAD)]
+    node = _queued_node([])
+    node["comments"] = {"nodes": [_graphql_comment(body, login=login)]}
+    disarms = plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False)
+    assert [(a.pr_number, a.kind) for a in disarms] == [(5994, "disarm")]
+
+
+def test_reordered_field_list_from_unauthenticated_login_still_ignored() -> None:
+    rows = parse_github_reviews([_rest_review(_verdict_before_commit(), login="someone-else")])
+    assert rows == []
