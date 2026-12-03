@@ -24,6 +24,7 @@ from shared_scripts.independent_exact_head_review import (
     independent_review_hold_reason,
     parse_github_reviews,
     parse_issue_comments,
+    unresolved_veto_at_head,
 )
 
 REPO = "D-sorganization/Gasification_Model"
@@ -259,4 +260,64 @@ def test_shepherd_field_form_comment_citing_other_commit_does_not_dequeue() -> N
 def test_shepherd_field_form_comment_from_unauthenticated_login_does_not_dequeue() -> None:
     node = _queued_node([])
     node["comments"] = {"nodes": [_graphql_comment(_field_form_body(), login="someone-else")]}
+    assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []
+
+
+def _marker(verdict: str, sha: str, model: str = "") -> str:
+    heading = "## Independent Exact-Head Acceptance Review"
+    if model:
+        heading += f" (`seat` / `{model}`)"
+    return f"{heading}\n\n{verdict} @{sha}\n"
+
+
+def _comment(body: str, login: str = "d-sorgcodexagent[bot]") -> dict[str, object]:
+    return {"body": body, "created_at": "2026-12-03T07:42:35Z", "user": {"login": login}}
+
+
+@pytest.mark.parametrize("fence", [True, False])
+def test_quoted_field_list_cannot_repin_a_veto_onto_the_live_head(fence: bool) -> None:
+    old = f"- Commit: `{OLD_HEAD}`\n- Verdict: FIX-NEEDED\n"
+    quoted = f"```\n{old}```\n" if fence else "\n".join(f"> {line}" for line in old.splitlines()) + "\n"
+    body = (
+        "## Independent Exact-Head Acceptance Review (`seat` / `claude-opus-4-1`)\n\n"
+        f"- Commit: `{HEAD}`\n- Pass: 1\n- Verdict: PASS\n\n{quoted}"
+    )
+    rows = parse_issue_comments([_comment(body)])
+    assert [r for r in rows if r.head_sha == HEAD and r.verdict in {"FIX-NEEDED", "BLOCKED"}] == []
+    if fence:
+        node = _queued_node([])
+        node["comments"] = {"nodes": [_graphql_comment(body, login="d-sorgcodexagent")]}
+        assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []
+
+
+def test_separate_field_lists_do_not_share_a_commit() -> None:
+    body = (
+        "## Independent Exact-Head Acceptance Review (`seat` / `claude-opus-4-1`)\n\n"
+        f"- Commit: `{HEAD}`\n- Verdict: PASS\n\n- Commit: `{OLD_HEAD}`\n- Verdict: FIX-NEEDED\n"
+    )
+    rows = parse_issue_comments([_comment(body)])
+    assert [(r.verdict, r.head_sha) for r in rows] == [("FIX-NEEDED", OLD_HEAD)]
+    passes = collect_review_passes_from_comments(
+        [_graphql_comment(body, login="d-sorgcodexagent")], 5994, author_login="d-sorgclaudeagent"
+    )
+    assert [(p.verdict, p.head_sha) for p in passes] == [("reject", OLD_HEAD)]
+
+
+def test_veto_only_publisher_can_withdraw_its_own_veto() -> None:
+    cases = (
+        (_marker("FIX-NEEDED", HEAD, "qwen3.8-flash"), _marker("WITHDRAWN", HEAD, "qwen3.8-flash")),
+        (_field_form_body(), _marker("WITHDRAWN", HEAD)),
+    )
+    for veto, withdrawn in cases:
+        rows = parse_issue_comments(
+            [
+                {"body": veto, "created_at": "2026-12-02T17:09:17Z", "user": {"login": GENERAL_BOT}},
+                {"body": withdrawn, "created_at": "2026-12-02T18:09:17Z", "user": {"login": GENERAL_BOT}},
+            ]
+        )
+        assert unresolved_veto_at_head(rows, head_sha=HEAD, author_model=AUTHOR_MODEL) is None
+    node = _queued_node([])
+    later = _graphql_comment(_marker("WITHDRAWN", HEAD), login="d-sorggeneralagent")
+    later["createdAt"] = "2026-12-02T18:09:17Z"
+    node["comments"] = {"nodes": [_graphql_comment(_field_form_body()), later]}
     assert plan_repo_disarms(REPO, [node], skip_list=frozenset(), holds=(), live=False) == []

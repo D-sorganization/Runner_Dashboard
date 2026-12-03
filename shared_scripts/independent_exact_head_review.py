@@ -75,7 +75,8 @@ _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 #: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance
 #: reviews that never write ``FIX-NEEDED @sha`` (RM#3152, GM#5994). Only blocking verdicts are
-#: read this way, so the form can hold a head but never approve or retract anything.
+#: read this way, so the form can hold a head but never approve or retract anything. The commit
+#: and the verdict have to come from the same field list; fenced and quoted lists are ignored.
 _FIELD_COMMIT = re.compile(
     r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
     re.IGNORECASE | re.MULTILINE,
@@ -227,17 +228,24 @@ def parse_independent_review_comment(
     reviewer_model = model_match.group("model").strip() if model_match else ""
     # The structured field-form veto is the block's declared verdict; an inline ``PASS @old``
     # in its prose is narrative and must not outrank it (#4887 exact-head review).
-    verdict_match = _field_form_veto(segment) or _VERDICT_AT_SHA.search(segment)
-    if verdict_match is None:
-        return None
-    verdict = verdict_match.group("verdict").upper()
+    paired = _paired_field_veto(segment)
+    if paired is not None:
+        verdict, head_sha = paired
+    else:
+        verdict_match = _VERDICT_AT_SHA.search(segment)
+        if verdict_match is None:
+            return None
+        verdict = verdict_match.group("verdict").upper()
+        head_sha = verdict_match.group("sha")
     if verdict in VETO_VERDICTS and not reviewer_model:
         # An unnamed objection still binds: like a CHANGES_REQUESTED row it is filed under its
         # publisher, otherwise ``models_are_independent`` drops it whenever the author is known.
         reviewer_model = reviewer_login
+    elif verdict == WITHDRAWN_VERDICT and not reviewer_model and reviewer_login.lower() in VETO_ONLY_PUBLISHER_LOGINS:
+        reviewer_model = reviewer_login  # unnamed vetoes from this login are filed under it
     return IndependentHeadReview(
         verdict=verdict,
-        head_sha=_head_sha_of(verdict_match, segment),
+        head_sha=head_sha,
         reviewer_model=reviewer_model,
         created_at=created_at,
         html_url=html_url,
@@ -298,19 +306,33 @@ def parse_staff_result_comment(
     )
 
 
-def _field_form_veto(segment: str) -> re.Match[str] | None:
-    """The field-list veto in ``segment`` when it also names the commit it judged, else ``None``."""
-    if _FIELD_COMMIT.search(segment) is None:
-        return None
-    return _FIELD_VETO.search(segment)
+_FIELD_META = re.compile(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", re.MULTILINE)
 
 
-def _head_sha_of(verdict_match: re.Match[str], segment: str) -> str:
-    """SHA bound to a verdict: inline ``@sha``, or the block's ``Commit:`` field for the field form."""
-    if "sha" in verdict_match.re.groupindex:
-        return verdict_match.group("sha")
-    commit = _FIELD_COMMIT.search(segment)
-    return commit.group("sha") if commit else ""
+def _paired_field_veto(segment: str) -> tuple[str, str] | None:
+    """First same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887)."""
+    visible = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", segment))
+    commit = ""
+    verdict = ""
+    for line in visible.splitlines():
+        commit_match = _FIELD_COMMIT.match(line)
+        if commit_match:
+            if commit and verdict:
+                return verdict, commit
+            commit = commit_match.group("sha")
+            verdict = ""
+            continue
+        veto_match = _FIELD_VETO.match(line)
+        if veto_match:
+            verdict = veto_match.group("verdict").upper()
+            continue
+        if not line.strip() or _FIELD_META.match(line):
+            continue
+        if commit and verdict:
+            return verdict, commit
+        commit = ""
+        verdict = ""
+    return (verdict, commit) if commit and verdict else None
 
 
 def _parse_published_verdict(
@@ -318,7 +340,8 @@ def _parse_published_verdict(
 ) -> IndependentHeadReview | None:
     """Verdict row from a comment or review, honoured only for an authenticated fleet publisher.
 
-    Trusted publishers contribute every verdict; veto-only publishers contribute objections alone.
+    Trusted publishers contribute every verdict. Veto-only publishers contribute objections
+    and their own retractions, never approvals.
     With ``staff_result`` an unmarked ``STAFF_RESULT`` line is read as a fallback (#4884).
     """
     login = comment_author_login(item)
@@ -332,7 +355,7 @@ def _parse_published_verdict(
         parsed = parse_staff_result_comment(
             body, pr_number=pr_number, created_at=created_at, html_url=html_url, reviewer_login=login
         )
-    if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS):
+    if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
         return None
     return parsed
 

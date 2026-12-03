@@ -469,17 +469,19 @@ def collect_review_passes_from_comments(
                 verdict_word = (match.group(1) if plain else match.group(3)).upper()
                 sha = match.group(2) if plain else match.group(4)
                 if verdict_word == "WITHDRAWN":
-                    # A retraction is neither an approval nor an objection; it only
-                    # retires the same reviewer's standing veto (pass_at_head, #4778).
-                    # The shared bot login names no model, so an unnamed retraction
-                    # retires nothing (#4782).
+                    # A retraction only retires that reviewer's veto (#4778). An unnamed
+                    # retraction from a provider bot retires nothing (#4782); the veto-only
+                    # fleet App files unnamed objections under its login, so match that (#4887).
+                    retraction_model = marker_model
+                    if not retraction_model and _login_provider(reviewer_login) == "fleet":
+                        retraction_model = reviewer_login
                     rows.append(
                         HeadReviewPass(
                             pr=pr,
                             head_sha=sha,
                             verdict="withdraw",
                             recorded_at=str(c.get("createdAt") or ""),
-                            reviewer_model=marker_model,
+                            reviewer_model=retraction_model,
                         )
                     )
                     continue
@@ -522,11 +524,28 @@ _FIELD_VETO = re.compile(
 
 
 def _field_form_veto_sha(text: str) -> str:
-    """The ``Commit:`` SHA of a field-list blocking verdict in ``text``, or ``""`` when there is none."""
-    commit = _FIELD_COMMIT.search(text)
-    if commit is None or _FIELD_VETO.search(text) is None:
-        return ""
-    return commit.group("sha")
+    """SHA of the first same-list blocking field form, ignoring fences and quotes (#4887)."""
+    visible = _strip_quoted_text(text)
+    commit = ""
+    veto = False
+    for line in visible.splitlines():
+        commit_match = _FIELD_COMMIT.match(line)
+        if commit_match:
+            if commit and veto:
+                return commit
+            commit = commit_match.group("sha")
+            veto = False
+            continue
+        if _FIELD_VETO.match(line):
+            veto = True
+            continue
+        if not line.strip() or re.match(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", line):
+            continue
+        if commit and veto:
+            return commit
+        commit = ""
+        veto = False
+    return commit if commit and veto else ""
 
 
 def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
