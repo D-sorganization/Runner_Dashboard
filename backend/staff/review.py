@@ -171,19 +171,24 @@ def select_reviewer_provider(
     role_providers: list[str] | None = None,
     *,
     role_spec: Any = None,
+    repo: str = "",
 ) -> ReviewSelection:
     """Pick the first provider in the role failover chain that is not the PR author.
 
     Walks ``retry.failover_chain`` order when ``role_spec`` is set, else ``role_providers``.
     If only the author's provider family remains, uses an alternate model and flags same-provider.
+    Post: never returns ``antigravity`` for a repo where Gemini is restricted (#4888).
     """
     from staff.provider_failover_config import resolve_failover_chain
+    from staff.role_provider_chains import is_antigravity_restricted_repo
 
     chain: tuple[Any, ...] = ()
     healthy = list(role_providers or []) if role_providers else None
+    if healthy is not None and is_antigravity_restricted_repo(repo):
+        healthy = [p for p in healthy if p != "antigravity"]
     if role_spec is not None:
         skip = frozenset({author_provider}) if author_provider else None
-        chain = resolve_failover_chain(role_spec, skip_providers=skip)
+        chain = resolve_failover_chain(role_spec, skip_providers=skip, repo=repo)
         if healthy is not None:
             allowed = frozenset(healthy)
             chain = tuple(s for s in chain if s.provider in allowed)
@@ -427,7 +432,7 @@ def prepare_review_params(
                 skipped,
             )
             clean_params["skipped_providers"] = skipped
-        sel = select_reviewer_provider(author, healthy, role_spec=role_spec)
+        sel = select_reviewer_provider(author, healthy, role_spec=role_spec, repo=repo)
         clean_params["provider"] = sel.provider
         if sel.model:
             clean_params["model"] = sel.model

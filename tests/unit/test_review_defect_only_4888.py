@@ -130,3 +130,23 @@ def test_bundled_role_instructions_are_defect_only(phrase: str) -> None:
 def test_dispatch_prompt_keeps_verdict_contract() -> None:
     prompt = prepare_review_params({"repo": "Runner_Dashboard", "pr": 7, "provider": "codex"})["prompt"]
     assert "STAFF_RESULT: review approve|changes|escalate #7 @<head_sha7>" in prompt
+
+
+@pytest.mark.parametrize("repo", ["Gasification_Model", "D-sorganization/SBIR_Phase2"])
+def test_restricted_repo_never_routes_review_to_antigravity(repo: str) -> None:
+    """Gemini/antigravity must not see restricted repos, even as the next reviewer after Codex."""
+    spec = _rm_reviewer_spec()
+    sel = select_reviewer_provider("codex", list(spec.providers), role_spec=spec, repo=repo)
+    assert (sel.provider, sel.model) == ("claude", "claude-opus-5-5")
+    bare = select_reviewer_provider("codex", list(DEFAULT_REVIEWER_PROVIDERS), repo=repo)
+    assert bare.provider == "claude"
+
+
+def test_prepare_review_params_honours_restricted_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    import staff.review as review
+
+    monkeypatch.setattr(review, "detect_author_provider", lambda **_: "codex")
+    monkeypatch.setattr(review, "_fail_fast_unhealthy_providers", lambda c: (c, []))
+    roster = {"code-reviewer": _rm_reviewer_spec()}
+    params = prepare_review_params({"repo": "Gasification_Model", "pr": 3}, roster=roster)
+    assert params["provider"] == "claude"
