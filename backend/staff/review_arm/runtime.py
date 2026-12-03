@@ -166,12 +166,14 @@ def start_review_arm(loop: asyncio.AbstractEventLoop | None = None, *, machine: 
             target=_loop_body, args=(service, settings.interval_seconds), name="review-arm", daemon=True
         )
         _thread.start()
-        # #4750: SIGTERM must end the loop instead of letting it dispatch cycles into the kill window.
-        graceful_shutdown.register_shutdown_hook("review-arm", stop_review_arm)
         log.info(
             "review-arm started on %s: dry_run=%s interval=%ss", machine, settings.dry_run, settings.interval_seconds
         )
-        return True
+    # #4750: SIGTERM must end the loop instead of letting it dispatch cycles into the kill window.
+    # Registered outside ``_lock``: once the sweep has begun the hook runs immediately, and
+    # ``stop_review_arm`` takes ``_lock``, which is not reentrant.
+    graceful_shutdown.register_shutdown_hook("review-arm", stop_review_arm)
+    return True
 
 
 def stop_review_arm(timeout: float = 5.0) -> None:
