@@ -493,6 +493,27 @@ def collect_review_passes_from_comments(
     return tuple(rows)
 
 
+# MIRRORED from shared_scripts.independent_exact_head_review._FIELD_COMMIT/_FIELD_VETO: the
+# deploy artifact does not put shared_scripts on sys.path (#4359). Field-list vetoes
+# (``- Commit: <sha>`` / ``- Verdict: FIX-NEEDED``) carry no ``@sha`` token (RM#3152, GM#5994).
+_FIELD_COMMIT = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIELD_VETO = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?:FIX-NEEDED|BLOCKED)`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _field_form_veto_sha(text: str) -> str:
+    """The ``Commit:`` SHA of a field-list blocking verdict in ``text``, or ``""`` when there is none."""
+    commit = _FIELD_COMMIT.search(text)
+    if commit is None or _FIELD_VETO.search(text) is None:
+        return ""
+    return commit.group("sha")
+
+
 def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     """Structured blocking verdicts (FIX-NEEDED or BLOCKED) at ``commit_sha``, not quoted mentions (#4778)."""
     if not body:
@@ -508,6 +529,9 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         )
         if match:
             return head_sha_matches(match.group(1), commit_sha)
+        field_sha = _field_form_veto_sha(unquoted)
+        if field_sha:
+            return head_sha_matches(field_sha, commit_sha)
     verdict = parse_review_verdict(unquoted)
     if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
