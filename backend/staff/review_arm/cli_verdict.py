@@ -49,7 +49,7 @@ def _repository_slug(repo: str) -> str:
     slug = name if separator else owner
     if separator and owner != ORG:
         raise ValueError("repository outside configured organization scope")
-    if not _SLUG_RE.fullmatch(slug):
+    if slug in {".", ".."} or not _SLUG_RE.fullmatch(slug):
         raise ValueError("repository slug is invalid")
     return slug
 

@@ -51,10 +51,10 @@ async def post_direct_cli_verdict(
             fetch_head=fetch_pull_head_sha,
             publish=publish_independent_exact_head_verdict,
         )
-    except ValueError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except VerdictContextMismatch as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except VerdictPostError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return receipt_payload(receipt)

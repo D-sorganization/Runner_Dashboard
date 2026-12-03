@@ -108,6 +108,7 @@ def test_head_mismatch_publishes_nothing() -> None:
         ("Runner_Dashboard", "", PASS_LINE),
         ("Runner_Dashboard", "claude sonnet", PASS_LINE),
         ("../Runner_Dashboard", "claude-sonnet-4-6", PASS_LINE),
+        ("..", "claude-sonnet-4-6", PASS_LINE),
     ],
 )
 def test_rejects_invalid_inputs_before_fetch(repo: str, model: str, line: str) -> None:
@@ -129,6 +130,7 @@ def test_rejects_invalid_inputs_before_fetch(repo: str, model: str, line: str) -
 def test_route_posts_the_receipt_for_staff_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
     from identity import Principal, require_scope
     from routers import staff_review_arm
+    from staff.independent_exact_head_verdict import VerdictContextMismatch
 
     app = FastAPI()
     app.include_router(staff_review_arm.router)
@@ -143,21 +145,19 @@ def test_route_posts_the_receipt_for_staff_dispatch(monkeypatch: pytest.MonkeyPa
         return CliVerdictReceipt(verdict="PASS", pr_number=4858, head_sha=HEAD, repo="Runner_Dashboard")
 
     monkeypatch.setattr(staff_review_arm, "accept_direct_cli_verdict", fake_accept)
+    payload = {"repo": "Runner_Dashboard", "result": PASS_LINE, "reviewer_model": "claude-sonnet-4-6"}
     with TestClient(app) as client:
-        response = client.post(
-            "/api/staff/review-arm/verdicts",
-            json={
-                "repo": "Runner_Dashboard",
-                "result": PASS_LINE,
-                "reviewer_model": "claude-sonnet-4-6",
-            },
-        )
-    assert response.status_code == 200
-    body = response.json()
-    assert body["verdict"] == "PASS"
-    assert body["head_sha"] == HEAD
-    assert body["armed"] is False
-    assert seen["result_line"] == PASS_LINE
+        response = client.post("/api/staff/review-arm/verdicts", json=payload)
+        assert response.status_code == 200
+        body = response.json()
+        assert body["verdict"] == "PASS" and body["head_sha"] == HEAD and body["armed"] is False
+        assert seen["result_line"] == PASS_LINE
+
+        def raise_mismatch(**_kw: Any) -> Any:
+            raise VerdictContextMismatch("stale")
+
+        monkeypatch.setattr(staff_review_arm, "accept_direct_cli_verdict", raise_mismatch)
+        assert client.post("/api/staff/review-arm/verdicts", json=payload).status_code == 409
 
 
 def test_route_rejects_an_unauthenticated_caller() -> None:
