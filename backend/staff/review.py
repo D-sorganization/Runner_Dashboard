@@ -373,6 +373,24 @@ def _fail_fast_unhealthy_providers(candidates: list[str]) -> tuple[list[str], li
     return select_available_reviewer(candidates, unhealthy)
 
 
+def _drop_restricted_explicit_provider(clean_params: dict[str, Any], repo: str) -> None:
+    """Drop a caller-supplied ``antigravity`` reviewer for a Gemini-restricted repo (#4888).
+
+    Post: for a restricted ``repo``, ``provider`` (and its ``model``) is removed and
+    ``rejected_provider`` records it, so selection re-runs with the restricted-repo
+    filter. Any other provider, or any unrestricted repo, is left untouched.
+    """
+    from staff.role_provider_chains import is_antigravity_restricted_repo
+
+    explicit = str(clean_params.get("provider") or "").strip().lower()
+    if explicit != "antigravity" or not is_antigravity_restricted_repo(repo):
+        return
+    log.warning("review dispatch: ignoring explicit provider 'antigravity' for restricted repo %s (#4888)", repo)
+    clean_params.pop("provider", None)
+    clean_params.pop("model", None)
+    clean_params["rejected_provider"] = "antigravity"
+
+
 def prepare_review_params(
     params: dict[str, Any],
     default_role: str = REVIEWER_ROLE,
@@ -411,6 +429,7 @@ def prepare_review_params(
         # resolve_dispatch_bundle() would miss it; request it by name instead (#3618).
         clean_params["skill"] = "fleet-review"
 
+    _drop_restricted_explicit_provider(clean_params, repo)
     if not clean_params.get("provider"):
         branch = str(clean_params.get("branch") or clean_params.get("head_ref") or "")
         author = (
