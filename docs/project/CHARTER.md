@@ -39,6 +39,7 @@ Provide a unified, secure web control console and AI Staff Console for the D-sor
 | F18 | Offline Release Artifact Pipeline       | parked      | #1085    | Checksummed bundle distribution bypassing machine-local npm installs.     |
 | DV-#2613 | Security scanner: real scan-VM end-to-end validation | parked | - | DV-#2613: [plan](../operations/security-scanning.md); catalog [`deferred-validation.json`](../planning/deferred-validation.json); external prerequisites (dedicated scan VM) unavailable. |
 | DV-#2511 | Fleet-decision panel preset: live hub run with Barb turnover | parked | - | DV-#2511: [plan](../agents/issue-specs/2511-fleet-decision-preset.md); catalog [`deferred-validation.json`](../planning/deferred-validation.json); needs a live hub run by an operator. |
+| DV-#4312 | Per-runner resource shaping: live single-host go/no-go measurement | parked | - | DV-#4312: [plan](../runbooks/resource-shaping-trial.md); catalog [`deferred-validation.json`](../planning/deferred-validation.json); needs an operator-approved trial host and two 7-day measurement windows. |
 
 ## Links
 
