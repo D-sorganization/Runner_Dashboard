@@ -125,6 +125,13 @@ def test_exact_head_approval_arms_only_when_checks_green():
     assert decide(candidate(approved=True, checks_green=False)).action == "skip"
 
 
+def test_expired_exact_head_approval_escalates_instead_of_arming():
+    """RD#4807: an approve past the armer's PASS TTL must not decide "arm" every scan."""
+    decision = decide(candidate(approval_expired=True, reviewed=True))
+    assert (decision.action, decision.reason) == ("escalate", "exact_head_approval_expired")
+    assert decide(candidate(approval_expired=True, checks_green=False)).action == "skip"
+
+
 def test_queued_head_skipped_and_new_head_can_be_reviewed():
     assert decide(candidate(queued=True)).reason == "already_reviewed_or_queued"
     assert decide(candidate()).action == "review"
