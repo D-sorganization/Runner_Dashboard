@@ -13,7 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-HEAD = "5c9d3e08372619773a81dc983a72dccbf7995d0d"
+HEAD = "a" * 40
 PASS_LINE = f"STAFF_RESULT: independent_review PASS #4858 @{HEAD}"
 FIX_LINE = f"done\nSTAFF_RESULT: independent_review FIX-NEEDED #4858 @{HEAD}\n"
 
@@ -94,7 +94,7 @@ def test_head_mismatch_publishes_nothing() -> None:
             repo="Runner_Dashboard",
             result_line=PASS_LINE,
             reviewer_model="claude-sonnet-4-6",
-            fetch_head=lambda _repo, _pr: "a" * 40,
+            fetch_head=lambda _repo, _pr: "b" * 40,
             publish=lambda **kwargs: published.append(kwargs),
         )
     assert published == []
