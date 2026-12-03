@@ -5218,6 +5218,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/staff/review-arm/verdicts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Direct Cli Verdict
+         * @description Publish a direct-CLI independent-review verdict. Does not arm the pull request.
+         */
+        post: operations["post_direct_cli_verdict_api_staff_review_arm_verdicts_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/staff/roles": {
         parameters: {
             query?: never;
@@ -10769,6 +10789,18 @@ export interface components {
             runners?: {
                 [key: string]: unknown;
             }[] | null;
+        };
+        /**
+         * DirectCliVerdictRequest
+         * @description One desk-CLI ``STAFF_RESULT`` line. The head and PR come from that line.
+         */
+        DirectCliVerdictRequest: {
+            /** Repo */
+            repo: string;
+            /** Result */
+            result: string;
+            /** Reviewer Model */
+            reviewer_model: string;
         };
         /**
          * DirectiveBody
@@ -22277,6 +22309,41 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    post_direct_cli_verdict_api_staff_review_arm_verdicts_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DirectCliVerdictRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

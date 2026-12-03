@@ -2303,6 +2303,33 @@
         "title": "DetectStalledRequest",
         "type": "object"
       },
+      "DirectCliVerdictRequest": {
+        "additionalProperties": false,
+        "description": "One desk-CLI ``STAFF_RESULT`` line. The head and PR come from that line.",
+        "properties": {
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          },
+          "result": {
+            "maxLength": 60000,
+            "minLength": 1,
+            "title": "Result",
+            "type": "string"
+          },
+          "reviewer_model": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Reviewer Model",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "result", "reviewer_model"],
+        "title": "DirectCliVerdictRequest",
+        "type": "object"
+      },
       "DirectiveBody": {
         "description": "One directive as sent by an operator or agent. DbC: the JSON shape of ``priorities.directives.Directive``.",
         "properties": {
@@ -22117,6 +22144,56 @@
           }
         ],
         "summary": "Review Arm Status",
+        "tags": ["staff"]
+      }
+    },
+    "/api/staff/review-arm/verdicts": {
+      "post": {
+        "description": "Publish a direct-CLI independent-review verdict. Does not arm the pull request.",
+        "operationId": "post_direct_cli_verdict_api_staff_review_arm_verdicts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectCliVerdictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Direct Cli Verdict Api Staff Review Arm Verdicts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Post Direct Cli Verdict",
         "tags": ["staff"]
       }
     },

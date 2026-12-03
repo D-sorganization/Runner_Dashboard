@@ -1,0 +1,10 @@
+---
+issue: 3143
+summary: "Direct CLI sessions can POST an independent-review STAFF_RESULT; review-arm publishes it at the live head and does not arm (Repository_Management#3143)."
+dl_state: "in_review"
+next_step: "Independent exact-head review, then merge."
+title: "Direct CLI independent-review intake"
+owner: "d-sorggeneralagent[bot]"
+branch: "cursor/rm-3143-cli-verdict-intake"
+paths: "`backend/routers/staff_review_arm.py`, `backend/staff/review_arm/cli_verdict.py`, `frontend/src/lib/openapi.json`"
+---
