@@ -25,6 +25,11 @@ FLEET_REVIEWER_PROVIDER_FAMILIES: dict[str, str] = {
 
 TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN, *FLEET_REVIEWER_PROVIDER_FAMILIES})
 
+#: Fleet Apps whose *objections* are authenticated but whose approvals are not. Every lane can
+#: publish through the shared fleet bot, so its PASS names no provider and stays untrusted
+#: (#4323); a FIX-NEEDED it files is still a real veto and must hold the head (RM#3152, GM#5994).
+VETO_ONLY_PUBLISHER_LOGINS = frozenset({"d-sorggeneralagent[bot]"})
+
 #: Provider ids and lane-id words that name a family, mirroring ``staff.review.PROVIDER_FAMILY``.
 #: The backend copy cannot import this module and this one cannot import the backend (#4359),
 #: so the vocabulary is duplicated here and pinned by a test rather than shared.
@@ -68,6 +73,18 @@ _STAFF_RESULT = re.compile(
 )
 _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
+#: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance
+#: reviews that never write ``FIX-NEEDED @sha`` (RM#3152, GM#5994). Only blocking verdicts are
+#: read this way, so the form can hold a head but never approve or retract anything. The commit
+#: and the verdict have to come from the same field list; fenced and quoted lists are ignored.
+_FIELD_COMMIT = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIELD_VETO = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?P<verdict>FIX-NEEDED|BLOCKED)`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 _REVIEWER_MODEL = re.compile(
     rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
     r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
@@ -209,12 +226,26 @@ def parse_independent_review_comment(
     # hijack one (match anchors at the block start, unlike search).
     model_match = _REVIEWER_MODEL.match(segment)
     reviewer_model = model_match.group("model").strip() if model_match else ""
-    verdict_match = _VERDICT_AT_SHA.search(segment)
-    if verdict_match is None:
-        return None
+    # The structured field-form veto is the block's declared verdict; an inline ``PASS @old``
+    # in its prose is narrative and must not outrank it (#4887 exact-head review).
+    paired = _paired_field_veto(segment)
+    if paired is not None:
+        verdict, head_sha = paired
+    else:
+        verdict_match = _VERDICT_AT_SHA.search(segment)
+        if verdict_match is None:
+            return None
+        verdict = verdict_match.group("verdict").upper()
+        head_sha = verdict_match.group("sha")
+    if verdict in VETO_VERDICTS and not reviewer_model:
+        # An unnamed objection still binds: like a CHANGES_REQUESTED row it is filed under its
+        # publisher, otherwise ``models_are_independent`` drops it whenever the author is known.
+        reviewer_model = reviewer_login
+    elif verdict == WITHDRAWN_VERDICT and not reviewer_model and reviewer_login.lower() in VETO_ONLY_PUBLISHER_LOGINS:
+        reviewer_model = reviewer_login  # unnamed vetoes from this login are filed under it
     return IndependentHeadReview(
-        verdict=verdict_match.group("verdict").upper(),
-        head_sha=verdict_match.group("sha"),
+        verdict=verdict,
+        head_sha=head_sha,
         reviewer_model=reviewer_model,
         created_at=created_at,
         html_url=html_url,
@@ -275,22 +306,68 @@ def parse_staff_result_comment(
     )
 
 
+_FIELD_META = re.compile(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", re.MULTILINE)
+
+
+def _paired_field_veto(segment: str) -> tuple[str, str] | None:
+    """First same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887)."""
+    visible = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", segment))
+    commit = ""
+    verdict = ""
+    for line in visible.splitlines():
+        commit_match = _FIELD_COMMIT.match(line)
+        if commit_match:
+            if commit and verdict:
+                return verdict, commit
+            commit = commit_match.group("sha")
+            verdict = ""
+            continue
+        veto_match = _FIELD_VETO.match(line)
+        if veto_match:
+            verdict = veto_match.group("verdict").upper()
+            continue
+        if not line.strip() or _FIELD_META.match(line):
+            continue
+        if commit and verdict:
+            return verdict, commit
+        commit = ""
+        verdict = ""
+    return (verdict, commit) if commit and verdict else None
+
+
+def _parse_published_verdict(
+    item: Mapping[str, Any], *, created_at: str, pr_number: int | None = None, staff_result: bool = False
+) -> IndependentHeadReview | None:
+    """Verdict row from a comment or review, honoured only for an authenticated fleet publisher.
+
+    Trusted publishers contribute every verdict. Veto-only publishers contribute objections
+    and their own retractions, never approvals.
+    With ``staff_result`` an unmarked ``STAFF_RESULT`` line is read as a fallback (#4884).
+    """
+    login = comment_author_login(item)
+    trusted = is_trusted_independent_reviewer_comment(item)
+    if not trusted and login.lower() not in VETO_ONLY_PUBLISHER_LOGINS:
+        return None
+    body = str(item.get("body") or "")
+    html_url = str(item.get("html_url") or "")
+    parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url, reviewer_login=login)
+    if parsed is None and staff_result:
+        parsed = parse_staff_result_comment(
+            body, pr_number=pr_number, created_at=created_at, html_url=html_url, reviewer_login=login
+        )
+    if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
+        return None
+    return parsed
+
+
 def parse_issue_comments(
     comments: Sequence[Mapping[str, Any]], *, pr_number: int | None = None
 ) -> list[IndependentHeadReview]:
     rows: list[IndependentHeadReview] = []
     for item in comments:
-        if not is_trusted_independent_reviewer_comment(item):
-            continue
-        body = str(item.get("body") or "")
-        kwargs = {
-            "created_at": str(item.get("created_at") or ""),
-            "html_url": str(item.get("html_url") or ""),
-            "reviewer_login": comment_author_login(item),
-        }
-        parsed = parse_independent_review_comment(body, **kwargs)
-        if parsed is None:
-            parsed = parse_staff_result_comment(body, pr_number=pr_number, **kwargs)
+        parsed = _parse_published_verdict(
+            item, created_at=str(item.get("created_at") or ""), pr_number=pr_number, staff_result=True
+        )
         if parsed is not None:
             rows.append(parsed)
     return rows
@@ -346,14 +423,9 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
                 )
             )
             continue
-        if state not in {"COMMENTED", "APPROVED"} or not is_trusted_independent_reviewer_comment(item):
+        if state not in {"COMMENTED", "APPROVED"}:
             continue
-        parsed = parse_independent_review_comment(
-            body,
-            created_at=created_at,
-            html_url=html_url,
-            reviewer_login=comment_author_login(item),
-        )
+        parsed = _parse_published_verdict(item, created_at=created_at)
         if parsed is not None:
             rows.append(parsed)
     return rows

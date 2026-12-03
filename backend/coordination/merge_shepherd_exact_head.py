@@ -447,6 +447,21 @@ def collect_review_passes_from_comments(
         # This is the publisher's visible comment format, not a STAFF_RESULT line.
         if "Independent Exact-Head Acceptance Review" in unquoted:
             marker_model = _reviewer_model_from_body(unquoted)
+            # A field-form veto is the declared verdict and outranks inline prose mentions
+            # (#4887). Only an authenticated fleet App may file one on this surface.
+            field_sha = _field_form_veto_sha(unquoted)
+            if field_sha:
+                if _login_provider(reviewer_login):
+                    rows.append(
+                        HeadReviewPass(
+                            pr=pr,
+                            head_sha=field_sha,
+                            verdict="reject",
+                            recorded_at=str(c.get("createdAt") or ""),
+                            reviewer_model=marker_model or reviewer_login,
+                        )
+                    )
+                continue
             # Bold heading form (#4708): ``**Independent ... — FIX-NEEDED** @sha``.
             match = _HOLD_VERDICT_RE.search(unquoted)
             if match:
@@ -454,17 +469,19 @@ def collect_review_passes_from_comments(
                 verdict_word = (match.group(1) if plain else match.group(3)).upper()
                 sha = match.group(2) if plain else match.group(4)
                 if verdict_word == "WITHDRAWN":
-                    # A retraction is neither an approval nor an objection; it only
-                    # retires the same reviewer's standing veto (pass_at_head, #4778).
-                    # The shared bot login names no model, so an unnamed retraction
-                    # retires nothing (#4782).
+                    # A retraction only retires that reviewer's veto (#4778). An unnamed
+                    # retraction from a provider bot retires nothing (#4782); the veto-only
+                    # fleet App files unnamed objections under its login, so match that (#4887).
+                    retraction_model = marker_model
+                    if not retraction_model and _login_provider(reviewer_login) == "fleet":
+                        retraction_model = reviewer_login
                     rows.append(
                         HeadReviewPass(
                             pr=pr,
                             head_sha=sha,
                             verdict="withdraw",
                             recorded_at=str(c.get("createdAt") or ""),
-                            reviewer_model=marker_model,
+                            reviewer_model=retraction_model,
                         )
                     )
                     continue
@@ -493,6 +510,44 @@ def collect_review_passes_from_comments(
     return tuple(rows)
 
 
+# MIRRORED from shared_scripts.independent_exact_head_review._FIELD_COMMIT/_FIELD_VETO: the
+# deploy artifact does not put shared_scripts on sys.path (#4359). Field-list vetoes
+# (``- Commit: <sha>`` / ``- Verdict: FIX-NEEDED``) carry no ``@sha`` token (RM#3152, GM#5994).
+_FIELD_COMMIT = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_FIELD_VETO = re.compile(
+    r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?:FIX-NEEDED|BLOCKED)`?[ 	]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _field_form_veto_sha(text: str) -> str:
+    """SHA of the first same-list blocking field form, ignoring fences and quotes (#4887)."""
+    visible = _strip_quoted_text(text)
+    commit = ""
+    veto = False
+    for line in visible.splitlines():
+        commit_match = _FIELD_COMMIT.match(line)
+        if commit_match:
+            if commit and veto:
+                return commit
+            commit = commit_match.group("sha")
+            veto = False
+            continue
+        if _FIELD_VETO.match(line):
+            veto = True
+            continue
+        if not line.strip() or re.match(r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*:", line):
+            continue
+        if commit and veto:
+            return commit
+        commit = ""
+        veto = False
+    return commit if commit and veto else ""
+
+
 def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     """Structured blocking verdicts (FIX-NEEDED or BLOCKED) at ``commit_sha``, not quoted mentions (#4778)."""
     if not body:
@@ -501,6 +556,10 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
 
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
+        # The field form is the declared verdict; an inline ``@sha`` in prose is narrative (#4887).
+        field_sha = _field_form_veto_sha(unquoted)
+        if field_sha:
+            return head_sha_matches(field_sha, commit_sha)
         match = re.search(
             r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
             unquoted,
