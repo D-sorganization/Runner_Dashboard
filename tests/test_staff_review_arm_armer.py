@@ -125,7 +125,7 @@ def test_refusals_make_no_mutation(kwargs: dict[str, Any], reason: str) -> None:
 
 def test_held_pr_is_refused() -> None:
     gh = FakeGitHub()
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset({("Tools", 7)}))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset({("Tools", 7)}), review_passes=(_review_pass(HEAD),))
     assert (out.armed, out.detail) == (False, "held_pr")
     assert gh.mutations == []
 
@@ -161,7 +161,7 @@ def test_arm_error_is_reported_not_retried_or_merged() -> None:
 
 def test_arm_result_at_other_head_is_not_reported_armed() -> None:
     gh = FakeGitHub(arm_result_head=NEW)
-    assert _armer(gh).arm("Tools", 7, HEAD, holds=frozenset()).armed is False
+    assert _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)).armed is False
 
 
 def test_live_head_reads_pr_state() -> None:
@@ -233,19 +233,20 @@ def test_arm_refuses_when_pass_at_wrong_head() -> None:
     assert gh.mutations == []
 
 
-def test_arm_without_review_passes_keeps_hub_caller_contract() -> None:
-    """RDHubPort.arm/arm_head call arm() with no review_passes; that must still arm.
-
-    The gate is opt-in per call site: omitting the argument keeps the pre-#4801
-    contract (ledger approve / arm_gate upstream + the standing-veto read here).
-    A fail-closed default would refuse every hub arm and stop fleet auto-arming
-    after the next auto-deploy — the defect this fix lane was dispatched for.
-    """
+def test_arm_requires_review_passes_argument() -> None:
+    """RD#4807: no caller may arm without handing the armer the exact-head evidence."""
     gh = FakeGitHub()
-    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())
-    assert out.armed is True
-    assert len(gh.mutations) == 1
-    gh.assert_never_merged()
+    with pytest.raises(TypeError):
+        _armer(gh).arm("Tools", 7, HEAD, holds=frozenset())  # type: ignore[call-arg]
+    assert gh.mutations == []
+
+
+def test_arm_with_none_review_passes_fails_closed() -> None:
+    """RD#4807: ``None`` is not a bypass; it is refused like an empty list."""
+    gh = FakeGitHub()
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=None)  # type: ignore[arg-type]
+    assert (out.armed, out.detail) == (False, "no_exact_head_pass")
+    assert gh.mutations == []
 
 
 def test_arm_succeeds_with_exact_head_review_pass() -> None:

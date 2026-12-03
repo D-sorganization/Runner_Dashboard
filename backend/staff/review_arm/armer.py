@@ -7,9 +7,9 @@ Before arming it re-reads the PR and refuses a moved head, a closed or draft
 PR, a hold label or held PR, incomplete label data, unacknowledged file
 deletions (RD #4449: the guard's ``deletions-acknowledged`` label/body rule) and
 a head that still carries an unresolved FIX-NEEDED or BLOCKED verdict, from its
-issue comments or its formal GitHub reviews, at the head (#4778, #4782). When the
-caller supplies ``review_passes``, the head must also carry a fresh approve in
-that list before any arm is attempted (#4704).
+issue comments or its formal GitHub reviews, at the head (#4778, #4782). Every
+caller must supply ``review_passes``, and the head must carry a fresh approve in
+that list before any arm is attempted; there is no bypass (#4704, #4807).
 """
 
 from __future__ import annotations
@@ -164,17 +164,15 @@ class GitHubArmer:
         head: str,
         *,
         holds: frozenset[tuple[str, int]],
-        review_passes: Sequence[HeadReviewPass] | None = None,
+        review_passes: Sequence[HeadReviewPass],
     ) -> ArmOutcome:
         """Arm squash auto-merge on ``repo#pr`` pinned to ``head``, or explain the refusal.
 
         Pre: ``head`` is the full SHA an effective approve was recorded at.
-        Pre: when ``review_passes`` is passed (even empty), it must contain a fresh
-        independent approve at exactly ``head``; the armer then verifies that
-        precondition itself instead of trusting the caller (#4704). ``None`` keeps the
-        historical contract where the caller's gate (ledger approve / arm_gate) is the
-        authority — both hub callers pass nothing, so a fail-closed default here would
-        silently stop the hub arming anything.
+        Pre: ``review_passes`` must contain a fresh independent approve at exactly
+        ``head``; the armer verifies that itself instead of trusting the caller's gate
+        (#4704). The argument is required and ``None`` or an empty list is refused as
+        ``no_exact_head_pass``, so no call site can arm without exact-head evidence (#4807).
         Post: at most one ``enablePullRequestAutoMerge``; ``armed`` is True only if
         GitHub reports auto-merge enabled at ``head`` (or it already was).
         """
@@ -192,7 +190,7 @@ class GitHubArmer:
             refusal = "draft"
         elif node.get("headRefOid") != head:
             refusal = f"head moved (reviewed {head[:8]}, now {str(node.get('headRefOid'))[:8]})"
-        elif review_passes is not None and not pass_at_head(review_passes, pr=pr, head_sha=head)[0]:
+        elif review_passes is None or not pass_at_head(review_passes, pr=pr, head_sha=head)[0]:
             refusal = "no_exact_head_pass"
         elif node.get("autoMergeRequest"):
             return ArmOutcome(True, "already armed")

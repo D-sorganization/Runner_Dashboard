@@ -253,7 +253,7 @@ class RDHubPort:
         )
 
     def arm(self, candidate: Candidate) -> None:
-        out = self.armer.arm(candidate.repo, candidate.pr, candidate.head_sha, holds=self.holds())
+        out = self.arm_head(candidate.repo, candidate.pr, candidate.head_sha, holds=self.holds())
         self.ledger.record_arm(candidate.repo, candidate.pr, candidate.head_sha, armed=out.armed, detail=out.detail)
         if not out.armed:
             raise RuntimeError(f"not armed: {out.detail}")
@@ -292,7 +292,8 @@ class RDHubPort:
         return self.armer.live(repo, pr)
 
     def arm_head(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
-        return self.armer.arm(repo, pr, head, holds=holds)
+        """Arm only with the ledger's exact-head approve as evidence; none means refusal (#4807)."""
+        return self.armer.arm(repo, pr, head, holds=holds, review_passes=self.ledger.review_passes(repo, pr, head))
 
     def post_findings(self, repo: str, pr: int, head: str, run_id: str, text: str) -> None:
         import gh_client  # noqa: PLC0415

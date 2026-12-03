@@ -178,3 +178,41 @@ def test_end_to_end_dry_run_makes_no_writes_and_no_dispatch(port: tuple[RDHubPor
     assert status["counts"] == {"review": 1, "arm": 1}, status
     assert not any(call.startswith("mutation") for call in fake.calls)
     assert hub.ledger.pending_dispatches() == []
+
+
+# --- RD#4807: the live hub arm path fails closed without an exact-head PASS ---
+
+
+def test_hub_arm_head_refuses_without_ledger_approve(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    hub, fake = port
+    out = hub.arm_head("Tools", 7, HEAD, holds=frozenset())
+    assert (out.armed, out.detail) == (False, "no_exact_head_pass")
+    assert not any(call.startswith("mutation") for call in fake.calls)
+
+
+def test_hub_arm_head_refuses_after_blocking_verdict(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    from staff.review_arm.ledger import Verdict
+
+    hub, fake = port
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "claude", "run-1", "m", summary="ok a.py:1"))
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "changes", "codex", "run-2", "m2", blocking=1, summary="x a.py:2"))
+    out = hub.arm_head("Tools", 7, HEAD, holds=frozenset())
+    assert (out.armed, out.detail) == (False, "no_exact_head_pass")
+    assert not any(call.startswith("mutation") for call in fake.calls)
+
+
+def test_hub_candidate_arm_refuses_without_ledger_approve(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    hub, fake = port
+    with pytest.raises(RuntimeError, match="no_exact_head_pass"):
+        hub.arm(Candidate("Tools", 7, HEAD))
+    assert not any(call.startswith("mutation") for call in fake.calls)
+
+
+def test_hub_arm_head_with_ledger_approve_reaches_the_arm_mutation(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    from staff.review_arm.ledger import Verdict
+
+    hub, fake = port
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "claude", "run-1", "m", summary="ok a.py:1"))
+    out = hub.arm_head("Tools", 7, HEAD, holds=frozenset())
+    assert "no_exact_head_pass" not in out.detail
+    assert any(call.startswith("mutation") for call in fake.calls)

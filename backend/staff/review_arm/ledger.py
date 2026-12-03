@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from coordination.merge_shepherd_exact_head import HeadReviewPass
 from staff.review_arm.policy import Candidate
 
 
@@ -117,6 +118,29 @@ class Ledger:
             elif not blocked:
                 approved = data["effective"] == "approve"
         return blocked, approved
+
+    def review_passes(self, repo: str, pr: int, head: str) -> tuple[HeadReviewPass, ...]:
+        """The armer's exact-head evidence (#4807): the latest approve at exactly ``head``.
+
+        Post: empty unless :meth:`state` reads ``head`` approved and unblocked; the pass
+        carries the verdict's own ingestion time, so the armer's TTL check is real.
+        """
+        blocked, approved = self.state(repo, pr, head)
+        if blocked or not approved:
+            return ()
+        with self._db() as db:
+            row = db.execute(
+                "SELECT data,created_at FROM review_arm_events WHERE repo=? AND pr=? AND head=? AND kind='verdict'"
+                " ORDER BY id DESC LIMIT 1",
+                (repo, pr, head),
+            ).fetchone()
+        if row is None:
+            return ()
+        data = json.loads(row[0])
+        if data.get("effective") != "approve":
+            return ()
+        model = str(data.get("model") or "")
+        return (HeadReviewPass(pr=pr, head_sha=head, verdict="approve", recorded_at=row[1], reviewer_model=model),)
 
     def is_blocked(self, repo: str, pr: int, head: str) -> bool:
         return self.state(repo, pr, head)[0]
