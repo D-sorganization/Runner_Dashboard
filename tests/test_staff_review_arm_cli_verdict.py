@@ -72,6 +72,9 @@ def test_malformed_result_or_head_mismatch_publishes_nothing() -> None:
         _accept(result_line="STAFF_RESULT: review approve #4858", publish=_never)
     with pytest.raises(VerdictContextMismatch):
         _accept(fetch_head=lambda _repo, _pr: "b" * 40, publish=_never)
+    heads = iter([HEAD, "b" * 40])  # head moves while provenance is read: refuse, never publish
+    with pytest.raises(VerdictContextMismatch):
+        _accept(fetch_head=lambda *_: next(heads), publish=_never)
 
 
 @pytest.mark.parametrize(
@@ -103,7 +106,7 @@ def test_rejects_invalid_inputs_before_fetch(repo: str, model: str) -> None:
 )
 def test_refuses_a_reviewer_not_independent_of_the_author(reviewer: str, authors: set[str]) -> None:
     with pytest.raises(PermissionError):
-        _accept(reviewer_provider=reviewer, author_providers=lambda *_: frozenset(authors), fetch_head=_never)
+        _accept(reviewer_provider=reviewer, author_providers=lambda *_: frozenset(authors), publish=_never)
 
 
 def test_route_posts_the_receipt_with_the_principal_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,15 +128,12 @@ def test_route_posts_the_receipt_with_the_principal_provider(monkeypatch: pytest
         assert client.post(ROUTE, json=PAYLOAD).status_code == 409
 
 
-def test_route_refuses_a_same_family_caller_with_403(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_route_refuses_same_family_403_and_anonymous_401(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(staff_review_arm, "pull_author_providers", lambda _repo, _pr: frozenset({"claude"}))
-    monkeypatch.setattr(staff_review_arm, "fetch_pull_head_sha", _never)
+    monkeypatch.setattr(staff_review_arm, "fetch_pull_head_sha", lambda *_: HEAD)
     monkeypatch.setattr(staff_review_arm, "publish_independent_exact_head_verdict", _never)
     with _client() as client:
         assert client.post(ROUTE, json=PAYLOAD).status_code == 403
-
-
-def test_route_rejects_an_unauthenticated_caller() -> None:
     with _client(authenticated=False) as client:
         assert client.post(ROUTE, json=PAYLOAD).status_code == 401
 
@@ -147,8 +147,5 @@ def test_provenance_unions_every_trailer_and_app_login() -> None:
     logins = ["d-sorggeneralagent[bot]", "d-sorgclaudeagent[bot]", "web-flow", "d-sorggeminiagent"]
     found = pull_provenance_providers("Runner_Dashboard", 1, _probe(messages, logins))
     assert found == {"codex", "qwen", "claude", "gemini"}
-
-
-def test_provenance_refuses_a_history_too_long_to_read_whole() -> None:
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionError):  # a history longer than one page is refused, never truncated
         pull_provenance_providers("Runner_Dashboard", 1, _probe(["x"] * 100, []))

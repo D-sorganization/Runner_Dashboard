@@ -69,9 +69,9 @@ def accept_direct_cli_verdict(
     Pre: ``repo`` is this org's slug, ``reviewer_model`` one token, ``result_line`` holds
     ``STAFF_RESULT: independent_review PASS|FIX-NEEDED #N @sha`` (else ``ValueError``).
     ``reviewer_provider`` is the authenticated principal's, never the body's; its family must
-    be known and absent from ``author_providers`` (all PR provenance), else ``PermissionError``
-    before ``fetch_head``: the hub login has no family, so a same-family PASS launders a
-    self-review. A live head other than ``@sha`` raises ``VerdictContextMismatch``.
+    be known and absent from ``author_providers`` (all PR provenance, read between two live heads),
+    else ``PermissionError``: the hub login has no family, so a same-family PASS launders a
+    self-review. A live head other than ``@sha``, before or after, raises ``VerdictContextMismatch``.
     Post: ``publish`` ran once with the live head and ``seat="direct-cli"``; never armed.
     """
     slug = _repository_slug(repo)
@@ -85,11 +85,14 @@ def accept_direct_cli_verdict(
     reviewer_family = _provider_family(reviewer_provider)
     if not reviewer_family:
         raise PermissionError("caller principal names no known reviewer provider")
-    author_families = {_provider_family(p) for p in author_providers(slug, parsed.pr_number)} - {""}
-    if not author_families or reviewer_family in author_families:
-        raise PermissionError("reviewer is not provably independent of the PR author's provider family")
-    live = str(fetch_head(slug, parsed.pr_number) or "").strip().lower()
-    validate_independent_verdict_against_run(parsed, expected_pr_number=parsed.pr_number, expected_head_sha=live)
+    live = ""
+    for _read in ("before", "after"):  # provenance is read between two equal live heads
+        head = str(fetch_head(slug, parsed.pr_number) or "").strip().lower()
+        validate_independent_verdict_against_run(parsed, expected_pr_number=parsed.pr_number, expected_head_sha=head)
+        if not live:
+            live, author_families = head, {_provider_family(p) for p in author_providers(slug, parsed.pr_number)} - {""}
+            if not author_families or reviewer_family in author_families:
+                raise PermissionError("reviewer is not provably independent of the PR author's provider family")
     publish(
         repo=slug,
         pr_number=parsed.pr_number,
