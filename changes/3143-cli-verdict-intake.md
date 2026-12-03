@@ -1,6 +1,6 @@
 ---
 issue: 3143
-summary: "Direct CLI sessions can POST an independent-review STAFF_RESULT; review-arm publishes it at the live head and does not arm (Repository_Management#3143)."
+summary: "Direct CLI sessions can POST an independent-review STAFF_RESULT; review-arm publishes it at the live head and does not arm (Repository_Management#3143). The caller principal's provider family must be known and differ from the PR author's, else 403 and nothing is published."
 dl_state: "in_review"
 next_step: "Independent exact-head review, then merge."
 title: "Direct CLI independent-review intake"

@@ -19,11 +19,13 @@ from staff.independent_exact_head_verdict import (
     parse_independent_exact_head_staff_result,
     validate_independent_verdict_against_run,
 )
+from staff.review import PROVIDER_FAMILY, canonical_author_provider
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,80}$")
 
 FetchHead = Callable[[str, int], str]
+AuthorProvider = Callable[[str, int], str | None]
 PublishVerdict = Callable[..., None]
 
 
@@ -54,11 +56,18 @@ def _repository_slug(repo: str) -> str:
     return slug
 
 
+def _provider_family(provider: str | None) -> str:
+    """``PROVIDER_FAMILY`` of a provider id, or ``""`` when it names none."""
+    return PROVIDER_FAMILY.get(canonical_author_provider(str(provider or "").strip().lower()), "")
+
+
 def accept_direct_cli_verdict(
     *,
     repo: str,
     result_line: str,
     reviewer_model: str,
+    reviewer_provider: str,
+    author_provider: AuthorProvider,
     fetch_head: FetchHead,
     publish: PublishVerdict,
 ) -> CliVerdictReceipt:
@@ -66,6 +75,10 @@ def accept_direct_cli_verdict(
 
     Preconditions: ``repo`` is this org's slug, ``reviewer_model`` is one token,
     and ``result_line`` contains ``STAFF_RESULT: independent_review PASS|FIX-NEEDED #N @sha``.
+    ``reviewer_provider`` comes from the authenticated principal, never the body.
+    Its family must be known and differ from ``author_provider``'s family for
+    the PR, or ``PermissionError`` is raised before ``fetch_head``: the hub login
+    carries no family, so a same-family PASS would launder a self-review.
     The live head from ``fetch_head`` must match that sha. Invalid inputs raise
     ``ValueError`` before ``fetch_head`` or ``publish``. A head mismatch raises
     ``VerdictContextMismatch`` and does not publish.
@@ -82,6 +95,12 @@ def accept_direct_cli_verdict(
     parsed = parse_independent_exact_head_staff_result(result_line)
     if parsed is None or parsed.pr_number <= 0:
         raise ValueError("result must include a STAFF_RESULT independent_review line")
+    reviewer_family = _provider_family(reviewer_provider)
+    if not reviewer_family:
+        raise PermissionError("caller principal names no known reviewer provider")
+    author_family = _provider_family(author_provider(slug, parsed.pr_number))
+    if not author_family or author_family == reviewer_family:
+        raise PermissionError("reviewer is not provably independent of the PR author's provider family")
     live = str(fetch_head(slug, parsed.pr_number) or "").strip().lower()
     validate_independent_verdict_against_run(
         parsed,

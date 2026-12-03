@@ -15,6 +15,7 @@ from staff.independent_exact_head_verdict import (
     fetch_pull_head_sha,
     publish_independent_exact_head_verdict,
 )
+from staff.review import GhCliCommitProbe, detect_author_provider
 from staff.review_arm import runtime
 from staff.review_arm.cli_verdict import accept_direct_cli_verdict, receipt_payload
 
@@ -29,6 +30,11 @@ class DirectCliVerdictRequest(BaseModel):
     repo: str = Field(min_length=1, max_length=200)
     result: str = Field(min_length=1, max_length=60_000)
     reviewer_model: str = Field(min_length=1, max_length=80)
+
+
+def pull_author_provider(repo: str, pr_number: int) -> str | None:
+    """The PR author's provider from its commit ``Agent-Id`` trailers; None when unknown."""
+    return detect_author_provider(repo, pr_number, gh_probe=GhCliCommitProbe())
 
 
 @router.get("/review-arm/status")
@@ -48,9 +54,13 @@ async def post_direct_cli_verdict(
             repo=body.repo,
             result_line=body.result,
             reviewer_model=body.reviewer_model,
+            reviewer_provider=_peer.assistant_kind or "",
+            author_provider=pull_author_provider,
             fetch_head=fetch_pull_head_sha,
             publish=publish_independent_exact_head_verdict,
         )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except VerdictContextMismatch as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
