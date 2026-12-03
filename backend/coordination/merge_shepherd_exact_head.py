@@ -13,6 +13,16 @@ from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normal
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
+#: Reviewer outcomes that settle a head: an approval, or an objection naming a defect.
+#:
+#: ``escalate`` is deliberately absent. It is what a reviewer emits when the review never
+#: ran — RD #4821 replayed three of them, each ending in a DNS or connectivity failure and
+#: stating "no code findings established" — so it carries no judgement about the head.
+#: Recording it as a veto let the merge guard dequeue PRs nobody had rejected, and because
+#: the hub relay is not an independent provider its row was the only one the ledger held,
+#: which made the fabricated rejection stick.
+DETERMINED_VERDICTS = frozenset({"approve", "changes"})
+
 
 @dataclass(frozen=True)
 class HeadReviewPass:
@@ -91,6 +101,64 @@ def _retired_reviewer_models(rows: Sequence[HeadReviewPass]) -> set[str]:
     return retired
 
 
+def utc_stamp(value: str) -> str:
+    """Return ``value`` as a second-precision UTC ``Z`` stamp, or ``""`` when unparseable.
+
+    Pre: ``value`` is ISO-8601 with an explicit offset, or empty.
+    Post: GraphQL timeline stamps pass through unchanged; a run-store ``+02:00`` row is
+    rebased so text order matches real order against those stamps. Sub-second precision is
+    dropped, so a verdict that lands fractions after an event reads as "not later" and the
+    event keeps its hold (#4831).
+    """
+    parsed = _parse_recorded_at(value)
+    return parsed.strftime("%Y-%m-%dT%H:%M:%SZ") if parsed is not None else ""
+
+
+def governing_pass_at_head(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> tuple[HeadReviewPass | None, str]:
+    """Return the fresh approve that governs ``head_sha``, else ``None`` with the reason.
+
+    Pre: ``passes`` are verdict rows already filtered for reviewer independence.
+    Post: the row is returned only with detail ``"exact_head_pass"``. A reject recorded
+    against this head holds it until the head moves, so a later approve cannot retire it by
+    arriving second; only that reviewer's own withdrawal clears it, and only one recorded
+    after the objection (#4778, #4782).
+    """
+    known_shas = tuple(row.head_sha for row in passes)
+    at_head = [
+        row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
+    ]
+    if not at_head:
+        return None, "missing_pass_at_head"
+    withdrawn = _retired_reviewer_models(at_head)
+    vetoed = [
+        row
+        for row in at_head
+        if row.verdict not in {"approve", "withdraw"} and row.reviewer_model.strip().lower() not in withdrawn
+    ]
+    if vetoed:
+        return None, "rejected_at_head"
+    approved = [row for row in at_head if row.verdict == "approve"]
+    if not approved:
+        return None, "missing_pass_at_head"
+    dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
+    if any(stamp is None for _, stamp in dated):
+        return None, "pass_timestamp_unparseable"
+    winner, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
+    if recorded is None:
+        return None, "pass_timestamp_unparseable"
+    clock = now if now is not None else datetime.now(tz=UTC)
+    if clock - recorded > timedelta(hours=max(1, ttl_hours)):
+        return None, "stale_unverified"
+    return winner, "exact_head_pass"
+
+
 def pass_at_head(
     passes: Sequence[HeadReviewPass],
     *,
@@ -99,39 +167,68 @@ def pass_at_head(
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
 ) -> tuple[bool, str]:
-    """Whether the governing verdict at ``head_sha`` is a fresh approve.
+    """Whether the governing verdict at ``head_sha`` is a fresh approve."""
+    row, detail = governing_pass_at_head(
+        passes,
+        pr=pr,
+        head_sha=head_sha,
+        now=now,
+        ttl_hours=ttl_hours,
+    )
+    return row is not None, detail
 
-    A reject recorded against this head holds it until the head moves, so a later approve
-    cannot retire it by arriving second; only that reviewer's own withdrawal clears it,
-    and only one recorded after the objection (#4778, #4782).
+
+def superseding_pass_stamp(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """Sortable UTC stamp of the fresh independent approve at ``head_sha``, ``""`` when none.
+
+    Post: a missing, vetoed, undated or expired approve all yield ``""``, so a caller can
+    never read an unverdicted head as a release of an earlier event (#4831).
+    """
+    row, _ = governing_pass_at_head(passes, pr=pr, head_sha=head_sha, now=now, ttl_hours=ttl_hours)
+    return utc_stamp(row.recorded_at) if row is not None else ""
+
+
+def latest_approve_stamp(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """UTC stamp of the newest fresh approve at ``head_sha``, even when a veto also binds.
+
+    Pre: ``passes`` are already filtered for reviewer independence.
+    Post: ``""`` when no approve at this head is dated and inside the TTL. A standing
+    reject does not blank the stamp: :func:`pass_at_head` still refuses the arm, but a
+    dequeue comparison can see that the approve postdates the removal (#4831). An
+    undated approve yields ``""``, the same fail-closed rule as :func:`governing_pass_at_head`.
     """
     known_shas = tuple(row.head_sha for row in passes)
-    at_head = [
-        row for row in passes if row.pr == pr and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
-    ]
-    if not at_head:
-        return False, "missing_pass_at_head"
-    withdrawn = _retired_reviewer_models(at_head)
-    vetoed = [
+    approved = [
         row
-        for row in at_head
-        if row.verdict not in {"approve", "withdraw"} and row.reviewer_model.strip().lower() not in withdrawn
+        for row in passes
+        if row.pr == pr and row.verdict == "approve" and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
     ]
-    if vetoed:
-        return False, "rejected_at_head"
-    approved = [row for row in at_head if row.verdict == "approve"]
     if not approved:
-        return False, "missing_pass_at_head"
+        return ""
     dated = [(row, _parse_recorded_at(row.recorded_at)) for row in approved]
     if any(stamp is None for _, stamp in dated):
-        return False, "pass_timestamp_unparseable"
-    _, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
+        return ""
+    winner, recorded = max(dated, key=lambda item: item[1] or datetime.min.replace(tzinfo=UTC))
     if recorded is None:
-        return False, "pass_timestamp_unparseable"
+        return ""
     clock = now if now is not None else datetime.now(tz=UTC)
     if clock - recorded > timedelta(hours=max(1, ttl_hours)):
-        return False, "stale_unverified"
-    return True, "exact_head_pass"
+        return ""
+    return utc_stamp(winner.recorded_at)
 
 
 def _provider_family(provider: str) -> str:
@@ -143,11 +240,19 @@ def _provider_family(provider: str) -> str:
 
 
 def _login_provider(login: str) -> str:
-    """Only known authenticated fleet App logins carry provider provenance."""
-    lower = login.lower()
-    if lower == "d-sorggeneralagent[bot]":
+    """Provider provenance of a fleet App account, in either API shape.
+
+    Only known authenticated fleet App logins carry provider provenance. GitHub
+    renders one bot account as ``name[bot]`` on REST and bare ``name`` on GraphQL,
+    and the shepherd reads its verdict surfaces through GraphQL, so both forms
+    must resolve: a bare login named no provider, every independent approval at
+    RD#4807's head failed the independence test, and the #4678 hold outlived the
+    PASS that was supposed to supersede it (#4831).
+    """
+    stem = login.strip().lower().removesuffix("[bot]")
+    if stem == "d-sorggeneralagent":
         return "fleet"
-    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent\[bot\]", lower)
+    match = re.fullmatch(r"d-sorg(codex|claude|gemini|agy|cursor|deepseek)agent", stem)
     return {"agy": "antigravity", "cursor": "cursor-agent"}.get(match[1], match[1]) if match else ""
 
 
@@ -257,7 +362,7 @@ def collect_review_passes_from_store(
             verdict = parse_review_verdict(str(getattr(rec, "last_line", "") or ""))
         if verdict.status != "succeeded" or not verdict.pr_number or not verdict.head_sha:
             continue
-        if verdict.verdict not in {"approve", "changes", "escalate"}:
+        if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
         reviewer = _run_provider(rec)
@@ -291,14 +396,14 @@ def _strip_quoted_text(body: str) -> str:
     # Remove only quoted/backticked FIX-NEEDED or PASS @sha mentions (not arbitrary apostrophe prose).
     verdict_in_quotes = (
         r"(?<!Verdict:\s)(?<!Verdict: )"
-        r'["`][^"\n`]*(?:FIX-NEEDED|PASS)\s+@[0-9a-fA-F]{7,40}[^"\n`]*["`]'
+        r'["`][^"\n`]*(?:FIX-NEEDED|PASS)\s*@[0-9a-fA-F]{7,40}[^"\n`]*["`]'
     )
     text = re.sub(verdict_in_quotes, "", text, flags=re.IGNORECASE)
     return text
 
 
 _HOLD_VERDICT_RE = re.compile(
-    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s+@([0-9a-fA-F]{7,40})\b"
+    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@([0-9a-fA-F]{7,40})\b"
     r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
     re.IGNORECASE | re.MULTILINE,
 )
@@ -371,7 +476,7 @@ def collect_review_passes_from_comments(
             continue
         if verdict.pr_number and int(verdict.pr_number) != pr:
             continue
-        if verdict.verdict not in {"approve", "changes", "escalate"}:
+        if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
         if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
@@ -397,17 +502,17 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     unquoted = _strip_quoted_text(body)
     if "Independent Exact-Head Acceptance Review" in unquoted:
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
         if match:
             return head_sha_matches(match.group(1), commit_sha)
     verdict = parse_review_verdict(unquoted)
-    if verdict.status == "succeeded" and verdict.verdict in {"changes", "escalate"}:
+    if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -415,13 +520,38 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\b(?:FIX-NEEDED|BLOCKED)\s+@([0-9a-fA-F]{7,40})\b",
+        r"\b(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
         unquoted,
         re.IGNORECASE,
     )
     if match:
         return head_sha_matches(match.group(1), commit_sha)
     return False
+
+
+# MIRRORED from shared_scripts.independent_exact_head_review._VERDICT_AT_SHA (#4359).
+_MARKER_VERDICT_AT_SHA = re.compile(
+    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
+
+
+def _approved_review_is_explicit_pass(body: str, commit_sha: str) -> bool:
+    """Whether an APPROVED review body carries the explicit exact-head PASS for its commit.
+
+    Pre: ``commit_sha`` is the review's own commit. Post: true only when the last
+    unquoted ``Independent Exact-Head Acceptance Review`` block's first verdict is
+    ``PASS@<sha>`` and that SHA is ``commit_sha``. A plain GitHub approval, a bare
+    ``PASS@`` without the marker, a quoted verdict or a verdict for another commit
+    proves nothing, which is the same rule ``automerge_guard`` applies through
+    ``parse_independent_review_comment`` (#4884/#4885).
+    """
+    unquoted = _strip_quoted_text(body)
+    idx = unquoted.rfind("Independent Exact-Head Acceptance Review")
+    if idx < 0:
+        return False
+    match = _MARKER_VERDICT_AT_SHA.search(unquoted[idx:])
+    return bool(match and match.group("verdict").upper() == "PASS" and head_sha_matches(match.group("sha"), commit_sha))
 
 
 def collect_review_passes_from_github_reviews(
@@ -443,6 +573,8 @@ def collect_review_passes_from_github_reviews(
         if not sha:
             continue
         if state == "APPROVED":
+            if not _approved_review_is_explicit_pass(str(r.get("body") or ""), sha):
+                continue
             mapped = "approve"
         elif state == "CHANGES_REQUESTED":
             mapped = "reject"

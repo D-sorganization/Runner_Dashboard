@@ -2,21 +2,44 @@
 
 from __future__ import annotations
 
-from coordination.merge_shepherd import IneligibleReason, ShepherdAction, evaluate_pr_shepherd_eligibility
-from coordination.merge_shepherd_pass import (
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+for _sub in ("backend", "scripts"):
+    if str(_REPO_ROOT / _sub) not in sys.path:
+        sys.path.insert(0, str(_REPO_ROOT / _sub))
+
+import merge_shepherd_pass as msp  # noqa: E402
+from coordination.merge_shepherd import IneligibleReason, ShepherdAction, evaluate_pr_shepherd_eligibility  # noqa: E402
+from coordination.merge_shepherd_exact_head import HeadReviewPass  # noqa: E402
+from coordination.merge_shepherd_pass import (  # noqa: E402
+    CHECK_RUNS_PAGE_QUERY,
     CHECK_SUITES_PAGE_QUERY,
     GRAPHQL_NODE_LIMIT,
     OPEN_PRS_QUERY,
     REMOVAL_CHECKS_QUERY,
     enrich_open_pr_nodes,
     graphql_connection_node_count,
+    graphql_nodes,
     node_to_candidate,
     plan_repo_disarms,
     plan_repo_pass,
 )
-from coordination.merge_shepherd_requeue import append_check_suite_page
+from coordination.merge_shepherd_requeue import (  # noqa: E402
+    MAX_CHECK_RUN_PAGES,
+    append_check_run_page,
+    append_check_suite_page,
+    evidence_from_node,
+)
 
-from tests.unit.test_merge_shepherd_pass import _open_pr_node, _review_pass
+from tests.unit.test_merge_shepherd_pass import _open_pr_node, _review_pass  # noqa: E402
 
 REPO = "D-sorganization/UpstreamDrift"
 FAILING_PR = 15555
@@ -26,6 +49,9 @@ CONTROL_HEAD = "b" * 40
 HEAD_AT = "2026-11-24T21:50:00Z"
 SIGNATURE = "stale-generated-typescript+hash-seed"
 RUN_IDS = (45496778157, 45502515157, 45502515158, 45502515159)
+#: An approve recorded before the 23:07:31Z dequeue. One recorded after it is its own
+#: release (#4831), so the retry-authorization cases below need this older stamp.
+PASS_BEFORE_DEQUEUE = "2026-11-24T22:00:00Z"
 
 
 def _removal(at: str, reason: str) -> dict[str, str]:
@@ -114,8 +140,23 @@ def _control_node() -> dict:
     return _with_head(_open_pr_node(CONTROL_PR, paths=["docs/readme.md"]), CONTROL_HEAD, HEAD_AT)
 
 
-def _plan(nodes: list[dict]) -> tuple[list, list]:
-    passes = [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+def _plan_passes(nodes: list[dict], pass_at: str) -> list[HeadReviewPass]:
+    if not pass_at:
+        return [_review_pass(node["number"], node["headRefOid"]) for node in nodes]
+    return [
+        HeadReviewPass(
+            pr=int(node["number"]),
+            head_sha=str(node["headRefOid"]),
+            verdict="approve",
+            recorded_at=pass_at,
+        )
+        for node in nodes
+    ]
+
+
+def _plan(nodes: list[dict], *, pass_at: str = "") -> tuple[list, list]:
+    """Plan arms and disarms. ``pass_at`` ages the approve to that stamp instead of now."""
+    passes = _plan_passes(nodes, pass_at)
     arms, _, backoff = plan_repo_pass(
         REPO,
         nodes,
@@ -272,7 +313,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             }
         ]
     }
-    _, suppressed = _plan([node])
+    _, suppressed = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert [action.pr_number for action in suppressed] == [71]
     assert suppressed[0].detail == "manual_dequeue"
 
@@ -283,7 +324,7 @@ def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
             "body": "retry authorized for this head",
         }
     )
-    _, released = _plan([node])
+    _, released = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert released == []
 
 
@@ -303,7 +344,7 @@ def test_unauthorized_comment_does_not_lift_a_manual_dequeue() -> None:
     }
     candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
     assert candidate.comment_bodies[-1][1] == "unrelated-commenter"
-    _, disarms = _plan([node])
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
     assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
@@ -361,7 +402,7 @@ def test_deceptive_login_does_not_lift_a_manual_dequeue() -> None:
         node = _manual_retry_node(number, login)
         candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
         assert candidate.comment_bodies[-1][1] == login
-        _, disarms = _plan([node])
+        _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
         assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
@@ -630,3 +671,324 @@ def test_unclassified_failures_do_not_disarm() -> None:
     }
     _, disarms = _plan([node])
     assert disarms == []
+
+
+# ---------------------------------------------------------------- UD#16080 check-run pages (#4817)
+
+UD16080 = 16080
+#: Live CheckSuite global-id shape captured from UpstreamDrift on 2026-11-30.
+SUITE_ID = "CS_kwDOQqJAi88AAAAdJXdiYg"
+
+
+def _green_runs(count: int, prefix: str = "queue check") -> list[dict[str, str]]:
+    return [_check(f"{prefix} {index}", "SUCCESS") for index in range(count)]
+
+
+def _16080_removal(at: str) -> dict[str, object]:
+    """One UD#16080 bounce: a merge-group suite whose visible run page is truncated.
+
+    Every visible run passed; ``hasNextPage`` alone is what the shepherd read as
+    "checks may hide a failure" and ejected on.
+    """
+    return {
+        "createdAt": at,
+        "reason": "CI_FAILURE",
+        "beforeCommit": {
+            "oid": "m" * 40,
+            "checkSuites": {
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+                "nodes": [
+                    {
+                        "id": SUITE_ID,
+                        "conclusion": None,
+                        "workflowRun": {"event": "merge_group", "databaseId": 7},
+                        "checkRuns": {
+                            "pageInfo": {"hasNextPage": True, "endCursor": "runs-2"},
+                            "nodes": _green_runs(20),
+                        },
+                    }
+                ],
+            },
+        },
+    }
+
+
+def _16080_events(at: str = "2026-11-30T15:10:00Z") -> list[dict[str, object]]:
+    return [_16080_removal(at)]
+
+
+def _bare_16080_node() -> dict:
+    node = _with_head(_open_pr_node(UD16080, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["timelineItems"] = {
+        "nodes": [
+            {"createdAt": event["createdAt"], "reason": "CI_FAILURE", "beforeCommit": {"oid": "m" * 40}}
+            for event in _16080_events()
+        ]
+    }
+    return node
+
+
+def _enrich_16080(fetch_run_page) -> dict:
+    enriched = enrich_open_pr_nodes(
+        [_bare_16080_node()],
+        fetch_checks=lambda _number: _16080_events(),
+        fetch_suite_page=lambda _oid, _cursor: {},
+        fetch_run_page=fetch_run_page,
+    )
+    return enriched[0]
+
+
+def test_ud16080_paginated_run_pages_admit_without_a_false_ejection() -> None:
+    """Reading the whole run connection admits the PR instead of ejecting it (#4817).
+
+    Page two is green, so the bounce stays unclassified and the PR stays armable.
+    """
+    fetched: list[tuple[str, str]] = []
+    page_two = {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": _green_runs(60)}
+
+    def fetch_run_page(suite_id: str, cursor: str) -> dict:
+        fetched.append((suite_id, cursor))
+        return page_two
+
+    enriched = _enrich_16080(fetch_run_page)
+    assert fetched == [(SUITE_ID, "runs-2")]
+    assert evidence_from_node(enriched)["checks_truncated"] is False
+    candidate = node_to_candidate(REPO, enriched, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail != "incomplete_check_page"
+    assert decision.reason != IneligibleReason.INCOMPLETE_CHECK_PAGE
+    arms, disarms = _plan([enriched])
+    assert [action.pr_number for action in arms] == [UD16080]
+    assert disarms == []
+
+
+def test_ud16080_unreadable_run_page_fetch_stays_fail_closed() -> None:
+    """An empty run page is unread, not a completed connection (#4817 item 1)."""
+    enriched = _enrich_16080(lambda _suite_id, _cursor: {})
+    assert evidence_from_node(enriched)["checks_truncated"] is True
+    candidate = node_to_candidate(REPO, enriched, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.reason == IneligibleReason.INCOMPLETE_CHECK_PAGE
+    assert decision.detail == "incomplete_check_page"
+
+
+def test_ud16080_run_walk_stops_at_the_hard_page_cap_and_fails_closed() -> None:
+    """A connection that never ends is bounded, then stays incomplete_check_page."""
+    calls: list[tuple[str, str]] = []
+
+    def endless(suite_id: str, cursor: str) -> dict:
+        calls.append((suite_id, cursor))
+        return {"pageInfo": {"hasNextPage": True, "endCursor": f"{cursor}-next"}, "nodes": _green_runs(20)}
+
+    enriched = _enrich_16080(endless)
+    assert len(calls) == MAX_CHECK_RUN_PAGES, "the walk must stop exactly at the cap"
+    assert evidence_from_node(enriched)["checks_truncated"] is True
+    candidate = node_to_candidate(REPO, enriched, is_drained=False, head_sha=HEAD)
+    assert evaluate_pr_shepherd_eligibility(candidate).detail == "incomplete_check_page"
+
+
+def test_ud16080_suite_without_a_global_id_stays_fail_closed() -> None:
+    """No id means no way to page; truncation keeps its fail-closed meaning."""
+    no_id = _16080_events()[0]
+    del no_id["beforeCommit"]["checkSuites"]["nodes"][0]["id"]
+    bare = _bare_16080_node()
+    without_id = enrich_open_pr_nodes(
+        [bare],
+        fetch_checks=lambda _number: [no_id],
+        fetch_suite_page=lambda _oid, _cursor: {},
+        fetch_run_page=lambda _suite_id, _cursor: {"pageInfo": {"hasNextPage": False}, "nodes": []},
+    )
+    assert evidence_from_node(without_id[0])["checks_truncated"] is True
+
+
+def test_pull_request_suite_run_pages_are_not_fetched() -> None:
+    """Only merge-group suites feed classification; their pages cost no requests."""
+    event = _16080_removal("2026-11-30T15:10:00Z")
+    event["beforeCommit"]["checkSuites"]["nodes"][0]["workflowRun"] = {"event": "pull_request", "databaseId": 8}
+    calls: list[tuple[str, str]] = []
+    enriched = enrich_open_pr_nodes(
+        [_bare_16080_node()],
+        fetch_checks=lambda _number: [event],
+        fetch_suite_page=lambda _oid, _cursor: {},
+        fetch_run_page=lambda suite_id, cursor: (calls.append((suite_id, cursor)), {})[1],
+    )
+    assert calls == []
+    assert evidence_from_node(enriched[0])["checks_truncated"] is False
+
+
+def test_deterministic_run_on_a_later_run_page_still_suppresses_requeue() -> None:
+    """Completing the page is what lets a hidden real failure be seen, not ignored."""
+    failing = {
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+        "nodes": [_check("stale generated typescript"), _check("hash-seed determinism")],
+    }
+    first = _16080_removal("2026-11-30T15:10:00Z")
+    second = _16080_removal("2026-11-30T15:40:00Z")
+    bare = _with_head(_open_pr_node(16098, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    bare["timelineItems"] = {
+        "nodes": [
+            {"createdAt": event["createdAt"], "reason": "CI_FAILURE", "beforeCommit": {"oid": "m" * 40}}
+            for event in (first, second)
+        ]
+    }
+    enriched = enrich_open_pr_nodes(
+        [bare],
+        fetch_checks=lambda _number: [first, second],
+        fetch_suite_page=lambda _oid, _cursor: {},
+        fetch_run_page=lambda _suite_id, _cursor: failing,
+    )
+    candidate = node_to_candidate(REPO, enriched[0], is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail == "deterministic_merge_group"
+    assert decision.reason == IneligibleReason.DETERMINISTIC_REQUEUE
+
+
+def test_append_check_run_page_clears_the_backward_cursor_of_the_stitched_page() -> None:
+    """The stitched connection holds every run since the head, so nothing precedes it."""
+    connection = {"pageInfo": {"hasNextPage": True, "endCursor": "runs-2"}, "nodes": _green_runs(20)}
+    page = {"pageInfo": {"hasNextPage": False, "hasPreviousPage": True, "endCursor": None}, "nodes": _green_runs(5)}
+    stitched = append_check_run_page(connection, page)
+    assert len(stitched["nodes"]) == 25
+    assert stitched["pageInfo"]["hasNextPage"] is False
+    assert not stitched["pageInfo"].get("hasPreviousPage")
+    unread = append_check_run_page(stitched, {})
+    assert unread == stitched
+
+
+def test_removal_queries_expose_the_run_cursor_and_the_suite_id() -> None:
+    """Without endCursor (or an id) on page one, no follower could ever page the runs."""
+    for query in (REMOVAL_CHECKS_QUERY, CHECK_SUITES_PAGE_QUERY):
+        assert re.search(
+            r"checkRuns\(first: 20\)\s*\{\s*totalCount\s+pageInfo\s*\{\s*hasNextPage\s+endCursor\s*\}", query
+        ), query
+        assert re.search(r"nodes\s*\{\s*id\b", query), query
+
+
+def test_check_runs_page_query_shape_and_node_budget() -> None:
+    assert "node(id: $id)" in CHECK_RUNS_PAGE_QUERY
+    assert "checkRuns(first: 20, after: $after)" in CHECK_RUNS_PAGE_QUERY
+    assert "hasNextPage endCursor" in CHECK_RUNS_PAGE_QUERY
+    for field in ("name", "conclusion", "title", "summary", "totalCount"):
+        assert re.search(rf"\b{field}\b", CHECK_RUNS_PAGE_QUERY), field
+    assert graphql_connection_node_count(CHECK_RUNS_PAGE_QUERY) <= GRAPHQL_NODE_LIMIT
+
+
+class _ShepherdGhStub:
+    """Canned gh answers keyed by which shepherd query the script actually issued."""
+
+    def __init__(self, *, snapshot_node: dict[str, Any], removal_events: list[dict[str, Any]], run_page: dict) -> None:
+        self._snapshot_node = snapshot_node
+        self._removal_events = removal_events
+        self._run_page = run_page
+        self.seen: list[str] = []
+        self.slept: list[float] = []
+        self.run_pages: dict[str, dict[str, Any]] = {}
+        self.run_cursors: list[str] = []
+
+    def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        query = next(part[len("query=") :] for part in cmd if part.startswith("query="))
+        if "node(id: $id)" in query:
+            self.seen.append("run_page")
+            cursor = next(part.removeprefix("after=") for part in cmd if part.startswith("after="))
+            self.run_cursors.append(cursor)
+            page = self.run_pages[cursor] if self.run_pages else self._run_page
+            data: dict[str, Any] = {"data": {"node": {"checkRuns": page}}}
+        elif "pullRequest(number: $number)" in query:
+            self.seen.append("removals")
+            data = {"data": {"repository": {"pullRequest": {"timelineItems": {"nodes": self._removal_events}}}}}
+        else:
+            self.seen.append("snapshot")
+            data = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {"entries": {"totalCount": 0}},
+                        "armedPullRequests": {"totalCount": 0, "nodes": [], "pageInfo": {"hasNextPage": False}},
+                        "pullRequests": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [self._snapshot_node],
+                        },
+                    }
+                }
+            }
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(data), "")
+
+    def _sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+
+
+def test_script_graphql_walks_check_run_pages_offline() -> None:
+    """scripts/merge_shepherd_pass.py wires the run-page seam end to end (#4817)."""
+    stub = _ShepherdGhStub(
+        snapshot_node=_bare_16080_node(),
+        removal_events=_16080_events(),
+        run_page={"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": _green_runs(60)},
+    )
+    payload = msp._graphql("D-sorganization", "UpstreamDrift", runner=stub, sleep=stub._sleep)
+    nodes, _, _ = graphql_nodes(payload)
+    assert stub.seen == ["snapshot", "removals", "run_page"]
+    assert stub.slept == []
+    assert evidence_from_node(nodes[0])["checks_truncated"] is False
+
+
+def _paged_run_replay(pr: int, count: int, *, manual_removal: bool = False) -> _ShepherdGhStub:
+    runs = _green_runs(count)
+    runs[-1] = _check("quality-gate", "SUCCESS")
+    pages = [
+        {
+            "totalCount": count,
+            "nodes": runs[start : start + 20],
+            "pageInfo": {"hasNextPage": start + 20 < count, "endCursor": f"after-{start + 20}"},
+        }
+        for start in range(0, count, 20)
+    ]
+    snapshot = _bare_16080_node()
+    snapshot["number"] = pr
+    events: list[dict[str, Any]] = _16080_events()
+    events[0]["beforeCommit"]["checkSuites"]["nodes"][0]["checkRuns"] = pages[0]
+    if manual_removal:
+        removal = {"createdAt": "2026-11-30T16:00:00Z", "reason": "manual", "beforeCommit": None}
+        snapshot["timelineItems"]["nodes"].append(removal.copy())
+        events.append(removal)
+    stub = _ShepherdGhStub(snapshot_node=snapshot, removal_events=events, run_page={})
+    stub.run_pages = {f"after-{i * 20}": page for i, page in enumerate(pages[1:], start=1)}
+    return stub
+
+
+@pytest.mark.parametrize(("pr", "count"), [(15582, 94), (15632, 56)])
+def test_large_check_run_history_with_commitless_manual_dequeue(pr: int, count: int) -> None:
+    stub = _paged_run_replay(pr, count, manual_removal=True)
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=stub))
+    assert stub.run_cursors == [f"after-{i}" for i in range(20, count, 20)]
+    removal = nodes[0]["timelineItems"]["nodes"][0]
+    runs = removal["beforeCommit"]["checkSuites"]["nodes"][0]["checkRuns"]["nodes"]
+    assert runs == [*_green_runs(count)[:-1], _check("quality-gate", "SUCCESS")]
+    assert evidence_from_node(nodes[0])["checks_truncated"] is False
+    assert [action.pr_number for action in _plan(nodes)[0]] == [pr]
+
+
+@pytest.mark.parametrize("invalid_page", ["short", "missing_flag", "cursor_cycle", "api_failure", "invalid_json"])
+def test_incomplete_check_run_walk_stays_fail_closed(invalid_page: str) -> None:
+    stub = _paged_run_replay(15582, 94)
+    if invalid_page == "cursor_cycle":
+        stub.run_pages["after-40"]["pageInfo"]["endCursor"] = "after-20"
+    else:
+        last_page = stub.run_pages["after-80"]
+        if invalid_page == "short":
+            last_page["nodes"].pop()
+        elif invalid_page == "missing_flag":
+            del last_page["pageInfo"]["hasNextPage"]
+
+    def runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        if "after=after-80" in cmd:
+            if invalid_page == "api_failure":
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+            if invalid_page == "invalid_json":
+                return subprocess.CompletedProcess(cmd, 0, '{"data":', "")
+        return stub(cmd)
+
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=runner, sleep=stub._sleep))
+    if invalid_page == "cursor_cycle":
+        assert stub.run_cursors == ["after-20", "after-40"]
+    candidate = node_to_candidate(REPO, nodes[0], is_drained=False, head_sha=HEAD)
+    assert evaluate_pr_shepherd_eligibility(candidate).reason == IneligibleReason.INCOMPLETE_CHECK_PAGE
+    assert _plan(nodes)[0] == []

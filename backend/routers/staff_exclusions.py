@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from identity import Principal, format_caller, require_scope
 from pydantic import BaseModel, Field
 from staff.audit import record_audit
-from staff.exclusions import MAX_TEXT, ExclusionsList
+from staff.exclusions import MAX_TEXT, ExclusionsList, ExclusionsStoreUnreadable
 
 log = logging.getLogger("dashboard.staff.exclusions")
 router = APIRouter(tags=["staff"])
@@ -56,6 +56,8 @@ async def add_exclusion(
     caller_str = format_caller(caller)
     try:
         entry = ExclusionsList().add(body.model_dump(), created_by=caller_str)
+    except ExclusionsStoreUnreadable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     record_audit(
@@ -75,7 +77,11 @@ async def add_exclusion(
 async def delete_exclusion(
     exclusion_id: str, caller: Principal = Depends(require_scope("staff.holds.write"))
 ) -> dict[str, Any]:
-    if not ExclusionsList().remove(exclusion_id):
+    try:
+        removed = ExclusionsList().remove(exclusion_id)
+    except ExclusionsStoreUnreadable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    if not removed:
         raise HTTPException(status_code=404, detail=f"exclusion {exclusion_id} not found")
     caller_str = format_caller(caller)
     record_audit(

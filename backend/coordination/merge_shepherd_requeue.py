@@ -3,13 +3,15 @@
 A merge_group failure leaves the PR's own checks green, so an armed PR is
 pushed back into the queue. Repeated unchanged deterministic failures, and a
 manual dequeue with no later retry authorization, stop that loop. Transient
-infrastructure failures do not.
+infrastructure failures do not. A manual dequeue that a newer independent
+exact-head PASS postdates is stale and stops holding (#4831).
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 # GitHub's dequeue reason for a failing queue check. ``failed_checks`` stays a
@@ -17,6 +19,12 @@ from typing import Any
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"manual", "manual_dequeue", "manually_removed"})
+# Same token ``scripts/automerge_guard.py`` writes on a dequeue it performed.
+# The note says the removal is not a hold; GitHub still records reason ``manual``.
+GUARD_DEQUEUE_MARKER = "<!-- automerge-guard:dequeue -->"
+_GUARD_DEQUEUE_LOGIN = "d-sorggeneralagent"
+# The audit comment lands a couple of seconds after ``dequeuePullRequest``.
+_HYGIENE_WINDOW = timedelta(seconds=120)
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -66,6 +74,47 @@ _OWNER_UNARMED = re.compile(
 
 def _text(value: object) -> str:
     return str(value or "").strip()
+
+
+def _stamp(value: str) -> datetime | None:
+    """UTC instant of an ISO-8601 stamp, or ``None`` when it cannot order events."""
+    text = value.strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
+def _guard_login(login: str) -> bool:
+    return login.casefold().removesuffix("[bot]").strip() == _GUARD_DEQUEUE_LOGIN
+
+
+def removal_is_guard_hygiene(created_at: str, comments: Sequence[tuple[str, str, str]]) -> bool:
+    """True when ``created_at`` is a dequeue the merge guard itself just logged.
+
+    Pre: each comment is ``(created_at, author, body)``.
+    Post: only a ``d-sorggeneralagent`` comment carrying :data:`GUARD_DEQUEUE_MARKER`
+    within :data:`_HYGIENE_WINDOW` after the removal matches. An owner removal with
+    no such note stays a manual dequeue, and a later note cannot launder an older one.
+    """
+    removed = _stamp(created_at)
+    if removed is None:
+        return False
+    for comment_at, author, body in comments:
+        if GUARD_DEQUEUE_MARKER not in body or not _guard_login(author):
+            continue
+        noted = _stamp(comment_at)
+        if noted is None:
+            continue
+        delta = noted - removed
+        if timedelta(0) <= delta <= _HYGIENE_WINDOW:
+            return True
+    return False
 
 
 def _after_head(stamp: str, head_at: str) -> bool:
@@ -175,10 +224,31 @@ def _explicit_merge_group(suite: Mapping[str, Any]) -> bool:
     return _text(workflow.get("event")).casefold() == _MERGE_GROUP_EVENT
 
 
+def _check_run_page_nodes(page: Mapping[str, Any]) -> list[Mapping[str, Any]] | None:
+    """Return the run nodes of a well-formed page, or None for a partial payload."""
+    nodes = page.get("nodes")
+    return nodes if isinstance(nodes, list) and all(isinstance(run, Mapping) for run in nodes) else None
+
+
 def _check_runs_truncated(suite: Mapping[str, Any]) -> bool:
-    """True when this suite's check runs report another page."""
+    """True when this suite's check runs report more pages or a short read."""
     runs = suite.get("checkRuns")
-    return isinstance(runs, Mapping) and _page_truncated(runs.get("pageInfo"))
+    if not isinstance(runs, Mapping):
+        return True
+    if _page_truncated(runs.get("pageInfo")):
+        return True
+    if "totalCount" not in runs:
+        return False
+    info = runs.get("pageInfo")
+    count = runs["totalCount"]
+    nodes = _check_run_page_nodes(runs)
+    return (
+        not isinstance(info, Mapping)
+        or info.get("hasNextPage") is not False
+        or type(count) is not int
+        or nodes is None
+        or count != len(nodes)
+    )
 
 
 # One removal is fetched on its own, then suite pages are followed. Five extra
@@ -269,6 +339,104 @@ def complete_check_suites(
     return copied
 
 
+# A merge-group run connection is walked per suite like the suite pages: five
+# extra pages of 20 is 120 runs; anything still unread fails closed (#4817).
+MAX_CHECK_RUN_PAGES = 5
+
+
+def append_check_run_page(connection: Mapping[str, Any], page: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``connection`` with ``page`` runs appended and a forward-only ``pageInfo``.
+
+    Pre: both arguments are check-run connections.
+    Post: a valid page advances the connection, with earlier runs first.
+    An unread page or inconsistent total leaves the prior connection intact.
+    A terminal page can close a counted connection only at its advertised size.
+    """
+    nodes = _check_run_page_nodes(connection)
+    info = page.get("pageInfo")
+    extra = _check_run_page_nodes(page)
+    if nodes is None or not extra or not isinstance(info, Mapping) or not isinstance(info.get("hasNextPage"), bool):
+        return dict(connection)
+    has_next = info["hasNextPage"]
+    if "totalCount" in connection or "totalCount" in page:
+        total = connection.get("totalCount")
+        page_total = page.get("totalCount")
+        size = len(nodes) + len(extra)
+        if type(total) is not int or type(page_total) is not int or total != page_total:
+            return dict(connection)
+        if size > total or (size < total) != has_next:
+            return dict(connection)
+    return {
+        **connection,
+        "nodes": [*nodes, *extra],
+        "pageInfo": {
+            "hasNextPage": has_next,
+            "endCursor": info.get("endCursor"),
+            "hasPreviousPage": False,
+        },
+    }
+
+
+def complete_check_runs(
+    event: Mapping[str, Any],
+    fetch_page: Callable[[str, str], Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Follow ``checkRuns`` pages for every explicit merge-group suite.
+
+    Pre: ``fetch_page(suite_id, end_cursor)`` returns one check-run connection
+    for the global CheckSuite id.
+    Post: a suite with no truncation is returned untouched, so a non-merge-group
+    or already-complete suite costs no request. Missing or repeated cursors
+    and unreadable pages leave the connection incomplete. At most
+    ``MAX_CHECK_RUN_PAGES`` extra fetches per suite.
+    """
+    copied = dict(event)
+    before = copied.get("beforeCommit")
+    if not isinstance(before, Mapping):
+        return copied
+    suites = before.get("checkSuites")
+    if not isinstance(suites, Mapping):
+        return copied
+    new_suites: list[Any] = []
+    for suite in suites.get("nodes") or []:
+        if not isinstance(suite, Mapping):
+            new_suites.append(suite)
+            continue
+        runs = suite.get("checkRuns")
+        if (
+            not _explicit_merge_group(suite)
+            or not isinstance(runs, Mapping)
+            or not _page_truncated(runs.get("pageInfo"))
+        ):
+            new_suites.append(suite)
+            continue
+        suite_id = _text(suite.get("id"))
+        current = dict(runs)
+        seen_cursors: set[str] = set()
+        for _ in range(MAX_CHECK_RUN_PAGES):
+            info = current.get("pageInfo")
+            if not isinstance(info, Mapping) or not info.get("hasNextPage"):
+                break
+            cursor = _text(info.get("endCursor"))
+            if not suite_id or not cursor or cursor in seen_cursors:
+                break
+            seen_cursors.add(cursor)
+            page = fetch_page(suite_id, cursor)
+            if not isinstance(page, Mapping):
+                break
+            updated_runs = append_check_run_page(current, page)
+            if updated_runs == current:
+                break
+            current = updated_runs
+        updated = dict(suite)
+        updated["checkRuns"] = current
+        new_suites.append(updated)
+    before = dict(before)
+    before["checkSuites"] = dict(suites, nodes=new_suites)
+    copied["beforeCommit"] = before
+    return copied
+
+
 def attach_removal_checks(
     node: Mapping[str, Any],
     detail_events: Sequence[Mapping[str, Any]],
@@ -276,7 +444,8 @@ def attach_removal_checks(
     """Copy per-PR ``checkSuites`` onto snapshot removals with the same ``createdAt``.
 
     Pre: ``detail_events`` are ``RemovedFromMergeQueueEvent`` nodes.
-    Post: snapshot events with no matching detail keep their own ``beforeCommit``.
+    Post: two explicit nulls on a manual removal preserve the absence of a
+    merge-group commit. An unread check connection on a real commit stays incomplete.
     """
     by_at: dict[str, Mapping[str, Any]] = {}
     for event in detail_events:
@@ -295,8 +464,17 @@ def attach_removal_checks(
             merged_events.append(dict(event))
             continue
         merged = dict(event)
-        before = dict(merged.get("beforeCommit") or {})
         detail_before = detail.get("beforeCommit")
+        if (
+            _text(event.get("reason")).casefold() == "manual"
+            and "beforeCommit" in event
+            and event["beforeCommit"] is None
+            and "beforeCommit" in detail
+            and detail_before is None
+        ):
+            merged_events.append(merged)
+            continue
+        before = dict(merged.get("beforeCommit") or {})
         if isinstance(detail_before, Mapping) and isinstance(detail_before.get("checkSuites"), Mapping):
             before["checkSuites"] = detail_before["checkSuites"]
             oid = _text(detail_before.get("oid"))
@@ -475,26 +653,47 @@ def _truncated_comments_may_hide_hold(
     )
 
 
+def pass_supersedes_dequeue(*, dequeue_at: str, pass_at: str) -> bool:
+    """True when an independent exact-head PASS postdates a manual dequeue.
+
+    Pre: both stamps are UTC ``Z`` text; either may be empty.
+    Post: an empty or equal stamp supersedes nothing, so an unread verdict never releases
+    a hold (#4831).
+    """
+    return bool(pass_at) and bool(dequeue_at) and pass_at > dequeue_at
+
+
 def _manual_dequeue_without_authorization(
     *,
     head_committed_at: str,
     removals: Sequence[tuple[str, str]],
     comments: Sequence[tuple[str, str, str]],
+    superseding_pass_at: str = "",
 ) -> bool:
     """True when a manual dequeue has no later owner or Barb retry note.
 
     Pre: each comment is ``(created_at, author, body)`` and each removal is
-    ``(created_at, reason)``.
-    Post: an unauthorized later ``retry authorized`` comment leaves this True.
+    ``(created_at, reason)``; ``superseding_pass_at`` is the UTC stamp of the fresh
+    independent PASS at the live head, empty when the head has none.
+    Post: an unauthorized later ``retry authorized`` comment leaves this True. A PASS
+    recorded after the newest dequeue supersedes it, because the reviewer then has the
+    last word on that head. A removal the guard logged with :data:`GUARD_DEQUEUE_MARKER`
+    is its own audit entry, not a dequeue that needs superseding (#4831). The PASS never
+    overrules an owner unarmed instruction, which :func:`suppression_detail` still checks
+    after this returns False.
     """
     manual_at = [
         created_at
         for created_at, reason in removals
-        if _after_head(created_at, head_committed_at) and reason in MANUAL_REASONS
+        if _after_head(created_at, head_committed_at)
+        and reason in MANUAL_REASONS
+        and not removal_is_guard_hygiene(created_at, comments)
     ]
     if not manual_at:
         return False
     latest = max(manual_at)
+    if pass_supersedes_dequeue(dequeue_at=latest, pass_at=superseding_pass_at):
+        return False
     return not any(
         created_at > latest and _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body)
         for created_at, author, body in comments
@@ -511,15 +710,18 @@ def suppression_detail(
     queue_history_truncated: bool = False,
     comments_truncated: bool = False,
     checks_truncated: bool = False,
+    superseding_pass_at: str = "",
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
     Pre: ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
     ``comments_truncated`` and ``checks_truncated`` come from connection ``pageInfo``.
+    ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
+    empty when the head has none.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
     truncated check runs on a merge-group suite, then fails closed. Then a
-    truncated timeline, then a
-    manual dequeue. An owner or Barb unarmed instruction holds across a new
+    truncated timeline, then a manual dequeue, which a PASS recorded after it
+    supersedes. An owner or Barb unarmed instruction holds across a new
     head until a later authorized retry.
     A truncated comment page fails closed when that instruction could be off-page.
     """
@@ -533,6 +735,7 @@ def suppression_detail(
         head_committed_at=head_committed_at,
         removals=removals,
         comments=comments,
+        superseding_pass_at=superseding_pass_at,
     ):
         return "manual_dequeue"
     if _owner_unarmed_active(comments):

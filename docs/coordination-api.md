@@ -38,10 +38,10 @@ Code: `backend/routers/coordination.py` (routes), `backend/coordination/` (logic
 
 ## Authentication
 
-| Kind   | Dependency                    | Accepted callers                                                                                                                                      |
-| ------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Reads  | `require_fleet_peer`          | Any principal; the `HUB_FLEET_TOKEN` bearer when set; anyone on the tailnet when it is not set.                                                       |
-| Writes | `require_coordination_writer` | A principal with scope `coordination.write` (presets `bot`, `operator`, `admin`), or the loopback orchestrator peer when `DASHBOARD_LOOPBACK_AUTH=1`. |
+| Kind   | Dependency                    | Accepted callers                                                                                                                                            |
+| ------ | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Reads  | `require_coordination_reader` | A fleet-read principal, the `HUB_FLEET_TOKEN` bearer when set, or an enabled loopback reader. An unset token fails closed (401); the tailnet is not public. |
+| Writes | `require_coordination_writer` | A principal with scope `coordination.write` (presets `bot`, `operator`, `admin`), or the loopback orchestrator peer when `DASHBOARD_LOOPBACK_AUTH=1`.       |
 
 - The shared `HUB_FLEET_TOKEN` is **not** a write credential. Mint one bot service token per agent so every
   write is attributable.
@@ -187,6 +187,15 @@ RM fails open
 `available: false`, never as a free issue. `held: true` may carry an empty `agent` (`do-not-automate` label, an
 open PR or a branch referencing the issue).
 
+Shadow compare (#4597, the approved read-only rollout before any live cutover): when `CLAIMS_SHADOW_COMPARE` is
+unset or `shadow` (`off` disables it; any other token, including `live`, is also off), the handler still returns
+the RM payload above and also reads the local mirror. The read is bounded by `CLAIMS_SHADOW_COMPARE_TIMEOUT_S`
+(default 0.25s, hard cap 1s). It logs parity (`true` / `false` / `missing` / `incomparable`), freshness
+(`as_of`, `age_sec`, `stale` against `CLAIMS_MIRROR_LAG_ALERT_S`, default 900s), and a fail-open `timeout` or
+`error`. That log is not part of the response. A mirror miss, mismatch, timeout, or read error never changes the
+body, never counts as a confirmed hold, and never answers a GitHub **503**. The compare does not call GitHub and
+does not write the mirror.
+
 ### `POST /api/coordination/claims`
 
 Body `{repo, issue, agent?, session, intent}`. Check and post run under one in-process lock per `repo#issue`.
@@ -209,7 +218,8 @@ Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
 
 A hub-side SQLite mirror of GitHub claim state (`backend/coordination/claims_mirror.py`, distinct from the
 `claim_state` CAS guard): one row per `repo#issue`, each carrying the writer `source` (`webhook` | `reconcile`),
-a monotonic per-row `version` and the GitHub-side `as_of` of the fact. `GET /claims` above cuts over to it in #4597.
+a monotonic per-row `version` and the GitHub-side `as_of` of the fact. `GET /claims` shadow-compares this
+mirror beside the RM answer (#4597); the live cutover is still outstanding on that issue.
 
 ### `POST /api/coordination/claims/webhook`
 

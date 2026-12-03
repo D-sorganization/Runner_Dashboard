@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import pytest
 from staff.review import detect_author_provider, select_reviewer_provider
-from staff.role_spec import parse_role
 from staff.role_provider_chains import enrich_role_provider_policy
+from staff.role_spec import parse_role
 
 pytestmark = pytest.mark.unit
 
@@ -31,5 +31,6 @@ def test_reviewer_skips_author_provider_in_chain() -> None:
         "code-reviewer.yml",
     )
     sel = select_reviewer_provider("codex", list(spec.providers), role_spec=spec)
-    assert sel.provider == "claude"
+    # #4888: Gemini 4 Neon follows Codex in the primary reviewer trio.
+    assert (sel.provider, sel.model) == ("antigravity", "gemini-4-neon")
     assert not sel.same_provider

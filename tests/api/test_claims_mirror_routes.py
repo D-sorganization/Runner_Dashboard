@@ -54,9 +54,9 @@ def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClie
     monkeypatch.setenv("CLAIMS_MIRROR_REPLAY_DB", str(tmp_path / "replay.db"))
     mirror.reset_mirror_store()
     monkeypatch.setattr(router_mod, "_replay_store", None)
-    app.dependency_overrides[identity.require_fleet_peer] = lambda: "fleet-peer"
+    app.dependency_overrides[identity.require_coordination_reader] = lambda: "fleet-peer"
     yield TestClient(app, raise_server_exceptions=False)
-    app.dependency_overrides.pop(identity.require_fleet_peer, None)
+    app.dependency_overrides.pop(identity.require_coordination_reader, None)
     mirror.reset_mirror_store()
     monkeypatch.setattr(router_mod, "_replay_store", None)
 
@@ -102,9 +102,7 @@ def test_irrelevant_delivery_accepted_without_write(client: TestClient) -> None:
     parsed = json.loads(body)
     parsed["label"]["name"] = "type:task"
     raw = json.dumps(parsed).encode("utf-8")
-    headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(
-        SECRET.encode("utf-8"), raw, hashlib.sha256
-    ).hexdigest()
+    headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(SECRET.encode("utf-8"), raw, hashlib.sha256).hexdigest()
     resp = _post(client, raw, headers)
     assert resp.status_code == 202 and resp.json()["applied"] == 0
     assert client.get(f"{MIRROR_PATH}?repo=Tools&issue=12").json()["found"] is False

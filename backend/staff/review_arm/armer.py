@@ -144,7 +144,7 @@ class GitHubArmer:
                 else:
                     return "reviewer verdict history is incomplete; not armed"
             veto = unresolved_veto_at_head(
-                [*parse_issue_comments(comments), *parse_github_reviews(reviews)],
+                [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(reviews)],
                 head_sha=head,
             )
             if veto is None:

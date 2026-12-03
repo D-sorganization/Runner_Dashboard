@@ -168,6 +168,10 @@ class RDHubPort:
         return self._settings.held_prs | self.ledger.holds()
 
     # ── HubPort (intake side) ──
+    def repos(self) -> tuple[str, ...]:
+        """Full scan list so empty repos still stamp last_complete_scan (#4773)."""
+        return self._settings.repos
+
     def candidates(self) -> Iterable[Candidate]:
         source = GitHubSource(
             context=self._context,
@@ -296,10 +300,23 @@ class RDHubPort:
         return self.armer.arm(repo, pr, head, holds=holds, review_passes=self.ledger.review_passes(repo, pr, head))
 
     def post_findings(self, repo: str, pr: int, head: str, run_id: str, text: str) -> None:
-        import gh_client  # noqa: PLC0415
+        from staff.review_arm.relay_publish import RelayPublishError, publish_review_relay  # noqa: PLC0415
 
-        body = f"Exact-head review relay ({run_id}) at `{head[:8]}`; the reviewer's final output verbatim:\n\n{text}"
-        self._await(gh_client.post(f"/repos/{ORG}/{repo}/issues/{pr}/comments", json={"body": body[:COMMENT_LIMIT]}))
+        run = self._store.get_run(run_id)
+        reviewer_model = str(getattr(run, "model", "") or "") if run is not None else ""
+        try:
+            publish_review_relay(
+                repo=repo,
+                pr=pr,
+                head=head,
+                run_id=run_id,
+                text=text,
+                outcome=self.run_outcome(run_id),
+                reviewer_model=reviewer_model,
+            )
+        except RelayPublishError as exc:
+            self.send_escalation(repo, pr, head, "relay_publisher_mismatch", f"{run_id}: {exc}")
+            raise
 
 
 class ProcessorAdapter:

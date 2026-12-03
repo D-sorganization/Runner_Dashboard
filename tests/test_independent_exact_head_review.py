@@ -1,10 +1,13 @@
-"""Unit tests for independent exact-head review gating (#4315, #4323)."""
+"""Unit tests for independent exact-head review gating (#4315, #4323, #4818)."""
 
 from __future__ import annotations
+
+from itertools import permutations
 
 from shared_scripts.independent_exact_head_review import (
     INDEPENDENT_REVIEW_MARKER,
     RUNNER_DASHBOARD_BOT_LOGIN,
+    IndependentHeadReview,
     head_sha_matches,
     independent_review_gate_active,
     independent_review_hold_reason,
@@ -12,6 +15,8 @@ from shared_scripts.independent_exact_head_review import (
     models_are_independent,
     parse_independent_review_comment,
     parse_issue_comments,
+    unresolved_veto_at_head,
+    withdrawn_reviewer_models,
 )
 
 _AUTHOR = "agy-desk-001"
@@ -221,3 +226,151 @@ def test_same_model_unbound_fix_needed_is_not_an_objection() -> None:
     reviews = parse_issue_comments([_independent_comment("FIX-NEEDED", _TYPO_HEAD, reviewer=_AUTHOR)])
     reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR, known_shas=(_HEAD,))
     assert reasons == ["no independent exact-head verdict at current head (no_independent_verdict_at_head)"]
+
+
+# ---------------------------------------------------- withdrawal identity per publisher (#4818)
+
+#: The head PR #4805 sat on while the defect below was relayed and then confirmed by review.
+_RD4805_HEAD = "bbe2c18a86b51121a9ca894cca913b93e101aba3"  # pragma: allowlist secret
+_CLAUDE_BOT = "d-sorgclaudeagent[bot]"
+_GEMINI_BOT = "d-sorggeminiagent[bot]"
+#: The model token Claude signed its own RD#4805 verdicts with.
+_CLAUDE_MODEL = "claude-sonnet-4-6"
+#: PR #4805's author lane; ``d-sorgcodexagent[bot]`` declares an openai family.
+_RD4805_AUTHOR = "codex-og-rd-4804"
+
+
+def _published(
+    verdict: str,
+    *,
+    login: str,
+    model: str,
+    created_at: str,
+    sha: str = _RD4805_HEAD,
+    session: str = "rd4805-review-1227",
+) -> dict[str, object]:
+    """One verdict in the shape the fleet reviewer Apps really publish.
+
+    Mirrors comments 7291414666/7293247022 on PR #4805: the marker heading names the
+    reviewer model and the body ends in ``<VERDICT> @<sha>``, which is all the gate reads.
+    """
+    body = (
+        f"## {INDEPENDENT_REVIEW_MARKER} ({session} / `{model}`)\n\n"
+        f"**Head SHA:** `{sha}`\n\n"
+        f"Verdict: `{verdict} @{sha}`\n"
+    )
+    return {"body": body, "created_at": created_at, "user": {"login": login}}
+
+
+def test_a_later_withdrawal_by_another_bot_does_not_resurrect_a_retired_veto() -> None:
+    """The relay's reproduction at ``bbe2c18a``: Claude objects, Claude withdraws, Gemini withdraws last.
+
+    Withdrawal bookkeeping keyed on the model token alone, so Gemini's later record overwrote
+    Claude's. ``_veto_is_retired`` then refused to retire an objection whose own retraction it
+    could no longer find, and no push could clear the head either: a reviewer that answered its
+    objection was locked out permanently (#4818).
+    """
+    reviews = parse_issue_comments(
+        [
+            _published("FIX-NEEDED", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T20:44:56Z"),
+            _published("WITHDRAWN", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T21:20:00Z"),
+            _published("WITHDRAWN", login=_GEMINI_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:01:52Z"),
+            _published("PASS", login=_GEMINI_BOT, model="gemini-3.8-flash", created_at="2026-11-30T22:10:00Z"),
+        ]
+    )
+    assert [row.verdict for row in reviews] == ["FIX-NEEDED", "WITHDRAWN", "WITHDRAWN", "PASS"]
+    assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is None
+    assert independent_review_hold_reason(reviews, head_sha=_RD4805_HEAD, author_model=_RD4805_AUTHOR) == []
+
+
+def test_another_bots_withdrawal_retires_no_veto_at_all() -> None:
+    """The fail-open half: a retraction from a bot that never objected must not clear the model.
+
+    ``withdrawn_reviewer_models`` feeds ``automerge_guard._conflicting_verdict_reasons``, so a set
+    that names a model any trusted bot retracted drops the standing objection out of the guard's
+    conflict bookkeeping and lets the earlier PASS govern the head.
+    """
+    reviews = parse_issue_comments(
+        [
+            _published("FIX-NEEDED", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T21:47:19Z"),
+            _published("WITHDRAWN", login=_GEMINI_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:01:52Z"),
+        ]
+    )
+    assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is not None
+    assert withdrawn_reviewer_models(reviews, head_sha=_RD4805_HEAD) == frozenset()
+
+
+def test_rd4805_thread_replay_rejects_deterministically_in_record_order() -> None:
+    """Replay RD#4805: Claude's earlier PASS, Claude's later same-head BLOCKED, Gemini's retraction.
+
+    The standing objection must govern whatever order GitHub returns the page in, and the replay
+    must be repeatable: same verdict, same withdrawal bookkeeping, every time.
+    """
+    comments = [
+        _published("PASS", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T20:44:56Z"),
+        _published("BLOCKED", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T21:47:19Z"),
+        _published("WITHDRAWN", login=_GEMINI_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:01:52Z"),
+    ]
+    observed: set[tuple[object, frozenset[str]]] = set()
+    for _ in range(3):
+        for order in permutations(comments):
+            reviews = parse_issue_comments(list(order))
+            verdict, _link = latest_independent_verdict_at_head(
+                reviews, head_sha=_RD4805_HEAD, author_model=_RD4805_AUTHOR
+            )
+            observed.add((verdict, withdrawn_reviewer_models(reviews, head_sha=_RD4805_HEAD)))
+            reasons = independent_review_hold_reason(reviews, head_sha=_RD4805_HEAD, author_model=_RD4805_AUTHOR)
+            assert reasons == [f"independent exact-head review is BLOCKED at {_RD4805_HEAD}"]
+    assert observed == {("BLOCKED", frozenset())}
+
+
+def test_withdrawal_retirement_does_not_depend_on_which_record_was_read_first() -> None:
+    """Two bots retract the same model token in the same second: the owner's retraction still counts.
+
+    A model-only key breaks ties by insertion order, so the very first page order decided whether
+    the objection survived; identity-aware keys make the outcome independent of arrival order.
+    """
+    records = [
+        _published("FIX-NEEDED", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T21:47:19Z"),
+        _published("WITHDRAWN", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:00:00Z"),
+        _published("WITHDRAWN", login=_GEMINI_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:00:00Z"),
+    ]
+    for order in permutations(records):
+        reviews = parse_issue_comments(list(order))
+        assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is None
+        assert withdrawn_reviewer_models(reviews, head_sha=_RD4805_HEAD) == frozenset({_CLAUDE_MODEL})
+
+
+def test_a_retraction_with_no_recorded_publisher_still_retires_by_model_only() -> None:
+    """Pre-#4804 verdict rows carry no publisher login; the model-only fallback must survive."""
+    reviews = [
+        IndependentHeadReview(
+            verdict="FIX-NEEDED",
+            head_sha=_RD4805_HEAD,
+            reviewer_model=_CLAUDE_MODEL,
+            created_at="2026-11-30T21:47:19Z",
+            reviewer_login=_CLAUDE_BOT,
+        ),
+        IndependentHeadReview(
+            verdict="WITHDRAWN",
+            head_sha=_RD4805_HEAD,
+            reviewer_model=_CLAUDE_MODEL,
+            created_at="2026-11-30T22:00:00Z",
+        ),
+    ]
+    assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is None
+    assert withdrawn_reviewer_models(reviews, head_sha=_RD4805_HEAD) == frozenset({_CLAUDE_MODEL})
+
+
+def test_quoted_marker_does_not_split_model_from_verdict_and_head() -> None:
+    """Model, verdict, and head come from the same marker block (RM #3140 / RD #4836).
+
+    A relay that quotes an earlier canonical review and then appends PASS used to
+    keep the first model and the last verdict, so Signal 5 attributed the PASS to
+    the quoted model and refused the head.
+    """
+    quoted = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `qwen3.8-flash`) — Verdict: `FIX-NEEDED @{_OLD_HEAD}`\n"
+    appended = f"### {INDEPENDENT_REVIEW_MARKER} (`review-arm` / `{_REVIEWER}`) — Verdict: `PASS @{_HEAD}`\n"
+    parsed = parse_independent_review_comment(f"relay prose\n\n{quoted}\n\n{appended}")
+    assert parsed is not None
+    assert (parsed.reviewer_model, parsed.verdict, parsed.head_sha) == (_REVIEWER, "PASS", _HEAD)

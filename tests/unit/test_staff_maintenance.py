@@ -266,6 +266,8 @@ def test_every_wired_maintenance_action_executes_against_backend() -> None:
         patch("runners.service_control.run_runner_svc", side_effect=fake_svc),
         patch("queue_cleanup.purge_stale_runs", side_effect=fake_purge),
         patch("routers.fleet._fleet_control_local", side_effect=fake_fleet_ctrl),
+        # "desk" is this node: fleet_control refuses remote hosts before dispatch (#4876).
+        patch("dashboard_config.HOSTNAME", "desk"),
         patch(
             "staff.workspace.sweep_stale_worktrees",
             return_value={"removed": 1, "preserved_unpushed": 0, "skipped_active": 0},

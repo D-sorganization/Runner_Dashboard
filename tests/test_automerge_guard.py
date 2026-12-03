@@ -63,6 +63,9 @@ class FakeGh:
         force_push_fails: bool = False,
         merge_returncode: int = 0,
         issue_comments: Sequence[dict[str, str]] | None = None,
+        reviews: Sequence[dict[str, object]] | None = None,
+        review_pages: Sequence[Sequence[dict[str, object]]] | None = None,
+        reviews_returncode: int = 0,
         commit_messages: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
@@ -90,6 +93,9 @@ class FakeGh:
         self.force_push_fails = force_push_fails
         self.merge_returncode = merge_returncode
         self.issue_comments = list(issue_comments or ())
+        self.reviews = list(reviews or ())
+        self.review_pages = [list(page) for page in review_pages] if review_pages is not None else None
+        self.reviews_returncode = reviews_returncode
         self.commit_messages = list(commit_messages)
         self.disarm_on_delete = disarm_on_delete
         self.in_queue = in_queue
@@ -110,6 +116,13 @@ class FakeGh:
             if self.force_push_fails:
                 return _completed(returncode=1, stderr="timeline boom")
             return _completed("\n".join(self.force_pushes))
+        if "/timeline" in joined and "merge_queue" in joined:
+            # The guard's queue-event read (#4821). Modelled from ``in_queue`` rather than
+            # ``_arm_events()``, which serves a different jq and once hid that this one was
+            # never being run at all.
+            if self.in_queue:
+                return _completed("added_to_merge_queue\n")
+            return _completed("added_to_merge_queue\nremoved_from_merge_queue\n")
         if "/timeline" in joined:
             if self.timeline_fails:
                 return _completed(returncode=1, stderr="timeline boom")
@@ -125,10 +138,28 @@ class FakeGh:
         if "/pulls/" in joined and "/commits" in joined:
             payload = [{"commit": {"message": message}} for message in self.commit_messages]
             return _completed(json.dumps(payload))
+        if "/pulls/" in joined and "/reviews" in joined:
+            if self.reviews_returncode:
+                return _completed(returncode=self.reviews_returncode, stderr="reviews boom")
+            if self.review_pages is not None:
+                page = 1
+                for part in argv:
+                    if "page=" in part:
+                        page = int(part.rsplit("page=", 1)[1].split("&")[0])
+                rows = self.review_pages[page - 1] if page - 1 < len(self.review_pages) else []
+                return _completed(json.dumps(rows))
+            return _completed(json.dumps(self.reviews))
         if "/ccr/auto_merge" in joined:
             return _completed(returncode=0 if self.disarm_on_delete else 1, stderr="disarm failed")
         if "--jq" in argv and ".head.sha" in joined:
             return _completed(str(self.pull.get("head", {}).get("sha", "")))
+        if "--jq" in argv and "@tsv" in joined and ".auto_merge != null" in joined:
+            # ``read_merge_disposition`` asks for [state, armed] as TSV (#4821). These fixtures
+            # carry no ``auto_merge`` key, so nothing is armed unless a route armed it here.
+            # The bare ``.auto_merge != null`` read stays on the JSON branch below, which is how
+            # ``_auto_merge_present`` has always seen an unanswered read.
+            armed = "true" if self.pull.get("auto_merge") else "false"
+            return _completed(f"open\t{armed}\n")
         if "/pulls/" in joined:
             return _completed(json.dumps(self.pull))
         raise AssertionError(f"unexpected gh call: {joined}")

@@ -13,6 +13,7 @@ from coordination.merge_shepherd_carry_forward import fix_pass_decision, fix_pas
 from coordination.merge_shepherd_exact_head import (
     DEFAULT_REVIEW_PASS_TTL_HOURS,
     HeadReviewPass,
+    latest_approve_stamp,
     pass_at_head,
     shepherd_arm_eligibility,
 )
@@ -22,7 +23,11 @@ from coordination.merge_shepherd_holds import (
     pr_title_indicates_hold,
 )
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
-from coordination.merge_shepherd_requeue import suppression_detail
+from coordination.merge_shepherd_requeue import (
+    pass_supersedes_dequeue,
+    removal_is_guard_hygiene,
+    suppression_detail,
+)
 
 
 class _StrEnum(str, enum.Enum):  # noqa: UP042
@@ -195,6 +200,9 @@ def count_queue_bounces(node: Mapping[str, Any]) -> int:
     Post: ejections at or before the head commit time belong to an older head and are
     not counted, so a new push clears the count. With no head commit time every
     ejection counts (fail closed). A reason in ``NOT_A_BOUNCE`` never counts.
+    Manual removals never spend the failed-build budget (#4852). Their separate
+    manual-dequeue gate still requires a guard audit note or superseding PASS;
+    losing an older audit comment must not turn a guard action into a CI failure.
     """
     events = (node.get("timelineItems") or {}).get("nodes") or []
     commits = (node.get("commits") or {}).get("nodes") or []
@@ -208,8 +216,37 @@ def count_queue_bounces(node: Mapping[str, Any]) -> int:
             continue
         if head_at and str(event["createdAt"]) <= head_at:
             continue
+        reason = str(event.get("reason") or "").casefold()
+        if reason in _MANUAL_DEQUEUE_REASONS:
+            continue
         bounces += 1
     return bounces
+
+
+def _comment_triples_from_mappings(
+    comments: Sequence[Mapping[str, Any]] | None,
+) -> tuple[tuple[str, str, str], ...]:
+    """``(created_at, author, body)`` from GraphQL ``author`` or REST ``user`` comments."""
+    rows: list[tuple[str, str, str]] = []
+    for comment in comments or []:
+        if not isinstance(comment, Mapping):
+            continue
+        created_at = str(comment.get("createdAt") or comment.get("created_at") or "")
+        body = str(comment.get("body") or "")
+        author = comment.get("author") or comment.get("user") or {}
+        login = str(author.get("login") or "") if isinstance(author, Mapping) else ""
+        if created_at and body:
+            rows.append((created_at, login, body))
+    return tuple(rows)
+
+
+def _comment_triples(node: Mapping[str, Any]) -> tuple[tuple[str, str, str], ...]:
+    """``(created_at, author, body)`` rows from a pull-request node's comments."""
+    block = node.get("comments") or {}
+    raw = block.get("nodes") if isinstance(block, Mapping) else block
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return ()
+    return _comment_triples_from_mappings([item for item in raw if isinstance(item, Mapping)])
 
 
 def _on_current_head(created_at: str, head_committed_at: str) -> bool:
@@ -232,19 +269,24 @@ def has_deterministic_failure_or_unauthorized_requeue(
     *,
     head_sha: str,
     head_committed_at: str = "",
+    superseding_pass_at: str = "",
 ) -> tuple[bool, str]:
     """Detect repeated deterministic failure, manual dequeue, or unarmed notes on an unchanged head (#4658).
 
     Suppression stands unless the owner or Barb authorizes a retry after the latest incident.
     A timeline dequeue is itself a manual dequeue. Comment phrases such as "deterministic failure"
-    count only when they also name this head.
+    count only when they also name this head. ``superseding_pass_at`` is the UTC stamp of the
+    fresh independent PASS at this head; when it postdates the newest dequeue the manual hold is
+    stale and lifts, while an unarmed instruction or a deterministic failure keeps holding (#4831).
     """
     head_prefix = head_sha[:7].lower() if head_sha else ""
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False
     incident_at: list[str] = []
+    manual_at: list[str] = []
     comment_rows: list[tuple[str, str, str]] = []
+    hygiene_rows = _comment_triples_from_mappings(comments)
 
     for event in timeline_events:
         if not isinstance(event, Mapping):
@@ -255,10 +297,14 @@ def has_deterministic_failure_or_unauthorized_requeue(
         reason = str(event.get("reason") or "").casefold()
         if not reason or reason in NOT_A_BOUNCE:
             continue
+        if reason in _MANUAL_DEQUEUE_REASONS and removal_is_guard_hygiene(created_at, hygiene_rows):
+            continue
         if created_at:
             incident_at.append(created_at)
         if reason in _MANUAL_DEQUEUE_REASONS:
             manual_dequeue = True
+            if created_at:
+                manual_at.append(created_at)
 
     for comment in comments:
         if not isinstance(comment, Mapping):
@@ -272,6 +318,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
             manual_dequeue = True
             if created_at:
                 incident_at.append(created_at)
+                manual_at.append(created_at)
         if any(phrase in body_lower for phrase in _UNARMED_PHRASES):
             unarmed_direction = True
             if created_at:
@@ -305,7 +352,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
         return True, "unarmed_owner_direction"
     if deterministic_fail:
         return True, "deterministic_failure_unchanged_head"
-    if manual_dequeue:
+    if manual_dequeue and not pass_supersedes_dequeue(
+        dequeue_at=max(manual_at) if manual_at else "",
+        pass_at=superseding_pass_at,
+    ):
         return True, "manual_dequeue_without_authorization"
     return False, ""
 
@@ -326,6 +376,13 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         queue_history_truncated=candidate.queue_history_truncated,
         comments_truncated=candidate.comments_truncated,
         checks_truncated=candidate.checks_truncated,
+        superseding_pass_at=latest_approve_stamp(
+            candidate.review_passes,
+            pr=candidate.pr_number,
+            head_sha=candidate.head_sha,
+            now=candidate.now,
+            ttl_hours=candidate.review_pass_ttl_hours,
+        ),
     )
 
 

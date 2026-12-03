@@ -20,15 +20,16 @@ def rm(tmp_path, monkeypatch) -> FakeRM:
     yield from install(tmp_path, monkeypatch, {"bot-token": bot("agent-codex")}, "Tools,GauGuru")
 
 
-def _client(peer: tuple[str, int] = ("100.64.0.9", 51000)) -> TestClient:
-    from server import app  # noqa: PLC0415
+def _client(monkeypatch: pytest.MonkeyPatch, peer: tuple[str, int] = ("100.64.0.9", 51000)) -> TestClient:
+    from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
-    return TestClient(app, raise_server_exceptions=False, client=peer)
+    return open_tailnet_client(monkeypatch, peer)
 
 
 @pytest.fixture()
-def client(rm: FakeRM) -> TestClient:
-    return _client()
+def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
+    del rm
+    return _client(monkeypatch)
 
 
 def test_get_claims_includes_cache_metadata(rm: FakeRM, client: TestClient) -> None:
