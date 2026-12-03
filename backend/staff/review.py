@@ -184,8 +184,6 @@ def select_reviewer_provider(
 
     chain: tuple[Any, ...] = ()
     healthy = list(role_providers or []) if role_providers else None
-    if healthy is not None and is_antigravity_restricted_repo(repo):
-        healthy = [p for p in healthy if p != "antigravity"]
     if role_spec is not None:
         skip = frozenset({author_provider}) if author_provider else None
         chain = resolve_failover_chain(role_spec, skip_providers=skip, repo=repo)
@@ -195,6 +193,10 @@ def select_reviewer_provider(
         providers = [s.provider for s in chain] or list(healthy or DEFAULT_REVIEWER_PROVIDERS)
     else:
         providers = list(healthy or DEFAULT_REVIEWER_PROVIDERS)
+    if is_antigravity_restricted_repo(repo):
+        # Filter the final list (fail closed): an empty healthy list must not fall back to defaults
+        # that include antigravity. ``chain`` is already repo-filtered by resolve_failover_chain.
+        providers = [p for p in providers if p != "antigravity"]
     if not providers:
         return ReviewSelection(provider="claude", model=None, same_provider=False)
 

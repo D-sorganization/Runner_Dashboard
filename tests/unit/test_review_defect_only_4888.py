@@ -150,3 +150,9 @@ def test_prepare_review_params_honours_restricted_repo(monkeypatch: pytest.Monke
     roster = {"code-reviewer": _rm_reviewer_spec()}
     params = prepare_review_params({"repo": "Gasification_Model", "pr": 3}, roster=roster)
     assert params["provider"] == "claude"
+
+
+@pytest.mark.parametrize("healthy", [["antigravity"], None])
+def test_restricted_repo_fails_closed_when_only_antigravity_remains(healthy: list[str] | None) -> None:
+    sel = select_reviewer_provider("codex", healthy, repo="Gasification_Model")
+    assert sel.provider != "antigravity"
