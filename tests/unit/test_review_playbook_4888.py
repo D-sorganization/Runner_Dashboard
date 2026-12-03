@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -157,3 +158,17 @@ def test_snapshot_reports_posterior(cfg: PlaybookConfig) -> None:
     snap = t.snapshot()
     assert (snap["n"], snap["defects"], snap["verdict"]) == (1, 1, "insufficient_data")
     assert 0.0 < snap["p_rate_above_threshold"] < 1.0
+
+
+def test_large_pilot_history_stays_finite(cfg: PlaybookConfig) -> None:
+    for n, defects in ((1100, 110), (20000, 2000)):
+        t = _tracker(cfg)
+        for i in range(n):
+            t.record(escaped_defect=i < defects, observed_at=T0 + timedelta(seconds=i))
+        assert t.maybe_update(T0 + timedelta(hours=6)) is True
+        p = t.p_rate_above_threshold()
+        assert math.isfinite(p) and 0.0 <= p <= 1.0
+        verdict = t.verdict()
+        snap = t.snapshot()
+        assert verdict in {"stop_revert", "stop_adopt", "continue"}
+        assert snap["p_rate_above_threshold"] == p and snap["verdict"] == verdict

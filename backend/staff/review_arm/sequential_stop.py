@@ -1,33 +1,26 @@
-"""Bayesian sequential-stopping tracker for the 1-pass review pilot (#4888 slice 2).
-
-One observation per normal-tier merged PR: escaped defect or clean, under a
-Beta prior. Observations fold into the posterior at most every
-``update_interval_hours``; no stop before ``min_samples`` (>= 25).
-``stop_revert`` sends normal PRs back to two-provider review.
-"""
+"""Shadow Bayesian sequential-stopping tracker for the 1-pass review pilot (#4888)."""
 
 from __future__ import annotations
 
 from datetime import datetime, timedelta
-from math import comb
+from math import exp, lgamma, log
 from typing import Any
 
 from staff.review_arm.playbook import PilotConfig
 
 
 def beta_cdf(x: float, a: int, b: int) -> float:
-    """Exact Beta(a, b) CDF at ``x`` for integer ``a, b >= 1``.
-
-    Uses I_x(a, b) = P(Binomial(a + b - 1, x) >= a).
-    """
+    """Log-space Beta(a, b) CDF for integer a, b >= 1. Long histories stay finite (#4890)."""
     if type(a) is not int or type(b) is not int or a < 1 or b < 1:
         raise ValueError("beta_cdf needs integer a, b >= 1")
-    if x <= 0.0:
-        return 0.0
-    if x >= 1.0:
-        return 1.0
+    if x <= 0.0 or x >= 1.0:
+        return 0.0 if x <= 0.0 else 1.0
     n = a + b - 1
-    return min(1.0, sum(comb(n, k) * x**k * (1 - x) ** (n - k) for k in range(a, n + 1)))
+    logs = [
+        lgamma(n + 1) - lgamma(k + 1) - lgamma(n - k + 1) + k * log(x) + (n - k) * log(1.0 - x) for k in range(a, n + 1)
+    ]
+    peak = max(logs)
+    return min(1.0, max(0.0, exp(peak) * sum(exp(term - peak) for term in logs)))
 
 
 class SequentialStopTracker:

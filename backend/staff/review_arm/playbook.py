@@ -1,11 +1,4 @@
-"""Risk-tiered pre-merge review playbook (#4888 slice 2). Pure and shadow-only.
-
-Normal PRs: one defect-only pass; after a fix, green checks merge without
-re-review. High-risk PRs (security, CI, merge gates, scientific core, private
-plant): two provider families, every fix re-reviewed. Unknown paths fail
-closed to high. Not wired into ``policy.decide`` until Tier 1 post-merge
-review clears the RD#4887 veto retest (``enabled: false``).
-"""
+"""Shadow risk-tiered pre-merge review playbook (#4888 slice 2). Not wired into policy.decide."""
 
 from __future__ import annotations
 
@@ -114,7 +107,6 @@ def _pilot(raw: Mapping[str, Any]) -> PilotConfig:
         raise ValueError(f"pilot min_samples must be an integer >= {_MIN_PILOT_SAMPLES}")
     if pilot.update_interval_hours <= 0:
         raise ValueError("pilot update_interval_hours must be positive")
-    # Integer priors keep the Beta CDF exact (binomial-tail identity).
     for prior in (pilot.prior_alpha, pilot.prior_beta):
         if type(prior) is not int or prior < 1:
             raise ValueError("pilot priors must be integers >= 1")
