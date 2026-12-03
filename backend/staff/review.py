@@ -17,7 +17,20 @@ from staff.verification import GhCliPrProbe
 log = logging.getLogger("dashboard.staff.review")
 
 DEFAULT_REVIEW_FOCUS = "code review"
-DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("codex", "claude", "cursor-agent")
+# Primary reviewers Codex (gpt-6.1-sol), Gemini 4 Neon (antigravity), Claude Opus 5.5; Grok 4.7
+# through cursor-agent is backup-only, so it stays last (#4888). Mirrors the code-reviewer chain
+# in config/staff_role_provider_chains.json, which carries the per-role models.
+DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("codex", "antigravity", "claude", "cursor-agent")
+# Defect-only review policy carried in every dispatched review prompt (#4888, th_eec9aa9e4b40).
+DEFECT_ONLY_REVIEW_POLICY = (
+    "Defect-only review: report bugs, not preferences. "
+    "Block (verdict changes) only on High-severity bugs, or on Medium-severity bugs in "
+    "security, auth, CI, merge gates, physics, conservation laws or migrations. "
+    "Never raise style, naming, formatting or wording nits; leave them out entirely. "
+    "Every blocking finding must cite file:line evidence from the diff and a concrete "
+    "failure scenario (inputs or state that lead to the wrong result or crash); a finding "
+    "without both is dropped. With no blocking finding, approve."
+)
 REVIEWER_ROLE = "code-reviewer"
 AUTO_REVIEW_REQUESTER = "staff:auto-review"
 # Carried in the review prompt so the runner, which only sees the run record, knows the
@@ -380,7 +393,7 @@ def prepare_review_params(
     focus = str(clean_params.get("focus") or DEFAULT_REVIEW_FOCUS)
     clean_params["role"] = role
     prompt = (
-        f"Review PR #{pr} in {repo}. Focus: {focus}. "
+        f"Review PR #{pr} in {repo}. Focus: {focus}. {DEFECT_ONLY_REVIEW_POLICY} "
         f"Advisory only: post a comment review ending in "
         f"'STAFF_RESULT: review approve|changes|escalate #{pr} @<head_sha7>'. "
         "Never request changes or block."
