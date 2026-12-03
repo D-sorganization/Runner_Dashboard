@@ -36,12 +36,12 @@
 
 - **BR-18 / #1811** — Autonomous release gate (cross-client journeys and recovery drills) is still open. Releases stay human-gated until its evidence matrix is complete.
 - **#2657 (rd-2657)** — Runner Dashboard deploy/release **HOLD** on staff dispatch (Dieter hold 2026-10-23) remains in the fleet standards Holds list (`RD HOLD #2657 (with #2658 disarmed)`). Issue #2657 is closed and PR #2658 merged; the hold lifts only when Dieter lifts it. DV-#4312's live enablement sits behind it.
-- **Provider credentials (live hub, 2026-12-03)** — Claude credentials are now `ok` on all four machines (the 2026-11-20 expiry is resolved). Still stale: antigravity on all four machines (8 to 15 days since refresh), codex and grok on ControlTower (9 and 13 days), and the claude and codex credential mirrors on ControlTower-Runner (one copy behind). Remediation: `docs/runbooks/durable-provider-credentials.md`; owner action needed.
+- **Provider credentials (live hub, 2026-12-03)** — Claude credentials are now `ok` on all four machines (the 2026-11-20 expiry is resolved). Still stale: antigravity on all four machines (8 to 15 days since refresh), codex and grok on the hub (9 and 13 days), and the claude and codex credential mirrors on the runner host (one copy behind). Remediation: `docs/runbooks/durable-provider-credentials.md`; owner action needed.
 
 ## Risks
 
 - **Merge-path churn continues.** More than 50 merge-shepherd, review-gate, review-arm and guard fixes merged between 2026-11-20 and 2026-12-03 (for example #4603, #4678, #4733, #4745, #4782, #4820, #4835, #4839, #4845, #4863, #4885). PR #4824 was reverted by #4826 after a token-startup failure. Open PRs #4864, #4855, #4887, #4807 and #4890 continue the same area.
-- **Liveness:** `/api/staff/summary` reports the `fleet-critic` schedule on Brick as `dead`, with its last success on 2026-11-03 (about 30 days ago).
+- **Liveness:** `/api/staff/summary` reports the `fleet-critic` schedule on one fleet node as `dead`, with its last success on 2026-11-03 (about 30 days ago).
 - **Aging open PRs:** #4744 and #4741 (opened 2026-11-28), #4776 (2026-11-29) and #4807 (2026-11-30) are still open; the three `lab/*` experiment PRs (#4717, #4719, #4726) have been open since 2026-11-27.
 - GitHub API quota exhaustion if automated agents start rapid sweeps or polling loops.
 - CI gate breaks from generated OpenAPI contract drift against TypeScript types.
