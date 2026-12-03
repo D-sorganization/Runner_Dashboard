@@ -15,9 +15,10 @@ from staff.independent_exact_head_verdict import (
     fetch_pull_head_sha,
     publish_independent_exact_head_verdict,
 )
-from staff.review import GhCliCommitProbe, detect_author_provider
+from staff.review import GhCliCommitProbe, pull_provenance_providers
 from staff.review_arm import runtime
 from staff.review_arm.cli_verdict import accept_direct_cli_verdict, receipt_payload
+from staff.verification_types import GitHubLookupError
 
 router = APIRouter(prefix="/api/staff", tags=["staff"])
 
@@ -32,9 +33,9 @@ class DirectCliVerdictRequest(BaseModel):
     reviewer_model: str = Field(min_length=1, max_length=80)
 
 
-def pull_author_provider(repo: str, pr_number: int) -> str | None:
-    """The PR author's provider from its commit ``Agent-Id`` trailers; None when unknown."""
-    return detect_author_provider(repo, pr_number, gh_probe=GhCliCommitProbe())
+def pull_author_providers(repo: str, pr_number: int) -> frozenset[str]:
+    """Every provider with provenance on the PR (trailers and fleet App logins)."""
+    return pull_provenance_providers(repo, pr_number, GhCliCommitProbe())
 
 
 @router.get("/review-arm/status")
@@ -55,7 +56,7 @@ async def post_direct_cli_verdict(
             result_line=body.result,
             reviewer_model=body.reviewer_model,
             reviewer_provider=_peer.assistant_kind or "",
-            author_provider=pull_author_provider,
+            author_providers=pull_author_providers,
             fetch_head=fetch_pull_head_sha,
             publish=publish_independent_exact_head_verdict,
         )
@@ -65,6 +66,6 @@ async def post_direct_cli_verdict(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except VerdictPostError as exc:
+    except (VerdictPostError, GitHubLookupError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
     return receipt_payload(receipt)
