@@ -255,3 +255,23 @@ def test_attempts_at_head(ledger: Ledger) -> None:
     ledger.mark_handled("run-2", outcome="approve:arm:exact_head_approval")
     assert ledger.attempts_at("Tools", 7, HEAD) == {"pending": 1, "done": 1, "failed": 1}
     assert ledger.attempts_at("Tools", 7, NEW) == {"pending": 0, "done": 0, "failed": 0}
+
+
+# --- RD#4807: ledger supplies the armer's exact-head evidence ---
+
+
+def test_ledger_review_passes_track_effective_approve_at_head(tmp_path: Path) -> None:
+    from coordination.merge_shepherd_exact_head import pass_at_head
+
+    head, other = "a" * 40, "b" * 40
+    ledger = Ledger(tmp_path / "l.sqlite3")
+    assert ledger.review_passes("Tools", 7, head) == ()
+    ledger.ingest(Verdict("Tools", 7, head, "approve", "claude", "run-1", "sonnet", summary="ok a.py:1"))
+    passes = ledger.review_passes("Tools", 7, head)
+    assert [(p.pr, p.head_sha, p.verdict, p.reviewer_model) for p in passes] == [(7, head, "approve", "sonnet")]
+    assert pass_at_head(passes, pr=7, head_sha=head) == (True, "exact_head_pass")
+    assert ledger.review_passes("Tools", 7, other) == ()
+    ledger.mark_blocked("Tools", 7, head, why="objection")
+    assert ledger.review_passes("Tools", 7, head) == ()
+    ledger.override("Tools", 7, head, operator="dieter", reason="cleared")
+    assert ledger.review_passes("Tools", 7, head) == ()  # an override never supplies an approval
