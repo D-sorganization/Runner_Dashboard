@@ -28,7 +28,7 @@ from shared_scripts.independent_exact_head_review import (
     parse_issue_comments,
     unresolved_veto_at_head,
 )
-from tests.test_staff_review_arm_armer import FakeGitHub
+from tests.test_staff_review_arm_armer import FakeGitHub, _review_pass
 from tests.unit.test_automerge_guard_dequeue_replay_4746 import HEAD as GUARD_HEAD
 from tests.unit.test_automerge_guard_dequeue_replay_4746 import MergeQueueGh
 from tests.unit.test_merge_shepherd_verdict_boundary import NOW
@@ -251,7 +251,9 @@ class _ArmerGitHub(FakeGitHub):
 
 def _arm(comments: list[dict[str, object]]) -> tuple[ArmOutcome, _ArmerGitHub]:
     gh = _ArmerGitHub(comments)
-    return GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm("Tools", 7, HEAD, holds=frozenset()), gh
+    return GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm(
+        "Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    ), gh
 
 
 @pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
@@ -292,7 +294,9 @@ def test_armer_treats_an_unreadable_verdict_history_as_a_refusal() -> None:
             return super().rest_get(path)
 
     gh = _Unreadable()
-    out = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm("Tools", 7, HEAD, holds=frozenset())
+    out = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm(
+        "Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
     assert out.armed is False and "verdict" in out.detail.lower() and gh.mutations == []
 
 

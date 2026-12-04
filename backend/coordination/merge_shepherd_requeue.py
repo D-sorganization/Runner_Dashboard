@@ -437,6 +437,23 @@ def complete_check_runs(
     return copied
 
 
+def _explicit_commitless_removal(snapshot: Mapping[str, Any], detail: Mapping[str, Any]) -> bool:
+    """True when both reads say this removal had no merge-group commit.
+
+    Pre: ``snapshot`` is one open-PR timeline node and ``detail`` is the per-PR
+    removal read for the same ``createdAt``.
+    Post: a missing ``beforeCommit`` key is not an explicit null, for any removal
+    reason. Two present nulls count. A commit object on either side is false, so
+    an unread check connection on a real commit still fails closed.
+    """
+    return (
+        "beforeCommit" in snapshot
+        and snapshot.get("beforeCommit") is None
+        and "beforeCommit" in detail
+        and detail.get("beforeCommit") is None
+    )
+
+
 def attach_removal_checks(
     node: Mapping[str, Any],
     detail_events: Sequence[Mapping[str, Any]],
@@ -444,8 +461,9 @@ def attach_removal_checks(
     """Copy per-PR ``checkSuites`` onto snapshot removals with the same ``createdAt``.
 
     Pre: ``detail_events`` are ``RemovedFromMergeQueueEvent`` nodes.
-    Post: two explicit nulls on a manual removal preserve the absence of a
-    merge-group commit. An unread check connection on a real commit stays incomplete.
+    Post: two explicit nulls preserve the absence of a merge-group commit for
+    every removal reason, including ``merge_conflict``. An unread check
+    connection on a real commit stays incomplete.
     """
     by_at: dict[str, Mapping[str, Any]] = {}
     for event in detail_events:
@@ -465,13 +483,7 @@ def attach_removal_checks(
             continue
         merged = dict(event)
         detail_before = detail.get("beforeCommit")
-        if (
-            _text(event.get("reason")).casefold() == "manual"
-            and "beforeCommit" in event
-            and event["beforeCommit"] is None
-            and "beforeCommit" in detail
-            and detail_before is None
-        ):
+        if _explicit_commitless_removal(event, detail):
             merged_events.append(merged)
             continue
         before = dict(merged.get("beforeCommit") or {})
