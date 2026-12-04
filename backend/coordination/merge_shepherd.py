@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -47,7 +48,8 @@ NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_bac
 #: Timeline reasons that mean a person pulled the PR out of the queue.
 _MANUAL_DEQUEUE_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
 #: Owner, or Barb writing through the fleet App (RM #2376). Other agents cannot lift a hold.
-_RETRY_AUTHORIZERS = frozenset({"dieterolson", "d-sorggeneralagent[bot]"})
+#: Stored without ``[bot]``: GraphQL omits the suffix REST adds (see ``_comment_login``).
+_RETRY_AUTHORIZERS = frozenset({"dieterolson", "d-sorggeneralagent"})
 _RETRY_PHRASES = (
     "authorized retry",
     "re-queue authorized",
@@ -59,6 +61,8 @@ _MANUAL_COMMENT_PHRASES = (
     "dequeued, disarmed",
     "manual dequeue",
 )
+#: A verdict line of its own, as reviewers post it. Quoted or inline mentions do not match.
+_PASS_VERDICT_LINE = re.compile(r"^[ \t]*verdict:[ \t]*pass[ \t]*@([0-9a-f]{7,40})\b", re.MULTILINE)
 _UNARMED_PHRASES = (
     "not armed; not merged",
     "unarmed per owner direction",
@@ -257,10 +261,25 @@ def _on_current_head(created_at: str, head_committed_at: str) -> bool:
 
 
 def _comment_login(comment: Mapping[str, Any]) -> str:
+    """Casefolded author login without the ``[bot]`` suffix.
+
+    Post: GraphQL ``d-sorggeneralagent`` and REST ``d-sorggeneralagent[bot]`` are equal.
+    """
     author = comment.get("author") or {}
-    if isinstance(author, Mapping):
-        return str(author.get("login") or "").strip().casefold()
-    return str(author or "").strip().casefold()
+    login = author.get("login") if isinstance(author, Mapping) else author
+    return str(login or "").strip().casefold().removesuffix("[bot]").strip()
+
+
+def _is_pass_verdict_at_head(body_lower: str, head_prefix: str) -> bool:
+    """True when a comment is itself a PASS verdict for the current head.
+
+    Pre: ``body_lower`` is lowercased; ``head_prefix`` is the lowercased 7-char head pin.
+    Post: an unknown head, a PASS for another commit, and FIX-NEEDED all answer False,
+    so the manual-dequeue hold fails closed.
+    """
+    if not head_prefix:
+        return False
+    return any(sha.startswith(head_prefix) for sha in _PASS_VERDICT_LINE.findall(body_lower))
 
 
 def has_deterministic_failure_or_unauthorized_requeue(
@@ -314,7 +333,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
             continue
         body_lower = str(comment.get("body") or "").lower()
         comment_rows.append((created_at, body_lower, _comment_login(comment)))
-        if any(phrase in body_lower for phrase in _MANUAL_COMMENT_PHRASES):
+        # A PASS at this head that recounts an earlier dequeue is not a new one (UD #16107).
+        if any(phrase in body_lower for phrase in _MANUAL_COMMENT_PHRASES) and not _is_pass_verdict_at_head(
+            body_lower, head_prefix
+        ):
             manual_dequeue = True
             if created_at:
                 incident_at.append(created_at)
