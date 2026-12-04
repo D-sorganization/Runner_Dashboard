@@ -930,7 +930,13 @@ def test_script_graphql_walks_check_run_pages_offline() -> None:
     assert evidence_from_node(nodes[0])["checks_truncated"] is False
 
 
-def _paged_run_replay(pr: int, count: int, *, manual_removal: bool = False) -> _ShepherdGhStub:
+def _paged_run_replay(
+    pr: int,
+    count: int,
+    *,
+    manual_removal: bool = False,
+    commitless_reason: str | None = None,
+) -> _ShepherdGhStub:
     runs = _green_runs(count)
     runs[-1] = _check("quality-gate", "SUCCESS")
     pages = [
@@ -949,6 +955,10 @@ def _paged_run_replay(pr: int, count: int, *, manual_removal: bool = False) -> _
         removal = {"createdAt": "2026-11-30T16:00:00Z", "reason": "manual", "beforeCommit": None}
         snapshot["timelineItems"]["nodes"].append(removal.copy())
         events.append(removal)
+    if commitless_reason:
+        removal = {"createdAt": "2026-11-30T16:05:00Z", "reason": commitless_reason, "beforeCommit": None}
+        snapshot["timelineItems"]["nodes"].append(removal.copy())
+        events.append(removal)
     stub = _ShepherdGhStub(snapshot_node=snapshot, removal_events=events, run_page={})
     stub.run_pages = {f"after-{i * 20}": page for i, page in enumerate(pages[1:], start=1)}
     return stub
@@ -964,6 +974,43 @@ def test_large_check_run_history_with_commitless_manual_dequeue(pr: int, count: 
     assert runs == [*_green_runs(count)[:-1], _check("quality-gate", "SUCCESS")]
     assert evidence_from_node(nodes[0])["checks_truncated"] is False
     assert [action.pr_number for action in _plan(nodes)[0]] == [pr]
+
+
+@pytest.mark.parametrize(("pr", "count"), [(16178, 50), (16169, 58)])
+def test_commitless_merge_conflict_keeps_a_full_check_page(pr: int, count: int) -> None:
+    """A null merge commit is not an unread check page at the 50-run boundary.
+
+    After #4863, UpstreamDrift #16178 (50 check runs) and #16169 (58) were still
+    dequeued ``incomplete_check_page``. Their removal timeline is an explicit
+    null ``beforeCommit`` on ``merge_conflict``, while the merge-group run
+    connection of that same size is fully readable. Both reads of that null
+    must stay null, and the paged runs must still be collected.
+    """
+    stub = _paged_run_replay(pr, count, commitless_reason="merge_conflict")
+    stub._snapshot_node["mergeQueueEntry"] = {"position": 1, "state": "AWAITING_CHECKS"}
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=stub))
+    assert stub.run_cursors == [f"after-{i}" for i in range(20, count, 20)]
+    conflict = nodes[0]["timelineItems"]["nodes"][-1]
+    assert conflict["beforeCommit"] is None
+    runs = nodes[0]["timelineItems"]["nodes"][0]["beforeCommit"]["checkSuites"]["nodes"][0]["checkRuns"]["nodes"]
+    assert len(runs) == count
+    assert evidence_from_node(nodes[0])["checks_truncated"] is False
+    candidate = node_to_candidate(REPO, nodes[0], is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail != "incomplete_check_page"
+    assert decision.reason != IneligibleReason.INCOMPLETE_CHECK_PAGE
+
+
+def test_null_detail_does_not_hide_a_named_removal_commit() -> None:
+    """A detail null leaves a snapshot commit unread, so the page stays fail-closed."""
+    stub = _paged_run_replay(16178, 50)
+    stub._removal_events[0]["beforeCommit"] = None
+    nodes, _, _ = graphql_nodes(msp._graphql("D-sorganization", "UpstreamDrift", runner=stub))
+    removal = nodes[0]["timelineItems"]["nodes"][0]
+    assert removal["beforeCommit"] == {"oid": "m" * 40}
+    assert evidence_from_node(nodes[0])["checks_truncated"] is True
+    candidate = node_to_candidate(REPO, nodes[0], is_drained=False, head_sha=HEAD)
+    assert evaluate_pr_shepherd_eligibility(candidate).detail == "incomplete_check_page"
 
 
 @pytest.mark.parametrize("invalid_page", ["short", "missing_flag", "cursor_cycle", "api_failure", "invalid_json"])

@@ -14174,6 +14174,68 @@
         "tags": ["coordination"]
       }
     },
+    "/api/coordination/claims/live": {
+      "get": {
+        "description": "Explicit live refresh (#4597): always asks RM/GitHub, whatever ``CLAIMS_READ_SOURCE`` says.",
+        "operationId": "get_claim_live_api_coordination_claims_live_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:[A-Za-z0-9-]{1,39}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "issue",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Issue",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Claim Live Api Coordination Claims Live Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Claim Live",
+        "tags": ["coordination", "claims-mirror"]
+      }
+    },
     "/api/coordination/claims/mirror": {
       "get": {
         "description": "One mirror row (``found`` + agent/session/source/version/as_of), never a live GitHub read.",
