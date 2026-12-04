@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 from coordination.merge_shepherd import has_deterministic_failure_or_unauthorized_requeue
 
-HEAD = "93780a5e6ae8752d112ae24191a4952de2bcdaee"
+HEAD = "93780a5e6ae8752d112ae24191a4952de2bcdaee"  # pragma: allowlist secret
 HEAD_AT = "2026-12-04T05:00:00Z"
 DEQUEUED_AT = "2026-12-04T05:10:00Z"
 AUTHORIZED_AT = "2026-12-04T05:20:00Z"
