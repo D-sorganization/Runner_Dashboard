@@ -171,7 +171,8 @@ def start_review_arm(loop: asyncio.AbstractEventLoop | None = None, *, machine: 
         )
     # #4750: SIGTERM must end the loop instead of letting it dispatch cycles into the kill window.
     # Registered outside ``_lock``: once the sweep has begun the hook runs immediately, and
-    # ``stop_review_arm`` takes ``_lock``, which is not reentrant.
+    # ``stop_review_arm`` takes ``_lock``, which is not reentrant. Holding the lock across
+    # registration deadlocks the worker for the rest of the pytest-xdist process (#4895).
     graceful_shutdown.register_shutdown_hook("review-arm", stop_review_arm)
     return True
 

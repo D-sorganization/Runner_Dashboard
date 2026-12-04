@@ -321,6 +321,11 @@ def _no_real_plan_quota(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_isa18_state(tmp_path, monkeypatch):
+    monkeypatch.setenv("ISA18_STATE_DIR", str(tmp_path / "isa18"))
+
+
+@pytest.fixture(autouse=True)
 def _no_real_barb_turnover_store(tmp_path, monkeypatch):
     """Panel completion appends a Barb turnover note (#2511); tests write it to a per-test store, never ``state/``."""
     from staff import barb_continuity  # noqa: PLC0415
