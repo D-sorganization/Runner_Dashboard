@@ -39,6 +39,10 @@ HUB_BOT = "d-sorg-runner-dashboard[bot]"
 AD_HEAD = "035b246950405c42881304d4a394fc2915b19924"  # pragma: allowlist secret
 UD_HEAD = "cefc3cd5a91c8d307c7ec8cbfff3f3791b7ca5a3"  # pragma: allowlist secret
 RD_HEAD = "bbe2c18a86b51121a9ca894cca913b93e101aba3"  # pragma: allowlist secret
+# The receipts below are frozen at 2026-12-02. The shepherd's exact-head TTL is measured
+# against ``now``, so every backend call evaluates at this receipt-time clock rather than
+# the wall clock, which would expire the 72h pass and fail the replay (#4901).
+_NOW = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
 
 
 @pytest.fixture(params=["shared", "synced"])
@@ -189,7 +193,7 @@ def test_backend_and_signal5_agree_on_ad5933(reader: SimpleNamespace) -> None:
         *collect_review_passes_from_comments(graphql_comments, 5933, author_login="d-sorggeneralagent[bot]"),
         *collect_review_passes_from_github_reviews(graphql_reviews, 5933, author_login="d-sorggeneralagent[bot]"),
     ]
-    shepherd_ok, _ = pass_at_head(passes, pr=5933, head_sha=AD_HEAD)
+    shepherd_ok, _ = pass_at_head(passes, pr=5933, head_sha=AD_HEAD, now=_NOW)
     guard_rows = [
         *reader.parse_issue_comments([AD_SPACED_MODEL_COMMENT]),
         *reader.parse_github_reviews([AD_APPROVED_MARKER_REVIEW]),
@@ -279,7 +283,6 @@ def _rest_review(state: str, body: str, login: str, *, sha: str = AD_HEAD) -> di
     }
 
 
-_NOW = datetime(2026, 12, 2, 19, 0, tzinfo=UTC)
 SPACED_EXPLICIT_PASS = f"## {MARKER} (Antigravity WSL / Gemini 4 Neon High)\n\n- **Verdict:** PASS@{AD_HEAD}\n"
 
 
