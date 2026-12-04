@@ -73,7 +73,14 @@ def _parse_recorded_at(stamp: str) -> datetime | None:
 
 
 def _login_key(login: str) -> str:
-    """REST (``name[bot]``) and GraphQL (``name``) forms of one account compare equal."""
+    """Identity of a known fleet App or the hub relay, in REST or GraphQL form; "" otherwise.
+
+    Pre: ``login`` is any comment author. Post: only a login that
+    :func:`_authenticated_field_veto_publisher` trusts yields a key, so an arbitrary
+    account named like a bot's bare GraphQL form can neither retract nor be retracted (#4903).
+    """
+    if not _authenticated_field_veto_publisher(login):
+        return ""
     return login.strip().lower().removesuffix("[bot]")
 
 
