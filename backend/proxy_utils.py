@@ -122,7 +122,9 @@ def fleet_auth_headers() -> dict[str, str]:
 
     Since #4850 the hub-side fleet reads fail closed without credentials, so
     every direct fleet call must present the shared token when one is
-    configured (see docs/runbooks/hub-credentials.md).
+    configured (see docs/runbooks/hub-credentials.md). Surrounding whitespace
+    is removed so the header matches ``require_fleet_peer``; a whitespace-only
+    value is unset.
     """
     token = os.environ.get("HUB_FLEET_TOKEN", "").strip()
     return {"Authorization": f"Bearer {token}"} if token else {}

@@ -57,6 +57,43 @@ def test_no_token_configured_rejects_blank_bearer(monkeypatch: pytest.MonkeyPatc
     assert exc.value.status_code == 401
 
 
+def test_padded_fleet_token_authenticates_outgoing_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Peer probes send ``fleet_auth_headers()``; the gate must accept that header.
+
+    A token with surrounding whitespace is stripped before it is placed on the
+    wire. Comparing that header to the raw environment value returns 401 and
+    the hub marks the peer pool offline.
+    """
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "  the-fleet-token  ")  # pragma: allowlist secret
+    from identity import require_orchestrator_peer, require_scope
+    from proxy_utils import fleet_auth_headers
+
+    headers = fleet_auth_headers()
+    assert headers == {"Authorization": "Bearer the-fleet-token"}
+    header = headers["Authorization"]
+    assert require_fleet_peer(_request(), header_token=header, cookie_token=None) == "fleet-peer"
+    assert require_orchestrator_peer(_request(), header_token=header) == "fleet-peer"
+
+    req = _request()
+    req.app.dependency_overrides = {}
+    req.session = {}
+    principal = require_scope("fleet.read")(req, header_token=header, cookie_token=None)
+    assert principal.id == "fleet-peer"
+
+
+def test_whitespace_only_fleet_token_rejects_blank_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whitespace-only token is unset, so a blank bearer must not authenticate."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "   ")
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    from proxy_utils import fleet_auth_headers
+
+    assert fleet_auth_headers() == {}
+    for header in (None, "Bearer ", "Bearer    "):
+        with pytest.raises(HTTPException) as exc:
+            require_fleet_peer(_request(), header_token=header, cookie_token=None)
+        assert exc.value.status_code == 401
+
+
 def test_no_token_configured_accepts_authenticated_principal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
     import identity

@@ -338,16 +338,32 @@ def _is_loopback_synthetic_principal(principal: Principal) -> bool:
     return principal.id == "__loopback__" or "loopback" in principal.roles
 
 
+def _hub_fleet_token() -> str:
+    """Configured fleet token with surrounding whitespace removed.
+
+    ``fleet_auth_headers`` sends this same value. A whitespace-only setting is
+    unset, so a blank bearer cannot authenticate.
+    """
+    return os.environ.get("HUB_FLEET_TOKEN", "").strip()
+
+
+def _presented_bearer(header_token: str | None) -> str:
+    """Secret carried by ``Authorization: Bearer``, or empty when absent."""
+    if not header_token or not header_token.startswith("Bearer "):
+        return ""
+    return header_token[len("Bearer ") :].strip()
+
+
 def _reject_unauthenticated_bearer(header_token: str | None) -> None:
     """Fail closed when a Bearer token was sent but did not authenticate (#2068)."""
     if not header_token or not header_token.startswith("Bearer "):
         return
-    raw = header_token[len("Bearer ") :]
+    raw = _presented_bearer(header_token)
     principal, failure_reason = identity_manager.resolve_bearer_token(raw)
     if principal:
         return
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if hub_token and hmac.compare_digest(raw, hub_token):
+    hub_token = _hub_fleet_token()
+    if hub_token and raw and hmac.compare_digest(raw, hub_token):
         return
     log.warning("bearer_token_rejected reason=%s", failure_reason or "unknown")
     raise HTTPException(status_code=401, detail="Authentication required")
@@ -630,10 +646,10 @@ def require_scope(required_scope: str):
 
         # 1. Bearer token, session, or Tailscale identity headers (#1755)
         prin = _resolve_principal_optional(request, header_token)
-        hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-        if prin is None and hub_token and header_token and header_token.startswith("Bearer "):
-            if hmac.compare_digest(header_token[7:], hub_token):
-                prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+        hub_token = _hub_fleet_token()
+        presented = _presented_bearer(header_token)
+        if prin is None and hub_token and presented and hmac.compare_digest(presented, hub_token):
+            prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
         if prin is None and required_scope == "staff.read" and not hub_token:
             prin = Principal(
                 id="anonymous:tailnet",
@@ -713,10 +729,10 @@ def _require_any_scope_impl(scopes: tuple[str, ...]):
             return Principal(id="test-peer", type="bot", name="Test Peer", roles=["fleet-peer"])
 
         prin = _resolve_principal_optional(request, header_token)
-        hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-        if prin is None and hub_token and header_token and header_token.startswith("Bearer "):
-            if hmac.compare_digest(header_token[7:], hub_token):
-                prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+        hub_token = _hub_fleet_token()
+        presented = _presented_bearer(header_token)
+        if prin is None and hub_token and presented and hmac.compare_digest(presented, hub_token):
+            prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
         if prin is None:
             _reject_unauthenticated_bearer(header_token)
         if prin is None and _loopback_auth_enabled() and _is_loopback_request(request):
@@ -782,10 +798,12 @@ def require_fleet_peer(
         existing loopback-auth flag enabled and a fleet-readable principal.
 
     Unauthenticated callers receive 401 even when the fleet token is unset.
+    Surrounding whitespace on the configured token is ignored, and a
+    whitespace-only token is unset, matching ``fleet_auth_headers``.
 
     Returns a short principal/peer label for logging; never the token itself.
     """
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
+    hub_token = _hub_fleet_token()
 
     principal = _resolve_principal_optional(request, header_token)
     if principal is not None:
@@ -804,10 +822,9 @@ def require_fleet_peer(
     if loopback_principal is not None:
         return f"principal:{loopback_principal.id}"
 
-    if hub_token and header_token and header_token.startswith("Bearer "):
-        presented = header_token[len("Bearer ") :]
-        if hmac.compare_digest(presented, hub_token):
-            return "fleet-peer"
+    presented = _presented_bearer(header_token)
+    if hub_token and presented and hmac.compare_digest(presented, hub_token):
+        return "fleet-peer"
 
     raise HTTPException(status_code=401, detail="Fleet authentication required")
 
@@ -841,11 +858,10 @@ def require_orchestrator_peer(
     if principal is not None:
         return f"principal:{principal.id}"
 
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if hub_token and header_token and header_token.startswith("Bearer "):
-        presented = header_token[len("Bearer ") :]
-        if hmac.compare_digest(presented, hub_token):
-            return "fleet-peer"
+    hub_token = _hub_fleet_token()
+    presented = _presented_bearer(header_token)
+    if hub_token and presented and hmac.compare_digest(presented, hub_token):
+        return "fleet-peer"
 
     if _loopback_auth_enabled() and _is_loopback_request(request):
         return "loopback-dev"
@@ -875,11 +891,10 @@ def resolve_perimeter_principal(request: Request) -> Principal | None:
     if principal is not None:
         return principal
 
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if hub_token and header_token and header_token.startswith("Bearer "):
-        presented = header_token[len("Bearer ") :]
-        if hmac.compare_digest(presented, hub_token):
-            return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+    hub_token = _hub_fleet_token()
+    presented = _presented_bearer(header_token)
+    if hub_token and presented and hmac.compare_digest(presented, hub_token):
+        return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
 
     if _loopback_auth_enabled() and _is_loopback_request(request):
         return _loopback_principal()

@@ -10,3 +10,6 @@ paths: "backend/identity.py, backend/middleware.py, backend/routers/fleet.py, ba
 PR #4851 already shipped fail-closed coordination reads and vault-sensitive
 intake. This follow-up requires authentication on gated fleet telemetry as well
 and sends the configured fleet bearer with peer status probes.
+
+Outgoing bearers and the inbound compare both drop surrounding whitespace. A
+whitespace-only token is unset, so a blank bearer cannot authenticate.
