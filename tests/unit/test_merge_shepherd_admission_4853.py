@@ -20,7 +20,10 @@ from coordination.merge_shepherd_admission import ELIGIBILITY_EVENT, spare_queue
 from coordination.merge_shepherd_exact_head import HeadReviewPass  # noqa: E402
 
 _REPO = "D-sorganization/Runner_Dashboard"
-_T0 = datetime(2026, 12, 1, tzinfo=UTC)
+#: Anchored to the real clock, not a calendar date: the exact-head gate ages review
+#: passes against the wall clock (72h TTL), so a hardcoded date silently expires and
+#: every pass turns ``stale_unverified``. Sweeps advance from here via OBSERVED_AT.
+_T0 = datetime.now(UTC).replace(microsecond=0)
 
 
 def _node(number: int, **extra: object) -> dict:
