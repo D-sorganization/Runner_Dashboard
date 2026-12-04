@@ -590,6 +590,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=repo_root,
         hold_reason=_hold_reason,
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
+        now=observed_at,
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:

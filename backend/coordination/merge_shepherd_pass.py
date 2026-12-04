@@ -1419,7 +1419,8 @@ def run_merge_shepherd_pass(
     hold_rows = list(holds or ())
     summary = PassSummary()
     for full in SHEPHERD_REPOS:
-        scanned_at = utc_stamp(config.now())
+        now_at = config.now()
+        scanned_at = utc_stamp(now_at)
         try:
             payload, attempts = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
@@ -1473,6 +1474,7 @@ def run_merge_shepherd_pass(
             review_pass_ttl_hours=config.review_pass_ttl_hours,
             hold_reason=config.hold_reason,
             drained=drained,
+            now=now_at,
             admission_events=summary.admission,
         )
         repo_row = {
