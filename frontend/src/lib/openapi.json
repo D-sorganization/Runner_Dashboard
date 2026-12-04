@@ -10710,6 +10710,18 @@
       "agent_bus__models__SendBody": {
         "additionalProperties": false,
         "properties": {
+          "alarm_tier": {
+            "anyOf": [
+              {
+                "enum": ["tier1", "tier2"],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Alarm Tier"
+          },
           "body": {
             "maxLength": 4000,
             "minLength": 1,

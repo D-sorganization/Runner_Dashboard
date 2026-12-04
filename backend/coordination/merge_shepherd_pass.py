@@ -506,6 +506,9 @@ class PassConfig:
     #: Clock for the per-repo scan ledger's ``scanned_at`` (#4779); injectable so a test
     #: can prove the timestamp is the attempt time rather than a render-time ``now()``.
     now: Callable[[], datetime] = _utc_now
+    #: Optional ISA-18.2 observer ``(repo, queue_depth, nodes)`` (#4857). Failures are logged,
+    #: never turned into arm, requeue, or hold mutations.
+    isa18_observer: Callable[[str, int, Sequence[Mapping[str, Any]]], None] | None = None
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -1437,6 +1440,11 @@ def run_merge_shepherd_pass(
             continue
         summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
         nodes, armed_count, queue_depth = graphql_nodes(payload)
+        if config.isa18_observer is not None:
+            try:
+                config.isa18_observer(full, queue_depth, nodes)
+            except Exception:
+                log.exception("isa18 observer failed for %s", full)
         repo_passes = collect_review_passes_from_store(
             store=config.review_store,
             repo=full.rsplit("/", 1)[-1],
