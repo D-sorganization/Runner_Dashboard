@@ -111,8 +111,8 @@ def compare(live: Mapping[str, Any], row: Mapping[str, Any] | None, *, now: floa
 
 async def observe(repo: str, issue: int, live: Mapping[str, Any]) -> None:
     """Log one bounded mirror compare. Fail-open: timeout and errors are logged and dropped."""
-    if not enabled() or _skip_unpinned_pytest_db():
-        return
+    if not enabled() or _skip_unpinned_pytest_db() or live.get("source") == "mirror":
+        return  # a read-model answer compared with the read model is not a parity signal
     snapshot = {key: live.get(key) for key in ("held", "agent", "session")}
     try:
         row = await asyncio.to_thread(_read_within, repo, issue, timeout_s())

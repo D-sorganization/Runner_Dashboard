@@ -65,7 +65,10 @@ class ReplayGitHub:
 
 
 class ReplayPort:
-    def __init__(self) -> None:
+    """Mirrors RDHubPort.arm_head: the armer gets the ledger's exact-head passes (#4807)."""
+
+    def __init__(self, ledger: Ledger) -> None:
+        self.ledger = ledger
         self.event: dict[str, Any] = {}
         self.github = ReplayGitHub({})
 
@@ -84,7 +87,7 @@ class ReplayPort:
 
     def arm(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
         armer = GitHubArmer(graphql=self.github.graphql, rest_get=self.github.rest_get)
-        return armer.arm(repo, pr, head, holds=holds)
+        return armer.arm(repo, pr, head, holds=holds, review_passes=self.ledger.review_passes(repo, pr, head))
 
     def post_findings(self, *_a: Any) -> None:
         pass
@@ -113,7 +116,7 @@ def test_replay_matches_box_arm_decisions(fixture: dict[str, Any], tmp_path: Pat
     ledger.import_box_state(
         holds=fixture["arm_holds"], blocked=fixture["blocked_heads_before"], overrides=fixture["arm_override"]
     )
-    port = ReplayPort()
+    port = ReplayPort(ledger)
     processor = VerdictProcessor(ledger, port, dry_run=False)
     mismatches: list[str] = []
     stricter: set[str] = set()
@@ -145,7 +148,7 @@ def test_replay_matches_box_arm_decisions(fixture: dict[str, Any], tmp_path: Pat
 def test_replay_never_sends_a_merge(fixture: dict[str, Any], tmp_path: Path) -> None:
     """Every mutation across the replay is the arm-only enablePullRequestAutoMerge."""
     ledger = Ledger(tmp_path / "replay.sqlite3")
-    port = ReplayPort()
+    port = ReplayPort(ledger)
     processor = VerdictProcessor(ledger, port, dry_run=False)
     sent: list[str] = []
     for event in fixture["events"][:60]:

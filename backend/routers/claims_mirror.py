@@ -19,10 +19,11 @@ from pathlib import Path
 from typing import Any
 
 from ci_fix_events import GITHUB_WEBHOOK_SECRET_ENV, verify_github_signature
-from coordination import claims_check_cache, claims_mirror
+from coordination import claims_check_cache, claims_mirror, service
 from coordination.claims_mirror import SOURCE_WEBHOOK, reconcile_once
 from coordination.models import REPO_PATTERN
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
 from identity import require_coordination_reader
 from replay_store import ReplayStore
 from routers.repo_query import bare_repo_query as _repo
@@ -89,6 +90,20 @@ async def claims_webhook(
     if applied:
         log.info("claims mirror: %d/%d webhook events applied (%s)", applied, len(events), x_github_event)
     return {"accepted": True, "events": len(events), "applied": applied}
+
+
+@router.get("/live")
+async def get_claim_live(
+    repo: str = Query(pattern=REPO_PATTERN),
+    issue: int = Query(gt=0),
+    _peer: str = Depends(require_coordination_reader),
+) -> dict[str, Any]:
+    """Explicit live refresh (#4597): always asks RM/GitHub, whatever ``CLAIMS_READ_SOURCE`` says."""
+    try:
+        return await run_in_threadpool(service.check_claim_live, _repo(repo) or "", issue)
+    except claims_check_cache.ClaimCheckUnavailable as exc:
+        retry = max(1, int(exc.retry_after))
+        raise HTTPException(status_code=503, detail=exc.to_detail(), headers={"Retry-After": str(retry)}) from exc
 
 
 @router.get("/mirror")

@@ -221,9 +221,14 @@ def _comment_limit_fallback(issue: int | None) -> str:
     return f"RM #{issue} comment limit exceeded"
 
 
-def _board_claim_override(repo: str, issue: int) -> dict[str, Any] | None:
+def cached_board_claim(repo: str, issue: int) -> dict[str, Any] | None:
+    """Board hold from the cached board read only; never fetches (read-model path, #4597)."""
+    return _board_claim_override(repo, issue, allow_fetch=False)
+
+
+def _board_claim_override(repo: str, issue: int, *, allow_fetch: bool = True) -> dict[str, Any] | None:
     state = board_mod.cached_board_state()
-    if state is None and board_mod.board_page_fetcher is not None:
+    if state is None and allow_fetch and board_mod.board_page_fetcher is not None:
         root, keys = rm_root(), {"agent_communicate", "agent_communicate:list"}
         skip_fake = (
             root
