@@ -33,7 +33,7 @@ class PrincipalRow:
 
 
 def message_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return {
+    payload = {
         "id": row["message_id"],
         "cursor": row["cursor"],
         "from_session": row["from_session"],
@@ -48,3 +48,6 @@ def message_dict(row: sqlite3.Row) -> dict[str, Any]:
         "created_at": row["created_at"],
         "acked_at": row["acked_at"],
     }
+    if "alarm_tier" in row.keys() and row["alarm_tier"]:
+        payload["alarm_tier"] = row["alarm_tier"]
+    return payload
