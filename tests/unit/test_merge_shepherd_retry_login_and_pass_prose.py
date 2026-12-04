@@ -88,3 +88,33 @@ def test_pass_verdict_does_not_excuse_an_unarmed_instruction() -> None:
 def test_pass_verdict_does_not_erase_a_timeline_dequeue() -> None:
     comments = [_comment("d-sorggeminiagent", GEMINI_PASS, "2026-12-04T05:38:07Z")]
     assert _suppression(comments, dequeued=True) == MANUAL_HOLD
+
+
+# A pin that shares only the first seven characters of HEAD is a different commit.
+_FOREIGN_LAST_NIBBLE = HEAD[:-1] + ("f" if HEAD[-1] != "f" else "e")
+_FOREIGN_PADDED = HEAD[:7] + ("f" * 33)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        f"Manual dequeue: pulled from the queue.\n\n```\nVERDICT: PASS @{HEAD}\n```\n",
+        f"Manual dequeue: pulled from the queue.\n\n```text\nVERDICT: PASS @{HEAD}\n```\n",
+        f"Manual dequeue: pulled from the queue.\n\n~~~\nVERDICT: PASS @{HEAD}\n~~~\n",
+        f"Manual dequeue: pulled from the queue.\n\n```\nVERDICT: PASS @{HEAD}\n",
+        f"Manual dequeue: pulled from the queue.\n\n    VERDICT: PASS @{HEAD}\n",
+        f"Manual dequeue.\n\nVERDICT: PASS @{_FOREIGN_LAST_NIBBLE}\n",
+        f"Manual dequeue.\n\nVERDICT: PASS @{_FOREIGN_PADDED}\n",
+        f"> VERDICT: PASS @{HEAD}\n\nmanual dequeue stands.\n",
+    ],
+)
+def test_quoted_or_foreign_pass_does_not_excuse_a_dequeue(body: str) -> None:
+    """A quoted PASS, or a PASS pinned to another commit, leaves the dequeue hold."""
+    assert _suppression([_comment("d-sorgcodexagent", body, "2026-12-04T05:38:07Z")]) == MANUAL_HOLD
+
+
+def test_short_prefix_of_this_head_still_counts_as_its_pass() -> None:
+    """A 7-character pin matches only when it is a prefix of the full head."""
+    body = f"VERDICT: PASS @{HEAD[:7]}\n\nclearing prior manual dequeue"
+    comments = [_comment("d-sorggeminiagent", body, "2026-12-04T05:38:07Z")]
+    assert _suppression(comments) == (False, "")
