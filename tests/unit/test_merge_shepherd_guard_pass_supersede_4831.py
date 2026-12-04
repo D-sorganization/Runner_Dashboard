@@ -258,7 +258,7 @@ def _graphql_node(
                 "submittedAt": review_at,
                 "author": {"login": CLAUDE_GRAPHQL},
                 "commit": {"oid": HEAD},
-                "body": "",
+                "body": _marker_body(HEAD),
             }
         ]
     node["reviews"] = {"nodes": review_nodes}

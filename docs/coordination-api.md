@@ -187,6 +187,32 @@ RM fails open
 `available: false`, never as a free issue. `held: true` may carry an empty `agent` (`do-not-automate` label, an
 open PR or a branch referencing the issue).
 
+Shadow compare (#4597, the approved read-only rollout before any live cutover): when `CLAIMS_SHADOW_COMPARE` is
+unset or `shadow` (`off` disables it; any other token, including `live`, is also off), the handler still returns
+the RM payload above and also reads the local mirror. The read is bounded by `CLAIMS_SHADOW_COMPARE_TIMEOUT_S`
+(default 0.25s, hard cap 1s). It logs parity (`true` / `false` / `missing` / `incomparable`), freshness
+(`as_of`, `age_sec`, `stale` against `CLAIMS_MIRROR_LAG_ALERT_S`, default 900s), and a fail-open `timeout` or
+`error`. That log is not part of the response. A mirror miss, mismatch, timeout, or read error never changes the
+body, never counts as a confirmed hold, and never answers a GitHub **503**. The compare does not call GitHub and
+does not write the mirror.
+
+Read-model cutover (#4597): with `CLAIMS_READ_SOURCE=mirror` (exact token; anything else, including unset, keeps
+the RM path above) this route answers from the local mirror and makes **no** RM or GitHub call. Every answer adds
+`source: "mirror"` and the freshness contract `as_of` (last webhook delivery or successful reconcile, ISO-8601 UTC),
+`stale`, and `age_sec`. A fresh held row, or a reserving session in the _cached_ board read, returns `held: true`
+and still blocks. When the mirror is past `CLAIMS_MIRROR_LAG_ALERT_S`, was never synced, takes longer than
+`CLAIMS_READ_TIMEOUT_S` (default 0.5s, capped at 2s), or errors, the answer is `available: false, held: null,
+stale: true, fail_open: true` with `retry_after_s` jittered over `[base, 1.5 × base]` (`CLAIMS_READ_RETRY_AFTER_S`,
+default 5s): warn, proceed, and retry; it is never a confirmed hold. Shadow compare skips these answers. Claim
+acquisition (`POST`) keeps the fenced live check, so a fail-open read cannot create a second reservation. Roll back
+by unsetting `CLAIMS_READ_SOURCE`.
+
+### `GET /api/coordination/claims/live?repo=&issue=`
+
+Explicit live refresh: always the RM `check_agent_claim` path and cache described under `GET /claims`, including
+its **503** with `Retry-After`, whatever `CLAIMS_READ_SOURCE` says. Use it when a caller needs a GitHub-confirmed
+answer, not as the default poll.
+
 ### `POST /api/coordination/claims`
 
 Body `{repo, issue, agent?, session, intent}`. Check and post run under one in-process lock per `repo#issue`.
@@ -209,7 +235,8 @@ Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
 
 A hub-side SQLite mirror of GitHub claim state (`backend/coordination/claims_mirror.py`, distinct from the
 `claim_state` CAS guard): one row per `repo#issue`, each carrying the writer `source` (`webhook` | `reconcile`),
-a monotonic per-row `version` and the GitHub-side `as_of` of the fact. `GET /claims` above cuts over to it in #4597.
+a monotonic per-row `version` and the GitHub-side `as_of` of the fact. `GET /claims` shadow-compares this
+mirror beside the RM answer (#4597); the live cutover is still outstanding on that issue.
 
 ### `POST /api/coordination/claims/webhook`
 

@@ -157,7 +157,7 @@ def test_ladder_descends_to_a_page_that_cannot_overflow() -> None:
         "labels(first: 30)",
         "files(first: 50)",
         "autoMergeRequest { enabledAt }",
-        "mergeQueueEntry { position }",
+        "mergeQueueEntry { position state }",
         "commits(last: 20)",
         "statusCheckRollup { state }",
         "timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])",
@@ -173,7 +173,7 @@ def test_every_field_survives_onto_a_follow_up_page(builder: Any, marker: str) -
     """Anti-drift: a paged snapshot must see the same evidence as the old single read.
 
     ``reviews``/``comments``/``commit { oid }`` carry the #4782 exact-head FIX-NEEDED and
-    PASS markers; ``mergeQueueEntry { position }`` and ``timelineItems`` carry the #4789
+    PASS markers; ``mergeQueueEntry { position state }`` and ``timelineItems`` carry the #4789
     queue read-back. Dropping one from page 2+ would quietly mis-arm that PR.
     """
     assert marker in builder()

@@ -125,6 +125,13 @@ def test_exact_head_approval_arms_only_when_checks_green():
     assert decide(candidate(approved=True, checks_green=False)).action == "skip"
 
 
+def test_expired_exact_head_approval_escalates_instead_of_arming():
+    """RD#4807: an approve past the armer's PASS TTL must not decide "arm" every scan."""
+    decision = decide(candidate(approval_expired=True, reviewed=True))
+    assert (decision.action, decision.reason) == ("escalate", "exact_head_approval_expired")
+    assert decide(candidate(approval_expired=True, checks_green=False)).action == "skip"
+
+
 def test_queued_head_skipped_and_new_head_can_be_reviewed():
     assert decide(candidate(queued=True)).reason == "already_reviewed_or_queued"
     assert decide(candidate()).action == "review"
@@ -144,7 +151,7 @@ def test_dry_run_logs_decisions_without_dispatch_or_arm():
     service.cycle()
     port.dispatch.assert_not_called()
     port.arm.assert_not_called()
-    assert service.status()["counts"] == {"review": 1, "arm": 1}
+    assert service.status()["counts"] == {"review": 1, "arm": 1, "clean_unarmed": 2}
 
 
 def test_live_arm_revalidates_before_mutation():
@@ -154,7 +161,7 @@ def test_live_arm_revalidates_before_mutation():
     service = ReviewArmService(port, enabled=True, dry_run=False)
     service.cycle()
     port.arm.assert_not_called()
-    assert service.status()["counts"] == {"head_moved": 1}
+    assert service.status()["counts"] == {"head_moved": 1, "clean_unarmed": 1}
 
 
 def test_missing_check_head_is_not_evidence():

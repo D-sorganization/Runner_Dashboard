@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,18 @@ _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from coordination.merge_shepherd_admission import (  # noqa: E402
+    admission_progress,
+    admission_state_path,
+    advance_admission_stall,
+    emit_admission_event,
+    enqueue_acknowledgement_event,
+    load_admission_state,
+    observed_at,
+    save_admission_state,
+    spare_queue_capacity,
+    verified_eligible_demand,
+)
 from coordination.merge_shepherd_comments import COMMENTS_PAGE_QUERY, complete_comments  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
     ARMED_PULL_REQUESTS_PAGE_QUERY,
@@ -28,7 +41,9 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     DEFAULT_PAGE_ATTEMPTS,
     OPEN_PR_MAX_PAGES,
     OPEN_PR_PAGE_LADDER,
+    QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
+    SHEPHERD_REPOS,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
@@ -52,6 +67,80 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
 )
 
 log = logging.getLogger("merge_shepherd_pass")
+
+
+def _post_isa18_event(payload: Mapping[str, Any]) -> None:
+    """Forward one sweep event to the hub (``POST /api/v1/staff/isa18/sweep``, #4857).
+
+    The controller must evaluate hub-side where the live agent-bus store, the push
+    transport and the ``BudgetGuard`` live; a pool job's sqlite is unreachable. Missing
+    hub config is logged and skipped; failures never break the arm/disarm pass.
+    """
+    import urllib.error
+    import urllib.request
+
+    url = os.environ.get("RUNNER_DASHBOARD_URL", "").strip()
+    token = hub_fleet_token_for_holds()
+    if not url or not token:
+        log.warning("isa18 sweep not posted: hub not configured")
+        return
+    req = urllib.request.Request(
+        f"{url}/api/v1/staff/isa18/sweep",
+        data=json.dumps(dict(payload)).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+            log.info("isa18 %s accepted by hub (HTTP %s)", payload.get("event"), resp.getcode())
+    except urllib.error.HTTPError as exc:
+        log.warning("isa18 %s rejected by hub: http_%s", payload.get("event"), exc.code)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log.warning("isa18 %s not delivered: %s", payload.get("event"), exc)
+
+
+def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
+    """Classify pilot pulls and post them to the hub. Failures stay off the arm/disarm path."""
+    try:
+        from dataclasses import asdict
+
+        from staff.isa18_abnormal_alarms import in_pilot, pull_from_node
+
+        if not in_pilot(repo):
+            return
+        pulls = [asdict(pull_from_node(node)) for node in nodes if isinstance(node, Mapping)]
+        _post_isa18_event(
+            {
+                "event": "repo_sweep",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "repo": repo,
+                "queue_depth": queue_depth,
+                "pulls": pulls,
+            }
+        )
+    except Exception:
+        log.exception("isa18 alarm observer failed for %s", repo)
+
+
+def _record_isa18_heartbeat() -> None:
+    """Report shepherd liveness to the hub (#4857).
+
+    A dry run counts as liveness: the alarm measures whether the scheduled job
+    reaches the hub at all, not whether it mutates. A pass that runs in dry-run
+    mode has fetched and is alive, so suppressing it would raise a false
+    ``missing_heartbeat`` tier-2 alarm for a healthy shepherd.
+    """
+    try:
+        from staff.isa18_abnormal_alarms import in_pilot
+
+        if any(in_pilot(repo) for repo in SHEPHERD_REPOS):
+            _post_isa18_event({"event": "heartbeat", "observed_at": datetime.now(UTC).isoformat()})
+    except Exception:
+        log.exception("isa18 shepherd heartbeat failed")
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -304,7 +393,7 @@ def _graphql(
                 backoff_sec=backoff_sec,
                 sleep=sleep,
             )
-        except OSError as exc:
+        except (OSError, json.JSONDecodeError) as exc:
             log.warning("merge shepherd could not read a check-run page of %s: %s", suite_id, exc)
             return {}
         return _check_runs_page(payload)
@@ -570,6 +659,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 
+    _record_isa18_heartbeat()
     repo_root = args.repo_root.resolve()
     config = PassConfig(
         live=live,
@@ -577,6 +667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         repo_root=repo_root,
         hold_reason=_hold_reason,
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
+        isa18_observer=_isa18_observer,
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:
@@ -615,6 +706,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=config.repo_root,
             )
             executed.append({"repo": row["repo"], "pr": row["pr"], **result})
+            ack = enqueue_acknowledgement_event(
+                repo=str(row["repo"]),
+                pr=int(row["pr"]),
+                head_sha=str(row.get("head_sha") or ""),
+                acknowledged=bool(result.get("armed")),
+                exit_code=int(result.get("exit_code") or 0),
+            )
+            summary.admission.append(ack)
+            emit_admission_event(ack)
     for ex in executed_disarms:
         log.info(
             "merge shepherd disarm repo=%s pr=%s disarmed=%s exit_code=%s",
@@ -631,16 +731,52 @@ def main(argv: Sequence[str] | None = None) -> int:
             ex.get("armed"),
             ex.get("exit_code"),
         )
+    qualifying = (
+        live
+        and verified_eligible_demand(summary.admission)
+        and spare_queue_capacity(
+            summary.admission,
+            summary.repos,
+            summary.backoff,
+            threshold=QUEUE_BACKOFF_THRESHOLD,
+        )
+        and not admission_progress(summary.admission)
+    )
+    alert: dict[str, Any] | None = None
+    state_path = admission_state_path()
+    if state_path is not None:
+        streak, alert = advance_admission_stall(
+            load_admission_state(state_path),
+            qualifying=qualifying,
+            observed_at=observed_at(),
+        )
+        try:
+            save_admission_state(state_path, streak)
+        except OSError as exc:
+            log.warning("merge shepherd could not persist admission streak: %s", exc)
+    if alert:
+        emit_admission_event(alert)
+        print(
+            "::error title=Merge shepherd admission stall::"
+            "verified eligible demand and spare capacity made no admission progress "
+            f"for {alert['window_minutes']} minutes ({alert['sweeps']} sweeps)",
+            file=sys.stderr,
+        )
     payload = summary_to_json(summary)
     payload["live"] = live
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
+    payload["admission_stall"] = alert
     _write_step_summary(payload)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
     arm_failed = any(not ex.get("armed") for ex in executed)
     disarm_failed = any(not ex.get("disarmed") for ex in executed_disarms)
-    return 1 if summary.errors or arm_failed or disarm_failed else 0
+    if summary.errors or disarm_failed:
+        return 1
+    if alert:
+        return 2
+    return 1 if arm_failed else 0
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ from coordination.merge_shepherd_exact_head import (
 )
 from staff.review import parse_outcome, parse_review_verdict
 
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
+
 HEAD = "a" * 40
 NOW = datetime(2026, 11, 20, 13, tzinfo=UTC)
 
@@ -182,6 +184,7 @@ def test_planner_passes_authenticated_author_to_ingestion() -> None:
             "nodes": [
                 {
                     "state": "APPROVED",
+                    "body": explicit_pass_body(HEAD),
                     "commit": {"oid": HEAD},
                     "submittedAt": datetime.now(UTC).isoformat(),
                     "author": {"login": "d-sorgcodexagent[bot]"},
@@ -217,6 +220,7 @@ def test_commented_fix_needed_review_disarms_queued_pr_even_when_ci_green() -> N
 
     approve_review = {
         "state": "APPROVED",
+        "body": explicit_pass_body(HEAD),
         "commit": {"oid": HEAD},
         "author": {"login": "d-sorgclaudeagent[bot]"},
         "submittedAt": "2026-11-21T17:10:00Z",

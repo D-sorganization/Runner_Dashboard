@@ -28,7 +28,7 @@ from shared_scripts.independent_exact_head_review import (
     unresolved_veto_at_head,
     withdrawn_reviewer_models,
 )
-from tests.test_staff_review_arm_armer import FakeGitHub
+from tests.test_staff_review_arm_armer import FakeGitHub, _review_pass
 
 pytestmark = pytest.mark.unit
 
@@ -123,7 +123,7 @@ def test_a_withdrawal_after_the_veto_still_clears_it() -> None:
 def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
     passes = (
         HeadReviewPass(42, HEAD, "withdraw", T_EARLY, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW) == (False, "rejected_at_head")
@@ -131,8 +131,8 @@ def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
 
 def test_pass_at_head_still_honours_a_later_withdrawal() -> None:
     passes = (
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW)[0] is True
@@ -222,7 +222,9 @@ class _ArmerGitHub(FakeGitHub):
 
 def _arm(*, comments: list[dict[str, object]] | None = None, reviews: list[dict[str, object]] | object = None) -> tuple:
     gh = _ArmerGitHub(comments=[] if comments is None else comments, reviews=[] if reviews is None else reviews)
-    outcome = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm("Tools", 7, HEAD, holds=frozenset())
+    outcome = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm(
+        "Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
     return outcome, gh
 
 

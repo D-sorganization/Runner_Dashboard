@@ -80,6 +80,8 @@ class Candidate:
     in_merge_queue: bool = False
     blocked: bool = False
     approved: bool = False
+    #: The ledger approved this head, but the approve is past the armer's PASS TTL (#4807).
+    approval_expired: bool = False
     queued: bool = False
     reviewed: bool = False
     prior_runs: int = 0
@@ -174,6 +176,10 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
         return Decision("skip", str(base.reason))
     if c.approved:
         return Decision("arm", "exact_head_approval")
+    if c.approval_expired:
+        # The armer refuses an approve past its TTL, so deciding "arm" here would loop on
+        # refusals every scan; escalate once (deduplicated per head and reason) instead.
+        return Decision("escalate", "exact_head_approval_expired")
     if c.queued or c.reviewed:
         return Decision("skip", "already_reviewed_or_queued")
     if c.prior_runs >= 4:

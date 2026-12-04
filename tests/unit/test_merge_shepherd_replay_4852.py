@@ -10,6 +10,7 @@ import pytest
 from coordination.merge_shepherd import count_queue_bounces
 from coordination.merge_shepherd_pass import OPEN_PRS_QUERY, plan_repo_pass
 
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 from tests.unit.test_merge_shepherd_hygiene_dequeue_4831 import (
     AD,
     RD,
@@ -54,7 +55,7 @@ def _review_node() -> dict[str, Any]:
     old = _approval("2026-11-29T05:46:48Z", OLD)
     old.update(id=6101620493, state="CHANGES_REQUESTED")
     current = _approval("2026-12-01T21:56:49Z", HEAD)
-    current.update(id=6140870187, body=f"VERDICT: PASS @{HEAD}")
+    current.update(id=6140870187, body=explicit_pass_body(HEAD))
     node = _node(
         16028,
         repo_head=HEAD,

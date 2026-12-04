@@ -17,7 +17,20 @@ from staff.verification import GhCliPrProbe
 log = logging.getLogger("dashboard.staff.review")
 
 DEFAULT_REVIEW_FOCUS = "code review"
-DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("codex", "claude", "cursor-agent")
+# Primary reviewers Codex (gpt-6.1-sol), Gemini 4 Neon (antigravity), Claude Opus 5.5; Grok 4.7
+# through cursor-agent is backup-only, so it stays last (#4888). Mirrors the code-reviewer chain
+# in config/staff_role_provider_chains.json, which carries the per-role models.
+DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("codex", "antigravity", "claude", "cursor-agent")
+# Defect-only review policy carried in every dispatched review prompt (#4888, th_eec9aa9e4b40).
+DEFECT_ONLY_REVIEW_POLICY = (
+    "Defect-only review: report bugs, not preferences. "
+    "Block (verdict changes) only on High-severity bugs, or on Medium-severity bugs in "
+    "security, auth, CI, merge gates, physics, conservation laws or migrations. "
+    "Never raise style, naming, formatting or wording nits; leave them out entirely. "
+    "Every blocking finding must cite file:line evidence from the diff and a concrete "
+    "failure scenario (inputs or state that lead to the wrong result or crash); a finding "
+    "without both is dropped. With no blocking finding, approve."
+)
 REVIEWER_ROLE = "code-reviewer"
 AUTO_REVIEW_REQUESTER = "staff:auto-review"
 # Carried in the review prompt so the runner, which only sees the run record, knows the
@@ -158,25 +171,32 @@ def select_reviewer_provider(
     role_providers: list[str] | None = None,
     *,
     role_spec: Any = None,
+    repo: str = "",
 ) -> ReviewSelection:
     """Pick the first provider in the role failover chain that is not the PR author.
 
     Walks ``retry.failover_chain`` order when ``role_spec`` is set, else ``role_providers``.
     If only the author's provider family remains, uses an alternate model and flags same-provider.
+    Post: never returns ``antigravity`` for a repo where Gemini is restricted (#4888).
     """
     from staff.provider_failover_config import resolve_failover_chain
+    from staff.role_provider_chains import is_antigravity_restricted_repo
 
     chain: tuple[Any, ...] = ()
     healthy = list(role_providers or []) if role_providers else None
     if role_spec is not None:
         skip = frozenset({author_provider}) if author_provider else None
-        chain = resolve_failover_chain(role_spec, skip_providers=skip)
+        chain = resolve_failover_chain(role_spec, skip_providers=skip, repo=repo)
         if healthy is not None:
             allowed = frozenset(healthy)
             chain = tuple(s for s in chain if s.provider in allowed)
         providers = [s.provider for s in chain] or list(healthy or DEFAULT_REVIEWER_PROVIDERS)
     else:
         providers = list(healthy or DEFAULT_REVIEWER_PROVIDERS)
+    if is_antigravity_restricted_repo(repo):
+        # Filter the final list (fail closed): an empty healthy list must not fall back to defaults
+        # that include antigravity. ``chain`` is already repo-filtered by resolve_failover_chain.
+        providers = [p for p in providers if p != "antigravity"]
     if not providers:
         return ReviewSelection(provider="claude", model=None, same_provider=False)
 
@@ -353,6 +373,24 @@ def _fail_fast_unhealthy_providers(candidates: list[str]) -> tuple[list[str], li
     return select_available_reviewer(candidates, unhealthy)
 
 
+def _drop_restricted_explicit_provider(clean_params: dict[str, Any], repo: str) -> None:
+    """Drop a caller-supplied ``antigravity`` reviewer for a Gemini-restricted repo (#4888).
+
+    Post: for a restricted ``repo``, ``provider`` (and its ``model``) is removed and
+    ``rejected_provider`` records it, so selection re-runs with the restricted-repo
+    filter. Any other provider, or any unrestricted repo, is left untouched.
+    """
+    from staff.role_provider_chains import is_antigravity_restricted_repo
+
+    explicit = str(clean_params.get("provider") or "").strip().lower()
+    if explicit != "antigravity" or not is_antigravity_restricted_repo(repo):
+        return
+    log.warning("review dispatch: ignoring explicit provider 'antigravity' for restricted repo %s (#4888)", repo)
+    clean_params.pop("provider", None)
+    clean_params.pop("model", None)
+    clean_params["rejected_provider"] = "antigravity"
+
+
 def prepare_review_params(
     params: dict[str, Any],
     default_role: str = REVIEWER_ROLE,
@@ -380,7 +418,7 @@ def prepare_review_params(
     focus = str(clean_params.get("focus") or DEFAULT_REVIEW_FOCUS)
     clean_params["role"] = role
     prompt = (
-        f"Review PR #{pr} in {repo}. Focus: {focus}. "
+        f"Review PR #{pr} in {repo}. Focus: {focus}. {DEFECT_ONLY_REVIEW_POLICY} "
         f"Advisory only: post a comment review ending in "
         f"'STAFF_RESULT: review approve|changes|escalate #{pr} @<head_sha7>'. "
         "Never request changes or block."
@@ -391,6 +429,7 @@ def prepare_review_params(
         # resolve_dispatch_bundle() would miss it; request it by name instead (#3618).
         clean_params["skill"] = "fleet-review"
 
+    _drop_restricted_explicit_provider(clean_params, repo)
     if not clean_params.get("provider"):
         branch = str(clean_params.get("branch") or clean_params.get("head_ref") or "")
         author = (
@@ -414,7 +453,7 @@ def prepare_review_params(
                 skipped,
             )
             clean_params["skipped_providers"] = skipped
-        sel = select_reviewer_provider(author, healthy, role_spec=role_spec)
+        sel = select_reviewer_provider(author, healthy, role_spec=role_spec, repo=repo)
         clean_params["provider"] = sel.provider
         if sel.model:
             clean_params["model"] = sel.model
