@@ -31,6 +31,7 @@ class HeadReviewPass:
     verdict: str
     recorded_at: str
     reviewer_model: str = ""
+    reviewer_login: str = ""
 
 
 HoldReasonFn = Callable[[str, int], str]
@@ -71,24 +72,28 @@ def _parse_recorded_at(stamp: str) -> datetime | None:
         return None
 
 
+def _login_key(login: str) -> str:
+    """REST (``name[bot]``) and GraphQL (``name``) forms of one account compare equal."""
+    return login.strip().lower().removesuffix("[bot]")
+
+
 def _retired_reviewer_models(rows: Sequence[HeadReviewPass]) -> set[str]:
-    """Identities whose latest named retraction postdates every objection they filed.
+    """Identities whose every objection is cleared by a later retraction from the same login.
 
     MIRRORED CONTRACT of ``shared_scripts.independent_exact_head_review.withdrawn_reviewer_models``:
     an unnamed or undated retraction retires nothing, and one recorded *before* the
-    reviewer's own veto never clears that veto (#4782).
+    reviewer's own veto never clears that veto (#4782). A retraction also clears a veto
+    only when both were authored by the same login (#4903): the model token is free text
+    in the comment body, so it cannot authenticate who may withdraw.
     """
-    latest_withdrawal: dict[str, datetime] = {}
+    withdrawals: dict[str, list[tuple[str, datetime]]] = {}
     for row in rows:
-        if row.verdict != "withdraw" or not row.reviewer_model:
-            continue
+        login = _login_key(row.reviewer_login)
         stamp = _parse_recorded_at(row.recorded_at)
-        if stamp is None:
+        if row.verdict != "withdraw" or not row.reviewer_model or not login or stamp is None:
             continue
-        model = row.reviewer_model.strip().lower()
-        if model not in latest_withdrawal or stamp > latest_withdrawal[model]:
-            latest_withdrawal[model] = stamp
-    retired = set(latest_withdrawal)
+        withdrawals.setdefault(row.reviewer_model.strip().lower(), []).append((login, stamp))
+    retired = set(withdrawals)
     for row in rows:
         if row.verdict in {"approve", "withdraw"}:
             continue
@@ -96,7 +101,10 @@ def _retired_reviewer_models(rows: Sequence[HeadReviewPass]) -> set[str]:
         if model not in retired:
             continue
         veto_stamp = _parse_recorded_at(row.recorded_at)
-        if veto_stamp is None or veto_stamp >= latest_withdrawal[model]:
+        veto_login = _login_key(row.reviewer_login)
+        if veto_stamp is None or not veto_login:
+            retired.discard(model)
+        elif not any(login == veto_login and stamp > veto_stamp for login, stamp in withdrawals[model]):
             retired.discard(model)
     return retired
 
@@ -433,6 +441,18 @@ _REVIEWER_MODEL = re.compile(
 )
 
 
+_BANNERLESS_VETO_RE = re.compile(
+    r"^[ \t]*\**Acceptance review\b[^\n]*?\b(?:FIX-NEEDED|BLOCKED)\b\**[ \t]*@(?P<sha>[0-9a-fA-F]{7,40})\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _bannerless_veto_sha(text: str) -> str:
+    """SHA of a blocking ``Acceptance review ... FIX-NEEDED @sha`` line; "" when absent."""
+    match = _BANNERLESS_VETO_RE.search(text)
+    return match.group("sha") if match else ""
+
+
 def _reviewer_model_from_body(body: str) -> str:
     """The reviewer model token from the acceptance-review heading; "" when none is named."""
     match = _REVIEWER_MODEL.search(body)
@@ -476,6 +496,7 @@ def collect_review_passes_from_comments(
                             verdict="reject",
                             recorded_at=str(c.get("createdAt") or ""),
                             reviewer_model=marker_model or reviewer_login,
+                            reviewer_login=reviewer_login,
                         )
                     )
                 continue
@@ -499,12 +520,26 @@ def collect_review_passes_from_comments(
                             verdict="withdraw",
                             recorded_at=str(c.get("createdAt") or ""),
                             reviewer_model=retraction_model,
+                            reviewer_login=reviewer_login,
                         )
                     )
                     continue
                 reviewer_model = marker_model or reviewer_login
                 decision = "approve" if verdict_word == "PASS" else "changes"
                 body = f"STAFF_RESULT: review {decision} #{pr} @{sha}"
+        elif bannerless_sha := _bannerless_veto_sha(unquoted):
+            # Acceptance-review comments without the publisher banner still bind a veto (#4903).
+            rows.append(
+                HeadReviewPass(
+                    pr=pr,
+                    head_sha=bannerless_sha,
+                    verdict="reject",
+                    recorded_at=str(c.get("createdAt") or ""),
+                    reviewer_model=reviewer_login,
+                    reviewer_login=reviewer_login,
+                )
+            )
+            continue
         verdict = parse_review_verdict(body)
         if verdict.status != "succeeded" or not verdict.head_sha:
             continue
@@ -522,6 +557,7 @@ def collect_review_passes_from_comments(
                 verdict=mapped,
                 recorded_at=str(c.get("createdAt") or ""),
                 reviewer_model=reviewer_model,
+                reviewer_login=reviewer_login,
             )
         )
     return tuple(rows)
