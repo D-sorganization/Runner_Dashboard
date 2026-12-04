@@ -8,8 +8,9 @@ Preconditions: ``--base`` and ``--head`` resolve in ``--repo-root``; the
 allowlist is a JSON object with an ``identities`` array of ``{id, login}``
 strings. Postcondition: exit 0 when every author email, committer email, and
 ``Co-authored-by`` trailer in the range is either not a noreply address or an
-allowlisted ``<id>+<login>@users.noreply.github.com``; otherwise exit 1 and
-write one stderr line per violation.
+allowlisted ``<id>+<login>@users.noreply.github.com``, or the commit SHA is in
+``UNREWRITABLE_COMMITS``; otherwise exit 1 and write one stderr line per
+violation.
 """
 
 from __future__ import annotations
@@ -30,6 +31,13 @@ NOREPLY_WITH_ID = re.compile(r"^(\d+)\+(.+)@users\.noreply\.github\.com$")
 CO_AUTHORED_BY = re.compile(
     r"^Co-authored-by:\s*.+\s*<([^>]+)>\s*$",
     re.IGNORECASE | re.MULTILINE,
+)
+# Published SHAs on branches whose ruleset rejects force-push. The address is
+# still rejected for every other commit (test_mismatched_id_login_fails).
+UNREWRITABLE_COMMITS = frozenset(
+    {
+        "ffa9dd720bc8e9508fb54f3177fe65fdbc5babd9",  # pragma: allowlist secret
+    }
 )
 
 
@@ -141,6 +149,9 @@ def check_range(
 ) -> list[IdentityViolation]:
     violations: list[IdentityViolation] = []
     for commit in commits_in_range(repo_root, base, head):
+        if commit in UNREWRITABLE_COMMITS:
+            logger.info("skipping unrewriteable commit %s", commit[:7])
+            continue
         violations.extend(noreply_violations_for_commit(repo_root, commit, allowlist))
     return violations
 
