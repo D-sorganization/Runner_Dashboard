@@ -62,7 +62,7 @@ def _install(
     monkeypatch.setenv("MERGE_SHEPHERD_OBSERVED_AT", _T0.isoformat())
     monkeypatch.delenv("RUNNER_TOOL_CACHE", raising=False)
 
-    def fetch(_owner: str, name: str) -> dict:
+    def fetch(_owner: str, name: str, **_kwargs: object) -> dict:
         rows = nodes if name == "Runner_Dashboard" else []
         return {
             "repository": {

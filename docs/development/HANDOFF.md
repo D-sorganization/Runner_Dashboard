@@ -1,4 +1,15 @@
-# Current handoff — Provider CLI test isolation (#2239)
+# Current handoff — quoted PASS and foreign-pin dequeue hold (#4904)
+
+- **Repository / worktree:** Runner_Dashboard, `C:\Users\diete\Repositories\Runner_Dashboard-worktrees\grok-rd-4904`.
+- **Branch / commit / PR:** `claude/rd-shepherd-bot-suffix-pass-dequeue`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/4904 (open). Not armed.
+- **Governing issue:** #4902, review on #4904. A manual-dequeue comment must keep its hold when the only `VERDICT: PASS` is fenced, four-space indented, or pinned to a sha that is not a prefix of the full head.
+- **Completed:** `_is_pass_verdict_at_head` now drops markdown fences, rejects a four-space indent, and accepts a pin only when `head.startswith(pin)`. Tests in `tests/unit/test_merge_shepherd_retry_login_and_pass_prose.py`.
+- **Files:** `backend/coordination/merge_shepherd.py`, `tests/unit/test_merge_shepherd_retry_login_and_pass_prose.py`.
+- **Validation:** pytest on the retry-login, requeue-suppression, and dequeue-supersede suites passed. `ruff check`, `ruff format --check`, and `mypy backend/coordination/merge_shepherd.py` passed (ruff 0.14.10, mypy 1.13.0).
+- **Blockers:** none. Do not arm this PR. Do not touch #4896, #2657, #2658, or #2880.
+- **Next step:** Wait for a fresh exact-head review on the new SHA; do not self-approve.
+
+## Prior handoff — Provider CLI test isolation (#2239)
 
 - **Repository / worktree:** Runner_Dashboard, assigned isolated worktree; branch `staff/issue-remediator-2239-819de2`; commit pending; PR pending.
 - **Governing issue:** #2239 — tests must use fake provider executables and must never run host Codex, Claude or agy CLIs.

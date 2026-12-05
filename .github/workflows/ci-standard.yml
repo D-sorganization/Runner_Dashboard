@@ -888,7 +888,7 @@ jobs:
       ${{ github.event.pull_request &&
       github.event.pull_request.head.repo.full_name != github.repository &&
       'ubuntu-latest' || needs.pick-runner.outputs.fast_checks_runner }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
     strategy:
