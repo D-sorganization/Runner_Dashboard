@@ -139,7 +139,11 @@ def test_dockerfile_python_is_allowed_by_project_metadata() -> None:
 
 
 def test_dockerfile_refreshes_cve_2026_14456_affected_packages() -> None:
-    """The image must install Debian's fixed OpenSSL package set deterministically."""
+    """The image must install Debian's fixed OpenSSL package set deterministically.
+
+    Covers CVE-2026-107494 (QUIC frame queueing DoS) and CVE-2026-124709
+    (QUIC stream memory-leak DoS), both fixed in 3.5.10-1~deb13u1.
+    """
     content = _read(_DOCKERFILE)
     assert f"FROM python:3.13-slim@sha256:{_PYTHON_313_SLIM_DIGEST}" in content
     version_arg = "OPENSSL_DEBIAN_SECURITY_VERSION"
@@ -147,6 +151,7 @@ def test_dockerfile_refreshes_cve_2026_14456_affected_packages() -> None:
     assert f"RUN {version_arg}='{_OPENSSL_DEBIAN_SECURITY_VERSION}'" in content
     for package in ("libssl3t64", "openssl", "openssl-provider-legacy"):
         assert f'{package}="${{{version_arg}}}"' in content
+    assert "3.5.7-1~deb13u3" not in content
     assert "3.5.7-1~deb13u2" not in content
     assert "3.5.6-1~deb13u2" not in content
     assert "apt-get upgrade" not in content

@@ -61,7 +61,7 @@ def _proposal(action: str = "staff.dispatch", risk: str = "medium", **params: An
     store = get_conversation_store()
     th = store.create_thread(title="T", kind="direct", participants=["barb", "user"])
     return store.create_proposal(
-        message_id="m1",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action=action,
         params=params or {"role": "librarian", "repo": "Tools"},

@@ -20,6 +20,7 @@ from tests.api._staff_thread_run_fixtures import (
 
 @pytest.mark.unit
 def test_hub_proxies_remote_run_detail(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     remote_data = {
         "run": {
             "id": "run-remote-999",
