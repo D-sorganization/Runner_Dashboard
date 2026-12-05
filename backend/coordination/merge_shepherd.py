@@ -25,6 +25,7 @@ from coordination.merge_shepherd_holds import (
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
 from coordination.merge_shepherd_requeue import (
     pass_supersedes_dequeue,
+    release_clears_incident,
     removal_is_guard_hygiene,
     suppression_detail,
 )
@@ -141,6 +142,7 @@ class PRCandidate:
     retry_suppressed: bool = False
     retry_suppressed_detail: str = ""
     now: datetime | None = None
+    owner_release_at: str = ""
 
 
 @dataclass(frozen=True)
@@ -270,6 +272,8 @@ def has_deterministic_failure_or_unauthorized_requeue(
     head_sha: str,
     head_committed_at: str = "",
     superseding_pass_at: str = "",
+    owner_release_at: str = "",
+    force_hold: bool = False,
 ) -> tuple[bool, str]:
     """Detect repeated deterministic failure, manual dequeue, or unarmed notes on an unchanged head (#4658).
 
@@ -278,6 +282,9 @@ def has_deterministic_failure_or_unauthorized_requeue(
     count only when they also name this head. ``superseding_pass_at`` is the UTC stamp of the
     fresh independent PASS at this head; when it postdates the newest dequeue the manual hold is
     stale and lifts, while an unarmed instruction or a deterministic failure keeps holding (#4831).
+    ``owner_release_at`` is the latest owner approval, owner unblock, or ready-for-review stamp.
+    When it is at least as new as a manual dequeue or unarmed note, that hold lifts (#4906).
+    ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
     """
     head_prefix = head_sha[:7].lower() if head_sha else ""
     manual_dequeue = False
@@ -285,6 +292,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
     deterministic_fail = False
     incident_at: list[str] = []
     manual_at: list[str] = []
+    unarmed_at: list[str] = []
     comment_rows: list[tuple[str, str, str]] = []
     hygiene_rows = _comment_triples_from_mappings(comments)
 
@@ -323,6 +331,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
             unarmed_direction = True
             if created_at:
                 incident_at.append(created_at)
+                unarmed_at.append(created_at)
         names_this_head = bool(head_prefix and head_prefix in body_lower)
         if names_this_head and (
             "deterministic failure" in body_lower
@@ -346,16 +355,21 @@ def has_deterministic_failure_or_unauthorized_requeue(
                 auth_after_incident = True
                 break
 
-    if auth_after_incident:
+    if auth_after_incident and not force_hold:
         return False, ""
-    if unarmed_direction:
+    latest_unarmed = max(unarmed_at) if unarmed_at else ""
+    if unarmed_direction and (
+        force_hold or not release_clears_incident(incident_at=latest_unarmed, release_at=owner_release_at)
+    ):
         return True, "unarmed_owner_direction"
     if deterministic_fail:
         return True, "deterministic_failure_unchanged_head"
-    if manual_dequeue and not pass_supersedes_dequeue(
-        dequeue_at=max(manual_at) if manual_at else "",
-        pass_at=superseding_pass_at,
-    ):
+    latest_manual = max(manual_at) if manual_at else ""
+    manual_released = not force_hold and (
+        pass_supersedes_dequeue(dequeue_at=latest_manual, pass_at=superseding_pass_at)
+        or release_clears_incident(incident_at=latest_manual, release_at=owner_release_at)
+    )
+    if manual_dequeue and not manual_released:
         return True, "manual_dequeue_without_authorization"
     return False, ""
 
@@ -383,6 +397,8 @@ def requeue_suppression(candidate: PRCandidate) -> str:
             now=candidate.now,
             ttl_hours=candidate.review_pass_ttl_hours,
         ),
+        owner_release_at=candidate.owner_release_at,
+        labels=candidate.labels,
     )
 
 

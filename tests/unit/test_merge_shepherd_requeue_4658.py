@@ -1039,3 +1039,191 @@ def test_incomplete_check_run_walk_stays_fail_closed(invalid_page: str) -> None:
     candidate = node_to_candidate(REPO, nodes[0], is_drained=False, head_sha=HEAD)
     assert evaluate_pr_shepherd_eligibility(candidate).reason == IneligibleReason.INCOMPLETE_CHECK_PAGE
     assert _plan(nodes)[0] == []
+
+
+def _owner_approval(at: str, login: str = "dieterolson") -> dict[str, object]:
+    return {
+        "state": "APPROVED",
+        "submittedAt": at,
+        "author": {"login": login},
+        "body": "approved",
+        "commit": {"oid": HEAD},
+    }
+
+
+def _ready_for_review(at: str) -> dict[str, object]:
+    return {"nodes": [{"createdAt": at}]}
+
+
+def _label_nodes(*names: str) -> dict[str, object]:
+    return {"nodes": [{"name": name} for name in names]}
+
+
+def _unarmed_comment_node(number: int) -> dict:
+    node = _with_head(_open_pr_node(number, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["comments"] = {
+        "nodes": [_owner_note("2026-11-24T23:10:36Z", "owner-directed unarmed note; do not requeue this head")]
+    }
+    return node
+
+
+def _historical_manual_node(number: int) -> dict:
+    node = _with_head(_open_pr_node(number, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
+    node["timelineItems"] = {"nodes": [_removal("2026-11-24T23:07:31Z", "MANUAL")]}
+    return node
+
+
+def test_open_pr_query_reads_the_description_and_ready_for_review() -> None:
+    """Production snapshot must carry the stamps this release compares."""
+    assert "lastEditedAt" in OPEN_PRS_QUERY
+    assert "readyForReviewEvents:" in OPEN_PRS_QUERY
+    assert "READY_FOR_REVIEW_EVENT" in OPEN_PRS_QUERY
+
+
+def test_newer_owner_approval_releases_a_stale_owner_unarmed_comment() -> None:
+    node = _unarmed_comment_node(4906)
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail != "owner_unarmed"
+    assert decision.reason != IneligibleReason.OWNER_UNARMED
+    assert [action.pr_number for action in _plan([node])[0]] == [4906]
+
+
+def test_owner_unblock_comment_releases_a_stale_owner_unarmed_note() -> None:
+    node = _unarmed_comment_node(4907)
+    node["comments"]["nodes"].append(_owner_note("2026-11-24T23:40:00Z", "Owner unblock approved"))
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.reason != IneligibleReason.OWNER_UNARMED
+    assert [action.pr_number for action in _plan([node])[0]] == [4907]
+
+
+def test_ready_for_review_releases_a_stale_owner_unarmed_note() -> None:
+    node = _unarmed_comment_node(4908)
+    node["readyForReviewEvents"] = _ready_for_review("2026-11-24T23:50:00Z")
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.reason != IneligibleReason.OWNER_UNARMED
+    assert [action.pr_number for action in _plan([node])[0]] == [4908]
+
+
+def test_owner_unarmed_newer_than_the_owner_approval_still_blocks() -> None:
+    node = _unarmed_comment_node(4909)
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:00:00Z")]}
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.action == ShepherdAction.SKIP
+    assert decision.detail == "owner_unarmed"
+    assert _plan([node])[0] == []
+
+
+def test_pr_description_owner_unarmed_blocks_until_a_newer_owner_approval() -> None:
+    """The description is a hold even when a non-owner wrote it."""
+    node = _with_head(_open_pr_node(4910, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["author"] = {"login": "d-sorgcursoragent"}
+    node["body"] = "Ship the docs fix. Do not requeue until the owner says otherwise."
+    node["createdAt"] = "2026-11-24T23:10:36Z"
+    held = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(held)
+    assert decision.reason == IneligibleReason.OWNER_UNARMED
+    assert decision.detail == "owner_unarmed"
+    assert _plan([node])[0] == []
+
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    released = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    assert evaluate_pr_shepherd_eligibility(released).reason != IneligibleReason.OWNER_UNARMED
+    assert [action.pr_number for action in _plan([node])[0]] == [4910]
+
+
+def test_historical_manual_dequeue_releases_when_the_owner_approval_is_newer() -> None:
+    node = _historical_manual_node(4911)
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail != "manual_dequeue"
+    assert decision.reason not in {IneligibleReason.MANUAL_DEQUEUE, IneligibleReason.RETRY_SUPPRESSED}
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
+    assert disarms == []
+
+
+def test_owner_unblock_releases_a_historical_manual_dequeue() -> None:
+    node = _historical_manual_node(4912)
+    node["comments"] = {"nodes": [_owner_note("2026-11-24T23:40:00Z", "Owner unblock approved")]}
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.reason != IneligibleReason.MANUAL_DEQUEUE
+    assert decision.reason != IneligibleReason.RETRY_SUPPRESSED
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
+    assert disarms == []
+
+
+def test_ready_for_review_releases_a_historical_manual_dequeue() -> None:
+    node = _historical_manual_node(4913)
+    node["readyForReviewEvents"] = _ready_for_review("2026-11-24T23:50:00Z")
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.reason not in {IneligibleReason.MANUAL_DEQUEUE, IneligibleReason.RETRY_SUPPRESSED}
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
+    assert disarms == []
+
+
+def test_manual_dequeue_newer_than_the_owner_approval_still_blocks() -> None:
+    node = _historical_manual_node(4914)
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:00:00Z")]}
+    _, disarms = _plan([node], pass_at=PASS_BEFORE_DEQUEUE)
+    assert [action.detail for action in disarms] == ["manual_dequeue"]
+
+
+def test_needs_canonical_model_keeps_a_stale_manual_dequeue() -> None:
+    """A fresh independent pass would otherwise supersede the dequeue (#4831)."""
+    node = _historical_manual_node(4915)
+    node["labels"] = _label_nodes("needs-canonical-model")
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    _, disarms = _plan([node])
+    assert [action.detail for action in disarms] == ["manual_dequeue"]
+
+
+def test_do_not_merge_keeps_a_stale_owner_unarmed_description() -> None:
+    node = _with_head(_open_pr_node(4916, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
+    node["author"] = {"login": "d-sorgcursoragent"}
+    node["body"] = "Do not requeue this head."
+    node["createdAt"] = "2026-11-24T23:10:36Z"
+    node["labels"] = _label_nodes("do-not-merge")
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    _, disarms = _plan([node])
+    assert [action.detail for action in disarms] == ["owner_unarmed"]
+
+
+def test_needs_canonical_model_alone_does_not_invent_an_unarmed_hold() -> None:
+    node = _with_head(_open_pr_node(4917, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["labels"] = _label_nodes("needs-canonical-model")
+    arms, disarms = _plan([node])
+    assert disarms == []
+    assert [action.pr_number for action in arms] == [4917]
+
+
+def test_another_login_cannot_release_owner_unarmed_with_an_approval_or_unblock() -> None:
+    node = _unarmed_comment_node(4918)
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z", login="not-dieterolson")]}
+    node["comments"]["nodes"].append(
+        _owner_note("2026-11-24T23:45:00Z", "Owner unblock approved", login="not-dieterolson")
+    )
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail == "owner_unarmed"
+    assert _plan([node])[0] == []
+
+
+def test_owner_approval_does_not_release_a_deterministic_merge_group() -> None:
+    node = _with_head(_open_pr_node(4919, paths=["docs/readme.md"]), HEAD, HEAD_AT)
+    node["mergeGroupRuns"] = [_run(RUN_IDS[0]), _run(RUN_IDS[1])]
+    node["reviews"] = {"nodes": [_owner_approval("2026-11-24T23:40:00Z")]}
+    node["comments"] = {"nodes": [_owner_note("2026-11-24T23:10:36Z", "do not requeue this head")]}
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail == "deterministic_merge_group"
+    assert decision.reason == IneligibleReason.DETERMINISTIC_REQUEUE
+    assert _plan([node])[0] == []
