@@ -4,7 +4,11 @@ A merge_group failure leaves the PR's own checks green, so an armed PR is
 pushed back into the queue. Repeated unchanged deterministic failures, and a
 manual dequeue with no later retry authorization, stop that loop. Transient
 infrastructure failures do not. A manual dequeue that a newer independent
-exact-head PASS postdates is stale and stops holding (#4831).
+exact-head PASS postdates is stale and stops holding (#4831). A stale
+owner-unarmed note or historical manual dequeue also stops holding when it
+is not newer than the owner's approval, an owner unblock, or a
+ready-for-review event, unless ``do-not-merge`` or ``needs-canonical-model``
+is still on the PR (#4906).
 """
 
 from __future__ import annotations
@@ -70,6 +74,13 @@ _OWNER_UNARMED = re.compile(
     r"\b(?:leave|stay|keep|remain) unarmed\b|\bdo not (?:requeue|arm)\b",
     re.IGNORECASE,
 )
+# The owner login whose approval or unblock releases a stale hold (#4906).
+_OWNER_LOGIN = "dieterolson"
+_OWNER_UNBLOCK = re.compile(r"\bowner unblock approved\b", re.IGNORECASE)
+# Sentinel author for the pull-request description. It can set a hold and cannot clear one.
+_PR_DESCRIPTION_AUTHOR = "pr-description"
+# Labels that keep a stale unarmed note or manual dequeue in force.
+_STALE_SIGNAL_HOLD_LABELS = frozenset({"do-not-merge", "needs-canonical-model"})
 
 
 def _text(value: object) -> str:
@@ -554,6 +565,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
         body = _text(comment.get("body"))
         if created_at and body:
             comments.append((created_at, _comment_author(comment), body))
+    description = _description_hold(node)
+    if description is not None:
+        comments.append(description)
     comments_truncated = isinstance(comment_block, Mapping) and _page_truncated(comment_block.get("pageInfo"))
     return {
         "head_committed_at": head_at,
@@ -563,6 +577,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
         "queue_history_truncated": _queue_history_hides_events_after_head(node, head_at),
         "comments_truncated": comments_truncated,
         "checks_truncated": checks_truncated,
+        "owner_release_at": owner_release_at_from_node(node),
     }
 
 
@@ -617,6 +632,117 @@ def _queue_history_hides_events_after_head(node: Mapping[str, Any], head_at: str
     return min(stamps) > head_at
 
 
+def stale_hold_label_present(labels: Sequence[str]) -> bool:
+    """True when a label keeps a stale unarmed note or manual dequeue in force.
+
+    Pre: ``labels`` are GitHub label names, any case.
+    Post: only ``do-not-merge`` and ``needs-canonical-model`` match.
+    """
+    return any(_text(label).casefold() in _STALE_SIGNAL_HOLD_LABELS for label in labels)
+
+
+def _is_owner_login(login: str) -> bool:
+    """True for the owner login, with or without a trailing ``[bot]`` suffix."""
+    return _text(login).casefold().removesuffix("[bot]").strip() == _OWNER_LOGIN
+
+
+def release_clears_incident(*, incident_at: str, release_at: str) -> bool:
+    """True when ``incident_at`` is not strictly newer than ``release_at``.
+
+    Pre: both stamps are UTC text in one sortable form; either may be empty.
+    Post: an empty stamp clears nothing. Equal stamps clear, because the incident
+    is not newer than the release (#4906).
+    """
+    return bool(incident_at) and bool(release_at) and incident_at <= release_at
+
+
+def _is_ready_for_review(event: Mapping[str, Any]) -> bool:
+    """True for a ready-for-review timeline event, not a queue removal."""
+    typename = _text(event.get("__typename")).casefold()
+    if typename == "readyforreviewevent":
+        return True
+    kind = _text(event.get("event") or event.get("type")).casefold().replace("-", "_")
+    return kind in {"ready_for_review", "readyforreviewevent"}
+
+
+def _ready_for_review_stamps(node: Mapping[str, Any]) -> list[str]:
+    """Created-at stamps of ready-for-review events on ``node``.
+
+    Pre: the production alias is ``readyForReviewEvents``. A test node may instead
+    put ``ReadyForReviewEvent`` rows on ``timelineItems``.
+    Post: removal events are ignored. Empty stamps are dropped.
+    """
+    stamps: list[str] = []
+    dedicated = node.get("readyForReviewEvents") or {}
+    if isinstance(dedicated, Mapping):
+        for event in dedicated.get("nodes") or []:
+            if isinstance(event, Mapping):
+                stamp = _text(event.get("createdAt"))
+                if stamp:
+                    stamps.append(stamp)
+    timeline = node.get("timelineItems") or {}
+    if isinstance(timeline, Mapping):
+        for event in timeline.get("nodes") or []:
+            if isinstance(event, Mapping) and _is_ready_for_review(event):
+                stamp = _text(event.get("createdAt"))
+                if stamp:
+                    stamps.append(stamp)
+    return stamps
+
+
+def owner_release_at_from_node(node: Mapping[str, Any]) -> str:
+    """Latest owner approval, owner unblock, or ready-for-review stamp.
+
+    Pre: ``node`` may omit reviews, comments, and timeline events.
+    Post: only an ``APPROVED`` review or ``Owner unblock approved`` comment from
+    ``dieterolson`` counts, plus any ready-for-review event. Other logins do not.
+    ``""`` when none of those are dated.
+    """
+    stamps: list[str] = []
+    reviews = node.get("reviews") or {}
+    review_rows = reviews.get("nodes") if isinstance(reviews, Mapping) else []
+    for review in review_rows or []:
+        if not isinstance(review, Mapping):
+            continue
+        if _text(review.get("state")).casefold() != "approved":
+            continue
+        if not _is_owner_login(_comment_author(review)):
+            continue
+        stamp = _text(review.get("submittedAt") or review.get("createdAt"))
+        if stamp:
+            stamps.append(stamp)
+    comment_block = node.get("comments") or {}
+    comment_rows = comment_block.get("nodes") if isinstance(comment_block, Mapping) else []
+    for comment in comment_rows or []:
+        if not isinstance(comment, Mapping):
+            continue
+        if not _is_owner_login(_comment_author(comment)):
+            continue
+        created_at = _text(comment.get("createdAt"))
+        body = _text(comment.get("body"))
+        if created_at and body and _OWNER_UNBLOCK.search(body):
+            stamps.append(created_at)
+    stamps.extend(_ready_for_review_stamps(node))
+    return max(stamps) if stamps else ""
+
+
+def _description_hold(node: Mapping[str, Any]) -> tuple[str, str, str] | None:
+    """The pull-request description when it is an owner-unarmed instruction.
+
+    Pre: ``body`` may be absent. ``lastEditedAt`` wins over ``createdAt``.
+    Post: ``None`` when the text is not an unarmed instruction or has no stamp.
+    The author is :data:`_PR_DESCRIPTION_AUTHOR`, so the description can set a hold
+    and cannot clear one.
+    """
+    body = _text(node.get("body"))
+    if not body or not _OWNER_UNARMED.search(body):
+        return None
+    stamp = _text(node.get("lastEditedAt")) or _text(node.get("createdAt"))
+    if not stamp:
+        return None
+    return (stamp, _PR_DESCRIPTION_AUTHOR, body)
+
+
 def _authorized_retry_author(login: str) -> bool:
     """True when ``login`` is exactly the owner or Barb.
 
@@ -628,22 +754,49 @@ def _authorized_retry_author(login: str) -> bool:
     return normalized in _AUTHORIZED_RETRY_LOGINS
 
 
-def _owner_unarmed_active(comments: Sequence[tuple[str, str, str]]) -> bool:
-    """True when the newest owner or Barb instruction still says to stay unarmed.
+def _owner_unarmed_active(
+    comments: Sequence[tuple[str, str, str]],
+    *,
+    owner_release_at: str = "",
+    force_hold: bool = False,
+) -> bool:
+    """True when an owner-unarmed instruction still blocks requeue.
 
-    Pre: each comment is ``(created_at, author, body)``.
-    Post: a later ``retry authorized`` from an exact owner or Barb login clears
-    the hold. A newer head commit does not. Other logins do not set or lift it.
+    Pre: each comment is ``(created_at, author, body)``. A description hold uses
+    :data:`_PR_DESCRIPTION_AUTHOR`. ``owner_release_at`` is the latest owner
+    approval, owner unblock, or ready-for-review stamp, empty when there is none.
+    ``force_hold`` is true when ``do-not-merge`` or ``needs-canonical-model`` is present.
+    Post: a later ``retry authorized`` from an exact owner or Barb login clears the
+    hold. A release stamp that is at least as new as the instruction also clears it.
+    ``force_hold`` keeps the instruction in force. A newer head commit does not
+    clear it. Other logins do not set or lift it.
     """
     held = False
-    for _created_at, author, body in sorted(comments, key=lambda row: row[0]):
+    held_at = ""
+    saw_unarmed = False
+    for created_at, author, body in sorted(comments, key=lambda row: row[0]):
+        if author == _PR_DESCRIPTION_AUTHOR:
+            if _OWNER_UNARMED.search(body):
+                held = True
+                held_at = created_at
+                saw_unarmed = True
+            continue
         if not _authorized_retry_author(author):
             continue
         if _RETRY_AUTHORIZED.search(body):
             held = False
+            held_at = ""
         elif _OWNER_UNARMED.search(body):
             held = True
-    return held
+            held_at = created_at
+            saw_unarmed = True
+    if force_hold and saw_unarmed:
+        return True
+    if not held:
+        return False
+    if release_clears_incident(incident_at=held_at, release_at=owner_release_at):
+        return False
+    return True
 
 
 def _truncated_comments_may_hide_hold(
@@ -681,16 +834,22 @@ def _manual_dequeue_without_authorization(
     removals: Sequence[tuple[str, str]],
     comments: Sequence[tuple[str, str, str]],
     superseding_pass_at: str = "",
+    owner_release_at: str = "",
+    force_hold: bool = False,
 ) -> bool:
-    """True when a manual dequeue has no later owner or Barb retry note.
+    """True when a manual dequeue has no later release.
 
     Pre: each comment is ``(created_at, author, body)`` and each removal is
-    ``(created_at, reason)``; ``superseding_pass_at`` is the UTC stamp of the fresh
+    ``(created_at, reason)``. ``superseding_pass_at`` is the UTC stamp of the fresh
     independent PASS at the live head, empty when the head has none.
+    ``owner_release_at`` is the latest owner approval, owner unblock, or
+    ready-for-review stamp. ``force_hold`` is true for ``do-not-merge`` or
+    ``needs-canonical-model``.
     Post: an unauthorized later ``retry authorized`` comment leaves this True. A PASS
-    recorded after the newest dequeue supersedes it, because the reviewer then has the
-    last word on that head. A removal the guard logged with :data:`GUARD_DEQUEUE_MARKER`
-    is its own audit entry, not a dequeue that needs superseding (#4831). The PASS never
+    recorded after the newest dequeue supersedes it (#4831). An owner release that is
+    at least as new as the dequeue also supersedes it (#4906). ``force_hold`` keeps
+    the dequeue in force. A removal the guard logged with :data:`GUARD_DEQUEUE_MARKER`
+    is its own audit entry, not a dequeue that needs superseding. The PASS never
     overrules an owner unarmed instruction, which :func:`suppression_detail` still checks
     after this returns False.
     """
@@ -704,7 +863,11 @@ def _manual_dequeue_without_authorization(
     if not manual_at:
         return False
     latest = max(manual_at)
+    if force_hold:
+        return True
     if pass_supersedes_dequeue(dequeue_at=latest, pass_at=superseding_pass_at):
+        return False
+    if release_clears_incident(incident_at=latest, release_at=owner_release_at):
         return False
     return not any(
         created_at > latest and _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body)
@@ -723,20 +886,27 @@ def suppression_detail(
     comments_truncated: bool = False,
     checks_truncated: bool = False,
     superseding_pass_at: str = "",
+    owner_release_at: str = "",
+    labels: Sequence[str] = (),
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
     Pre: ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
     ``comments_truncated`` and ``checks_truncated`` come from connection ``pageInfo``.
     ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
-    empty when the head has none.
+    empty when the head has none. ``owner_release_at`` is the latest owner approval,
+    owner unblock, or ready-for-review stamp. ``labels`` are the PR's label names.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
     truncated check runs on a merge-group suite, then fails closed. Then a
-    truncated timeline, then a manual dequeue, which a PASS recorded after it
-    supersedes. An owner or Barb unarmed instruction holds across a new
-    head until a later authorized retry.
+    truncated timeline, then a manual dequeue. A PASS, an owner release at least
+    as new as the dequeue, or an authorized retry supersedes that dequeue unless
+    ``do-not-merge`` or ``needs-canonical-model`` is present. An owner-unarmed
+    instruction, including one in the pull-request description, holds across a
+    new head until a later authorized retry or an owner release that is at least
+    as new. Those same labels keep the instruction in force.
     A truncated comment page fails closed when that instruction could be off-page.
     """
+    force_hold = stale_hold_label_present(labels)
     if _deterministic_signatures(head_sha=head_sha, failures=failures):
         return "deterministic_merge_group"
     if checks_truncated:
@@ -748,9 +918,11 @@ def suppression_detail(
         removals=removals,
         comments=comments,
         superseding_pass_at=superseding_pass_at,
+        owner_release_at=owner_release_at,
+        force_hold=force_hold,
     ):
         return "manual_dequeue"
-    if _owner_unarmed_active(comments):
+    if _owner_unarmed_active(comments, owner_release_at=owner_release_at, force_hold=force_hold):
         return "owner_unarmed"
     if _truncated_comments_may_hide_hold(comments, comments_truncated=comments_truncated):
         return "incomplete_comment_history"
