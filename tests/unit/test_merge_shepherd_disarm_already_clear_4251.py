@@ -71,12 +71,12 @@ def _patch_gh(monkeypatch: pytest.MonkeyPatch, fake: LiveGitHubGh) -> None:
     monkeypatch.setattr(
         guard_mod,
         "disarm_for_shepherd",
-        lambda *args, **kw: automerge_guard.disarm_for_shepherd(*args, **kw, runner=fake),
+        lambda *args, runner=None, **kw: automerge_guard.disarm_for_shepherd(*args, **kw, runner=fake),
     )
     monkeypatch.setattr(
         guard_mod,
         "read_merge_disposition",
-        lambda *args, **kw: automerge_guard.read_merge_disposition(*args, **kw, runner=fake),
+        lambda *args, runner=None, **kw: automerge_guard.read_merge_disposition(*args, **kw, runner=fake),
     )
 
 
