@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -48,7 +49,8 @@ NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_bac
 #: Timeline reasons that mean a person pulled the PR out of the queue.
 _MANUAL_DEQUEUE_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
 #: Owner, or Barb writing through the fleet App (RM #2376). Other agents cannot lift a hold.
-_RETRY_AUTHORIZERS = frozenset({"dieterolson", "d-sorggeneralagent[bot]"})
+#: Stored without ``[bot]``: GraphQL omits the suffix REST adds (see ``_comment_login``).
+_RETRY_AUTHORIZERS = frozenset({"dieterolson", "d-sorggeneralagent"})
 _RETRY_PHRASES = (
     "authorized retry",
     "re-queue authorized",
@@ -60,6 +62,11 @@ _MANUAL_COMMENT_PHRASES = (
     "dequeued, disarmed",
     "manual dequeue",
 )
+#: A verdict line of its own, as reviewers post it. At most three leading spaces.
+#: A four-space indent is a markdown code block and does not match. Blockquotes
+#: and inline mentions do not match. Fenced blocks are removed before matching.
+_PASS_VERDICT_LINE = re.compile(r"^[ \t]{0,3}verdict:[ \t]*pass[ \t]*@([0-9a-f]{7,40})\b", re.MULTILINE)
+_MARKDOWN_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _UNARMED_PHRASES = (
     "not armed; not merged",
     "unarmed per owner direction",
@@ -259,10 +266,56 @@ def _on_current_head(created_at: str, head_committed_at: str) -> bool:
 
 
 def _comment_login(comment: Mapping[str, Any]) -> str:
+    """Casefolded author login without the ``[bot]`` suffix.
+
+    Post: GraphQL ``d-sorggeneralagent`` and REST ``d-sorggeneralagent[bot]`` are equal.
+    """
     author = comment.get("author") or {}
-    if isinstance(author, Mapping):
-        return str(author.get("login") or "").strip().casefold()
-    return str(author or "").strip().casefold()
+    login = author.get("login") if isinstance(author, Mapping) else author
+    return str(login or "").strip().casefold().removesuffix("[bot]").strip()
+
+
+def _body_outside_markdown_fences(body: str) -> str:
+    """Drop fenced code so a quoted PASS line is not a verdict.
+
+    Pre: ``body`` is the comment text. An unclosed fence hides every later line.
+    Post: fence openers, their contents, and closers are gone. A closer must use
+    the same marker, be at least as long as the opener, and carry no info string.
+    """
+    kept: list[str] = []
+    opener: str | None = None
+    for line in body.splitlines():
+        match = _MARKDOWN_FENCE_LINE.match(line)
+        if opener is None:
+            if match is None:
+                kept.append(line)
+            else:
+                opener = match.group(1)
+            continue
+        if (
+            match is not None
+            and match.group(1)[0] == opener[0]
+            and len(match.group(1)) >= len(opener)
+            and not match.group(2).strip()
+        ):
+            opener = None
+    return "\n".join(kept)
+
+
+def _is_pass_verdict_at_head(body_lower: str, head_sha: str) -> bool:
+    """True when a comment is itself a PASS verdict for the current head.
+
+    Pre: ``body_lower`` is lowercased; ``head_sha`` is the full head pin.
+    Post: an unknown or short head, a PASS for another commit, a fenced or
+    four-space-indented PASS, and FIX-NEEDED all answer False, so the
+    manual-dequeue hold fails closed. A pin matches only when it is a prefix
+    of the full head.
+    """
+    head = head_sha.strip().lower()
+    if len(head) < 7:
+        return False
+    visible = _body_outside_markdown_fences(body_lower)
+    return any(head.startswith(pin) for pin in _PASS_VERDICT_LINE.findall(visible))
 
 
 def has_deterministic_failure_or_unauthorized_requeue(
@@ -286,7 +339,8 @@ def has_deterministic_failure_or_unauthorized_requeue(
     When it is at least as new as a manual dequeue or unarmed note, that hold lifts (#4906).
     ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
     """
-    head_prefix = head_sha[:7].lower() if head_sha else ""
+    head_key = head_sha.lower() if head_sha else ""
+    head_prefix = head_key[:7]
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False
@@ -322,7 +376,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
             continue
         body_lower = str(comment.get("body") or "").lower()
         comment_rows.append((created_at, body_lower, _comment_login(comment)))
-        if any(phrase in body_lower for phrase in _MANUAL_COMMENT_PHRASES):
+        # A PASS at this head that recounts an earlier dequeue is not a new one (UD #16107).
+        if any(phrase in body_lower for phrase in _MANUAL_COMMENT_PHRASES) and not _is_pass_verdict_at_head(
+            body_lower, head_key
+        ):
             manual_dequeue = True
             if created_at:
                 incident_at.append(created_at)
