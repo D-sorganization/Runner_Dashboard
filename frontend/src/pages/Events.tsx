@@ -10,6 +10,7 @@
 import { AlarmPanel } from "../components/AlarmPanel";
 import { EventLog } from "../primitives/EventLog";
 import { useFleetEvents } from "../hooks/useFleetEvents";
+import { isa18OperatorAlerts, type Isa18OperatorAlarm } from "../lib/isa18Alarms";
 import type { FleetAlert } from "../lib/fleetAlerts";
 
 export interface EventsTabProps {
@@ -19,7 +20,21 @@ export interface EventsTabProps {
    * event-derived alerts are shown.
    */
   rollupAlerts?: ReadonlyArray<FleetAlert>;
+  /**
+   * Tier-2 ISA-18.2 operator alarms (#4857). Caller-supplied exactly like
+   * rollupAlerts; they never carry an agent wake. No shell passes them yet —
+   * a live feed needs the hub read surface the follow-up for #4857 will add.
+   */
+  isa18Alarms?: ReadonlyArray<Isa18OperatorAlarm>;
   onNavigate?: (alertId: FleetAlert["id"]) => void;
+}
+
+/** Rollup alerts + mapped ISA-18.2 operator alarms, merged into one list. */
+function panelAlerts(
+  rollup: ReadonlyArray<FleetAlert>,
+  isa18Alarms: ReadonlyArray<Isa18OperatorAlarm>,
+): FleetAlert[] {
+  return [...rollup, ...isa18OperatorAlerts(isa18Alarms)];
 }
 
 /** Merge rollup + event-derived alerts, de-duplicated by id (rollup wins). */
@@ -33,9 +48,9 @@ function unifyAlerts(
   return Array.from(byId.values());
 }
 
-export function EventsTab({ rollupAlerts = [], onNavigate }: EventsTabProps) {
+export function EventsTab({ rollupAlerts = [], isa18Alarms = [], onNavigate }: EventsTabProps) {
   const { events, alerts: derivedAlerts, error } = useFleetEvents();
-  const alerts = unifyAlerts(rollupAlerts, derivedAlerts);
+  const alerts = unifyAlerts(panelAlerts(rollupAlerts, isa18Alarms), derivedAlerts);
 
   return (
     <div className="events-tab">
@@ -62,10 +77,11 @@ export function EventsTab({ rollupAlerts = [], onNavigate }: EventsTabProps) {
  */
 export function OverviewEventSection({
   rollupAlerts = [],
+  isa18Alarms = [],
   onNavigate,
 }: EventsTabProps) {
   const { events, alerts: derivedAlerts } = useFleetEvents();
-  const alerts = unifyAlerts(rollupAlerts, derivedAlerts);
+  const alerts = unifyAlerts(panelAlerts(rollupAlerts, isa18Alarms), derivedAlerts);
 
   return (
     <div className="overview-event-section">

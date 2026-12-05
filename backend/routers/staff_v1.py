@@ -27,6 +27,7 @@ from routers.staff import (
 )
 from routers.staff_avatars import router as staff_avatars_router
 from routers.staff_context import router as staff_context_router
+from routers.staff_isa18 import router as staff_isa18_router
 from routers.staff_knowledge import router as staff_knowledge_router
 from routers.staff_pr_hygiene import router as staff_pr_hygiene_router
 from routers.staff_projects import router as staff_projects_router
@@ -77,6 +78,7 @@ router.include_router(staff_skills_router)
 router.include_router(staff_projects_router)
 router.include_router(staff_references_router)
 router.include_router(staff_pr_hygiene_router)
+router.include_router(staff_isa18_router)
 router.include_router(staff_avatars_router)
 router.include_router(staff_context_router)
 

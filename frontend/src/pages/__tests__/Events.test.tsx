@@ -26,6 +26,16 @@ describe("EventsTab", () => {
     expect(screen.getByText("Event log")).toHaveClass("events-tab__title");
     expect(screen.getByText(/Live updates degraded:/)).toHaveClass("events-tab__degraded");
   });
+
+  it("shows a tier-2 ISA-18.2 alarm in the AlarmPanel", () => {
+    render(
+      <EventsTab
+        isa18Alarms={[{ incidentId: "i1", repo: "Runner_Dashboard", kind: "manual_hold", detail: "PR 9" }]}
+      />,
+    );
+    expect(screen.getByText("ISA-18.2 manual hold")).toBeInTheDocument();
+    expect(screen.getByText(/PR 9/)).toBeInTheDocument();
+  });
 });
 
 describe("OverviewEventSection", () => {

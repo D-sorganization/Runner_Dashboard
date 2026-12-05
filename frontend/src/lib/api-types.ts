@@ -14753,6 +14753,8 @@ export interface components {
         };
         /** SendBody */
         agent_bus__models__SendBody: {
+            /** Alarm Tier */
+            alarm_tier?: ("tier1" | "tier2") | null;
             /** Body */
             body: string;
             /** Idempotency Key */

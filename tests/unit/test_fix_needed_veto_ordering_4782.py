@@ -123,7 +123,7 @@ def test_a_withdrawal_after_the_veto_still_clears_it() -> None:
 def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
     passes = (
         HeadReviewPass(42, HEAD, "withdraw", T_EARLY, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW) == (False, "rejected_at_head")
@@ -131,8 +131,8 @@ def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
 
 def test_pass_at_head_still_honours_a_later_withdrawal() -> None:
     passes = (
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW)[0] is True

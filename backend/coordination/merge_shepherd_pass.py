@@ -59,6 +59,7 @@ from coordination.merge_shepherd_requeue import (
     complete_check_runs,
     complete_check_suites,
     evidence_from_node,
+    stale_hold_label_present,
 )
 from priorities.directives import get_directives
 
@@ -192,6 +193,9 @@ _OPEN_PR_NODE_SELECTION = """        number
         reviewDecision
         headRefOid
         author { login }
+        body
+        createdAt
+        lastEditedAt
         additions
         deletions
         labels(first: 30) { nodes { name } }
@@ -218,6 +222,11 @@ _OPEN_PR_NODE_SELECTION = """        number
               reason
               beforeCommit { oid }
             }
+          }
+        }
+        readyForReviewEvents: timelineItems(last: 1, itemTypes: [READY_FOR_REVIEW_EVENT]) {
+          nodes {
+            ... on ReadyForReviewEvent { createdAt }
           }
         }
         comments(last: 10) {
@@ -506,6 +515,9 @@ class PassConfig:
     #: Clock for the per-repo scan ledger's ``scanned_at`` (#4779); injectable so a test
     #: can prove the timestamp is the attempt time rather than a render-time ``now()``.
     now: Callable[[], datetime] = _utc_now
+    #: Optional ISA-18.2 observer ``(repo, queue_depth, nodes)`` (#4857). Failures are logged,
+    #: never turned into arm, requeue, or hold mutations.
+    isa18_observer: Callable[[str, int, Sequence[Mapping[str, Any]]], None] | None = None
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -1059,6 +1071,8 @@ def node_to_candidate(
     head_committed_at = str((last.get("commit") or {}).get("committedDate") or "")
     timeline_events = (node.get("timelineItems") or {}).get("nodes") or []
     comments = (node.get("comments") or {}).get("nodes") or []
+    label_names = _label_names(node)
+    owner_release_at = str(evidence["owner_release_at"])
     retry_suppressed, retry_detail = has_deterministic_failure_or_unauthorized_requeue(
         timeline_events,
         comments,
@@ -1071,6 +1085,8 @@ def node_to_candidate(
             now=now,
             ttl_hours=review_pass_ttl_hours,
         ),
+        owner_release_at=owner_release_at,
+        force_hold=stale_hold_label_present(label_names),
     )
     return PRCandidate(
         repo=repo,
@@ -1080,12 +1096,12 @@ def node_to_candidate(
         mergeable=mergeable,
         is_behind=is_behind,
         checks_status=checks_status,
-        labels=_label_names(node),
+        labels=label_names,
         is_queued=is_queued,
         auto_merge_enabled=auto_merge,
         bounces=count_queue_bounces(node),
         is_drained=is_drained,
-        is_exempt=classify_pr_create_exemption(title=str(node.get("title") or ""), labels=_label_names(node)),
+        is_exempt=classify_pr_create_exemption(title=str(node.get("title") or ""), labels=label_names),
         head_sha=head_sha,
         review_passes=tuple(review_passes),
         review_decision=str(node.get("reviewDecision") or ""),
@@ -1110,6 +1126,7 @@ def node_to_candidate(
         retry_suppressed=retry_suppressed,
         retry_suppressed_detail=retry_detail,
         now=now,
+        owner_release_at=owner_release_at,
     )
 
 
@@ -1437,6 +1454,11 @@ def run_merge_shepherd_pass(
             continue
         summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
         nodes, armed_count, queue_depth = graphql_nodes(payload)
+        if config.isa18_observer is not None:
+            try:
+                config.isa18_observer(full, queue_depth, nodes)
+            except Exception:
+                log.exception("isa18 observer failed for %s", full)
         repo_passes = collect_review_passes_from_store(
             store=config.review_store,
             repo=full.rsplit("/", 1)[-1],

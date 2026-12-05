@@ -54,6 +54,8 @@ class SendBody(_Body):
     work_number: int | None = Field(default=None, gt=0)
     body: str = Field(min_length=1, max_length=MAX_BODY)
     idempotency_key: str = Field(min_length=8, max_length=128, pattern=SESSION_PATTERN)
+    #: ISA-18.2 tier copied onto the inbox message so OpenBot can filter ``/message/alarm_tier``.
+    alarm_tier: Literal["tier1", "tier2"] | None = None
 
     @field_validator("repo")
     @classmethod

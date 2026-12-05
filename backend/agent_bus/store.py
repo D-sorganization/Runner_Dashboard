@@ -75,6 +75,9 @@ class AgentBusStore:
                 "PRIMARY KEY (session_id, repo, issue))"
             )
             store_ops.ensure_claim_failure_column(conn)
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(agent_bus_inbox)")}
+            if "alarm_tier" not in columns:
+                conn.execute("ALTER TABLE agent_bus_inbox ADD COLUMN alarm_tier TEXT")
             conn.close()
 
     def _conn(self) -> sqlite3.Connection:
@@ -245,8 +248,8 @@ class AgentBusStore:
                     conn.execute(
                         "INSERT INTO agent_bus_inbox "
                         "(message_id, idempotency_key, from_session, to_address, msg_type, repo, work_kind, "
-                        "work_number, body_md, thread_id, thread_message_id, created_at) "
-                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        "work_number, body_md, thread_id, thread_message_id, created_at, alarm_tier) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                         (
                             message_id,
                             body.idempotency_key,
@@ -260,6 +263,7 @@ class AgentBusStore:
                             thread_id,
                             thread_msg.id,
                             now,
+                            body.alarm_tier,
                         ),
                     )
                 except sqlite3.IntegrityError:
