@@ -58,7 +58,7 @@ def _propose(params: dict[str, str]) -> str:
     store = get_conversation_store()
     thread = store.create_thread(title="Disk", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg-vhdx",
+        message_id=store.add_message(thread.id, author_kind="role", author="barb").id,
         thread_id=thread.id,
         action="host.vhdx_compact",
         params={**params, "proposing_role": "barb"},

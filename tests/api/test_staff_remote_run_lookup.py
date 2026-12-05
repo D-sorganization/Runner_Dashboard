@@ -152,6 +152,7 @@ def test_stale_remote_run_owner_is_evicted_after_remote_404(
 ) -> None:
     import staff.remote_runs as remote_runs  # noqa: PLC0415
 
+    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     run_id = "run-stale-owner-404"
     remote_runs._remember_peer(run_id, "OldPeer", "http://old-peer:8321")
 
@@ -371,6 +372,7 @@ def test_remote_run_peer_cache_is_ttl_and_size_bounded(monkeypatch: pytest.Monke
 
 @pytest.mark.unit
 def test_hub_proxies_remote_cancel(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     remote_data = {
         "run": {"id": "run-rem-cancel", "machine": "node-b", "status": "running"},
         "events": [],
@@ -491,6 +493,7 @@ def test_unsafe_last_owner_hints_do_not_fabricate_degraded_run_details(
 
 @pytest.mark.unit
 def test_hub_proxies_remote_stream(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     remote_data = {
         "run": {"id": "run-rem-stream", "machine": "node-b", "status": "running"},
         "events": [],

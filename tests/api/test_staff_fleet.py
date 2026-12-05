@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+
 from staff import adapters as adapters_mod
 from staff import fleet as fleet_mod
 from staff import runner as runner_mod
@@ -174,6 +175,7 @@ def client(staff: runner_mod.StaffRunner) -> Iterator[TestClient]:
 
 @pytest.fixture
 def peers(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.setenv("SESSION_SECRET", "test-peer-delegation")  # pragma: allowlist secret
     nodes = {"node-b": "http://og:8321"}
     monkeypatch.setattr(fleet_mod, "peer_nodes", lambda: nodes)
 

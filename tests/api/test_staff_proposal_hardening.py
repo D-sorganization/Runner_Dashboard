@@ -22,6 +22,7 @@ from staff.actions import (
     ActionDefinition,
     ActionResult,
     ProposalReplayError,
+    RolePermissionDeniedError,
     execute_proposal,
     registered_risk,
 )
@@ -241,11 +242,12 @@ def test_execute_enforces_the_action_required_scope() -> None:
 
 
 @pytest.mark.unit
-def test_result_is_not_posted_to_a_thread_that_does_not_exist() -> None:
+def test_orphaned_thread_proposal_cannot_execute() -> None:
     store = get_conversation_store()
     prop = store.create_proposal(message_id="msg_x", thread_id="th_ghost", action="test.noop", params={}, risk="low")
-    res = execute_proposal(prop.id, approver=APPROVER, approve=True, params_hash=reviewed_hash(prop.id))
-    assert res.success and NOOP_CALLS == [{}]
+    with pytest.raises(RolePermissionDeniedError):
+        execute_proposal(prop.id, approver=APPROVER, approve=True, params_hash=reviewed_hash(prop.id))
+    assert NOOP_CALLS == []
     assert store.list_messages("th_ghost") == []
 
 

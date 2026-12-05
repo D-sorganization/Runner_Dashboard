@@ -34,8 +34,8 @@ def evaluate_caller_authority(
         action,
         prop,
         caller,
-        role_permitted=for_denial or not role or check_role_permission(action, role),
-        proposing_role=role,
+        role_permitted=for_denial or check_role_permission(action, role),
+        proposing_role=role if role is not None else "unknown",
         ignore_expiry=for_denial,
     )
 

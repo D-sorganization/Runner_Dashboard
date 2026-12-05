@@ -22,6 +22,12 @@ def hub_fleet_bearer_authenticated(header_token: str | None) -> bool:
     return hmac.compare_digest(header_token[7:], hub_token)
 
 
+def _signing_key(secret: str | None) -> str | None:
+    if secret is not None:
+        return secret
+    return os.environ.get("HUB_FLEET_TOKEN") or os.environ.get("SESSION_SECRET")
+
+
 def sign_on_behalf_of(
     principal: str,
     surface: str = "api",
@@ -34,7 +40,9 @@ def sign_on_behalf_of(
 
     Format: base64url(json_payload).hmac_signature_hex
     """
-    key = secret if secret is not None else os.environ.get("HUB_FLEET_TOKEN") or os.environ.get("SESSION_SECRET") or ""
+    key = _signing_key(secret)
+    if not key:
+        raise ValueError("Staff delegation requires a configured signing key")
     payload = {
         "principal": principal,
         "surface": surface,
@@ -58,8 +66,8 @@ def verify_on_behalf_of(
 
     Returns payload dict if valid, unexpired, and non-empty principal, else None.
     """
-    key = secret if secret is not None else os.environ.get("HUB_FLEET_TOKEN") or os.environ.get("SESSION_SECRET") or ""
-    if not header or "." not in header:
+    key = _signing_key(secret)
+    if not key or not header or "." not in header:
         return None
     try:
         payload_b64, sig = header.split(".", 1)

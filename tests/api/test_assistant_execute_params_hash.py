@@ -13,8 +13,6 @@ from fastapi.testclient import TestClient
 from identity import Principal, require_principal, require_scope
 from routers import assistant as assistant_router
 from server import app
-from staff import actions as actions_mod
-from staff import conversation_proposals
 from staff.actions import (
     ParamsHashMismatchError,
     ParamsHashUnavailableError,
@@ -25,6 +23,9 @@ from staff.approval_authority import params_hash
 from staff.conversations import get_conversation_store, reset_conversation_store
 from staff.proposal_preview import build_proposal_preview
 from staff.thread_bus import reset_thread_bus
+
+from staff import actions as actions_mod
+from staff import conversation_proposals
 
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
 
@@ -143,7 +144,7 @@ def _proposal():
     store = get_conversation_store()
     th = store.create_thread(title="T", kind="direct", participants=["barb", "user"])
     return store.create_proposal(
-        message_id="m1",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.dispatch",
         params={"role": "librarian", "repo": "Tools"},
