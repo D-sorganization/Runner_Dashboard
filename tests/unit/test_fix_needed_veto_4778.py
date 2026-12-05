@@ -28,7 +28,7 @@ from shared_scripts.independent_exact_head_review import (
     parse_issue_comments,
     unresolved_veto_at_head,
 )
-from tests.test_staff_review_arm_armer import FakeGitHub
+from tests.test_staff_review_arm_armer import FakeGitHub, _review_pass
 from tests.unit.test_automerge_guard_dequeue_replay_4746 import HEAD as GUARD_HEAD
 from tests.unit.test_automerge_guard_dequeue_replay_4746 import MergeQueueGh
 from tests.unit.test_merge_shepherd_verdict_boundary import NOW
@@ -199,7 +199,7 @@ def _queued_candidate(passes: tuple[HeadReviewPass, ...]) -> PRCandidate:
 
 def test_shepherd_disarms_a_queued_pr_whose_veto_a_later_approve_voided() -> None:
     passes = (
-        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A),
+        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
     )
     decision = evaluate_pr_shepherd_eligibility(_queued_candidate(passes))
@@ -216,8 +216,8 @@ def test_shepherd_still_clears_a_veto_answered_by_a_new_head() -> None:
 
 def test_shepherd_honours_an_explicit_withdrawal_at_the_same_head() -> None:
     passes = (
-        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A),
-        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-29T18:00:00Z", REVIEWER_A),
+        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-29T18:00:00Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=SHEP_HEAD, now=NOW)[0] is True
@@ -251,7 +251,9 @@ class _ArmerGitHub(FakeGitHub):
 
 def _arm(comments: list[dict[str, object]]) -> tuple[ArmOutcome, _ArmerGitHub]:
     gh = _ArmerGitHub(comments)
-    return GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm("Tools", 7, HEAD, holds=frozenset()), gh
+    return GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm(
+        "Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    ), gh
 
 
 @pytest.mark.parametrize("verdict", ["FIX-NEEDED", "BLOCKED"])
@@ -292,7 +294,9 @@ def test_armer_treats_an_unreadable_verdict_history_as_a_refusal() -> None:
             return super().rest_get(path)
 
     gh = _Unreadable()
-    out = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm("Tools", 7, HEAD, holds=frozenset())
+    out = GitHubArmer(graphql=gh.graphql, rest_get=gh.rest_get).arm(
+        "Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),)
+    )
     assert out.armed is False and "verdict" in out.detail.lower() and gh.mutations == []
 
 

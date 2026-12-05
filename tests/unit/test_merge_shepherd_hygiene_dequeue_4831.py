@@ -14,6 +14,7 @@ those hygiene notes and an independent approval is on the head.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -21,6 +22,7 @@ from coordination.merge_shepherd_pass import plan_repo_pass
 
 from scripts import automerge_guard
 from tests.test_automerge_guard import FakeGh
+from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 from tests.unit.test_merge_shepherd_guard_pass_supersede_4831 import _guard_gh
 from tests.unit.test_merge_shepherd_pass import _open_pr_node
 
@@ -43,6 +45,9 @@ RD_OLDER = "2026-12-01T01:11:48Z"
 UD_PASS = "2026-12-01T16:40:05Z"
 UD_DEQUEUE = "2026-12-01T16:51:35Z"
 UD_NOTE = "2026-12-01T16:51:37Z"
+# Planner clock pinned just after the newest receipt above (and AD#5924's 19:33:04Z), so the
+# 72h exact-head TTL judges these replays as of the incident, not the wall clock (#4901).
+RECEIPT_NOW = datetime(2026, 12, 1, 20, 0, tzinfo=UTC)
 AUTHOR = "d-sorgcodexagent"
 REVIEWER = "d-sorgclaudeagent"
 
@@ -71,7 +76,7 @@ def _approval(at: str, head: str) -> dict[str, Any]:
         "submittedAt": at,
         "author": {"login": REVIEWER},
         "commit": {"oid": head},
-        "body": "",
+        "body": explicit_pass_body(head),
     }
 
 
@@ -116,6 +121,7 @@ def _plan(repo: str, node: dict[str, Any]) -> tuple[list[Any], list[dict[str, An
         queue_depth=0,
         live=False,
         review_passes=[],
+        now=RECEIPT_NOW,
     )
     assert backoff is False
     return arms, skips

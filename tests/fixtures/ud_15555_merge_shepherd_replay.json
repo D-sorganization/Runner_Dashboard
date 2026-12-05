@@ -138,7 +138,7 @@
                   "commit": {
                     "oid": "b1b2b3b4b5b6b7b8b9b0b1b2b3b4b5b6b7b8b9b0"
                   },
-                  "body": "PASS final @b1b2b3b4b5b6b7b8b9b0b1b2b3b4b5b6b7b8b9b0"
+                  "body": "## Independent Exact-Head Acceptance Review (desk-review / `claude-sonnet-4-6`)\n\nVERDICT: PASS@b1b2b3b4b5b6b7b8b9b0b1b2b3b4b5b6b7b8b9b0\n"
                 }
               ]
             }

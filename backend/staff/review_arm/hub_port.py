@@ -168,6 +168,10 @@ class RDHubPort:
         return self._settings.held_prs | self.ledger.holds()
 
     # ── HubPort (intake side) ──
+    def repos(self) -> tuple[str, ...]:
+        """Full scan list so empty repos still stamp last_complete_scan (#4773)."""
+        return self._settings.repos
+
     def candidates(self) -> Iterable[Candidate]:
         source = GitHubSource(
             context=self._context,
@@ -181,7 +185,7 @@ class RDHubPort:
     def _context(self, c: Candidate) -> Candidate:
         from staff import review  # noqa: PLC0415
 
-        blocked, approved = self.ledger.state(c.repo, c.pr, c.head_sha)
+        blocked, approved, approval_expired = self.ledger.approval_state(c.repo, c.pr, c.head_sha)
         attempts = self.ledger.attempts_at(c.repo, c.pr, c.head_sha)
         runs = self._store.list_runs_for_target(role=REVIEWER_ROLE, repo=c.repo, target_ref=f"PR #{c.pr}")
         other_review = review._already_reviewed(self._store, c.repo, c.pr, head_sha=c.head_sha)
@@ -191,6 +195,7 @@ class RDHubPort:
             held=(c.repo, c.pr) in self.holds(),
             blocked=blocked,
             approved=approved,
+            approval_expired=approval_expired,
             queued=attempts["pending"] > 0 or other_review,
             reviewed=attempts["done"] > 0 or attempts["failed"] >= 2,
             prior_runs=max(self.ledger.rounds(c.repo, c.pr), len(runs)),
@@ -253,7 +258,7 @@ class RDHubPort:
         )
 
     def arm(self, candidate: Candidate) -> None:
-        out = self.armer.arm(candidate.repo, candidate.pr, candidate.head_sha, holds=self.holds())
+        out = self.arm_head(candidate.repo, candidate.pr, candidate.head_sha, holds=self.holds())
         self.ledger.record_arm(candidate.repo, candidate.pr, candidate.head_sha, armed=out.armed, detail=out.detail)
         if not out.armed:
             raise RuntimeError(f"not armed: {out.detail}")
@@ -292,7 +297,8 @@ class RDHubPort:
         return self.armer.live(repo, pr)
 
     def arm_head(self, repo: str, pr: int, head: str, *, holds: frozenset[tuple[str, int]]) -> ArmOutcome:
-        return self.armer.arm(repo, pr, head, holds=holds)
+        """Arm only with the ledger's exact-head approve as evidence; none means refusal (#4807)."""
+        return self.armer.arm(repo, pr, head, holds=holds, review_passes=self.ledger.review_passes(repo, pr, head))
 
     def post_findings(self, repo: str, pr: int, head: str, run_id: str, text: str) -> None:
         from staff.review_arm.relay_publish import RelayPublishError, publish_review_relay  # noqa: PLC0415

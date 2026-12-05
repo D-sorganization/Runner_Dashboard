@@ -14,6 +14,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from functools import partial
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -100,6 +101,80 @@ def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedP
                 proc.kill()
             raise OSError("GitHub command timed out") from None
         return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+
+
+def _post_isa18_event(payload: Mapping[str, Any]) -> None:
+    """Forward one sweep event to the hub (``POST /api/v1/staff/isa18/sweep``, #4857).
+
+    The controller must evaluate hub-side where the live agent-bus store, the push
+    transport and the ``BudgetGuard`` live; a pool job's sqlite is unreachable. Missing
+    hub config is logged and skipped; failures never break the arm/disarm pass.
+    """
+    import urllib.error
+    import urllib.request
+
+    url = os.environ.get("RUNNER_DASHBOARD_URL", "").strip()
+    token = hub_fleet_token_for_holds()
+    if not url or not token:
+        log.warning("isa18 sweep not posted: hub not configured")
+        return
+    req = urllib.request.Request(
+        f"{url}/api/v1/staff/isa18/sweep",
+        data=json.dumps(dict(payload)).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+            log.info("isa18 %s accepted by hub (HTTP %s)", payload.get("event"), resp.getcode())
+    except urllib.error.HTTPError as exc:
+        log.warning("isa18 %s rejected by hub: http_%s", payload.get("event"), exc.code)
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        log.warning("isa18 %s not delivered: %s", payload.get("event"), exc)
+
+
+def _isa18_observer(repo: str, queue_depth: int, nodes: Sequence[Mapping[str, Any]]) -> None:
+    """Classify pilot pulls and post them to the hub. Failures stay off the arm/disarm path."""
+    try:
+        from dataclasses import asdict
+
+        from staff.isa18_abnormal_alarms import in_pilot, pull_from_node
+
+        if not in_pilot(repo):
+            return
+        pulls = [asdict(pull_from_node(node)) for node in nodes if isinstance(node, Mapping)]
+        _post_isa18_event(
+            {
+                "event": "repo_sweep",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "repo": repo,
+                "queue_depth": queue_depth,
+                "pulls": pulls,
+            }
+        )
+    except Exception:
+        log.exception("isa18 alarm observer failed for %s", repo)
+
+
+def _record_isa18_heartbeat() -> None:
+    """Report shepherd liveness to the hub (#4857).
+
+    A dry run counts as liveness: the alarm measures whether the scheduled job
+    reaches the hub at all, not whether it mutates. A pass that runs in dry-run
+    mode has fetched and is alive, so suppressing it would raise a false
+    ``missing_heartbeat`` tier-2 alarm for a healthy shepherd.
+    """
+    try:
+        from staff.isa18_abnormal_alarms import in_pilot
+
+        if any(in_pilot(repo) for repo in SHEPHERD_REPOS):
+            _post_isa18_event({"event": "heartbeat", "observed_at": datetime.now(UTC).isoformat()})
+    except Exception:
+        log.exception("isa18 shepherd heartbeat failed")
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -717,6 +792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 
+    _record_isa18_heartbeat()
     repo_root = args.repo_root.resolve()
     config = PassConfig(
         live=live,
@@ -725,6 +801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         hold_reason=_hold_reason,
         fetch_attempts=1,  # Pages already retry under the shared repo deadline.
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
+        isa18_observer=_isa18_observer,
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:

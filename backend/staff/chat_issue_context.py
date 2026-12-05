@@ -11,8 +11,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
+
+from staff.fleet_state_audit import REPO_ALIASES
 
 if TYPE_CHECKING:
     from staff.roles import RoleSpec
@@ -79,6 +82,14 @@ _GITHUB_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_NUM_RE = re.compile(r"#(\d+)\b")
+# Fleet repo shorthand (``RD#4776``, ``RM#3114``, ``UD#15122``) — the same alias set the
+# fleet state audit and forecast scorer use (#4810).
+_ALIAS_ALTERNATION = "|".join(sorted(REPO_ALIASES, key=len, reverse=True))
+_ALIAS_HASH_RE = re.compile(rf"(?<![\w/.-])({_ALIAS_ALTERNATION})\s*#(\d+)\b", re.IGNORECASE)
+# A glued ``name#N`` token still present after every resolution pass is a reference that
+# failed to bind; slash-qualified leftovers are not re-flagged here (#4810).
+_UNRESOLVED_REF_RE = re.compile(r"(?<![\w./-])(?P<tok>[A-Za-z][A-Za-z0-9_.-]*#\d+)\b")
+MAX_UNRESOLVED_LISTED = 10
 
 
 @dataclass(frozen=True)
@@ -105,18 +116,38 @@ def parse_issue_refs(
 ) -> list[IssueRef]:
     """Recognise up to :data:`MAX_REFS_PER_TURN` issue/PR references in ``text``.
 
+    Post: same refs as :func:`_scan_issue_refs`; see it for the recognised forms.
+    """
+    refs, _ = _scan_issue_refs(text, default_owner=default_owner, repo_names=repo_names)
+    return refs
+
+
+def _scan_issue_refs(
+    text: str,
+    *,
+    default_owner: str = DEFAULT_OWNER,
+    repo_names: tuple[str, ...] = (),
+) -> tuple[list[IssueRef], list[str]]:
+    """Recognise issue/PR references in ``text`` and name the ones that failed to bind.
+
     Recognises, in this order of precedence (each masked out before the next pass so a
     single mention is never double-counted):
       1. ``owner/repo#N``
       2. a GitHub issue/PR URL
       3. ``Repo#N`` for a name from ``repo_names`` (or :data:`DEFAULT_KNOWN_REPO_NAMES`
          when ``repo_names`` is empty): that repo, never another one named nearby (#1781)
-      4. ``PR #N`` / ``issue #N`` / bare ``#N`` — only when such a repo name appears in
+      4. ``REPO#N`` fleet shorthand (``RD#N``, ``RM#N``, ``GM#N``, ``UD#N``, ``AD#N``):
+         always the aliased repo, never a repo named nearby (#4810)
+      5. ``PR #N`` / ``issue #N`` / bare ``#N`` — only when such a repo name appears in
          ``text``; each binds to the nearest repo named before it, or to the first
-         repo named when none precedes it.
+         repo named when none precedes it. A ``name#N`` token left over from passes 1-4 is
+         recorded as unresolved and masked whole before this pass, so its number is never
+         read as a bare ref for a repo named nearby.
 
     Pre: text is a string (possibly empty).
-    Post: returns at most MAX_REFS_PER_TURN deduplicated IssueRef, in text order.
+    Post: returns ``(refs, unresolved)``: at most MAX_REFS_PER_TURN deduplicated
+    IssueRef in text order, plus the glued ``name#N`` tokens (in text order, deduplicated)
+    that no pass could bind — a shorthand for a repo outside the alias set (#4810).
     """
     found: list[tuple[int, IssueRef]] = []
     working = text
@@ -139,13 +170,29 @@ def parse_issue_refs(
         found.append((m.start(), IssueRef(owner=default_owner, repo=repo, number=int(m.group(2)))))
         working = _mask(working, m.start(), m.end())
 
+    for m in list(_ALIAS_HASH_RE.finditer(working)):
+        repo = REPO_ALIASES[m.group(1).upper()]
+        found.append((m.start(), IssueRef(owner=default_owner, repo=repo, number=int(m.group(2)))))
+        working = _mask(working, m.start(), m.end())
+
+    # Claim the glued ``name#N`` leftovers before the bare-number pass: masking only their
+    # ``#N`` would hide them from unresolved detection while letting ``#N`` bind to whatever
+    # repo happens to be named nearby (#4810).
+    unresolved: list[str] = []
+    for m in list(_UNRESOLVED_REF_RE.finditer(working)):
+        token = m.group("tok")
+        if token not in unresolved:
+            unresolved.append(token)
+        working = _mask(working, m.start(), m.end())
+
     mention_re = re.compile(rf"\b({alternation})\b", re.IGNORECASE)
     mentions = [(m.start(), canonical[m.group(1).lower()]) for m in mention_re.finditer(text)]
     if mentions:
-        for m in _BARE_NUM_RE.finditer(working):
+        for m in list(_BARE_NUM_RE.finditer(working)):
             preceding = [repo for pos, repo in mentions if pos < m.start()]
             repo = preceding[-1] if preceding else mentions[0][1]
             found.append((m.start(), IssueRef(owner=default_owner, repo=repo, number=int(m.group(1)))))
+            working = _mask(working, m.start(), m.end())
 
     refs: list[IssueRef] = []
     seen: set[tuple[str, str, int]] = set()
@@ -154,7 +201,8 @@ def parse_issue_refs(
         if key not in seen:
             seen.add(key)
             refs.append(ref)
-    return refs[:MAX_REFS_PER_TURN]
+
+    return refs[:MAX_REFS_PER_TURN], unresolved
 
 
 class _AsyncApiCall(Protocol):
@@ -259,16 +307,20 @@ async def _render_pull_request(ref: IssueRef, fetcher: IssueFetcher, md_chars: i
     return lines
 
 
-async def _render_ref(ref: IssueRef, fetcher: IssueFetcher, md_chars: int = MAX_MD_FILE_CHARS) -> str:
-    """Render one reference's section. Never raises; a failed fetch renders 'unavailable'."""
+async def _render_ref(ref: IssueRef, fetcher: IssueFetcher, md_chars: int = MAX_MD_FILE_CHARS) -> tuple[str, bool]:
+    """Render one reference's section. Never raises; a failed fetch renders 'unavailable'.
+
+    Post: returns ``(section, fetched)`` — ``fetched`` is False only when the issue/PR
+    itself could not be read, which makes the whole block unverified (#4810).
+    """
     try:
         issue = await _timed_api(fetcher.gh_api, f"repos/{ref.owner}/{ref.repo}/issues/{ref.number}")
     except Exception as exc:  # noqa: BLE001
         log.warning("read_issue: %s unavailable: %s", ref, type(exc).__name__)
-        return f"### {ref}\nunavailable ({type(exc).__name__})"
+        return f"### {ref}\nunavailable ({type(exc).__name__})", False
 
     if not isinstance(issue, dict):
-        return f"### {ref}\nunavailable (InvalidResponse)"
+        return f"### {ref}\nunavailable (InvalidResponse)", False
 
     title = str(issue.get("title") or "")
     state = str(issue.get("state") or "")
@@ -282,7 +334,23 @@ async def _render_ref(ref: IssueRef, fetcher: IssueFetcher, md_chars: int = MAX_
     lines = [f"### {ref}", f"**{title}** ({state})", f"Labels: {labels or 'none'}", "", body]
     if "pull_request" in issue:
         lines.extend(await _render_pull_request(ref, fetcher, md_chars))
-    return "\n".join(lines)
+    return "\n".join(lines), True
+
+
+def _unverified_note(tokens: Sequence[str]) -> str:
+    """Label a block as untrusted, naming what is missing (empty string when none).
+
+    Pre: ``tokens`` are unresolved or unfetched reference names in display order.
+    Post: placed right under the header so a length cut can never hide the label.
+    """
+    if not tokens:
+        return ""
+    listed = ", ".join(tokens[:MAX_UNRESOLVED_LISTED])
+    return (
+        "\n\n**Untrusted output — UNVERIFIED:** these references were named but could not be "
+        f"resolved or fetched, so they are NOT covered in this block: {listed}. Never guess what "
+        "they say; answer needs-info for them."
+    )
 
 
 async def build_referenced_items_block(
@@ -300,18 +368,26 @@ async def build_referenced_items_block(
     of :func:`build_issue_context_block`.
 
     Pre: none beyond types.
-    Post: returns None when no reference is found in ``text``; otherwise a markdown
-    string starting with '## Referenced items' and at most ``block_chars`` long. Never
-    raises — a failed fetch renders as 'unavailable'.
+    Post: returns None when ``text`` names no issue/PR reference at all; otherwise a
+    markdown string starting with '## Referenced items' and at most ``block_chars`` long.
+    The block carries an explicit UNVERIFIED label whenever a named reference failed to
+    resolve or could not be fetched, so a message whose every reference is unresolved
+    still returns a warning-only block instead of None (#4810). Never raises — a failed
+    fetch renders as 'unavailable'.
     """
-    refs = parse_issue_refs(text, repo_names=repo_names)
-    if not refs:
+    refs, unresolved = _scan_issue_refs(text, repo_names=repo_names)
+    if not refs and not unresolved:
         return None
 
     fetcher = fetch if fetch is not None else _default_fetcher()
-    sections = await asyncio.gather(*(_render_ref(ref, fetcher, md_chars) for ref in refs))
+    rendered = await asyncio.gather(*(_render_ref(ref, fetcher, md_chars) for ref in refs))
+    partial = list(unresolved)
+    partial.extend(str(ref) for ref, (_, fetched) in zip(refs, rendered, strict=True) if not fetched)
 
-    block = HEADER + "\n\n" + "\n\n".join(sections)
+    block = HEADER + _unverified_note(partial)
+    sections = "\n\n".join(section for section, _ in rendered)
+    if sections:
+        block += "\n\n" + sections
     if len(block) > block_chars:
         block = block[: block_chars - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
 
@@ -326,8 +402,8 @@ async def build_issue_context_block(
     """Build the '## Referenced items' markdown block for chat turns declaring ``read_issue``.
 
     Pre: none beyond types.
-    Post: returns None when the role does not declare ``read_issue`` or no reference is
-    found in ``text``; otherwise delegates to :func:`build_referenced_items_block` with
+    Post: returns None when the role does not declare ``read_issue`` or ``text`` names no
+    issue/PR reference; otherwise delegates to :func:`build_referenced_items_block` with
     the role's declared repo names. Never raises — a failed fetch renders as 'unavailable'.
     """
     if not role_declares_read_issue(role):

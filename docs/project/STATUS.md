@@ -2,63 +2,64 @@
 
 # Project Status
 
-- Last steward run: `2026-11-20`
-- Last verified: `2026-11-20` (GitHub issue/PR state and search counts, `main` push workflow runs and check runs, repository rulesets, local `/api/staff/summary` and `/api/priorities`)
-- 20 features: **17 shipped**, **0 in-progress**, **3 parked** (F18 plus the deferred-validation records DV-#2613 and DV-#2511)
+- Last steward run: `2026-12-03`
+- Last verified: `2026-12-03` (GitHub issue/PR state and search counts, `main` push workflow runs, local `/api/staff/summary`, `docs/planning/deferred-validation.json`)
+- 21 features: **17 shipped**, **0 in-progress**, **4 parked** (F18 plus the deferred-validation records DV-#2613, DV-#2511 and DV-#4312)
 
 ## Progress
 
-| ID       | Feature                                                      | Status  | Progress | Last change                                                                                |
-| -------- | ------------------------------------------------------------ | ------- | -------- | ------------------------------------------------------------------------------------------ |
-| F1       | Fleet Monitoring and Machine Inventory                       | shipped | 100%     | Epic #1324 (fleet monitoring); per-host telemetry freshness on `/api/fleet/status` (#4584) |
-| F2       | Operations Console and Unified Dispatch                      | shipped | 100%     | Epic #1325 (operations console)                                                            |
-| F3       | Queue Health and Automated Job Reaper                        | shipped | 100%     | Stale queue detection and periodic reaper scripts on main                                  |
-| F4       | Authentication and RBAC Perimeter                            | shipped | 100%     | Scoped staff mutations and reads (#1295); WSL2 tailscale whois fix (#4580)                 |
-| F5       | Staff Console Conversation Engine                            | shipped | 100%     | Epic SC-B closed 2026-10-14 (#1348)                                                        |
-| F6       | Barb Routing and Follow-Up Engine                            | shipped | 100%     | Epic SC-C closed 2026-10-14 (#1349)                                                        |
-| F7       | Fleet Maintenance Automation                                 | shipped | 100%     | Epic SC-E closed 2026-10-14 (#1351)                                                        |
-| F8       | Staff Agent and Tooling APIs                                 | shipped | 100%     | Epic SC-F closed 2026-10-14 (#1352)                                                        |
-| F9       | Staff Console Shell and Navigation                           | shipped | 100%     | Epic SC-D closed 2026-10-14 (#1350)                                                        |
-| F10      | UI Modernization and Legacy Pruning                          | shipped | 100%     | Epic SC-G closed 2026-10-14 (#1353); legacy 410 route sunset merged (#2721)                |
-| F11      | Code Requests and Proposals Pipeline                         | shipped | 100%     | Epic #1279 closed (#1432, #1443, #1456)                                                    |
-| F12      | Multi-Host Node Infrastructure                               | shipped | 100%     | Epic #1258 closed (#1262, #1272)                                                           |
-| F13      | Projects and Fleet Stewardship                               | shipped | 100%     | Epic #1248 closed (#1254)                                                                  |
-| F14      | Staff Hub Reliability and Watchdogs                          | shipped | 100%     | Epic SC-A closed 2026-10-14 (#1347); charter status corrected this run                     |
-| F15      | Maxwell Control Plane Proxy                                  | shipped | 100%     | Maxwell proxy and contract tests (#1338)                                                   |
-| F16      | Fleet Coordination and Priorities                            | shipped | 100%     | Coordination board, lane-prompt checkout and claims work (PR #4549/#4589; issue #4574)     |
-| F17      | Board Deliberation and Group Threads                         | shipped | 100%     | Epic #1339 closed (#1480, #1763, #1772)                                                    |
-| F18      | Offline Release Artifact Pipeline                            | parked  | 15%      | Tracking #1085 closed 2026-08-27; README now qualifies offline `npm ci` (issue #4541)      |
-| DV-#2613 | Security scanner: real scan-VM end-to-end validation         | parked  | -        | Deferred-validation record; see catalog                                                    |
-| DV-#2511 | Fleet-decision panel preset: live hub run with Barb turnover | parked  | -        | Deferred-validation record; see catalog                                                    |
+| ID       | Feature                                                            | Status  | Progress | Last change                                                                                     |
+| -------- | ------------------------------------------------------------------ | ------- | -------- | ----------------------------------------------------------------------------------------------- |
+| F1       | Fleet Monitoring and Machine Inventory                             | shipped | 100%     | Epic #1324; inventory gzip probe transport and PS 5.1 fallback (#4867)                          |
+| F2       | Operations Console and Unified Dispatch                            | shipped | 100%     | Epic #1325 (operations console)                                                                 |
+| F3       | Queue Health and Automated Job Reaper                              | shipped | 100%     | Stale queue detection and periodic reaper scripts on main                                       |
+| F4       | Authentication and RBAC Perimeter                                  | shipped | 100%     | Fail closed on missing fleet token or intake signing key (#4851); personal-identity refusal (#4848) |
+| F5       | Staff Console Conversation Engine                                  | shipped | 100%     | Epic SC-B closed 2026-10-14 (#1348); chat child-env secret scrub (#4879)                        |
+| F6       | Barb Routing and Follow-Up Engine                                  | shipped | 100%     | Epic SC-C closed 2026-10-14 (#1349)                                                             |
+| F7       | Fleet Maintenance Automation                                       | shipped | 100%     | Epic SC-E closed 2026-10-14 (#1351); remote fleet_control hosts refused before dispatch (#4877) |
+| F8       | Staff Agent and Tooling APIs                                       | shipped | 100%     | Epic SC-F closed 2026-10-14 (#1352); per-model scorecard endpoint (#4585)                       |
+| F9       | Staff Console Shell and Navigation                                 | shipped | 100%     | Epic SC-D closed 2026-10-14 (#1350)                                                             |
+| F10      | UI Modernization and Legacy Pruning                                | shipped | 100%     | Epic SC-G closed 2026-10-14 (#1353); HTTP 410 stubs removed after 2026-11-23 sunset (#4649)     |
+| F11      | Code Requests and Proposals Pipeline                               | shipped | 100%     | Epic #1279 closed (#1432, #1443, #1456)                                                         |
+| F12      | Multi-Host Node Infrastructure                                     | shipped | 100%     | Epic #1258 closed; per-host 10 GiB disk scheduling floor (#4775)                                |
+| F13      | Projects and Fleet Stewardship                                     | shipped | 100%     | Epic #1248 closed (#1254)                                                                       |
+| F14      | Staff Hub Reliability and Watchdogs                                | shipped | 100%     | Epic SC-A closed (#1347); SIGTERM exits <5s (#4753); fail-closed exclusions store (#4881)        |
+| F15      | Maxwell Control Plane Proxy                                        | shipped | 100%     | See Decisions Needed: no Maxwell router remains in `backend/routers/`                           |
+| F16      | Fleet Coordination and Priorities                                  | shipped | 100%     | Claims webhook ingest + reconcile (#4781); read-only claims shadow compare (#4883)              |
+| F17      | Board Deliberation and Group Threads                               | shipped | 100%     | Epic #1339 closed (#1480, #1763, #1772)                                                         |
+| F18      | Offline Release Artifact Pipeline                                  | parked  | 15%      | Tracking #1085 closed 2026-08-27; no change this period                                         |
+| DV-#2613 | Security scanner: real scan-VM end-to-end validation               | parked  | -        | Deferred-validation record; see catalog                                                         |
+| DV-#2511 | Fleet-decision panel preset: live hub run with Barb turnover       | parked  | -        | Deferred-validation record; see catalog                                                         |
+| DV-#4312 | Per-runner resource shaping: live single-host go/no-go measurement | parked  | -        | Deferred-validation record added by #4834; see catalog                                          |
 
 ## Blockers
 
-- **BR-18 / #1811** — Autonomous release gate (cross-client journeys and recovery drills) is still open. Humans only until its evidence matrix is complete.
-- **#2657 (rd-2657)** — Runner Dashboard deploy/release **HOLD** on staff dispatch (Dieter hold 2026-10-23). Issue **#2657** is closed and enforcement PR **#2658** is merged, but the fleet hold remains active until Dieter lifts it (`rd-2658-disarmed` in fleet policy). Merged enforcement does not lift the hold.
-- **Provider credentials (live hub, 2026-11-20)** — `/api/staff/summary` reports Claude OAuth tokens expired on hub-a and node-a, stale codex and antigravity subscription tokens, and a stale Claude credential mirror on node-b. All four machines are online. Remediation is in `docs/runbooks/durable-provider-credentials.md` and needs the owner to act.
+- **BR-18 / #1811** — Autonomous release gate (cross-client journeys and recovery drills) is still open. Releases stay human-gated until its evidence matrix is complete.
+- **#2657 (rd-2657)** — Runner Dashboard deploy/release **HOLD** on staff dispatch (Dieter hold 2026-10-23) remains in the fleet standards Holds list (`RD HOLD #2657 (with #2658 disarmed)`). Issue #2657 is closed and PR #2658 merged; the hold lifts only when Dieter lifts it. DV-#4312's live enablement sits behind it.
+- **Provider credentials (live hub, 2026-12-03)** — Claude credentials are now `ok` on all four machines (the 2026-11-20 expiry is resolved). Still stale: antigravity on all four machines (8 to 15 days since refresh), codex and grok on the hub (9 and 13 days), and the claude and codex credential mirrors on the runner host (one copy behind). Remediation: `docs/runbooks/durable-provider-credentials.md`; owner action needed.
 
 ## Risks
 
-- GitHub API GraphQL quota exhaustion if automated agents start rapid sweeps or polling loops across fleet instances.
-- Windows host and WSL networking port conflicts or duplicate IP allocations on remote worker nodes.
+- **Merge-path churn continues.** More than 50 merge-shepherd, review-gate, review-arm and guard fixes merged between 2026-11-20 and 2026-12-03 (for example #4603, #4678, #4733, #4745, #4782, #4820, #4835, #4839, #4845, #4863, #4885). PR #4824 was reverted by #4826 after a token-startup failure. Open PRs #4864, #4855, #4887, #4807 and #4890 continue the same area.
+- **Liveness:** `/api/staff/summary` reports the `fleet-critic` schedule on one fleet node as `dead`, with its last success on 2026-11-03 (about 30 days ago).
+- **Aging open PRs:** #4744 and #4741 (opened 2026-11-28), #4776 (2026-11-29) and #4807 (2026-11-30) are still open; the three `lab/*` experiment PRs (#4717, #4719, #4726) have been open since 2026-11-27.
+- GitHub API quota exhaustion if automated agents start rapid sweeps or polling loops.
 - CI gate breaks from generated OpenAPI contract drift against TypeScript types.
-- Mutating maintenance operations affecting active runner tasks without safety checks and locks.
-- Churn in merge-shepherd: at least 7 shepherd PRs merged 2026-11-17 to 2026-11-20 (#4477, #4545, #4558, #4567, #4571, #4581, #4599), and many scheduled `shepherd` check runs on the `main` head report `failure` while `reap`, `refresh` and `slo` succeed. The merge path is still settling.
 
 ## Changed Since Last Run
 
-- **Main CI is green.** On `main` head `c35f721` (2026-11-20), every push workflow succeeded: CI Standard, Frontend Tests, API Contract Regeneration, Docker Build & Trivy Scan, Architecture Map Contract, Publish Guard, CI Secrets and Standalone Smoke. `Wait for CI gate` and `Publish dashboard release when CI gate is green` also succeeded. The frontend-required/E2E red recorded on 2026-10-25 is resolved.
-- **Throughput.** GitHub search counts **1,065 PRs merged** since 2026-10-25, and `main` gained ~1,040 commits. The queue is now **8 open PRs** and **61 open issues**, down from 65 open PRs on 2026-10-25.
-- **Closed since last run:** epic **#2117** (delivery metrics, closed 2026-10-28); RD deploy/release HOLD enforcement issue **#2657** (closed) with staff dispatch guard PR **#2658** (merged 2026-11-14); the **rd-2657** fleet hold remains active until the owner lifts it; legacy-route sunset PR **#2721** (merged 2026-10-28); origin issue **#2613** (closed 2026-10-23, its acceptance migrated to DV-#2613).
-- **Still open:** Fleet Job Board epic **#2781**; BR-18 **#1811**; issue **#2511**, retained for the DV-#2511 live run.
-- **Recent themes on main:** merge-shepherd exact-head PASS gate and carry-forward (#4599, #4571); coordination board hygiene, claims custody and roster reload (#4578, #4589, #4588); lane-prompt checkout, fencing and health (#4549, #4554, #4555); staff lane provider routing (#4575, #4579, #4495); codex read-only sandbox for read-only roles (#4483).
-- **Charter:** F14 corrected from `in-progress` to `shipped` (epic #1347 closed 2026-10-14). The two deferred-validation catalog records are now listed as parked features.
-- **Merge queue verification (Board item #2, read-only):** ruleset `24444089` "Merge Queue (PR Fast Lane pilot, RM#1900)" is `active` on the default branch. It uses SQUASH, ALLGREEN grouping, builds and merges up to 4 entries, has a 90-minute check timeout, and requires the `frontend-required` status check. This is evidence only; closing board#5 remains the Board's action.
-- **Board packet:** `/api/priorities` on the local hub now reports `board.date` `2026-11-05`, so this consumer has picked up the 2026-11-05 consensus (Board item #1).
-- **Live fleet:** 4 machines online, none offline. In the last 24h, 41 staff runs succeeded and 3 failed.
+- **Main CI is green.** On `main` head `16cf0e3` (2026-12-03), every push workflow succeeded: CI Standard, Frontend Tests, API Contract Regeneration, Docker Build & Trivy Scan, Architecture Map Contract, Publish Guard, CI Secrets and Standalone Smoke. The two previous heads (`77b3303`, `4009eea`) were also all green.
+- **Throughput.** GitHub search counts **162 PRs merged** since 2026-11-20. The queue is now **14 open PRs** (8 on 2026-11-20) and **39 open issues** (61 on 2026-11-20).
+- **Recent themes on main:** merge-shepherd and exact-head review gate hardening (see Risks); coordination claims read model (webhook ingest #4781, claims single-flight cache #4593, shadow compare #4883); fail-closed security (#4851, #4848, #4879, #4881); review-arm provider routing and defect-only reviewer prompts (#4889, slice 1 of #4888); queue advisory shadowing and time-to-merge tracking (#4758, #4791); runner disk guard and per-host floors (#4625, #4775).
+- **New deferred-validation record:** DV-#4312 (resource-shaping go/no-go) was added to the catalog by PR #4834 and is now listed in the charter as a parked feature.
+- **Still open:** Fleet Job Board epic #2781; BR-18 #1811; issue #2511, retained for the DV-#2511 live run. Other open epics: #4317, #4306, #4258, #4251, #3539, #3484, #3295, #3249, #3077, #3048.
+- **Live fleet:** 4 machines online, none offline. In the last 24h, 78 staff runs succeeded and 3 failed. Active staff holds: rd-barb schedule paused (2026-11-09), Sidekick packaging, orchestrator retired, and Assessment Board issue-flood guardrail.
+- **Board proposals this run:** none. No Decisions Needed item is both 14 days old or older and architectural.
 
 ## Decisions Needed
 
-- **First recorded 2026-10-25:** Decide whether to provision the dedicated scan VM and the other prerequisites for the real security-scanner acceptance; plan: [`docs/operations/security-scanning.md`](../operations/security-scanning.md), catalog record: [`DV-#2613`](../planning/deferred-validation.json). This is a resourcing decision, not an architectural one, so it stays here rather than going to the Board. Note: the catalog's `origin_state` field still reads `open`, but GitHub shows #2613 closed on 2026-10-23.
-- **First recorded 2026-11-20:** Schedule the operator-run live `fleet-decision` panel on a hub with antigravity, codex and claude seats enabled, so #2511 can close with receipts; plan: [`docs/agents/issue-specs/2511-fleet-decision-preset.md`](../agents/issue-specs/2511-fleet-decision-preset.md), catalog record: [`DV-#2511`](../planning/deferred-validation.json). This is blocked in practice until the Claude credentials above are refreshed.
-- ~~Confirm deprecation or retention for off-theme pages (#1338 scope)~~ — resolved: legacy-route sunset PR #2721 merged 2026-10-28.
+- **First recorded 2026-10-25:** Decide whether to provision the dedicated scan VM and the other prerequisites for the real security-scanner acceptance; plan: [`docs/operations/security-scanning.md`](../operations/security-scanning.md), catalog record: [`DV-#2613`](../planning/deferred-validation.json). This is a resourcing decision, not an architectural one, so it stays here rather than going to the Board. The catalog's `origin_state` still reads `open`, but GitHub shows #2613 closed on 2026-10-23.
+- **First recorded 2026-11-20:** Schedule the operator-run live `fleet-decision` panel on a hub with antigravity, codex and claude seats enabled, so #2511 can close with receipts; plan: [`docs/agents/issue-specs/2511-fleet-decision-preset.md`](../agents/issue-specs/2511-fleet-decision-preset.md), catalog record: [`DV-#2511`](../planning/deferred-validation.json). Claude credentials are now fresh; the antigravity tokens are still stale on every machine.
+- **First recorded 2026-12-03:** Decide whether to approve a single runner host for the 7-day baseline plus 7-day trial resource-shaping measurement, and separately whether to approve the optional `.wslconfig` phase with a planned `wsl --shutdown` window; plan: [`docs/runbooks/resource-shaping-trial.md`](../runbooks/resource-shaping-trial.md), catalog record: [`DV-#4312`](../planning/deferred-validation.json). This is a resourcing decision. The catalog lists #4312 as the retained issue with `origin_state` `open`, but GitHub shows #4312 closed as completed on 2026-12-01. The catalog owner should reconcile the retained-issue link.
+- **First recorded 2026-12-03:** F15 "Maxwell Control Plane Proxy" is listed as `shipped`, but the charter's own Non-Goals say Maxwell_Daemon was archived on 2026-10-22 and the dashboard no longer proxies it, and `backend/routers/` has no Maxwell router. Product-owner or the owner should decide whether to retire F15 or reword it (#1823 reserves the feature list for them). This is a dead feature, so it goes to the Board if it is still unanswered on or after 2026-12-17.
+- ~~Confirm deprecation or retention for off-theme pages (#1338 scope)~~: resolved; legacy-route sunset PR #2721 merged 2026-10-28.

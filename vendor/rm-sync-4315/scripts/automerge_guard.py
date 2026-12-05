@@ -447,7 +447,7 @@ def _independent_review_reasons(run: CommandRunner, repo: str, pr: int, pull: _P
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return ["independent exact-head review state is unreadable"]
     author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
-    reviews = parse_issue_comments(comments)
+    reviews = parse_issue_comments(comments, pr_number=pr)
     return independent_review_hold_reason(
         reviews,
         head_sha=pull.head_sha,

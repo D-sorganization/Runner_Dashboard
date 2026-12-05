@@ -46,6 +46,11 @@ _MAX_QUEUE_RUNS_SCANNED = 300
 _drain_latched_since: dict[str, str] = {}
 
 
+def overload_cache_key(repo: str, open_count_threshold: int = DEFAULT_OPEN_COUNT_THRESHOLD) -> str:
+    """The main-cache key under which the /api/v1/fleet/overload snapshot is stored (#4773)."""
+    return f"fleet:overload:v1:{repo}:{open_count_threshold}"
+
+
 async def _fetch_open_prs(repo: str) -> tuple[list[dict[str, Any]], str | None]:
     try:
         items, err = await pr_inventory.fetch_repo_prs(repo)

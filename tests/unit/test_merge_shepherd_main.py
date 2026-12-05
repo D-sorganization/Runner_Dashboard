@@ -209,6 +209,141 @@ def test_main_exits_zero_and_reports_repo_the_token_cannot_read(
     assert "Skipped 1 inaccessible repo(s): D-sorganization/Tools_Private" in step_summary
 
 
+@pytest.mark.parametrize("pilot_snapshot_available", [False, True])
+def test_main_posts_one_heartbeat_to_the_hub_independent_of_the_pilot_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    pilot_snapshot_available: bool,
+) -> None:
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.test")
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "fleet-token")
+    failures = {} if pilot_snapshot_available else {"UpstreamDrift": _REAL_ACCESS_DENIED_STDERR}
+    posted: list[dict[str, object]] = []
+    monkeypatch.setattr(msp, "_post_isa18_event", posted.append)
+
+    from staff import isa18_abnormal_alarms as isa18_mod
+
+    def _no_local_controller(*_a: object, **_k: object) -> None:
+        raise AssertionError("the shepherd job must not evaluate alarms in its own process")
+
+    monkeypatch.setattr(isa18_mod, "default_controller", _no_local_controller)
+    code, _, _ = _run_main_with_gh_failures(monkeypatch, capsys, tmp_path, failures)
+    assert code == 0
+    events = [str(row["event"]) for row in posted]
+    assert events.count("heartbeat") == 1
+    assert events[0] == "heartbeat"  # recorded before any repository scan
+    if not pilot_snapshot_available:
+        assert events == ["heartbeat"]  # an unreadable pilot snapshot cannot add sweeps
+
+
+def test_isa18_observer_posts_compact_facts_only_for_the_pilot(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+    posted: list[dict[str, object]] = []
+    monkeypatch.setattr(msp, "_post_isa18_event", posted.append)
+    node = {
+        "number": 11,
+        "state": "OPEN",
+        "isDraft": False,
+        "title": "ready",
+        "mergeable": "MERGEABLE",
+        "headRefOid": "head",
+        "labels": {"nodes": []},
+        "mergeQueueEntry": None,
+        "reviewDecision": "APPROVED",
+        "reviews": {"nodes": [{"state": "APPROVED", "commit": {"oid": "head"}}]},
+        "commits": {
+            "nodes": [{"commit": {"committedDate": "2026-12-01T00:00:00Z", "statusCheckRollup": {"state": "SUCCESS"}}}]
+        },
+        "timelineItems": {"nodes": []},
+    }
+
+    msp._isa18_observer("D-sorganization/UpstreamDrift", 0, [node])
+    assert len(posted) == 1
+    payload = posted[0]
+    assert payload["event"] == "repo_sweep" and payload["repo"] == "D-sorganization/UpstreamDrift"
+    assert payload["queue_depth"] == 0
+    assert payload["pulls"] == [
+        {
+            "number": 11,
+            "eligible_unheld": True,
+            "stale_changes_requested_sole": False,
+            "manual_hold": False,
+            "manual_dequeue": False,
+            "bounce_limit": False,
+        }
+    ]
+    from datetime import datetime
+
+    assert datetime.fromisoformat(str(payload["observed_at"])).tzinfo is not None
+
+    msp._isa18_observer("D-sorganization/Runner_Dashboard", 0, [node])
+    assert len(posted) == 1  # outside the pilot: nothing is posted
+
+
+def test_post_isa18_event_needs_hub_config_and_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.error
+    import urllib.request
+
+    monkeypatch.delenv("RUNNER_DASHBOARD_URL", raising=False)
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    calls: list[urllib.request.Request] = []
+
+    class _Resp:
+        def __init__(self, req: urllib.request.Request, **_kw: object) -> None:
+            calls.append(req)
+
+        def getcode(self) -> int:
+            return 202
+
+        def __enter__(self) -> _Resp:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+    monkeypatch.setattr(urllib.request, "urlopen", _Resp)
+    msp._post_isa18_event({"event": "heartbeat"})
+    assert calls == []
+
+    monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.test")
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "fleet-token")
+    msp._post_isa18_event({"event": "heartbeat"})
+    assert len(calls) == 1
+    req = calls[0]
+    assert req.full_url == "https://hub.test/api/v1/staff/isa18/sweep"
+    assert req.get_method() == "POST"
+    assert req.get_header("Authorization") == "Bearer fleet-token"
+    assert req.get_header("X-requested-with") == "XMLHttpRequest"
+    import json as _json
+
+    assert _json.loads(req.data.decode("utf-8")) == {"event": "heartbeat"}
+
+    def boom(*_a: object, **_k: object) -> None:
+        raise urllib.error.URLError("hub down")
+
+    monkeypatch.setattr(urllib.request, "urlopen", boom)
+    msp._post_isa18_event({"event": "heartbeat"})  # must swallow, never break the pass
+
+    def http_500(*_a: object, **_k: object) -> None:
+        raise urllib.error.HTTPError("https://hub.test", 500, "hub busy", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", http_500)
+    msp._post_isa18_event({"event": "heartbeat"})
+
+
+def test_isa18_observer_survives_a_broken_http_helper(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ISA18_PILOT_REPOS", raising=False)
+
+    def boom(_payload: dict[str, object]) -> None:
+        raise RuntimeError("hub unreachable")
+
+    monkeypatch.setattr(msp, "_post_isa18_event", boom)
+    msp._isa18_observer("D-sorganization/UpstreamDrift", 0, [])  # must not raise
+    msp._record_isa18_heartbeat()  # must not raise
+
+
 def test_main_exits_nonzero_on_real_graphql_error(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:

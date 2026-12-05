@@ -9,8 +9,14 @@
     "qwen": "qwen3.8-flash",
     "deepseek-api": "deepseek-v4-pro"
   },
+  "role_provider_models": {
+    "code-reviewer": {
+      "antigravity": "gemini-4-neon",
+      "cursor-agent": "grok-4.7-high"
+    }
+  },
   "roles": {
-    "code-reviewer": ["codex", "claude", "cursor-agent"],
+    "code-reviewer": ["codex", "antigravity", "claude", "cursor-agent"],
     "issue-remediator": ["claude", "codex", "cursor-agent"],
     "ad-hoc": ["claude", "codex", "cursor-agent"],
     "mad-scientist": [
