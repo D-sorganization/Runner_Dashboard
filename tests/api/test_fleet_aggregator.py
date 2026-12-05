@@ -25,7 +25,7 @@ if str(_BACKEND) not in sys.path:
 @pytest.fixture(autouse=True)
 def _fleet_status_bypass_swr_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fleet status SWR cache must not make aggregator tests order- or host-dependent."""
-    import fleet_status_cache as fsc  # noqa: PLC0415
+    from routers import fleet  # noqa: PLC0415
 
     async def immediate(
         cache_key: str,
@@ -34,7 +34,7 @@ def _fleet_status_bypass_swr_cache(monkeypatch: pytest.MonkeyPatch) -> None:
     ):
         return await collect()
 
-    monkeypatch.setattr(fsc, "serve_fleet_status", immediate)
+    monkeypatch.setattr(fleet, "serve_fleet_status", immediate)
 
 
 _SPLIT_POOL_REGISTRY = {
@@ -62,10 +62,12 @@ _SPLIT_POOL_REGISTRY = {
 
 
 @pytest_asyncio.fixture
-async def client(mock_auth):  # noqa: ARG001
+async def client(mock_auth, monkeypatch: pytest.MonkeyPatch):  # noqa: ARG001
     from httpx import ASGITransport, AsyncClient  # noqa: PLC0415
     from server import app  # noqa: PLC0415
 
+    # #4850: fleet reads fail closed without credentials; present the fleet bearer.
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-key")
     headers = {
         "Authorization": "Bearer test-key",
         "X-Requested-With": "XMLHttpRequest",

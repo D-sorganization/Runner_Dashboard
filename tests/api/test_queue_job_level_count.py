@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 from starlette.middleware.sessions import SessionMiddleware
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
@@ -84,7 +85,7 @@ def queue_app(monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key="test-secret")  # pragma: allowlist secret
     app.include_router(queue_router.router)
-    yield TestClient(app, raise_server_exceptions=True)
+    yield TestClient(app, raise_server_exceptions=True, headers=fleet_read_headers(monkeypatch))
     app.dependency_overrides.clear()
 
 
@@ -140,7 +141,7 @@ def test_queue_job_count_falls_back_when_jobs_fetch_fails(monkeypatch: pytest.Mo
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key="test-secret")  # pragma: allowlist secret
     app.include_router(queue_router.router)
-    client = TestClient(app, raise_server_exceptions=True)
+    client = TestClient(app, raise_server_exceptions=True, headers=fleet_read_headers(monkeypatch))
 
     data = client.get("/api/queue").json()
     # Falls back to at least the run-level queued count (never silently 0).
@@ -171,7 +172,7 @@ def test_queue_marks_partial_repository_sample_non_authoritative(monkeypatch: py
     app.add_middleware(SessionMiddleware, secret_key="test-secret")  # pragma: allowlist secret
     app.include_router(queue_router.router)
 
-    data = TestClient(app).get("/api/queue").json()
+    data = TestClient(app, headers=fleet_read_headers(monkeypatch)).get("/api/queue").json()
     assert data["queued_jobs_count"] == 0
     assert data["stats"]["complete"] is False
     assert data["stats"]["repos_succeeded"] == 1
@@ -203,7 +204,7 @@ def test_queue_refresh_budget_returns_partial_when_repository_stalls(monkeypatch
     app.include_router(queue_router.router)
 
     started = time.monotonic()
-    data = TestClient(app).get("/api/queue").json()
+    data = TestClient(app, headers=fleet_read_headers(monkeypatch)).get("/api/queue").json()
     elapsed = time.monotonic() - started
 
     assert elapsed < 0.5
@@ -245,7 +246,7 @@ def test_queue_reuses_run_keyed_job_counts(monkeypatch: pytest.MonkeyPatch) -> N
     app = FastAPI()
     app.add_middleware(SessionMiddleware, secret_key="test-secret")  # pragma: allowlist secret
     app.include_router(queue_router.router)
-    client = TestClient(app)
+    client = TestClient(app, headers=fleet_read_headers(monkeypatch))
 
     assert client.get("/api/queue").json()["queued_jobs_count"] == 1
     assert client.get("/api/queue").json()["queued_jobs_count"] == 1
@@ -277,7 +278,7 @@ def test_queue_refresh_budget_bounds_stalled_job_details(monkeypatch: pytest.Mon
     app.include_router(queue_router.router)
 
     started = time.monotonic()
-    data = TestClient(app).get("/api/queue").json()
+    data = TestClient(app, headers=fleet_read_headers(monkeypatch)).get("/api/queue").json()
 
     assert time.monotonic() - started < 0.5
     assert data["queued_jobs_count"] == data["queued_count"] == 1

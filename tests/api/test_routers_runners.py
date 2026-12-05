@@ -16,6 +16,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -44,9 +45,9 @@ from routers import runners as runners_router  # noqa: E402
 
 
 @pytest.fixture
-def client(mock_auth) -> TestClient:  # noqa: ARG001
+def client(mock_auth, monkeypatch: pytest.MonkeyPatch) -> TestClient:  # noqa: ARG001
     """Create a test client for the FastAPI app."""
-    return TestClient(server.app)
+    return TestClient(server.app, headers=fleet_read_headers(monkeypatch))
 
 
 @pytest.fixture

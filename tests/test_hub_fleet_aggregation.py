@@ -66,10 +66,13 @@ _MOCK_ACTIVE_FLEET_REGISTRY = {
 
 
 @pytest_asyncio.fixture
-async def client(mock_auth: Any) -> AsyncGenerator[httpx.AsyncClient, None]:  # noqa: ARG001
+async def client(mock_auth: Any, monkeypatch: pytest.MonkeyPatch) -> AsyncGenerator[httpx.AsyncClient, None]:  # noqa: ARG001
     from httpx import ASGITransport, AsyncClient
+    from routers import fleet
     from server import app
 
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-key")
+    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
     headers = {
         "Authorization": "Bearer test-key",
         "X-Requested-With": "XMLHttpRequest",

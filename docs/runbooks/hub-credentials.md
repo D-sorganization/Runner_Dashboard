@@ -32,16 +32,11 @@ hub-reachable fleet-read routes via the `require_fleet_peer` dependency
 - it presents `Authorization: Bearer <HUB_FLEET_TOKEN>` matching the hub's
   configured token, compared with `hmac.compare_digest` (constant-time).
 
-**Policy — fleet reads are token-gated only when a token is configured.**
-When `HUB_FLEET_TOKEN` is **set** on the hub, an unauthenticated caller to a
-gated fleet route receives `401`. When it is **unset** (single-node and
-token-less deployments), fleet reads are tailnet-public and the dependency is a
-no-op — preserving backward compatibility for that telemetry. Coordination
-reads (`/api/coordination/*`, `require_coordination_reader`) are the exception:
-an unset token fails closed, and an unauthenticated tailnet caller receives
-`401` (#4850). To enforce the fleet trust boundary on the remaining telemetry
-routes, set `HUB_FLEET_TOKEN` on the hub (and on every spoke, so their proxied
-calls carry it).
+Gated fleet and coordination reads return `401` to unauthenticated callers
+even when `HUB_FLEET_TOKEN` is unset. Configure the token on every hub and spoke
+so that peer probes and proxied calls can authenticate. For single-node
+development, `DASHBOARD_LOOPBACK_AUTH=1` enables credential-free GET and HEAD
+requests from loopback clients.
 
 > Currently gated: `GET /api/fleet/status`. Additional hub-reachable read routes
 > are being brought under the same dependency; see issue #924 for the structural
@@ -65,6 +60,4 @@ configured to accept both tokens during the transition window if needed.
 - Never commit `HUB_FLEET_TOKEN` to the repository; store it in the env file
   (which is excluded by `.gitignore`).
 - Fleet-token comparison uses a constant-time digest comparison.
-- If not set, no `Authorization` header is injected for intra-fleet calls and
-  non-coordination fleet-read routes remain tailnet-public. Coordination reads
-  still fail closed.
+- Intra-fleet calls include the bearer header only when the token is configured.

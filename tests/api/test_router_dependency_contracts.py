@@ -4,8 +4,10 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -30,7 +32,7 @@ def _deployment_state(nodes: list, expected: str) -> dict:
     return {"nodes": nodes, "expected": expected}
 
 
-def test_deployment_router_uses_app_state_dependencies() -> None:
+def test_deployment_router_uses_app_state_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
     from routers import deployment
 
     app = FastAPI()
@@ -43,7 +45,7 @@ def test_deployment_router_uses_app_state_dependencies() -> None:
     )
     app.include_router(deployment.router)
 
-    client = TestClient(app)
+    client = TestClient(app, headers=fleet_read_headers(monkeypatch))
 
     assert client.get("/api/deployment").json() == {"version": "4.9.16"}
     assert client.get("/api/deployment/drift").json()["static_assets"]["status"] == "unavailable"

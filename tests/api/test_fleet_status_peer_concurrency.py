@@ -53,6 +53,40 @@ async def test_fetch_peer_pool_classifies_unreachable_as_offline(monkeypatch: py
 
 
 @pytest.mark.asyncio
+async def test_fetch_peer_pool_presents_fleet_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4850: with fleet reads fail-closed, the hub's own peer probe must authenticate."""
+    captured: dict[str, object] = {}
+
+    class _Recorder:
+        async def __aenter__(self) -> _Recorder:
+            return self
+
+        async def __aexit__(self, *_a: object) -> bool:
+            return False
+
+        async def get(self, *_a: object, **kwargs: object) -> object:
+            captured.update(kwargs)
+
+            class _Resp:
+                status_code = 200
+
+                def json(self) -> dict:
+                    return {}
+
+            return _Resp()
+
+    monkeypatch.setattr(fleet.httpx, "AsyncClient", lambda *_a, **_k: _Recorder())
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "the-fleet-token")  # pragma: allowlist secret
+
+    await fleet._fetch_peer_pool(
+        {"name": "hub-a", "url": "http://peer:8321"},
+        local_dashboard_urls=frozenset(),
+    )
+
+    assert captured.get("headers") == {"Authorization": "Bearer the-fleet-token"}
+
+
+@pytest.mark.asyncio
 async def test_fleet_status_queries_peer_pools_concurrently(monkeypatch: pytest.MonkeyPatch) -> None:
     # A barrier of 2 only releases once BOTH peer fetches are in-flight. The old
     # sequential loop would start peer A, block here forever (B never starts),
