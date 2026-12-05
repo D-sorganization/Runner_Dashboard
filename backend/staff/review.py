@@ -139,6 +139,14 @@ class GhCliCommitProbe(GhCliPrProbe):
         commits = self._api(f"/repos/{full}/pulls/{int(pr_number)}/commits?per_page=100") or []
         return [str((c.get("commit") or {}).get("message") or "") for c in commits]
 
+    def get_pull_provenance(self, repo: str, pr_number: int) -> tuple[list[str], list[str]]:
+        """(every commit message, every login on the PR): the opener plus each commit's author and committer."""
+        full = repo if "/" in repo else f"{self.org}/{repo}"
+        commits = self._api(f"/repos/{full}/pulls/{int(pr_number)}/commits?per_page=100") or []
+        opener = str(((self._api(f"/repos/{full}/pulls/{int(pr_number)}") or {}).get("user") or {}).get("login") or "")
+        logins = [str((c.get(k) or {}).get("login") or "") for c in commits for k in ("author", "committer")]
+        return [str((c.get("commit") or {}).get("message") or "") for c in commits], [opener, *logins]
+
     def get_pull_head_sha(self, repo: str, pr_number: int) -> str:
         full = repo if "/" in repo else f"{self.org}/{repo}"
         pr = self._api(f"/repos/{full}/pulls/{int(pr_number)}")
@@ -290,6 +298,22 @@ def detect_author_provider(
             return from_branch
 
     return None
+
+
+def pull_provenance_providers(repo: str, pr_number: int, probe: Any) -> frozenset[str]:
+    """Every ``PROVIDER_FAMILY`` provider on the PR: all ``Agent-Id`` trailers plus every fleet App login.
+
+    Author-written text only adds providers, so a forged trailer cannot hide the lane's own login.
+    Raises ``PermissionError`` when the history is too long to read whole.
+    """
+    from coordination.merge_shepherd_exact_head import _login_provider  # noqa: PLC0415
+
+    messages, logins = probe.get_pull_provenance(repo, pr_number)
+    if len(messages) >= 100:  # one REST page: refuse a longer history, never truncate it
+        raise PermissionError("PR commit history is too long to prove reviewer independence")
+    found = {canonical_author_provider(t.lower()) for m in messages for t in _TRAILER_RE.findall(m)}
+    found |= {_login_provider(login) for login in logins}
+    return frozenset(p for p in found if p in PROVIDER_FAMILY)
 
 
 def is_same_provider_review(prompt: str) -> bool:
