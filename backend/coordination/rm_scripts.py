@@ -170,5 +170,5 @@ def run_module(module: str, *args: str, root: Path | None = None, timeout: float
     result = run_argv([python_for_rm(), "-m", f"scripts.{module}", *args], cwd=root, timeout=timeout)
     from coordination import claim_telemetry  # noqa: PLC0415 — deferred: keep rm_scripts import-light
 
-    claim_telemetry.record_rm_subprocess(module, time.monotonic() - started, timed_out=result.rc == 130)
+    claim_telemetry.record_rm_subprocess(module, time.monotonic() - started, timed_out=result.timed_out)
     return result

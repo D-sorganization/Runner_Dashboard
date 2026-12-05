@@ -28,6 +28,9 @@ import math
 import os
 import threading
 from collections import deque
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from time_utils import utc_now_iso
@@ -37,6 +40,7 @@ _RESERVOIR_MAXLEN = 20_000
 _BASELINE_ENV = "CLAIMS_BASELINE_FILE"
 
 _lock = threading.Lock()
+_claims_request_id: ContextVar[str | None] = ContextVar("claims_request_id", default=None)
 _durations: deque[float] = deque(maxlen=_RESERVOIR_MAXLEN)
 _by_result: dict[str, int] = {}
 _rm_calls: dict[str, int] = {}
@@ -57,6 +61,30 @@ def reset() -> None:
         _blocked_exits.clear()
         _expired_holds_count = 0
         _expired_holds_max_age = 0.0
+
+
+@contextmanager
+def claims_request_scope(request_id: str) -> Iterator[str]:
+    """Bind ``request_id`` while a claims read and its RM subprocesses run.
+
+    Pre: ``request_id`` is a non-empty string. Post: the previous binding is restored,
+    including when the body raises.
+    """
+    if not isinstance(request_id, str) or not request_id:
+        raise ValueError("claims request id must be a non-empty string")
+    token = _claims_request_id.set(request_id)
+    try:
+        yield request_id
+    finally:
+        _claims_request_id.reset(token)
+
+
+def _observed(payload: dict[str, Any]) -> dict[str, Any]:
+    """Attach the active claims request id when this call sits inside one."""
+    request_id = _claims_request_id.get()
+    if isinstance(request_id, str) and request_id:
+        return {**payload, "claims_request_id": request_id}
+    return payload
 
 
 def _append_jsonl(kind: str, payload: dict[str, Any]) -> None:
@@ -83,7 +111,10 @@ def record_claim_check(duration_s: float, result: str) -> None:
     with _lock:
         _durations.append(float(duration_s))
         _by_result[result] = _by_result.get(result, 0) + 1
-    _append_jsonl("claim_check", {"result": result, "duration_s": round(float(duration_s), 4)})
+    _append_jsonl(
+        "claim_check",
+        _observed({"result": result, "duration_s": round(float(duration_s), 4)}),
+    )
 
 
 def record_rm_subprocess(script: str, duration_s: float, *, timed_out: bool) -> None:
@@ -100,7 +131,7 @@ def record_rm_subprocess(script: str, duration_s: float, *, timed_out: bool) -> 
         record_blocked_exit(f"timeout:{script}")
     _append_jsonl(
         "rm_subprocess",
-        {"script": script, "duration_s": round(float(duration_s), 4), "timed_out": bool(timed_out)},
+        _observed({"script": script, "duration_s": round(float(duration_s), 4), "timed_out": bool(timed_out)}),
     )
 
 

@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass
@@ -94,6 +95,12 @@ def read(repo: str, issue: int, *, budget_seconds: float | None = None) -> dict[
     board passes the time it has left so one slow check cannot outlive the
     coordination response deadline).
     """
+    request_id = uuid.uuid4().hex
+    with claim_telemetry.claims_request_scope(request_id):
+        return _read_bound(repo, issue, budget_seconds=budget_seconds, request_id=request_id)
+
+
+def _read_bound(repo: str, issue: int, *, budget_seconds: float | None, request_id: str) -> dict[str, Any]:
     budget = _budget_seconds() if budget_seconds is None else max(0.0, float(budget_seconds))
     deadline = _clock() + budget
     started = _clock()
@@ -104,7 +111,7 @@ def read(repo: str, issue: int, *, budget_seconds: float | None = None) -> dict[
         _record_read(envelope, started)
         return envelope
 
-    future = _shared_load(repo, issue)
+    future = _shared_load(repo, issue, request_id)
     remaining = deadline - _clock()
     try:
         entry = future.result(timeout=max(0.0, remaining))
@@ -173,15 +180,16 @@ def _drop_inflight(key: str, future: Future[_CacheEntry]) -> None:
             _inflight.pop(key, None)
 
 
-def _compute_and_store(repo: str, issue: int, generation: int, key: str) -> _CacheEntry:
-    entry = _compute(repo, issue, generation)
+def _compute_and_store(repo: str, issue: int, generation: int, key: str, request_id: str) -> _CacheEntry:
+    with claim_telemetry.claims_request_scope(request_id):
+        entry = _compute(repo, issue, generation)
     with _lock:
         if generation == _generation:
             _cache[key] = entry
     return entry
 
 
-def _shared_load(repo: str, issue: int) -> Future[_CacheEntry]:
+def _shared_load(repo: str, issue: int, request_id: str) -> Future[_CacheEntry]:
     key = _cache_key(repo, issue)
     with _lock:
         inflight = _inflight.get(key)
@@ -198,7 +206,7 @@ def _shared_load(repo: str, issue: int) -> Future[_CacheEntry]:
             resolved.set_result(cached)
             return resolved
         generation = _generation
-        future = _pool.submit(_compute_and_store, repo, issue, generation, key)
+        future = _pool.submit(_compute_and_store, repo, issue, generation, key, request_id)
         _inflight[key] = future
         future.add_done_callback(lambda completed: _drop_inflight(key, completed))
         return future

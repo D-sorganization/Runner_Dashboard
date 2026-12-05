@@ -107,13 +107,26 @@ def test_jsonl_baseline_records_each_event(tmp_path: Path, monkeypatch: pytest.M
 def test_build_report_computes_percentiles_and_proxies() -> None:
     from scripts import claims_baseline
 
+    request_id = "claims-req-1"
     records = [
-        {"kind": "claim_check", "result": "available", "duration_s": float(d)}
+        {"kind": "claim_check", "result": "available", "duration_s": float(d), "claims_request_id": request_id}
         for d in (1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)
     ]
     records += [
-        {"kind": "rm_subprocess", "script": "check_agent_claim", "duration_s": 5.0, "timed_out": False},
-        {"kind": "rm_subprocess", "script": "check_agent_claim", "duration_s": 120.0, "timed_out": True},
+        {
+            "kind": "rm_subprocess",
+            "script": "check_agent_claim",
+            "duration_s": 5.0,
+            "timed_out": False,
+            "claims_request_id": request_id,
+        },
+        {
+            "kind": "rm_subprocess",
+            "script": "check_agent_claim",
+            "duration_s": 120.0,
+            "timed_out": True,
+            "claims_request_id": request_id,
+        },
         {"kind": "blocked_exit", "reason": "held"},
         {"kind": "expired_hold", "age_s": 3600.0},
     ]
@@ -127,6 +140,51 @@ def test_build_report_computes_percentiles_and_proxies() -> None:
     assert report["blocked_exits"] == {"held": 1}
     assert report["expired_holds_count"] == 1
     assert report["expired_holds_max_age_s"] == pytest.approx(3600.0)
+
+
+def test_build_report_ignores_subprocesses_outside_the_claims_request() -> None:
+    """Unrelated board subprocesses must not change the per-request GitHub-call ratio."""
+    from scripts import claims_baseline
+
+    request_id = "claims-req-1"
+    records: list[dict[str, object]] = [
+        {"kind": "claim_check", "result": "available", "duration_s": 1.0, "claims_request_id": request_id},
+        {
+            "kind": "rm_subprocess",
+            "script": "check_agent_claim",
+            "duration_s": 5.0,
+            "timed_out": False,
+            "claims_request_id": request_id,
+        },
+        {
+            "kind": "rm_subprocess",
+            "script": "agent_communicate",
+            "duration_s": 1.0,
+            "timed_out": False,
+            "claims_request_id": "board-presence",
+        },
+    ]
+    records += [
+        {"kind": "rm_subprocess", "script": "agent_communicate", "duration_s": 1.0, "timed_out": False}
+        for _ in range(100)
+    ]
+    report = claims_baseline.build_report(records)
+    assert report["claims_requests_total"] == 1
+    assert report["rm_subprocess_calls"] == {"check_agent_claim": 1}
+    assert report["github_calls_per_request"] == pytest.approx(1.0)
+
+
+def test_missing_rm_interpreter_is_not_a_subprocess_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A process that never starts shares rc 130 with a timeout and must not be counted as one."""
+    from coordination.rm_scripts import run_module
+
+    monkeypatch.setenv("STAFF_RM_PYTHON", str(tmp_path / "missing-python"))
+    result = run_module("check_agent_claim", "--repo", "Tools", "--issue", "3", root=tmp_path)
+    assert result.rc == 130
+    assert result.timed_out is False
+    summary = telemetry.summary()
+    assert summary["rm_subprocess_timeouts"] == {}
+    assert summary["blocked_exits"] == {}
 
 
 def test_render_markdown_contains_key_numbers_and_no_target() -> None:
@@ -158,6 +216,36 @@ def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 
 @pytest.mark.unit
+def test_get_claims_attributes_its_subprocess_on_the_baseline(
+    rm: FakeRM, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The claims GET stamps one request id that the baseline ratio joins on."""
+    from scripts import claims_baseline
+
+    baseline = tmp_path / "claims.jsonl"
+    monkeypatch.setenv("CLAIMS_BASELINE_FILE", str(baseline))
+    rm.respond("check_agent_claim", claim_status(False))
+    client.get("/api/coordination/claims?repo=Tools&issue=3")
+    with baseline.open("a", encoding="utf-8") as handle:
+        for _ in range(100):
+            handle.write(
+                json.dumps(
+                    {"kind": "rm_subprocess", "script": "agent_communicate", "duration_s": 1.0, "timed_out": False}
+                )
+                + "\n"
+            )
+    records = [json.loads(line) for line in baseline.read_text(encoding="utf-8").splitlines() if line]
+    claim = next(rec for rec in records if rec["kind"] == "claim_check")
+    subprocesses = [rec for rec in records if rec["kind"] == "rm_subprocess" and rec["script"] == "check_agent_claim"]
+    assert subprocesses
+    assert claim["claims_request_id"]
+    assert {rec["claims_request_id"] for rec in subprocesses} == {claim["claims_request_id"]}
+    report = claims_baseline.build_report(records)
+    assert report["github_calls_per_request"] == pytest.approx(1.0)
+    assert report["rm_subprocess_calls"] == {"check_agent_claim": 1}
+
+
+@pytest.mark.unit
 def test_get_claims_records_latency_result_and_subprocess(rm: FakeRM, client: TestClient) -> None:
     rm.respond("check_agent_claim", claim_status(False))
     body = client.get("/api/coordination/claims?repo=Tools&issue=3").json()
@@ -179,7 +267,12 @@ def test_get_claims_held_is_classified(rm: FakeRM, client: TestClient) -> None:
 
 @pytest.mark.unit
 def test_claim_timeout_records_blocked_exit(rm: FakeRM, client: TestClient) -> None:
-    rm.respond("check_agent_claim", claim_status(False), rc=130)
+    rm.respond(
+        "check_agent_claim",
+        claim_status(False),
+        rc=130,
+        stderr="Command timed out after 15 seconds",
+    )
     client.get("/api/coordination/claims?repo=Tools&issue=3")
     summary = telemetry.summary()
     assert summary["rm_subprocess_timeouts"] == {"check_agent_claim": 1}

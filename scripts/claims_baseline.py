@@ -46,12 +46,54 @@ def load_records(path: Path) -> list[dict[str, Any]]:
     return records
 
 
+def _claim_request_ids(records: list[dict[str, Any]]) -> set[str]:
+    """Ids of claim checks a subprocess must name to count in the per-request ratio.
+
+    Pre: every record is a mapping. Post: only non-empty string ids from ``claim_check`` rows.
+    """
+    ids: set[str] = set()
+    for record in records:
+        if record.get("kind") != "claim_check":
+            continue
+        request_id = record.get("claims_request_id")
+        if isinstance(request_id, str) and request_id:
+            ids.add(request_id)
+    return ids
+
+
+def _calls_per_request(subprocess_calls: int, claims_requests: int) -> float | None:
+    """GitHub-call proxy per claims request. Post: ``None`` when no requests, else ``>= 0``."""
+    if claims_requests == 0:
+        return None
+    ratio = round(subprocess_calls / claims_requests, 3)
+    assert ratio >= 0, "github_calls_per_request must be non-negative"
+    return ratio
+
+
+def _on_claims_request(record: dict[str, Any], claim_ids: set[str]) -> bool:
+    """True when ``record`` names a claims request that this file actually observed."""
+    request_id = record.get("claims_request_id")
+    return isinstance(request_id, str) and request_id in claim_ids
+
+
 def build_report(records: list[dict[str, Any]], *, quiet_baseline_s: float = 5.0) -> dict[str, Any]:
-    """Aggregate records into the report numbers (pure; unit-testable)."""
+    """Aggregate records into the report numbers (pure; unit-testable).
+
+    RM subprocess rows count toward the GitHub-call ratio only when their
+    ``claims_request_id`` matches a ``claim_check`` in the same file. Board and
+    presence subprocesses recorded in the same JSONL stay out of the numerator.
+    """
+    claim_ids = _claim_request_ids(records)
     durations = sorted(float(r["duration_s"]) for r in records if r.get("kind") == "claim_check")
     by_result = Counter(str(r.get("result")) for r in records if r.get("kind") == "claim_check")
-    rm_calls = Counter(str(r["script"]) for r in records if r.get("kind") == "rm_subprocess")
-    rm_timeouts = Counter(str(r["script"]) for r in records if r.get("kind") == "rm_subprocess" and r.get("timed_out"))
+    rm_calls = Counter(
+        str(r["script"]) for r in records if r.get("kind") == "rm_subprocess" and _on_claims_request(r, claim_ids)
+    )
+    rm_timeouts = Counter(
+        str(r["script"])
+        for r in records
+        if r.get("kind") == "rm_subprocess" and r.get("timed_out") and _on_claims_request(r, claim_ids)
+    )
     blocked = Counter(str(r.get("reason")) for r in records if r.get("kind") == "blocked_exit")
     expired_ages = [float(r["age_s"]) for r in records if r.get("kind") == "expired_hold"]
 
@@ -65,7 +107,7 @@ def build_report(records: list[dict[str, Any]], *, quiet_baseline_s: float = 5.0
         "by_result": dict(by_result),
         "rm_subprocess_calls": dict(rm_calls),
         "rm_subprocess_timeouts": dict(rm_timeouts),
-        "github_calls_per_request": round(subprocess_calls / total, 3) if total else None,
+        "github_calls_per_request": _calls_per_request(subprocess_calls, total),
         "blocked_exits": dict(blocked),
         "expired_holds_count": len(expired_ages),
         "expired_holds_max_age_s": round(max(expired_ages), 3) if expired_ages else None,
