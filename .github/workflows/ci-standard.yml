@@ -320,6 +320,9 @@ jobs:
           # H-04 (#4268): scripts/, shared_scripts/, .github/, config/ and
           # fleet-hooks/ are exercised by pytest (workflow contract, script
           # and hook tests), as are the lock file and the Dockerfile.
+          # #4893: docs/project/ is scanned by tests/test_no_private_topology_in_repo.py.
+          # Without this prefix a docs/project-only PR skips that test on the
+          # PR head and fails only in merge_group, where the lane is forced on.
           prefixes = (
               "backend/",
               "clients/",
@@ -330,6 +333,7 @@ jobs:
               ".github/",
               "config/",
               "fleet-hooks/",
+              "docs/project/",
           )
           exact = {
               "pyproject.toml",
@@ -351,7 +355,7 @@ jobs:
           EOF
       - name: Report skipped Python validation
         if: github.event_name == 'pull_request' && steps.python-scope.outputs.run_python_tests != 'true'
-        run: echo "Skipping Python dependency bootstrap and pytest collection; this PR does not touch backend, clients, deploy, tests, scripts, shared_scripts, .github, config, fleet-hooks, the Dockerfile, or Python dependency policy files."
+        run: echo "Skipping Python dependency bootstrap and pytest collection; this PR does not touch backend, clients, deploy, tests, scripts, shared_scripts, .github, config, fleet-hooks, docs/project, the Dockerfile, or Python dependency policy files."
 
   # â”€â”€ Fleet-wide CI health gate (issue #154) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   ci-health-check:
