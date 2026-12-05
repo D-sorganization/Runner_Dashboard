@@ -18,6 +18,8 @@ from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
+
 # GitHub's dequeue reason for a failing queue check. ``failed_checks`` stays a
 # generic bounce (``count_queue_bounces``) so older fixtures keep that gate.
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
@@ -80,7 +82,8 @@ _OWNER_UNBLOCK = re.compile(r"\bowner unblock approved\b", re.IGNORECASE)
 # Sentinel author for the pull-request description. It can set a hold and cannot clear one.
 _PR_DESCRIPTION_AUTHOR = "pr-description"
 # Labels that keep a stale unarmed note or manual dequeue in force.
-_STALE_SIGNAL_HOLD_LABELS = frozenset({"do-not-merge", "needs-canonical-model"})
+# ``do-not-merge`` is the canonical hold; ``needs-canonical-model`` is the local extension.
+_STALE_SIGNAL_HOLD_LABELS = frozenset({MergeShepherdHoldLabel.DO_NOT_MERGE.value, "needs-canonical-model"})
 
 
 def _text(value: object) -> str:
