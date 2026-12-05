@@ -21,7 +21,7 @@ WORKDIR /app
 # Install system dependencies (curl needed for HEALTHCHECK). Keep the Debian
 # OpenSSL and curl package sets exact and non-overridable so resolution fails
 # closed if Debian's fixed security versions are unavailable. Pin expat as well.
-RUN OPENSSL_DEBIAN_SECURITY_VERSION='3.5.7-1~deb13u3' \
+RUN OPENSSL_DEBIAN_SECURITY_VERSION='3.5.10-1~deb13u1' \
     && CURL_DEBIAN_SECURITY_VERSION='8.14.1-2+deb13u7' \
     && apt-get update && apt-get install -y --no-install-recommends \
     curl="${CURL_DEBIAN_SECURITY_VERSION}" \
