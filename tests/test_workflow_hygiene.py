@@ -1002,6 +1002,21 @@ def test_merge_group_runs_single_test_shard_with_coverage() -> None:
     assert "--cov-report=xml" in run
 
 
+def test_tests_job_timeout_minutes_allows_artifact_upload() -> None:
+    """tests job must have timeout >= 25 min so artifact upload is never killed (#4910).
+
+    The merge_group job ran all 18 k tests in 19m45s and was evicted because
+    timeout-minutes was exactly 20, leaving no headroom for coverage upload.
+    """
+    timeout = _ci_jobs()["tests"]["timeout-minutes"]
+    assert isinstance(timeout, int), "tests job timeout-minutes must be an integer"
+    assert timeout >= 25, (
+        f"tests job timeout-minutes={timeout} is too low; "
+        "set it to at least 25 (recommend 30) so artifact upload is not killed "
+        "after a full-suite run (#4910)"
+    )
+
+
 @pytest.mark.parametrize("job_id", ["quality-gate", "tests-required"])
 def test_required_aggregates_report_on_every_event(job_id: str) -> None:
     from scripts.check_required_checks_drift import check_job_fails_closed
