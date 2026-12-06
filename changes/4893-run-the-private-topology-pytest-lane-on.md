@@ -9,4 +9,3 @@ it relied on the watchdog daemon thread snapshotting the orphan within the fake 
 lifetime and on a 3 s verdict deadline. The test now synchronises on the parent reporting the orphan
 pid and on the watchdog having tracked it before the leader is terminated, so the same invariant is
 covered without the sub-second race.
-
