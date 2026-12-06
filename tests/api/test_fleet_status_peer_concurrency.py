@@ -54,7 +54,8 @@ async def test_fetch_peer_pool_classifies_unreachable_as_offline(monkeypatch: py
 
 @pytest.mark.asyncio
 async def test_fetch_peer_pool_presents_fleet_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """#4850: with fleet reads fail-closed, the hub's own peer probe must authenticate."""
+    """With a fleet token configured, the hub's peer probe must present it so
+    token-gated peers are not marked offline (#4850)."""
     captured: dict[str, object] = {}
 
     class _Recorder:

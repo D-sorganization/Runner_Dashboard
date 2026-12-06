@@ -120,11 +120,11 @@ def _upstream_error(status: int, body: object, upstream_name: str, retry_after: 
 def fleet_auth_headers() -> dict[str, str]:
     """Bearer header for intra-fleet calls; empty when HUB_FLEET_TOKEN is unset.
 
-    Since #4850 the hub-side fleet reads fail closed without credentials, so
-    every direct fleet call must present the shared token when one is
-    configured (see docs/runbooks/hub-credentials.md). Surrounding whitespace
-    is removed so the header matches ``require_fleet_peer``; a whitespace-only
-    value is unset.
+    Gated fleet routes enforce the trust boundary whenever a token is
+    configured, so every direct fleet call (proxies and the hub's peer-status
+    probes) must present the shared token (see docs/runbooks/hub-credentials.md).
+    Surrounding whitespace is removed so the header matches the trimmed inbound
+    ``require_fleet_peer`` compare; a whitespace-only value is unset (#4850).
     """
     token = os.environ.get("HUB_FLEET_TOKEN", "").strip()
     return {"Authorization": f"Bearer {token}"} if token else {}

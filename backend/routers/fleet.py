@@ -295,10 +295,9 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
 async def get_fleet_status(request: Request, response: Response, exclude_pools: bool = False):
     """Get full system metrics state for all machines in the fleet network.
 
-    Gated by require_fleet_peer (#922, fail-closed since #4850): callers must
-    present a valid principal or the fleet bearer token; with no
-    HUB_FLEET_TOKEN configured the route answers 401 — fleet reads are no
-    longer tailnet-public.
+    Gated by require_fleet_peer (#922): when HUB_FLEET_TOKEN is set on this node,
+    callers must present a valid principal or the fleet bearer token; otherwise
+    (no token configured) fleet reads remain tailnet-public.
     """
     if not exclude_pools and should_proxy_fleet_to_hub(request):
         return await proxy_to_hub(request)

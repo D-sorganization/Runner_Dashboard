@@ -797,12 +797,59 @@ def require_fleet_peer(
       - it is a credential-free GET/HEAD from a real loopback peer with the
         existing loopback-auth flag enabled and a fleet-readable principal.
 
-    Unauthenticated callers receive 401 even when the fleet token is unset.
-    Surrounding whitespace on the configured token is ignored, and a
-    whitespace-only token is unset, matching ``fleet_auth_headers``.
+    Policy decision (documented in docs/runbooks/hub-credentials.md): when
+    ``HUB_FLEET_TOKEN`` is UNSET on this node, non-coordination fleet reads stay
+    tailnet-public so single-node telemetry keeps working. Coordination reads use
+    :func:`require_coordination_reader` and fail closed instead (#4850). When the
+    token IS set, the fleet trust boundary is enforced and an unauthenticated
+    caller gets 401. Reversing that split needs an owner ruling; until one is
+    recorded, main's policy is the contract.
+
+    Surrounding whitespace on the configured token is ignored on both sides of
+    the compare, and a whitespace-only token is unset, matching
+    ``fleet_auth_headers`` (#4850).
 
     Returns a short principal/peer label for logging; never the token itself.
     """
+    return _authenticate_fleet_peer(
+        request,
+        header_token,
+        cookie_token,
+        allow_anonymous_when_unset=True,
+    )
+
+
+def require_coordination_reader(
+    request: Request,
+    header_token: str | None = Depends(auth_header),
+    cookie_token: str | None = Depends(auth_cookie),
+) -> str:
+    """Authenticate a coordination read. Fail closed when the fleet token is unset.
+
+    Claims, jobs, sessions, inbox, and briefings are not tailnet-public telemetry.
+    An unauthenticated caller is rejected even when ``HUB_FLEET_TOKEN`` is missing.
+    A configured token still uses the same fleet-peer contract as
+    :func:`require_fleet_peer`. Loopback dev readers and principals with fleet
+    read scope remain accepted.
+
+    Returns a short principal/peer label for logging; never the token itself.
+    """
+    return _authenticate_fleet_peer(
+        request,
+        header_token,
+        cookie_token,
+        allow_anonymous_when_unset=False,
+    )
+
+
+def _authenticate_fleet_peer(
+    request: Request,
+    header_token: str | None,
+    cookie_token: str | None,
+    *,
+    allow_anonymous_when_unset: bool,
+) -> str:
+    """Shared fleet-reader decision for telemetry and coordination routes."""
     hub_token = _hub_fleet_token()
 
     principal = _resolve_principal_optional(request, header_token)
@@ -822,20 +869,18 @@ def require_fleet_peer(
     if loopback_principal is not None:
         return f"principal:{loopback_principal.id}"
 
+    # No token configured → telemetry stays tailnet-public; coordination does not.
+    if not hub_token:
+        if allow_anonymous_when_unset:
+            return "anonymous:tailnet"
+        raise HTTPException(status_code=401, detail="Fleet authentication required")
+
+    # Token configured → require a constant-time match of the fleet bearer token.
     presented = _presented_bearer(header_token)
-    if hub_token and presented and hmac.compare_digest(presented, hub_token):
+    if presented and hmac.compare_digest(presented, hub_token):
         return "fleet-peer"
 
     raise HTTPException(status_code=401, detail="Fleet authentication required")
-
-
-def require_coordination_reader(
-    request: Request,
-    header_token: str | None = Depends(auth_header),
-    cookie_token: str | None = Depends(auth_cookie),
-) -> str:
-    """Authenticate a coordination read using the fleet-read policy."""
-    return require_fleet_peer(request, header_token, cookie_token)
 
 
 def require_orchestrator_peer(

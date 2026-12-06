@@ -1,10 +1,11 @@
-"""Shared fleet-peer auth helpers for tests/api (#4850 fail-closed fleet reads).
+"""Shared fleet-peer auth helpers for tests/api (#4850 trim-consistent bearers).
 
-``require_fleet_peer`` answers 401 to unauthenticated callers when
-``HUB_FLEET_TOKEN`` is unset, so payload tests that exercise fleet- or
-coordination-gated reads must present the fleet bearer. Tests that assert the
-anonymous 401/403 perimeter build their own clients and deliberately do not
-use these helpers.
+Payload tests present the fleet bearer so they never depend on the ambient
+``HUB_FLEET_TOKEN``: with a token configured, gated fleet and coordination
+reads require it; with none, coordination reads still fail closed while
+telemetry stays tailnet-public (#4851). Tests that assert the anonymous
+401/403 perimeter build their own clients and deliberately do not use these
+helpers.
 """
 
 from __future__ import annotations

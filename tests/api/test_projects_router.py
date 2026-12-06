@@ -115,9 +115,10 @@ def projects_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[Pa
 def client(projects_env: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:  # noqa: ARG001
     """Bare app with only the projects router (the staff tests do the same).
 
-    Fleet reads present the fleet bearer: since #4850 ``require_fleet_peer``
-    fails closed when no token is configured (the unset-token no-op retired);
-    the structural perimeter is covered by ``test_structural_auth_perimeter.py``.
+    Fleet reads present the fleet bearer so the payload assertions never
+    depend on the ambient token (#4851 keeps unset-token telemetry
+    tailnet-public and coordination reads fail closed); the structural
+    perimeter is covered by ``test_structural_auth_perimeter.py``.
     """
     from fastapi import FastAPI
     from routers import projects as projects_router
