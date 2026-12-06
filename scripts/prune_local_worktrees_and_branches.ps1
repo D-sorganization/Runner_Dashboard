@@ -1,0 +1,545 @@
+<#
+.SYNOPSIS
+    Prune local git worktrees and local branches. Dry-run is the default.
+
+.DESCRIPTION
+    A daily routine passes -Root, a directory of primary checkouts. Without
+    -Apply the script only writes an audit. Apply skips a dirty worktree, a
+    worktree whose path is in use by a live process, any name or path for
+    pr-10507 or pr-10633, the Brick repo, and branches named main, master,
+    gh-pages, release/*, or the checkout's default branch.
+
+    -ProcessSnapshot is a fixture process table. When it is set, the machine
+    is not scanned. The drive root and the user profile are refused before
+    any git command runs.
+
+.PARAMETER Root
+    Directory to scan. Required. Only this directory and its immediate child
+    primary checkouts are considered.
+
+.PARAMETER ProcessSnapshot
+    JSON object {"processes":[{"pid":1,"paths":["D:\\worktree"]}]}.
+
+.PARAMETER AuditPath
+    Optional file that receives the same JSON audit written to stdout.
+
+.PARAMETER Apply
+    Remove eligible linked worktrees and delete eligible merged local
+    branches. Omit it for a dry run.
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$Root,
+
+    [string]$ProcessSnapshot = '',
+
+    [string]$AuditPath = '',
+
+    [switch]$Apply
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -ErrorAction SilentlyContinue) {
+    $Global:PSNativeCommandUseErrorActionPreference = $false
+}
+
+$ProtectedTokens = @('pr-10507', 'pr-10633')
+
+function ConvertTo-JsonString {
+    param([AllowNull()][string]$Value)
+    if ($null -eq $Value) { return 'null' }
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('"')
+    foreach ($char in $Value.ToCharArray()) {
+        switch ($char) {
+            '"' { [void]$builder.Append('\"') }
+            '\' { [void]$builder.Append('\\') }
+            "`n" { [void]$builder.Append('\n') }
+            "`r" { [void]$builder.Append('\r') }
+            "`t" { [void]$builder.Append('\t') }
+            default { [void]$builder.Append($char) }
+        }
+    }
+    [void]$builder.Append('"')
+    return $builder.ToString()
+}
+
+function Write-AuditJson {
+    param(
+        [bool]$DryRun,
+        [string]$RootPath,
+        $Entries
+    )
+    $builder = New-Object System.Text.StringBuilder
+    [void]$builder.Append('{')
+    [void]$builder.Append('"dry_run":')
+    [void]$builder.Append($(if ($DryRun) { 'true' } else { 'false' }))
+    [void]$builder.Append(',"root":')
+    [void]$builder.Append((ConvertTo-JsonString $RootPath))
+    [void]$builder.Append(',"entries":[')
+    $first = $true
+    foreach ($entry in $Entries) {
+        if (-not $first) { [void]$builder.Append(',') }
+        $first = $false
+        [void]$builder.Append('{')
+        [void]$builder.Append('"kind":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Kind))
+        [void]$builder.Append(',"repo":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Repo))
+        [void]$builder.Append(',"path":')
+        if ([string]::IsNullOrEmpty($entry.Path)) { [void]$builder.Append('null') }
+        else { [void]$builder.Append((ConvertTo-JsonString $entry.Path)) }
+        [void]$builder.Append(',"name":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Name))
+        [void]$builder.Append(',"branch":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Branch))
+        [void]$builder.Append(',"action":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Action))
+        [void]$builder.Append(',"reason":')
+        [void]$builder.Append((ConvertTo-JsonString $entry.Reason))
+        [void]$builder.Append(',"pid":')
+        if ($null -eq $entry.ProcessId) { [void]$builder.Append('null') }
+        else { [void]$builder.Append([string][int]$entry.ProcessId) }
+        [void]$builder.Append('}')
+    }
+    [void]$builder.Append(']}')
+    return $builder.ToString()
+}
+
+function Normalize-PathText {
+    param([AllowNull()][string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return '' }
+    try {
+        return [System.IO.Path]::GetFullPath($Value).TrimEnd('\', '/')
+    } catch {
+        return $Value.TrimEnd('\', '/')
+    }
+}
+
+function Test-UnsafeRoot {
+    param([string]$FullPath)
+    $trim = $FullPath.TrimEnd('\', '/')
+    if ($trim -match '^[A-Za-z]:$') { return $true }
+    if ($trim -eq '' -or $trim -eq '/') { return $true }
+    foreach ($candidate in @($env:USERPROFILE, $env:HOME)) {
+        if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+        $homePath = Normalize-PathText $candidate
+        if ($homePath -and $trim.Equals($homePath, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Invoke-Git {
+    param(
+        [string]$Repo,
+        [string[]]$GitArgs
+    )
+    $hook = if ($env:OS -eq 'Windows_NT') { '\\.\NUL' } else { '/dev/null' }
+    $saved = @{}
+    foreach ($name in @('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX')) {
+        if (Test-Path -LiteralPath "Env:$name") {
+            $saved[$name] = (Get-Item -LiteralPath "Env:$name").Value
+            Remove-Item -LiteralPath "Env:$name"
+        }
+    }
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try {
+        $output = & git -c core.fsmonitor=false -c "core.hooksPath=$hook" -C $Repo @GitArgs 2>&1
+        $code = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previous
+        foreach ($name in @($saved.Keys)) {
+            Set-Item -LiteralPath "Env:$name" -Value $saved[$name]
+        }
+    }
+    $text = (@($output) | ForEach-Object { "$_" }) -join "`n"
+    return [pscustomobject]@{ Code = $code; Text = $text }
+}
+
+function Test-PrimaryCheckout {
+    param([string]$Path)
+    $gitPath = Join-Path $Path '.git'
+    return Test-Path -LiteralPath $gitPath -PathType Container
+}
+
+function Get-PrimaryRepos {
+    param([string]$RootPath)
+    $found = New-Object System.Collections.Generic.List[string]
+    if (Test-PrimaryCheckout $RootPath) { $found.Add((Normalize-PathText $RootPath)) }
+    foreach ($child in @(Get-ChildItem -LiteralPath $RootPath -Force -Directory -ErrorAction SilentlyContinue)) {
+        if (Test-PrimaryCheckout $child.FullName) { $found.Add((Normalize-PathText $child.FullName)) }
+    }
+    return ,$found
+}
+
+function Test-BrickRepo {
+    param([string]$Repo)
+    $leaf = Split-Path -Leaf $Repo
+    if ($leaf.Equals('Brick', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    $remote = Invoke-Git $Repo @('remote', 'get-url', 'origin')
+    if ($remote.Code -eq 0) {
+        $url = $remote.Text.Trim()
+        if ($url -match '(?i)[/:]Brick(\.git)?$') { return $true }
+    }
+    return $false
+}
+
+function Test-ProtectedToken {
+    param(
+        [AllowNull()][string]$PathValue,
+        [AllowNull()][string]$BranchValue
+    )
+    $segments = @()
+    if ($PathValue) { $segments += @($PathValue -split '[\\/]+') }
+    if ($BranchValue) { $segments += @($BranchValue -split '[\\/]+') }
+    foreach ($segment in $segments) {
+        if ([string]::IsNullOrWhiteSpace($segment)) { continue }
+        foreach ($token in $ProtectedTokens) {
+            if ($segment.IndexOf($token, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Test-ProtectedBranchName {
+    param(
+        [AllowNull()][string]$Name,
+        [AllowNull()][string]$DefaultBranch
+    )
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $lower = $Name.ToLowerInvariant()
+    if ($lower -eq 'main' -or $lower -eq 'master' -or $lower -eq 'gh-pages') { return $true }
+    if ($lower.StartsWith('release/')) { return $true }
+    if ($DefaultBranch -and $lower -eq $DefaultBranch.ToLowerInvariant()) { return $true }
+    return $false
+}
+
+function Get-DefaultBranch {
+    param([string]$Repo)
+    $head = Invoke-Git $Repo @('symbolic-ref', '--short', 'HEAD')
+    if ($head.Code -eq 0 -and -not [string]::IsNullOrWhiteSpace($head.Text)) {
+        return $head.Text.Trim()
+    }
+    return ''
+}
+
+function Get-WorktreeRows {
+    param([string]$Repo)
+    $rows = New-Object System.Collections.Generic.List[object]
+    $listed = Invoke-Git $Repo @('worktree', 'list', '--porcelain')
+    if ($listed.Code -ne 0) { return ,$rows }
+    $text = $listed.Text -replace "`r", ''
+    foreach ($block in @($text -split "`n`n")) {
+        if ([string]::IsNullOrWhiteSpace($block)) { continue }
+        $path = ''
+        $branch = ''
+        $bare = $false
+        $locked = $false
+        foreach ($line in @($block -split "`n")) {
+            if ($line.StartsWith('worktree ')) { $path = $line.Substring(9).Trim() }
+            elseif ($line -eq 'bare') { $bare = $true }
+            elseif ($line -eq 'locked' -or $line.StartsWith('locked ')) { $locked = $true }
+            elseif ($line.StartsWith('branch ')) {
+                $ref = $line.Substring(7).Trim()
+                if ($ref.StartsWith('refs/heads/')) { $branch = $ref.Substring(11) }
+            }
+        }
+        if ($bare -or [string]::IsNullOrWhiteSpace($path)) { continue }
+        $rows.Add([pscustomobject]@{
+            Path   = (Normalize-PathText $path)
+            Branch = $branch
+            Locked = $locked
+        })
+    }
+    return ,$rows
+}
+
+function Get-BranchNames {
+    param([string]$Repo)
+    $names = New-Object System.Collections.Generic.List[string]
+    $listed = Invoke-Git $Repo @('for-each-ref', '--format=%(refname:short)', 'refs/heads')
+    if ($listed.Code -ne 0) { return ,$names }
+    foreach ($line in @(($listed.Text -replace "`r", '') -split "`n")) {
+        $trim = $line.Trim()
+        if ($trim) { $names.Add($trim) }
+    }
+    return ,$names
+}
+
+function Test-DirtyWorktree {
+    param([string]$Worktree)
+    $status = Invoke-Git $Worktree @('status', '--porcelain')
+    if ($status.Code -ne 0) { return $true }
+    return -not [string]::IsNullOrWhiteSpace($status.Text)
+}
+
+function Test-MergedBranch {
+    param(
+        [string]$Repo,
+        [string]$Branch,
+        [string]$DefaultBranch
+    )
+    if ([string]::IsNullOrWhiteSpace($DefaultBranch)) { return $false }
+    $merged = Invoke-Git $Repo @('merge-base', '--is-ancestor', $Branch, $DefaultBranch)
+    return $merged.Code -eq 0
+}
+
+function Read-ProcessSnapshot {
+    param([string]$SnapshotPath)
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ([string]::IsNullOrWhiteSpace($SnapshotPath)) { return ,$rows }
+    if (-not (Test-Path -LiteralPath $SnapshotPath -PathType Leaf)) {
+        throw "process snapshot does not exist"
+    }
+    $data = [System.IO.File]::ReadAllText($SnapshotPath) | ConvertFrom-Json
+    $procs = @()
+    if ($null -ne $data.processes) { $procs = @($data.processes) }
+    foreach ($proc in $procs) {
+        if ($null -eq $proc) { continue }
+        $paths = New-Object System.Collections.Generic.List[string]
+        if ($null -ne $proc.paths) {
+            foreach ($path in @($proc.paths)) {
+                if ($path) { $paths.Add([string]$path) }
+            }
+        }
+        $processId = $proc.PSObject.Properties['pid'].Value
+        $rows.Add([pscustomobject]@{
+            ProcessId = [int]$processId
+            Paths     = $paths
+            Haystack  = ''
+        })
+    }
+    return ,$rows
+}
+
+function Get-OsProcessRecords {
+    $rows = New-Object System.Collections.Generic.List[object]
+    if ($env:OS -ne 'Windows_NT') { return ,$rows }
+    $cim = @(Get-CimInstance -ClassName Win32_Process -ErrorAction SilentlyContinue)
+    foreach ($proc in $cim) {
+        if ($null -eq $proc -or $null -eq $proc.ProcessId) { continue }
+        $paths = New-Object System.Collections.Generic.List[string]
+        if ($proc.ExecutablePath) { $paths.Add([string]$proc.ExecutablePath) }
+        $rows.Add([pscustomobject]@{
+            ProcessId = [int]$proc.ProcessId
+            Paths     = $paths
+            Haystack  = [string]$proc.CommandLine
+        })
+    }
+    return ,$rows
+}
+
+function Find-LivePid {
+    param(
+        [string]$Worktree,
+        $Processes
+    )
+    $target = Normalize-PathText $Worktree
+    if (-not $target) { return $null }
+    $prefix = $target + [System.IO.Path]::DirectorySeparatorChar
+    foreach ($proc in $Processes) {
+        if ($null -eq $proc) { continue }
+        foreach ($candidate in $proc.Paths) {
+            $path = Normalize-PathText ([string]$candidate)
+            if (-not $path) { continue }
+            if ($path.Equals($target, [System.StringComparison]::OrdinalIgnoreCase)) { return [int]$proc.ProcessId }
+            if ($path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) { return [int]$proc.ProcessId }
+        }
+        $haystack = [string]$proc.Haystack
+        if ([string]::IsNullOrWhiteSpace($haystack)) { continue }
+        $index = $haystack.IndexOf($target, [System.StringComparison]::OrdinalIgnoreCase)
+        if ($index -lt 0) { continue }
+        $after = $index + $target.Length
+        if ($after -ge $haystack.Length) { return [int]$proc.ProcessId }
+        $next = $haystack[$after]
+        if ($next -eq '\' -or $next -eq '/' -or $next -eq '"' -or $next -eq "'" -or $next -eq ' ') {
+            return [int]$proc.ProcessId
+        }
+    }
+    return $null
+}
+
+function New-AuditEntry {
+    param(
+        [string]$Kind,
+        [string]$RepoName,
+        [AllowNull()][string]$Path,
+        [string]$Name,
+        [string]$Branch,
+        [string]$Action,
+        [string]$Reason,
+        $ProcessId,
+        [string]$RepoPath
+    )
+    return [pscustomobject]@{
+        Kind      = $Kind
+        Repo      = $RepoName
+        Path      = $Path
+        Name      = $Name
+        Branch    = $Branch
+        Action    = $Action
+        Reason    = $Reason
+        ProcessId = $ProcessId
+        RepoPath  = $RepoPath
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Root) -or -not (Test-Path -LiteralPath $Root -PathType Container)) {
+    [Console]::Error.WriteLine('prune: Root must be an existing directory')
+    exit 2
+}
+$fullRoot = Normalize-PathText $Root
+if (Test-UnsafeRoot $fullRoot) {
+    [Console]::Error.WriteLine('prune: Root is refused')
+    exit 2
+}
+if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
+    [Console]::Error.WriteLine('prune: git is not available')
+    exit 2
+}
+
+try {
+    if ([string]::IsNullOrWhiteSpace($ProcessSnapshot)) {
+        $processes = Get-OsProcessRecords
+    } else {
+        $processes = Read-ProcessSnapshot $ProcessSnapshot
+    }
+} catch {
+    [Console]::Error.WriteLine('prune: process snapshot is unreadable')
+    exit 2
+}
+
+$entries = New-Object System.Collections.Generic.List[object]
+foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
+    $repoName = Split-Path -Leaf $repo
+    $defaultBranch = Get-DefaultBranch $repo
+    $worktrees = Get-WorktreeRows $repo
+    $branchNames = Get-BranchNames $repo
+    if (Test-BrickRepo $repo) {
+        foreach ($row in $worktrees) {
+            $entries.Add((New-AuditEntry 'worktree' $repoName $row.Path (Split-Path -Leaf $row.Path) $row.Branch 'skip' 'brick' $null $repo))
+        }
+        foreach ($name in $branchNames) {
+            $entries.Add((New-AuditEntry 'branch' $repoName $null $name $name 'skip' 'brick' $null $repo))
+        }
+        continue
+    }
+
+    $classified = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $worktrees) {
+        $leaf = Split-Path -Leaf $row.Path
+        $processId = $null
+        $action = 'pending'
+        $reason = 'eligible'
+        if (Test-ProtectedToken $row.Path $row.Branch) {
+            $action = 'skip'
+            $reason = 'protected'
+        } elseif (Test-ProtectedBranchName $row.Branch $defaultBranch) {
+            $action = 'skip'
+            $reason = 'protected_branch'
+        } elseif ($row.Locked) {
+            $action = 'skip'
+            $reason = 'locked'
+        } elseif (Test-PrimaryCheckout $row.Path) {
+            $action = 'skip'
+            $reason = 'primary'
+        } elseif (Test-DirtyWorktree $row.Path) {
+            $action = 'skip'
+            $reason = 'dirty'
+        } else {
+            $processId = Find-LivePid $row.Path $processes
+            if ($null -ne $processId) {
+                $action = 'skip'
+                $reason = 'live_pid'
+            }
+        }
+        $classified.Add((New-AuditEntry 'worktree' $repoName $row.Path $leaf $row.Branch $action $reason $processId $repo))
+    }
+
+    $held = @{}
+    foreach ($entry in $classified) {
+        if ($entry.Action -eq 'skip' -and $entry.Branch) { $held[$entry.Branch] = $true }
+    }
+
+    $branchEntries = New-Object System.Collections.Generic.List[object]
+    foreach ($name in $branchNames) {
+        $action = 'pending'
+        $reason = 'eligible'
+        if (Test-ProtectedToken $null $name) {
+            $action = 'skip'
+            $reason = 'protected'
+        } elseif (Test-ProtectedBranchName $name $defaultBranch) {
+            $action = 'skip'
+            $reason = 'protected_branch'
+        } elseif ($held.ContainsKey($name)) {
+            $action = 'skip'
+            $reason = 'checked_out'
+        } elseif (-not (Test-MergedBranch $repo $name $defaultBranch)) {
+            $action = 'skip'
+            $reason = 'unmerged'
+        }
+        $branchEntries.Add((New-AuditEntry 'branch' $repoName $null $name $name $action $reason $null $repo))
+    }
+
+    if (-not $Apply) {
+        foreach ($entry in $classified) {
+            if ($entry.Action -eq 'pending') {
+                $entry.Action = 'would_prune'
+                $entry.Reason = 'eligible'
+            }
+        }
+        foreach ($entry in $branchEntries) {
+            if ($entry.Action -eq 'pending') {
+                $entry.Action = 'would_prune'
+                $entry.Reason = 'eligible'
+            }
+        }
+    } else {
+        foreach ($entry in $classified) {
+            if ($entry.Action -ne 'pending') { continue }
+            $removed = Invoke-Git $entry.RepoPath @('worktree', 'remove', '--', $entry.Path)
+            if ($removed.Code -eq 0) {
+                $entry.Action = 'pruned'
+                $entry.Reason = 'eligible'
+            } else {
+                $entry.Action = 'skip'
+                $entry.Reason = 'error'
+                if ($entry.Branch) { $held[$entry.Branch] = $true }
+            }
+        }
+        foreach ($entry in $branchEntries) {
+            if ($entry.Action -ne 'pending') { continue }
+            if ($held.ContainsKey($entry.Name)) {
+                $entry.Action = 'skip'
+                $entry.Reason = 'checked_out'
+                continue
+            }
+            $deleted = Invoke-Git $entry.RepoPath @('branch', '-d', '--', $entry.Name)
+            if ($deleted.Code -eq 0) {
+                $entry.Action = 'pruned'
+                $entry.Reason = 'eligible'
+            } else {
+                $entry.Action = 'skip'
+                $entry.Reason = 'error'
+            }
+        }
+    }
+
+    foreach ($entry in $classified) { $entries.Add($entry) }
+    foreach ($entry in $branchEntries) { $entries.Add($entry) }
+}
+
+$json = Write-AuditJson -DryRun (-not $Apply) -RootPath $fullRoot -Entries $entries
+if (-not [string]::IsNullOrWhiteSpace($AuditPath)) {
+    $utf8 = New-Object System.Text.UTF8Encoding $false
+    [System.IO.File]::WriteAllText($AuditPath, $json, $utf8)
+}
+[Console]::Out.WriteLine($json)
+exit 0
