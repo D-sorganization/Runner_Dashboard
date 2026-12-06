@@ -102,11 +102,39 @@ def test_rejects_invalid_inputs_before_fetch(repo: str, model: str) -> None:
         ("", {"codex"}),  # unauthenticated provider: refuse, never trust the body
         ("other", {"codex"}),  # principal kind outside the provider map
         ("claude", set()),  # author family unknown: independence unprovable
+        ("claude", {"fleet", "codex"}),  # shared fleet bot + a forged codex trailer (#4900 FIX-NEEDED)
+        ("claude", {"fleet", "gemini"}),  # shared fleet bot beside another lane, no trailer
+        ("grok", {"fleet", "claude"}),  # any CLI lane can push under the shared bot login
+        ("codex", {"fleet"}),  # the shared bot alone proves no author family at all
     ],
 )
 def test_refuses_a_reviewer_not_independent_of_the_author(reviewer: str, authors: set[str]) -> None:
     with pytest.raises(PermissionError):
         _accept(reviewer_provider=reviewer, author_providers=lambda *_: frozenset(authors), publish=_never)
+
+
+def test_shared_fleet_bot_provenance_refuses_the_pass_end_to_end() -> None:
+    """The reviewer's clearing check: general-bot commits plus an ``Agent-Id`` trailer never publish."""
+    for messages, logins, reviewer in (
+        (["feat: intake\n\nAgent-Id: codex"], ["d-sorggeneralagent[bot]"], "claude"),
+        (["merge main"], ["d-sorggeneralagent[bot]", "d-sorggeminiagent[bot]"], "claude"),
+        (["merge main"], ["d-sorggeneralagent[bot]", "d-sorgclaudeagent[bot]"], "grok"),
+    ):
+        provenance = pull_provenance_providers("Runner_Dashboard", 4858, _probe(messages, logins))
+        with pytest.raises(PermissionError):
+            _accept(
+                reviewer_provider=reviewer,
+                author_providers=lambda *_a, _p=provenance: _p,
+                publish=_never,
+            )
+
+
+def test_route_refuses_shared_fleet_bot_provenance_403(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(staff_review_arm, "fetch_pull_head_sha", lambda *_: HEAD)
+    monkeypatch.setattr(staff_review_arm, "pull_author_providers", lambda *_: frozenset({"fleet", "gemini"}))
+    monkeypatch.setattr(staff_review_arm, "publish_independent_exact_head_verdict", _never)
+    with _client() as client:
+        assert client.post(ROUTE, json=PAYLOAD).status_code == 403
 
 
 def test_route_posts_the_receipt_with_the_principal_provider(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -146,6 +174,6 @@ def test_provenance_unions_every_trailer_and_app_login() -> None:
     messages = ["fix\n\nAgent-Id: codex", "chore\n\nAgent-Id: qwen-og-1", "merge main"]
     logins = ["d-sorggeneralagent[bot]", "d-sorgclaudeagent[bot]", "web-flow", "d-sorggeminiagent"]
     found = pull_provenance_providers("Runner_Dashboard", 1, _probe(messages, logins))
-    assert found == {"codex", "qwen", "claude", "gemini"}
+    assert found == {"codex", "qwen", "claude", "gemini", "fleet"}
     with pytest.raises(PermissionError):  # a history longer than one page is refused, never truncated
         pull_provenance_providers("Runner_Dashboard", 1, _probe(["x"] * 100, []))

@@ -12,7 +12,7 @@ from staff.independent_exact_head_verdict import (
     parse_independent_exact_head_staff_result,
     validate_independent_verdict_against_run,
 )
-from staff.review import PROVIDER_FAMILY, canonical_author_provider
+from staff.review import PROVIDER_FAMILY, SHARED_FLEET_PROVIDER, canonical_author_provider
 
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]{1,100}$")
 _MODEL_RE = re.compile(r"^[A-Za-z0-9._:+-]{1,80}$")
@@ -69,9 +69,11 @@ def accept_direct_cli_verdict(
     Pre: ``repo`` is this org's slug, ``reviewer_model`` one token, ``result_line`` holds
     ``STAFF_RESULT: independent_review PASS|FIX-NEEDED #N @sha`` (else ``ValueError``).
     ``reviewer_provider`` is the authenticated principal's, never the body's; its family must
-    be known and absent from ``author_providers`` (all PR provenance, read between two live heads),
-    else ``PermissionError``: the hub login has no family, so a same-family PASS launders a
-    self-review. A live head other than ``@sha``, before or after, raises ``VerdictContextMismatch``.
+    be known, absent from ``author_providers`` (all PR provenance, read between two live heads)
+    and the PR must carry no ``SHARED_FLEET_PROVIDER`` login — every CLI lane can push under that
+    one App account, so a family comparison cannot prove independence on it. Either case raises
+    ``PermissionError``: the hub login has no family, so a same-family PASS launders a self-review.
+    A live head other than ``@sha``, before or after, raises ``VerdictContextMismatch``.
     Post: ``publish`` ran once with the live head and ``seat="direct-cli"``; never armed.
     """
     slug = _repository_slug(repo)
@@ -90,7 +92,11 @@ def accept_direct_cli_verdict(
         head = str(fetch_head(slug, parsed.pr_number) or "").strip().lower()
         validate_independent_verdict_against_run(parsed, expected_pr_number=parsed.pr_number, expected_head_sha=head)
         if not live:
-            live, author_families = head, {_provider_family(p) for p in author_providers(slug, parsed.pr_number)} - {""}
+            live = head
+            provenance = author_providers(slug, parsed.pr_number)
+            if SHARED_FLEET_PROVIDER in provenance:
+                raise PermissionError("shared fleet App login authored the PR, so independence is unprovable")
+            author_families = {_provider_family(p) for p in provenance} - {""}
             if not author_families or reviewer_family in author_families:
                 raise PermissionError("reviewer is not provably independent of the PR author's provider family")
     publish(

@@ -53,6 +53,12 @@ PROVIDER_FAMILY: dict[str, str] = {
     "grok-chat": "xai",  # legacy author ids on pre-registry runs
 }
 
+# ``_login_provider``'s answer for ``d-sorggeneralagent[bot]``: one App account that several CLI
+# lanes push under, so it names no single vendor family. It is deliberately absent from
+# ``PROVIDER_FAMILY`` and still counts as PR provenance: its presence means the author's family
+# cannot be attributed, which fails closed instead of laundering a self-review (#4900).
+SHARED_FLEET_PROVIDER = "fleet"
+
 # Alternates must be CLI-accepted ids or aliases; a provider without an entry reviews on its default model.
 ALTERNATE_MODELS: dict[str, str] = {
     "claude": "haiku",
@@ -301,9 +307,11 @@ def detect_author_provider(
 
 
 def pull_provenance_providers(repo: str, pr_number: int, probe: Any) -> frozenset[str]:
-    """Every ``PROVIDER_FAMILY`` provider on the PR: all ``Agent-Id`` trailers plus every fleet App login.
+    """Every ``PROVIDER_FAMILY`` provider on the PR, plus ``SHARED_FLEET_PROVIDER`` for the shared bot.
 
-    Author-written text only adds providers, so a forged trailer cannot hide the lane's own login.
+    Trailers and fleet App logins are read together: author-written text only adds providers, so a
+    forged trailer cannot hide the lane's own login. Unresolvable logins (a human, ``web-flow``) name
+    no provider and are dropped; the shared fleet bot is kept because callers must fail closed on it.
     Raises ``PermissionError`` when the history is too long to read whole.
     """
     from coordination.merge_shepherd_exact_head import _login_provider  # noqa: PLC0415
@@ -313,7 +321,7 @@ def pull_provenance_providers(repo: str, pr_number: int, probe: Any) -> frozense
         raise PermissionError("PR commit history is too long to prove reviewer independence")
     found = {canonical_author_provider(t.lower()) for m in messages for t in _TRAILER_RE.findall(m)}
     found |= {_login_provider(login) for login in logins}
-    return frozenset(p for p in found if p in PROVIDER_FAMILY)
+    return frozenset(p for p in found if p in PROVIDER_FAMILY or p == SHARED_FLEET_PROVIDER)
 
 
 def is_same_provider_review(prompt: str) -> bool:
