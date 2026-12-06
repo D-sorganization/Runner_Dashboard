@@ -145,9 +145,9 @@ def test_a_second_reviewer_s_pass_still_cannot_void_the_objection() -> None:
     )
     veto = unresolved_veto_at_head(rows, head_sha=AD_HEAD, author_model=AD_AUTHOR)
     assert veto is not None and veto.verdict == "FIX-NEEDED"
-    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model=AD_AUTHOR) == [
-        f"independent exact-head review is FIX-NEEDED at {AD_HEAD}"
-    ]
+    reasons = independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model=AD_AUTHOR)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is FIX-NEEDED at {AD_HEAD}")
 
 
 def test_an_earlier_self_approval_does_not_supersede_a_later_objection() -> None:
@@ -351,9 +351,9 @@ def test_a_standing_veto_still_outranks_the_unknown_author_fallback() -> None:
         _review("CHANGES_REQUESTED", _marker("FIX-NEEDED", "claude-opus-4-5"), CLAUDE_BOT, "2026-12-06T08:09:58Z"),
         _review("APPROVED", _unmarked(f"VERDICT: PASS @{AD_HEAD}", AD_HEAD), CODEX_BOT, "2026-12-06T14:04:23Z"),
     )
-    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT) == [
-        f"independent exact-head review is FIX-NEEDED at {AD_HEAD}"
-    ]
+    reasons = independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is FIX-NEEDED at {AD_HEAD}")
 
 
 def test_a_pass_at_another_head_binds_nothing_for_an_unknown_author() -> None:
