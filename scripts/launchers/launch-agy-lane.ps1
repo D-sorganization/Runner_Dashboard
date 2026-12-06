@@ -1,5 +1,5 @@
 <#
-launch-agy-lane.ps1 - Launch a headless Antigravity CLI (`agy`) or `/swarm` lane on DeskComputer
+launch-agy-lane.ps1 - Launch a headless Antigravity CLI (`agy`) or `/swarm` lane on the hub host
 via WSL Ubuntu-22.04. Tracked natively by fleet-cli-inventory.ps1.
 #>
 param(
@@ -15,12 +15,13 @@ $ErrorActionPreference = 'Stop'
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
+$HostTag = $env:COMPUTERNAME.ToLower()
 $activeAgy = 0
 $liveProcs = @{}
 foreach ($p in (Get-CimInstance Win32_Process | Select-Object ProcessId, CreationDate, CommandLine)) {
     $liveProcs[[int]$p.ProcessId] = $p
 }
-foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter 'agy-cli-deskcomputer-*' -ErrorAction SilentlyContinue) {
+foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "agy-cli-$HostTag-*" -ErrorAction SilentlyContinue) {
     $sf = Join-Path $d.FullName 'state.json'
     if (-not (Test-Path $sf)) { continue }
     try {
@@ -66,7 +67,7 @@ function Convert-ToWslPath([string]$WinPath) {
 
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $rand = ([guid]::NewGuid().ToString('N')).Substring(0, 4)
-$SessionId = "agy-cli-deskcomputer-$ts-$rand"
+$SessionId = "agy-cli-$HostTag-$ts-$rand"
 $SessDir = Join-Path $StateRoot $SessionId
 New-Item -ItemType Directory -Path $SessDir -Force | Out-Null
 
@@ -135,7 +136,7 @@ $meta = [ordered]@{
     lane = $Lane
     provider = 'agy'
     model = $displayModel
-    host = 'deskcomputer'
+    host = $HostTag
     pid = $procId
     workdir = $WorkDir
     started_at = $nowIso

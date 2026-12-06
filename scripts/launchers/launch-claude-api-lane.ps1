@@ -1,5 +1,5 @@
 <#
-launch-claude-api-lane.ps1 - Launch a headless Claude CLI lane on DeskComputer billed to
+launch-claude-api-lane.ps1 - Launch a headless Claude CLI lane on the hub host billed to
 RD_ANTHROPIC_API_KEY (platform.claude.com organization credits) using cheap Sonnet (claude-sonnet-4-6).
 Never writes the API key to disk; loads it in memory inside the child runner process and pipes
 all output through rd_session_redact.ps1. Tracked natively by fleet-cli-inventory.ps1.
@@ -16,6 +16,7 @@ $ErrorActionPreference = 'Stop'
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
+$HostTag = $env:COMPUTERNAME.ToLower()
 $RedactScript = 'C:\Users\diete\.agents\rd-session\rd_session_redact.ps1'
 $FleetGh = Join-Path $env:USERPROFILE '.claude\fleet-gh\bin'
 if (-not (Test-Path (Join-Path $FleetGh 'gh.cmd'))) { throw "Fleet gh wrapper missing at $FleetGh" }
@@ -29,7 +30,7 @@ if (-not $claudeExe) {
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $rand = [Guid]::NewGuid().ToString('N').Substring(0, 4)
-$sid = "claude-api-deskcomputer-$stamp-$rand"
+$sid = "claude-api-$HostTag-$stamp-$rand"
 $dir = Join-Path $StateRoot $sid
 New-Item -ItemType Directory -Path $dir -Force | Out-Null
 
@@ -40,7 +41,7 @@ $promptLines = @(
     "- Work ONLY in a clean git worktree created from origin/main inside $WorkDir (never touch main checkout or PRs/worktrees pr-10507/pr-10633).",
     "- Engineering: TDD (failing test first), Design by Contract, Law of Demeter, DRY. Run pytest/ruff/mypy on touched files before pushing.",
     "- One issue -> one non-draft PR targeting main, <500 changed lines, zero human reviewer requests. Never self-approve your own head; leave independent review for another provider (e.g. Codex/Grok/Qwen/DeepSeek).",
-    "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick, C3, UD#15585, UD#15592, Brick's Necromatcher PRs).",
+    "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick, C3, UD#15585, UD#15592, node-c's Necromatcher PRs).",
     "- Clean up your temporary worktree after pushing your PR branch.",
     "",
     "OPERATOR FOCUS:",
@@ -85,7 +86,7 @@ $createdAt = if ($createdDt) { $createdDt.ToUniversalTime().ToString('o') } else
 
 $state = [ordered]@{
     session_id = $sid
-    host = "DeskComputer"
+    host = $HostTag
     provider = "claude-api"
     model = $Model
     mode = "continuous"

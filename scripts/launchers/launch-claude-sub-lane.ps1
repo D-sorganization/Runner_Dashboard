@@ -1,5 +1,5 @@
 ﻿<#
-launch-claude-sub-lane.ps1 - Launch a headless Claude CLI lane on DeskComputer using
+launch-claude-sub-lane.ps1 - Launch a headless Claude CLI lane on the hub host using
 subscription-plan OAuth (claude.ai) — explicitly clears ANTHROPIC_API_KEY so it never
 bills exhausted API credits. Tracked natively by fleet-cli-inventory.ps1.
 #>
@@ -16,7 +16,7 @@ $ErrorActionPreference = 'Stop'
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
-# Decision 3A (2026-11-28): Cap concurrent DeskComputer claude-sub lanes to prevent burst rate_limit exits.
+# Decision 3A (2026-11-28): Cap concurrent claude-sub lanes on this host to prevent burst rate_limit exits.
 # Verify real process ownership (CommandLine or CreationDate match) and skip exited sessions so recycled PIDs never false-trip CAP_REACHED.
 $activeSub = 0
 $liveProcs = @{}

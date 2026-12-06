@@ -1,6 +1,9 @@
 """Tests for terse CLI launcher token-economy and output contracts."""
 
+import re
 from pathlib import Path
+
+from private_topology_guard import scan_text_line
 
 LAUNCHERS_DIR = Path(__file__).resolve().parents[2] / "scripts" / "launchers"
 ALL_LAUNCHERS = (
@@ -12,6 +15,7 @@ ALL_LAUNCHERS = (
     "launch-agy-lane.ps1",
 )
 TERSE_CONTRACT = "No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT:"
+SESSION_ID_WITH_HOST_VAR = re.compile(r'^\$(?:sid|SessionId)\s*=\s*"[^"]*\$host', re.IGNORECASE | re.MULTILINE)
 
 
 def test_all_launchers_enforce_terse_output_contract() -> None:
@@ -44,3 +48,14 @@ def test_grok_launcher_uses_utf8_and_filters_thinking_deltas() -> None:
     assert "*>>" not in text
     assert "-Encoding utf8" in text
     assert '"type":"thinking","subtype":"delta"' in text
+
+
+def test_launchers_do_not_ship_private_fleet_topology() -> None:
+    """Host tags come from the environment, never from a hostname tracked in git."""
+    for name in ALL_LAUNCHERS:
+        text = (LAUNCHERS_DIR / name).read_text(encoding="utf-8")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            findings = scan_text_line(line)
+            assert not findings, f"{name}:{lineno} ships private topology: {findings}"
+        assert "COMPUTERNAME" in text, f"{name} must derive its host tag from $env:COMPUTERNAME"
+        assert SESSION_ID_WITH_HOST_VAR.search(text), f"{name} must interpolate its host tag into the session id"

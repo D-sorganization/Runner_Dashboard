@@ -1,5 +1,5 @@
 <#
-launch-codex-lane.ps1 - Launch a headless Codex CLI lane on DeskComputer using
+launch-codex-lane.ps1 - Launch a headless Codex CLI lane on the hub host using
 subscription OAuth. Tracked natively by fleet-cli-inventory.ps1.
 #>
 param(
@@ -14,12 +14,13 @@ $ErrorActionPreference = 'Stop'
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
+$HostTag = $env:COMPUTERNAME.ToLower()
 $activeCodex = 0
 $liveProcs = @{}
 foreach ($p in (Get-CimInstance Win32_Process | Select-Object ProcessId, CreationDate, CommandLine)) {
     $liveProcs[[int]$p.ProcessId] = $p
 }
-foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter 'codex-cli-deskcomputer-*' -ErrorAction SilentlyContinue) {
+foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "codex-cli-$HostTag-*" -ErrorAction SilentlyContinue) {
     $sf = Join-Path $d.FullName 'state.json'
     if (-not (Test-Path $sf)) { continue }
     try {
@@ -57,7 +58,7 @@ if ($MaxConcurrent -gt 0 -and $activeCodex -ge $MaxConcurrent) {
 
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $rand = ([guid]::NewGuid().ToString('N')).Substring(0, 4)
-$SessionId = "codex-cli-deskcomputer-$ts-$rand"
+$SessionId = "codex-cli-$HostTag-$ts-$rand"
 $SessDir = Join-Path $StateRoot $SessionId
 New-Item -ItemType Directory -Path $SessDir -Force | Out-Null
 
@@ -107,7 +108,7 @@ $meta = [ordered]@{
     lane = $Lane
     provider = 'codex'
     model = $Model
-    host = 'deskcomputer'
+    host = $HostTag
     pid = $procId
     workdir = $WorkDir
     started_at = $nowIso

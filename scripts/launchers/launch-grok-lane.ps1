@@ -1,5 +1,5 @@
 <#
-launch-grok-lane.ps1 - Launch a headless hidden Cursor CLI (Grok 4.7) lane on DeskComputer.
+launch-grok-lane.ps1 - Launch a headless hidden Cursor CLI (Grok 4.7) lane on the hub host.
 Tracked natively by fleet-cli-inventory.ps1. Always spawns hidden (ShowWindow = 0).
 #>
 param(
@@ -24,12 +24,13 @@ if (-not (Test-Path -LiteralPath $AgentExe)) {
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
+$HostTag = $env:COMPUTERNAME.ToLower()
 $activeGrok = 0
 $liveProcs = @{}
 foreach ($p in (Get-CimInstance Win32_Process | Select-Object ProcessId, CreationDate, CommandLine)) {
     $liveProcs[[int]$p.ProcessId] = $p
 }
-foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter 'cursor-cli-deskcomputer-*' -ErrorAction SilentlyContinue) {
+foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "cursor-cli-$HostTag-*" -ErrorAction SilentlyContinue) {
     $sf = Join-Path $d.FullName 'state.json'
     if (-not (Test-Path $sf)) { continue }
     try {
@@ -65,7 +66,6 @@ if ($MaxConcurrent -gt 0 -and $activeGrok -ge $MaxConcurrent) {
     exit 2
 }
 
-$HostTag = $env:COMPUTERNAME.ToLower()
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $rand = ([guid]::NewGuid().ToString('N')).Substring(0, 4)
 $SessionId = "cursor-cli-$HostTag-$ts-$rand"
