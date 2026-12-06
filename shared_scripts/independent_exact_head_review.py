@@ -113,6 +113,8 @@ class IndependentHeadReview:
     created_at: str
     html_url: str = ""
     reviewer_login: str = ""
+    source_id: str = ""
+    source_snippet: str = ""
 
 
 def normalize_model_token(value: str) -> str:
@@ -215,6 +217,43 @@ def is_trusted_independent_reviewer_comment(item: Mapping[str, Any]) -> bool:
     if not login:
         return False
     return login.lower() in {name.lower() for name in TRUSTED_INDEPENDENT_REVIEWER_LOGINS}
+
+
+def _line_snippet(text: str, pos: int = 0) -> str:
+    """Return a bounded single-line snippet around ``pos`` for disarm diagnostics."""
+    if not text:
+        return ""
+    start = text.rfind("\n", 0, max(0, pos)) + 1
+    end = text.find("\n", max(0, pos))
+    line = text[start:] if end == -1 else text[start:end]
+    return " ".join(line.split())[:120]
+
+
+def _with_source(row: IndependentHeadReview, *, source_id: str = "", source_snippet: str = "") -> IndependentHeadReview:
+    if not source_id and not source_snippet:
+        return row
+    return IndependentHeadReview(
+        verdict=row.verdict,
+        head_sha=row.head_sha,
+        reviewer_model=row.reviewer_model,
+        created_at=row.created_at,
+        html_url=row.html_url,
+        reviewer_login=row.reviewer_login,
+        source_id=source_id or row.source_id,
+        source_snippet=source_snippet or row.source_snippet,
+    )
+
+
+def _format_veto_reason(head_sha: str, row: IndependentHeadReview | None) -> str:
+    base = f"independent exact-head review is {row.verdict if row else 'FIX-NEEDED'} at {head_sha}"
+    if row is None:
+        return base
+    ref = row.source_id or row.html_url
+    if not ref:
+        return base
+    if row.source_snippet:
+        return f"{base} (source {ref}: {row.source_snippet!r})"
+    return f"{base} (source {ref})"
 
 
 def parse_independent_review_comment(
@@ -418,6 +457,7 @@ def _parse_published_verdict(
         return None
     body = str(item.get("body") or "")
     html_url = str(item.get("html_url") or "")
+    source_id = str(item.get("id") or item.get("node_id") or "")
     parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url, reviewer_login=login)
     if parsed is None and staff_result:
         parsed = parse_staff_result_comment(
@@ -425,7 +465,8 @@ def _parse_published_verdict(
         )
     if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
         return None
-    return parsed
+    snippet = _line_snippet(body, body.rfind(parsed.head_sha[:7]) if parsed.head_sha else 0)
+    return _with_source(parsed, source_id=source_id, source_snippet=snippet)
 
 
 def parse_issue_comments(
@@ -501,6 +542,7 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
                 continue
             model_match = _REVIEWER_MODEL.search(body)
             reviewer_model = model_match.group("model").strip() if model_match else comment_author_login(item)
+            source_id = str(item.get("id") or item.get("node_id") or "")
             rows.append(
                 IndependentHeadReview(
                     verdict="FIX-NEEDED",
@@ -509,6 +551,8 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
                     created_at=created_at,
                     html_url=html_url,
                     reviewer_login=comment_author_login(item),
+                    source_id=source_id,
+                    source_snippet=_line_snippet(body, 0) or "CHANGES_REQUESTED",
                 )
             )
             continue
@@ -855,18 +899,18 @@ def independent_review_hold_reason(
     if not author_model:
         veto = unresolved_veto_at_head(reviews, head_sha=head_sha)
         if veto is not None:
-            return [f"independent exact-head review is {veto.verdict} at {head_sha}"]
+            return [_format_veto_reason(head_sha, veto)]
         row, _detail = latest_independent_verdict_record_at_head(
             reviews, head_sha=head_sha, author_model="", author_login=author_login
         )
         if row is not None:
             return unbound
         return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
-    verdict, detail = latest_independent_verdict_at_head(
+    row, detail = latest_independent_verdict_record_at_head(
         reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
     )
-    if verdict in VETO_VERDICTS:
-        return [f"independent exact-head review is {verdict} at {head_sha}"] + unbound
-    if verdict == ACCEPT_VERDICT:
+    if row is not None and row.verdict in VETO_VERDICTS:
+        return [_format_veto_reason(head_sha, row)] + unbound
+    if row is not None and row.verdict == ACCEPT_VERDICT:
         return unbound
     return unbound or [f"no independent exact-head verdict at current head ({detail})"]
