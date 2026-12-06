@@ -145,6 +145,78 @@ describe("CodeRequestsPage", () => {
     expect(JSON.parse(String(call?.[1]?.body)).prompt).toBe("Make it native");
   });
 
+  it("reuses one Idempotency-Key when the same dispatch is submitted again (#4942)", async () => {
+    const keys: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const url = String(input);
+      if (url === "/api/repos") return Promise.resolve(jsonResponse({ repos: ["Runner_Dashboard"] }));
+      if (url === "/api/code-requests") return Promise.resolve(jsonResponse({ requests: [] }));
+      if (url === "/api/code-requests/templates") {
+        return Promise.resolve(jsonResponse({ templates: [], promptNotes: { notes: "", enabled: false } }));
+      }
+      if (url === "/api/v1/staff/requests") {
+        keys.push(new Headers(init?.headers as HeadersInit).get("Idempotency-Key") ?? "");
+        return Promise.resolve(
+          new Response(JSON.stringify({ detail: "upstream_unavailable: hub offline" }), { status: 503 }),
+        );
+      }
+      return Promise.reject(new Error("unexpected fetch " + url));
+    });
+
+    render(<CodeRequestsPage />);
+    await waitFor(() => expect(screen.getAllByText("Runner_Dashboard").length).toBeGreaterThan(0));
+
+    const selects = screen.getAllByRole("combobox");
+    fireEvent.change(selects[0], { target: { value: "Runner_Dashboard" } });
+    fireEvent.change(
+      screen.getByPlaceholderText("Describe the code request to plan and execute…"),
+      { target: { value: "Refactor the hub" } },
+    );
+    const dispatchButton = screen.getByRole("button", { name: /Dispatch/i });
+    fireEvent.click(dispatchButton);
+
+    await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("upstream_unavailable"));
+    expect(keys).toHaveLength(1);
+    expect(keys[0]).not.toBe("");
+
+    // Retrying one user action must replay the same key, or the hub records two dispatches.
+    fireEvent.click(dispatchButton);
+    await waitFor(() => expect(keys).toHaveLength(2));
+    expect(keys[1]).toBe(keys[0]);
+  });
+
+  it("sends one request when Dispatch is clicked twice in a row (#4942)", async () => {
+    let submits = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/repos") return Promise.resolve(jsonResponse({ repos: ["Runner_Dashboard"] }));
+      if (url === "/api/code-requests") return Promise.resolve(jsonResponse({ requests: [] }));
+      if (url === "/api/code-requests/templates") {
+        return Promise.resolve(jsonResponse({ templates: [], promptNotes: { notes: "", enabled: false } }));
+      }
+      if (url === "/api/v1/staff/requests") {
+        submits += 1;
+        return Promise.resolve(jsonResponse({ state: "executed", run_id: "run-cr-once" }));
+      }
+      return Promise.reject(new Error("unexpected fetch " + url));
+    });
+
+    render(<CodeRequestsPage />);
+    await waitFor(() => expect(screen.getAllByText("Runner_Dashboard").length).toBeGreaterThan(0));
+
+    const selects = screen.getAllByRole("combobox");
+    fireEvent.change(selects[0], { target: { value: "Runner_Dashboard" } });
+    fireEvent.change(
+      screen.getByPlaceholderText("Describe the code request to plan and execute…"),
+      { target: { value: "Refactor the hub" } },
+    );
+    const dispatchButton = screen.getByRole("button", { name: /Dispatch/i });
+    fireEvent.click(dispatchButton);
+    fireEvent.click(dispatchButton);
+
+    await waitFor(() => expect(submits).toBe(1));
+  });
+
   it("sends the selected standards for the backend to inject", async () => {
     let capturedBody: { kind?: string; prompt?: string; standards?: string[] } | undefined;
     vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
