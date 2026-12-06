@@ -20,8 +20,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from lane_exit import LaneExitConfig, LaneExitService, get_service
 
-TOKEN = "test-bearer-token"
-SECRET = "test-webhook-secret"
+TOKEN = "test-bearer-token"  # pragma: allowlist secret
+SECRET = "test-webhook-secret"  # pragma: allowlist secret
 REPO = Path(__file__).resolve().parents[1]
 
 
