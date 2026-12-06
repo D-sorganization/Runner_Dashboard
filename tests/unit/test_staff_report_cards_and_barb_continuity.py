@@ -76,6 +76,20 @@ def test_wilson_ci_95_bounds() -> None:
     assert 0.25 < high0 < 0.45
 
 
+def test_pr_yield_rate_never_exceeds_one_when_non_coding_roles_open_prs() -> None:
+    """A non-coding role run that opens a PR is itself a coding dispatch, so yield stays <= 1.0."""
+    runs = [
+        _make_run("r_code", role="issue-remediator", pr_number=3001),
+        _make_run("r_steward", role="project-steward", target_kind="repo", target_ref="", pr_number=3002),
+        _make_run("r_secretary", role="board-secretary", target_kind="repo", target_ref="", pr_number=3003),
+        _make_run("r_noop_report", role="board-secretary", target_kind="repo", target_ref=""),
+    ]
+    card = build_report_cards(runs, {})["leaderboard"][0]
+    assert card["prs_opened"] == 3
+    assert card["pr_yield_rate"] == 1.0
+    assert 0.0 <= card["pr_yield_rate"] <= 1.0
+
+
 def test_effective_tokens_per_merge_null_without_verified_merges() -> None:
     """#4653: do not fall back to per-PR token cost when prs_merged is zero."""
     open_only = [
