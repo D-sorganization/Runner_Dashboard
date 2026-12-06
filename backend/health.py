@@ -194,7 +194,10 @@ async def _health_impl(github_health: dict | None = None, *, started_at: float |
 
     from agent_principals_drift import agent_principals_config_drift  # noqa: PLC0415
     from machine_registry import machine_registry_is_empty  # noqa: PLC0415
+    from serving_sha import hub_serving_status  # noqa: PLC0415
 
+    deployment = _deployment_info()
+    serving = hub_serving_status(deployed_sha=str(deployment.get("git_sha") or "unknown"))
     return {
         "status": status,
         "timestamp": _dt_mod.datetime.now(UTC).isoformat(),
@@ -208,7 +211,10 @@ async def _health_impl(github_health: dict | None = None, *, started_at: float |
         "hub_circuit_open": hub_circuit_open,
         "runners_registered": runner_count,
         "dashboard_uptime_seconds": int(time.time() - BOOT_TIME),
-        "deployment": _deployment_info(),
+        "deployment": deployment,
+        "serving_sha": serving["serving_sha"],
+        "origin_main_sha": serving["origin_main_sha"],
+        "serving_matches_origin_main": serving["serving_matches_origin_main"],
         "oauth": _oauth_health_payload(),
         "staff_availability": staff_avail,
         "machine_registry_empty": machine_registry_is_empty(),
