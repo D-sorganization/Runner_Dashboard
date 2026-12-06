@@ -1,0 +1,112 @@
+name: Safe remote branch prune
+
+# Weekly dry-run for UpstreamDrift, Tools, Runner_Dashboard,
+# Repository_Management, Gasification_Model, and AffineDrift.
+# Brick is excluded. Apply is workflow_dispatch only and requires a live-ref map.
+# A missing app credential skips the run and deletes nothing.
+
+on:
+  schedule:
+    - cron: "17 16 * * 0"
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: "Delete planned branches. Default is dry-run."
+        required: false
+        default: "false"
+        type: choice
+        options: ["false", "true"]
+      live_refs_json:
+        description: "JSON object of repo to checked-out branch names. Required for apply."
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: safe-remote-branch-prune
+  cancel-in-progress: true
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Preflight app credentials
+        id: credential-preflight
+        env:
+          JULES_APP_CLIENT_ID: ${{ secrets.JULES_APP_ID }}
+          JULES_APP_PRIVATE_KEY: ${{ secrets.JULES_APP_PRIVATE_KEY }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          missing=0
+          if [ -z "$JULES_APP_CLIENT_ID" ]; then
+            echo "::warning title=Missing GitHub App credential::JULES_APP_ID is not configured."
+            missing=1
+          fi
+          if [ -z "$JULES_APP_PRIVATE_KEY" ]; then
+            echo "::warning title=Missing GitHub App credential::JULES_APP_PRIVATE_KEY is not configured."
+            missing=1
+          fi
+          if [ "$missing" -ne 0 ]; then
+            echo "credentials-present=false" >> "$GITHUB_OUTPUT"
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "::error::Configure JULES_APP_ID and JULES_APP_PRIVATE_KEY before applying."
+              exit 1
+            fi
+            exit 0
+          fi
+          echo "credentials-present=true" >> "$GITHUB_OUTPUT"
+
+      - name: Generate app token
+        if: steps.credential-preflight.outputs.credentials-present == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
+        with:
+          client-id: ${{ secrets.JULES_APP_ID }}
+          private-key: ${{ secrets.JULES_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: read
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.credential-preflight.outputs.credentials-present == 'true'
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        if: steps.credential-preflight.outputs.credentials-present == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Plan or apply
+        if: steps.credential-preflight.outputs.credentials-present == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APPLY: ${{ github.event_name == 'workflow_dispatch' && inputs.apply || 'false' }}
+          LIVE_REFS_JSON: ${{ inputs.live_refs_json || '' }}
+        run: |
+          set -uo pipefail
+          args=(
+            --owner D-sorganization
+            --audit "$RUNNER_TEMP/branch-prune-audit.json"
+            --repos UpstreamDrift Tools Runner_Dashboard Repository_Management Gasification_Model AffineDrift
+          )
+          if [ "$APPLY" = "true" ]; then
+            if [ -z "$LIVE_REFS_JSON" ]; then
+              echo "apply refused: a live ref map is required"
+              exit 1
+            fi
+            printf '%s' "$LIVE_REFS_JSON" > "$RUNNER_TEMP/live-refs.json"
+            args+=(--apply --live-refs "$RUNNER_TEMP/live-refs.json")
+          else
+            args+=(--assume-no-live-refs)
+          fi
+          python scripts/safe_remote_branch_prune.py "${args[@]}"
+          {
+            echo "## Safe remote branch prune"
+            echo ""
+            echo '```json'
+            cat "$RUNNER_TEMP/branch-prune-audit.json"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
