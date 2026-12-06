@@ -87,6 +87,20 @@ task_types:
 Good body.
 """
 
+# Delimiters are present and closed, but the YAML inside them is not (unclosed flow sequence).
+_INVALID_YAML_SKILL_MD = """---
+name: broken-yaml
+version: 1.0.0
+description: ok
+roles:
+  - ad-hoc
+repos:
+  - "*"
+task_types: [staff-dispatch
+---
+Broken body.
+"""
+
 
 @pytest.mark.parametrize("exc_type", [RuntimeError, OSError])
 def test_unresolvable_skill_path_isolated_from_siblings(
@@ -112,3 +126,23 @@ def test_unresolvable_skill_path_isolated_from_siblings(
     assert {s.name for s in list_skills()} == {"good-skill"}
     errors = skill_validation_errors()
     assert [key for key in errors if "looping" in key], errors
+
+
+def test_invalid_yaml_frontmatter_isolated_from_siblings(skills_env: Path) -> None:
+    """#4938: a closed-but-malformed YAML block fails that file, not the whole index.
+
+    Distinct from the missing-delimiter case above: this text does start with ``---``, so
+    it reaches ``yaml.safe_load`` and used to raise a raw ``yaml.YAMLError`` out of
+    ``staff.skills.pointer._parse_frontmatter``, which the registry's
+    ``except (OSError, SkillValidationError)`` does not catch.
+    """
+    good = skills_env / "fleet" / "good-skill"
+    good.mkdir(parents=True)
+    (good / "SKILL.md").write_text(_GOOD_SKILL_MD, encoding="utf-8")
+    broken = skills_env / "fleet" / "broken-yaml"
+    broken.mkdir(parents=True)
+    (broken / "SKILL.md").write_text(_INVALID_YAML_SKILL_MD, encoding="utf-8")
+
+    assert {s.name for s in list_skills()} == {"good-skill"}
+    errors = skill_validation_errors()
+    assert [key for key in errors if "broken-yaml" in key], errors

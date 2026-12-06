@@ -12,6 +12,8 @@ _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from staff.skills.contract import SkillValidationError  # noqa: E402
+from staff.skills.pointer import resolve_skill_source  # noqa: E402
 from staff.skills.registry import clear_skills_cache, get_skill, list_skills, skill_validation_errors  # noqa: E402
 
 _SLICE3 = Path(__file__).resolve().parents[1] / "fixtures" / "skills_rm_slice3"
@@ -36,6 +38,27 @@ def test_slice3_seed_catalog(slice3_env: None) -> None:
     errors = skill_validation_errors()
     assert any("report-template" in k for k in errors)
     assert "technical-report" not in names
+
+
+_BROKEN_FRONTMATTER = """---
+name: bad-yaml
+version: 1.0.0
+description: Unclosed flow sequence in the front matter.
+roles: [barb
+---
+Body text.
+"""
+
+
+def test_pointer_invalid_yaml_frontmatter_raises_validation_error(tmp_path: Path) -> None:
+    """#4938: a SKILL.md with invalid YAML fails as SkillValidationError, not YAMLError."""
+    clear_skills_cache()
+    stub = tmp_path / "skills" / "broken" / "bad-yaml"
+    stub.mkdir(parents=True)
+    (stub / "SKILL.md").write_text(_BROKEN_FRONTMATTER, encoding="utf-8")
+
+    with pytest.raises(SkillValidationError, match="frontmatter YAML invalid"):
+        resolve_skill_source(stub / "SKILL.md")
 
 
 def test_pointer_loads_external_package(
