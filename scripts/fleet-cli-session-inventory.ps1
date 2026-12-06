@@ -1,6 +1,6 @@
 <#
 fleet-cli-inventory.ps1 - Fast, truthful live inventory of active and newly-offline headless CLI lanes
-across DeskComputer, ControlTower, and OGLaptop.
+across the hosts in the fleet host table (documented example names by default).
 Verifies real process ownership + session.log liveness (never fooled by stale/reused PIDs).
 Persists last-seen active set to fleet-cli-inventory-last.json to flag offline transitions immediately.
 #>
@@ -11,6 +11,21 @@ param(
 )
 $ErrorActionPreference = 'Continue'
 $StateSnapshotPath = "C:\Users\diete\OpenBot\Shared\fleet-cli-inventory-last.json"
+
+# Live host names stay out of the tracked file (private-topology gate, #4968). The defaults are
+# the documented examples; override them in ~/.config/runner-dashboard/fleet-cli-hosts.json (or
+# $env:RD_FLEET_CLI_HOSTS) as [{"label","ssh_alias","computer_name","cap","stdin_payload"}].
+# An empty ssh_alias probes this machine; stdin_payload sends the probe over ssh stdin.
+$FleetHostsConfigPath = if ($env:RD_FLEET_CLI_HOSTS) { $env:RD_FLEET_CLI_HOSTS } else { Join-Path $HOME '.config/runner-dashboard/fleet-cli-hosts.json' }
+$FleetHosts = @(
+    [PSCustomObject]@{ label = 'hub-a';  ssh_alias = '';       computer_name = 'hub-a';  cap = 6; stdin_payload = $false },
+    [PSCustomObject]@{ label = 'node-b'; ssh_alias = 'node-b'; computer_name = 'node-b'; cap = 0; stdin_payload = $true },
+    [PSCustomObject]@{ label = 'node-c'; ssh_alias = 'node-c'; computer_name = 'node-c'; cap = 6; stdin_payload = $false }
+)
+if (Test-Path $FleetHostsConfigPath) {
+    try { $FleetHosts = @(Get-Content $FleetHostsConfigPath -Raw | ConvertFrom-Json) }
+    catch { Write-Warning "ignoring unreadable fleet host table $FleetHostsConfigPath" }
+}
 
 $remoteProbe = @'
 $ErrorActionPreference = 'SilentlyContinue'
@@ -220,11 +235,18 @@ $ctStdinRunner = '& ([ScriptBlock]::Create([Console]::In.ReadToEnd()))'
 $ctRunnerEnc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($ctStdinRunner))
 $ctStdinPayload = $remoteProbe + "`n"
 
-$jobs = @(
-    (Start-BoundedProbe -Label "DeskComputer" -FilePath "powershell.exe" -Arguments "-NoProfile -EncodedCommand $runnerEnc" -StdinText ""),
-    (Start-BoundedProbe -Label "ControlTower" -FilePath "ssh.exe" -Arguments "-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 controltower `"powershell -NoProfile -EncodedCommand $ctRunnerEnc`"" -StdinText $ctStdinPayload),
-    (Start-BoundedProbe -Label "OGLaptop"     -FilePath "ssh.exe" -Arguments "-n -o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 oglaptop `"powershell -NoProfile -EncodedCommand $runnerEnc`"" -StdinText "")
-)
+$sshOpts = "-o BatchMode=yes -o ConnectTimeout=8 -o ServerAliveInterval=5 -o ServerAliveCountMax=2"
+$jobs = @(foreach ($h in $FleetHosts) {
+    if ([string]::IsNullOrWhiteSpace($h.ssh_alias)) {
+        Start-BoundedProbe -Label $h.label -FilePath "powershell.exe" -Arguments "-NoProfile -EncodedCommand $runnerEnc" -StdinText ""
+    } elseif ($h.ssh_alias -notmatch '^[A-Za-z0-9._-]+$') {
+        $probeWarnings += "$($h.label): invalid ssh_alias in fleet host table"
+    } elseif ($h.stdin_payload) {
+        Start-BoundedProbe -Label $h.label -FilePath "ssh.exe" -Arguments "$sshOpts $($h.ssh_alias) `"powershell -NoProfile -EncodedCommand $ctRunnerEnc`"" -StdinText $ctStdinPayload
+    } else {
+        Start-BoundedProbe -Label $h.label -FilePath "ssh.exe" -Arguments "-n $sshOpts $($h.ssh_alias) `"powershell -NoProfile -EncodedCommand $runnerEnc`"" -StdinText ""
+    }
+})
 
 $deadline = (Get-Date).AddSeconds($RemoteTimeoutSec)
 foreach ($j in $jobs) {
@@ -266,6 +288,13 @@ if (Test-Path $StateSnapshotPath) {
 $curActiveIds = @($active | ForEach-Object { $_.session_id })
 $wentOffline = @($prevActiveIds | Where-Object { $curActiveIds -notcontains $_ })
 
+$hostCaps = [ordered]@{}
+$byHost = [ordered]@{}
+foreach ($h in $FleetHosts) {
+    $hostCaps[[string]$h.label] = [int]$h.cap
+    $byHost[[string]$h.label] = (@($active | Where-Object { $_.host -match [regex]::Escape([string]$h.computer_name) })).Count
+}
+
 # Save current snapshot only when all hosts responded cleanly (avoid false offline transitions on partial probe)
 $snap = [PSCustomObject]@{
     checked_at         = (Get-Date -Format o)
@@ -274,18 +303,10 @@ $snap = [PSCustomObject]@{
     active_count       = $active.Count
     target_min         = 12
     target_max         = 12
-    host_caps          = @{
-        DeskComputer = 6
-        ControlTower = 0
-        OGLaptop     = 6
-    }
+    host_caps          = $hostCaps
     active_session_ids = $curActiveIds
     went_offline       = if ($probeWarnings.Count -eq 0) { $wentOffline } else { @() }
-    by_host            = @{
-        DeskComputer = (@($active | Where-Object { $_.host -eq 'DeskComputer' })).Count
-        ControlTower = (@($active | Where-Object { $_.host -match 'ControlTower' })).Count
-        OGLaptop     = (@($active | Where-Object { $_.host -match 'OGLaptop' })).Count
-    }
+    by_host            = $byHost
     active             = $active
 }
 if ($probeWarnings.Count -eq 0) {
@@ -298,7 +319,8 @@ if ($Json) {
 }
 
 Write-Output ("=== FLEET CLI LANE INVENTORY ($((Get-Date).ToString('yyyy-MM-dd HH:mm:ss')) PT) ===")
-Write-Output ("ACTIVE: $($active.Count) / cap 12 (Desk 6 = 4 cursor + 2 claude / OGL 6 cursor / CT 0)  |  DeskComputer=$($snap.by_host.DeskComputer)/6  ControlTower=$($snap.by_host.ControlTower)/0  OGLaptop=$($snap.by_host.OGLaptop)/6")
+$hostSummary = ($FleetHosts | ForEach-Object { "{0}={1}/{2}" -f $_.label, $byHost[[string]$_.label], $hostCaps[[string]$_.label] }) -join '  '
+Write-Output ("ACTIVE: $($active.Count) / cap 12  |  $hostSummary")
 if ($probeWarnings.Count -gt 0) {
     Write-Output ("PROBE WARNINGS ($($probeWarnings.Count)): $($probeWarnings -join ' ; ')")
 }

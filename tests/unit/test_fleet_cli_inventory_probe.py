@@ -16,3 +16,10 @@ def test_probe_sanitizes_control_chars_and_fails_closed_on_bad_json() -> None:
     text = SCRIPT.read_text(encoding="utf-8")
     assert r"[\x00-\x1f\x7f]" in text, "must strip control chars from focus/last_line"
     assert "invalid JSON from probe" in text, "must emit probe_warnings on JSON parse failure"
+
+
+def test_probe_keeps_private_fleet_topology_out_of_the_tracked_script() -> None:
+    text = SCRIPT.read_text(encoding="utf-8").lower()
+    for token in ("deskcomputer", "controltower", "oglaptop"):
+        assert token not in text, f"{token} belongs in the fleet host table config, not the script"
+    assert "fleet-cli-hosts.json" in text, "live host names must come from the config override"
