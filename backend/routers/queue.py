@@ -149,6 +149,9 @@ async def _count_queued_jobs_for_run(run: dict) -> int:
     On any failure (missing repo/id, gh api error, parse error) it raises so
     the caller can fall back to the run-level assumption rather than silently
     contributing 0 — mirroring the partial-failure handling in ``_queue_impl``.
+    Jobs are paginated until a short page proves the list complete; running out
+    of page budget on an unfinished list raises rather than undercounting
+    (Runner_Dashboard#4941).
     """
     repo_name = (run.get("repository") or {}).get("name")
     run_id = run.get("id")
@@ -159,11 +162,19 @@ async def _count_queued_jobs_for_run(run: dict) -> int:
     cached = cache_get(cache_key, _QUEUE_JOB_CACHE_TTL)
     if cached is not None:
         return int(cached)
-    data = await _gh_api(f"/repos/{ORG}/{repo_name}/actions/runs/{run_id}/jobs?per_page=100")
-    jobs = data.get("jobs", [])
-    count = sum(1 for job in jobs if job.get("status") == "queued")
-    cache_set(cache_key, count)
-    return count
+    jobs_url = f"/repos/{ORG}/{repo_name}/actions/runs/{run_id}/jobs"
+    count = 0
+    for page in range(1, _QUEUE_JOB_MAX_PAGES + 1):
+        data = await _gh_api(f"{jobs_url}?per_page={_QUEUE_JOB_PAGE_SIZE}&page={page}")
+        jobs = data.get("jobs", [])
+        count += sum(1 for job in jobs if job.get("status") == "queued")
+        if len(jobs) < _QUEUE_JOB_PAGE_SIZE:
+            cache_set(cache_key, count)
+            return count
+    raise RuntimeError(
+        f"run {run_id} job list still full at page {_QUEUE_JOB_MAX_PAGES}; "
+        "refusing to report an incomplete queued count"
+    )
 
 
 async def _count_queued_jobs(runs: list[dict], timeout: float) -> tuple[int, int, bool]:
@@ -227,10 +238,16 @@ _QUEUE_REFRESH_BUDGET_SECONDS = float(os.environ.get("DASHBOARD_QUEUE_REFRESH_BU
 _QUEUE_REPO_CONCURRENCY = int(os.environ.get("DASHBOARD_QUEUE_REPO_CONCURRENCY", "6"))
 _QUEUE_JOB_CONCURRENCY = int(os.environ.get("DASHBOARD_QUEUE_JOB_CONCURRENCY", "6"))
 _QUEUE_JOB_CACHE_TTL = float(os.environ.get("DASHBOARD_QUEUE_JOB_CACHE_TTL", "120"))
+# A run can carry more than one page of jobs; depth counts must not stop at
+# page one (Runner_Dashboard#4941). GitHub caps a run's jobs in the low
+# hundreds, so 5 full pages of 100 means something pathological — fail closed.
+_QUEUE_JOB_PAGE_SIZE = 100
+_QUEUE_JOB_MAX_PAGES = int(os.environ.get("DASHBOARD_QUEUE_JOB_MAX_PAGES", "5"))
 assert _QUEUE_REFRESH_BUDGET_SECONDS > 0
 assert _QUEUE_REPO_CONCURRENCY > 0
 assert _QUEUE_JOB_CONCURRENCY > 0
 assert _QUEUE_JOB_CACHE_TTL > 0
+assert _QUEUE_JOB_MAX_PAGES > 0
 # Years, in seconds. cache_utils proactively deletes entries past TTL, so we
 # need a value larger than the process's expected uptime, not literally inf.
 _QUEUE_STALE_TTL = 60.0 * 60.0 * 24.0 * 365.0
