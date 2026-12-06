@@ -291,15 +291,15 @@ def test_overview_is_cached_but_steward_run_is_live(client: TestClient, monkeypa
 # second plan catalog. Plan content remains in each owner's repository.
 DEFERRED_PLAN_OWNERS = {
     "AffineDrift",
-    "Design-Procedures",
-    "ICR-Operations",
     "Launch-Monitor-Data",
     "Launch-Monitor-Flight-Model-Campaign",
-    "Operations_Manual_and_Training",
-    "REE-Recovery",
     "Tools",
     "Tools_Private",
     "UpstreamDrift",
+    "Work_Design_Procedures",
+    "Work_ICR_Operations",
+    "Work_Operations_Manual_and_Training",
+    "Work_REE_Recovery",
 }
 
 
