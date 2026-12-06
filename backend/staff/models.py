@@ -352,6 +352,11 @@ class StaffSummaryResponse(BaseModel):
     standards_version: str | None = Field(default=None, description="Resolved fleet standards semver")
     friction_open: int = Field(default=0, description="Friction ledger rows not yet closed")
     owner_questions_open: int = Field(default=0, description="Owner questions awaiting an answer")
+    serving_sha: str | None = Field(default=None, description="Hub process commit SHA (#4919)")
+    origin_main_sha: str | None = Field(default=None, description="origin/main SHA compared with the hub (#4919)")
+    serving_matches_origin_main: bool | None = Field(
+        default=None, description="True when the serving SHA matches origin/main (#4919)"
+    )
 
     model_config = ConfigDict(extra="allow")
 

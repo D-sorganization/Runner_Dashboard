@@ -1610,6 +1610,49 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/github-events/auto-arm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Auto Arm Webhook
+         * @description Accept a signed ``pull_request_review`` or ``check_suite`` delivery.
+         *
+         *     Post: a bad signature is 401 and a missing secret is 503. Duplicate delivery
+         *     ids do not call the arming script a second time.
+         */
+        post: operations["auto_arm_webhook_api_coordination_github_events_auto_arm_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/github-events/auto-arm/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Auto Arm Reconcile
+         * @description One durability sweep. The interval is fixed at 10–15 minutes (default 720s).
+         */
+        post: operations["auto_arm_reconcile_api_coordination_github_events_auto_arm_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/inbox": {
         parameters: {
             query?: never;
@@ -12322,6 +12365,76 @@ export interface components {
             /** Max Runners */
             max_runners?: number | null;
         };
+        /**
+         * ReconcileBody
+         * @description Candidates for one 10–15 minute durability sweep.
+         */
+        ReconcileBody: {
+            /** Candidates */
+            candidates?: components["schemas"]["ReconcileCandidate"][];
+        };
+        /**
+         * ReconcileCandidate
+         * @description One sweep fact row. Unknown queue membership stays null.
+         */
+        ReconcileCandidate: {
+            /** Approved At */
+            approved_at?: string | null;
+            /** Auto Merge Enabled At */
+            auto_merge_enabled_at?: string | null;
+            /**
+             * Auto Merge On
+             * @default false
+             */
+            auto_merge_on: boolean;
+            /**
+             * Body
+             * @default
+             */
+            body: string;
+            /**
+             * Checks Green
+             * @default false
+             */
+            checks_green: boolean;
+            /**
+             * Draft
+             * @default false
+             */
+            draft: boolean;
+            /** Event Id */
+            event_id: string;
+            /**
+             * Evicted
+             * @default false
+             */
+            evicted: boolean;
+            /** Head Sha */
+            head_sha: string;
+            /** Hold Labels */
+            hold_labels?: string[];
+            /** In Merge Queue */
+            in_merge_queue?: boolean | null;
+            /**
+             * Is Open
+             * @default true
+             */
+            is_open: boolean;
+            /**
+             * Labels Known
+             * @default true
+             */
+            labels_known: boolean;
+            /**
+             * Mergeable State
+             * @default
+             */
+            mergeable_state: string;
+            /** Pr */
+            pr: number;
+            /** Repo */
+            repo: string;
+        };
         /** RegisterBeginRequest */
         RegisterBeginRequest: {
             /** Label */
@@ -14295,6 +14408,11 @@ export interface components {
                 [key: string]: unknown;
             };
             /**
+             * Origin Main Sha
+             * @description origin/main SHA compared with the hub (#4919)
+             */
+            origin_main_sha?: string | null;
+            /**
              * Owner Questions Open
              * @description Owner questions awaiting an answer
              * @default 0
@@ -14321,6 +14439,16 @@ export interface components {
             roles?: {
                 [key: string]: unknown;
             }[];
+            /**
+             * Serving Matches Origin Main
+             * @description True when the serving SHA matches origin/main (#4919)
+             */
+            serving_matches_origin_main?: boolean | null;
+            /**
+             * Serving Sha
+             * @description Hub process commit SHA (#4919)
+             */
+            serving_sha?: string | null;
             /**
              * Spend Today Usd
              * @description Per-provider spend in USD plus a 'total' key (issue #1289)
@@ -17227,6 +17355,76 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+        };
+    };
+    auto_arm_webhook_api_coordination_github_events_auto_arm_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Hub-Signature-256"?: string | null;
+                "X-GitHub-Event"?: string;
+                "X-GitHub-Delivery"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    auto_arm_reconcile_api_coordination_github_events_auto_arm_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

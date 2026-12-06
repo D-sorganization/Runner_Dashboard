@@ -57,14 +57,14 @@ would have paged on the first 2-hour window.
 
 ## 2. `runner_corruption_residue_count`
 
-| Field       | Value                                                                                       |
-| ----------- | ------------------------------------------------------------------------------------------- |
-| Type        | Gauge                                                                                       |
+| Field       | Value                                                                                                    |
+| ----------- | -------------------------------------------------------------------------------------------------------- |
+| Type        | Gauge                                                                                                    |
 | Labels      | `host`, `runner`, `kind` ∈ `{file_commands, diag_pages, python_toolcache, stale_lock, python_truncated}` |
-| Emitter     | `deploy/runner-corruption-scan.sh`                                                          |
-| Scrape path | node_exporter textfile collector                                                            |
-| State file  | `${PROM_FILE}` (default `/var/lib/node_exporter/textfile_collector/runner_corruption.prom`) |
-| Schedule    | `runner-corruption-scan.timer` — `OnUnitActiveSec=5min`                                     |
+| Emitter     | `deploy/runner-corruption-scan.sh`                                                                       |
+| Scrape path | node_exporter textfile collector                                                                         |
+| State file  | `${PROM_FILE}` (default `/var/lib/node_exporter/textfile_collector/runner_corruption.prom`)              |
+| Schedule    | `runner-corruption-scan.timer` — `OnUnitActiveSec=5min`                                                  |
 
 The scan walks every `runner-*` directory under `$RUNNER_ROOT` and counts:
 
@@ -87,7 +87,7 @@ The scan walks every `runner-*` directory under `$RUNNER_ROOT` and counts:
   reports the distribution "already satisfied" and never repairs it, so every
   job importing that package dies at import time — the failure filed in
   issue #4099 (`cannot import name 'TerminalFormatter' from
-  'pygments.formatters.terminal'` on `d-sorg-local-Oglaptop-6`). Files the
+'pygments.formatters.terminal'` on `d-sorg-local-Oglaptop-6`). Files the
   wheel genuinely shipped empty (RECORD size 0) and empty `__init__.py`
   namespace markers are excluded; the signal measures zero on healthy fleet
   caches today.
