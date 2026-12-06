@@ -1631,6 +1631,62 @@
         "title": "ClaimBody",
         "type": "object"
       },
+      "ClaimIn": {
+        "additionalProperties": false,
+        "properties": {
+          "holder": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Holder",
+            "type": "string"
+          },
+          "item_number": {
+            "exclusiveMinimum": 0.0,
+            "title": "Item Number",
+            "type": "integer"
+          },
+          "item_type": {
+            "pattern": "^(issue|pr)$",
+            "title": "Item Type",
+            "type": "string"
+          },
+          "lane_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lane Id",
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          },
+          "run_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          },
+          "ttl_sec": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "title": "Ttl Sec",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo",
+          "item_type",
+          "item_number",
+          "holder",
+          "lane_id",
+          "run_id",
+          "ttl_sec"
+        ],
+        "title": "ClaimIn",
+        "type": "object"
+      },
       "ClaimReleaseBody": {
         "additionalProperties": false,
         "description": "Release this agent's lease on ``repo#issue``.",
@@ -2713,6 +2769,66 @@
         "enum": ["ollama", "cli", "strong"],
         "title": "ExecutorTier",
         "type": "string"
+      },
+      "ExitIn": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Artifact Url"
+          },
+          "elapsed_s": {
+            "minimum": 0.0,
+            "title": "Elapsed S",
+            "type": "number"
+          },
+          "exit_code": {
+            "title": "Exit Code",
+            "type": "integer"
+          },
+          "host": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "lane_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lane Id",
+            "type": "string"
+          },
+          "provider": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Provider",
+            "type": "string"
+          },
+          "run_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "lane_id",
+          "provider",
+          "run_id",
+          "exit_code",
+          "elapsed_s"
+        ],
+        "title": "ExitIn",
+        "type": "object"
       },
       "FleetRunTokenRequest": {
         "properties": {
@@ -6254,6 +6370,36 @@
         },
         "required": ["run_id", "role", "status"],
         "title": "RelayRunCardRequest",
+        "type": "object"
+      },
+      "ReleaseIn": {
+        "additionalProperties": false,
+        "properties": {
+          "holder": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Holder",
+            "type": "string"
+          },
+          "item_number": {
+            "exclusiveMinimum": 0.0,
+            "title": "Item Number",
+            "type": "integer"
+          },
+          "item_type": {
+            "pattern": "^(issue|pr)$",
+            "title": "Item Type",
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "item_type", "item_number", "holder"],
+        "title": "ReleaseIn",
         "type": "object"
       },
       "ReleaseRequest": {
@@ -10410,6 +10556,31 @@
           }
         },
         "title": "StaffV1RunsPage",
+        "type": "object"
+      },
+      "StarvedIn": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "default": false,
+            "title": "Clear",
+            "type": "boolean"
+          },
+          "ttl_sec": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttl Sec"
+          }
+        },
+        "title": "StarvedIn",
         "type": "object"
       },
       "TokenCreateRequest": {
@@ -15114,6 +15285,130 @@
         "tags": ["coordination"]
       }
     },
+    "/api/coordination/lane-exit": {
+      "post": {
+        "operationId": "post_lane_exit_api_coordination_lane_exit_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExitIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Api Coordination Lane Exit Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lane Exit",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/metrics": {
+      "get": {
+        "operationId": "get_lane_exit_metrics_api_coordination_lane_exit_metrics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Lane Exit Metrics Api Coordination Lane Exit Metrics Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Lane Exit Metrics",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/starved": {
+      "post": {
+        "operationId": "post_lane_exit_starved_api_coordination_lane_exit_starved_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StarvedIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Starved Api Coordination Lane Exit Starved Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lane Exit Starved",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/sweep": {
+      "post": {
+        "operationId": "post_lane_exit_sweep_api_coordination_lane_exit_sweep_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Sweep Api Coordination Lane Exit Sweep Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Post Lane Exit Sweep",
+        "tags": ["lane-exit"]
+      }
+    },
     "/api/coordination/lane-prompts/catalog": {
       "get": {
         "operationId": "get_lane_prompt_catalog_api_coordination_lane_prompts_catalog_get",
@@ -15397,6 +15692,130 @@
         ],
         "summary": "Post Lane Prompt Release",
         "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/leases": {
+      "get": {
+        "operationId": "get_leases_api_coordination_leases_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Leases Api Coordination Leases Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Leases",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/leases/claim": {
+      "post": {
+        "operationId": "post_lease_claim_api_coordination_leases_claim_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lease Claim Api Coordination Leases Claim Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lease Claim",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/leases/release": {
+      "post": {
+        "operationId": "post_lease_release_api_coordination_leases_release_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lease Release",
+        "tags": ["lane-exit"]
       }
     },
     "/api/coordination/messages": {

@@ -851,6 +851,10 @@ from routers import coordination as _coordination_router  # noqa: E402
 # app.include_router would double-register its routes.
 app.include_router(_coordination_router.router)
 
+import lane_exit as _lane_exit_router  # noqa: E402
+
+app.include_router(_lane_exit_router.router)  # lane-exit coalescing and work leases (#4917)
+
 from routers import auto_arm as _auto_arm_router  # noqa: E402
 
 app.include_router(_auto_arm_router.router)  # event-driven auto-arm (#4919)
