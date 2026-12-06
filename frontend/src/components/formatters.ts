@@ -84,16 +84,40 @@ export const LANG_COLORS: Record<string, string> = {
 }
 
 /**
+ * Hosts opened over plain http. Restricted to loopback on purpose: the local
+ * dashboard links (issue #30) are the only http targets we hand out (issue #4939).
+ */
+const TRUSTED_HTTP_HOSTS = new Set(["localhost"])
+
+/** Hosts opened over https. Compared after parsing, so the port and path are irrelevant. */
+const TRUSTED_HTTPS_HOSTS = new Set(["github.com", "api.github.com"])
+
+/**
+ * True only when `raw` parses into an http(s) URL whose *host* is trusted.
+ *
+ * This is deliberately not a prefix test: `http://localhost.evil.example` and
+ * `http://localhost@evil.example` both start with `http://localhost` yet are
+ * neither of them localhost (#4939).
+ */
+function isTrustedUrl(raw: string): boolean {
+  let parsed: URL
+  try {
+    parsed = new URL(raw)
+  } catch {
+    return false
+  }
+  if (parsed.protocol === "http:") return TRUSTED_HTTP_HOSTS.has(parsed.hostname)
+  if (parsed.protocol === "https:") return TRUSTED_HTTPS_HOSTS.has(parsed.hostname)
+  return false
+}
+
+/**
  * safeOpen – open a URL in a new tab only when it belongs to a trusted
  * origin (issue #30). Blocks arbitrary URLs that could be injected via
  * API responses.
  */
 export function safeOpen(url: string): void {
-  if (
-    !url.startsWith("http://localhost") &&
-    !url.startsWith("https://github.com/") &&
-    !url.startsWith("https://api.github.com/")
-  ) {
+  if (!isTrustedUrl(url)) {
     console.error("Blocked unsafe URL:", url)
     return
   }
