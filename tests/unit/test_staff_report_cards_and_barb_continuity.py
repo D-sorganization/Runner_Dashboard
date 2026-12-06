@@ -277,9 +277,7 @@ def test_barb_continuity_parallel_leases_turnover_compliance_and_fenced_handoff(
     assert released["turnover_compliant"] is True
 
     # 3. Task surface classification & fenced CLI <-> Desktop handoff
-    cls_gui = classify_task_surface(
-        "Re-authenticate OAuth session in browser on node-a", requires_code_edit=False
-    )
+    cls_gui = classify_task_surface("Re-authenticate OAuth session in browser on node-a", requires_code_edit=False)
     assert cls_gui["requires_desktop"] is True
     assert cls_gui["surface"] == "desktop_app"
 
