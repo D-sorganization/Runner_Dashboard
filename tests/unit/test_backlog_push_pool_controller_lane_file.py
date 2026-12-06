@@ -78,7 +78,13 @@ def test_rollback_live_process_transitions_lane_to_termination_pending(tmp_path:
         {"RUNNER_DASHBOARD_ROOT": str(_ROOT), "DASHBOARD_ENABLE_POOL_CONTROLLER": "1"},
     ):
         spawn._POOL_CONTROLLER_IMPORTS = None
-        with patch("os.kill", side_effect=lambda pid, sig: None):
+        # Pid 303 is not alive on every host. The branch under test is the one
+        # taken when the worker is still alive after the kill attempts.
+        with (
+            patch.object(spawn, "_is_active_process", return_value=True),
+            patch.object(spawn.time, "sleep"),
+            patch("os.kill", side_effect=lambda pid, sig: None),
+        ):
             spawn._rollback_launched(log_dir, [("lane1", 303)])
 
     lane = json.loads((log_dir / "lane1.lane.json").read_text(encoding="utf-8"))

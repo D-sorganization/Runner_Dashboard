@@ -8,9 +8,9 @@ Routes (all under ``/api/coordination``):
   POST /presence/release    Drop presence (RM ``release``).
   POST /messages            Send to a session or ``*`` (RM ``send``).
   POST /messages/ack        Acknowledge receipt (RM ``ack``).
-  GET  /claims              Is ``?repo=&issue=`` leased (RM ``check_agent_claim``)?
-                           A read-only mirror shadow compare is logged beside that
-                           answer and never replaces it (#4597).
+  GET  /claims              Local claims read model for ``?repo=&issue=`` (#4597).
+                           Freshness contract: ``source``, ``as_of``, ``stale``, ``age_sec``.
+                           Live GitHub refresh stays on GET /claims/live.
   POST /claims              Check then lease; 409 when another agent holds it.
   POST /claims/release      Release the lease (RM ``release_agent_lease``).
   GET  /jobs                Claimable work (``?repo=&limit=&include_excluded=``); read-only (epic #2781 S1).
@@ -51,8 +51,7 @@ from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
-from coordination.claims import AgingPrBlockedError, ClaimHeldError
-from coordination.claims_check_cache import ClaimCheckUnavailable
+from coordination.claims import AgingPrBlockedError, ClaimHeldError, read_local
 from coordination.fleet_efficiency import BriefValidationError, fleet_efficiency_metadata
 from coordination.jobs import JobIneligibleError, StaleFenceError
 from coordination.models import (
@@ -174,15 +173,9 @@ async def get_claim(
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     bare = _repo(repo) or ""
-    try:
-        result = await run_in_threadpool(service.check_claim, bare, issue)
-    except ClaimCheckUnavailable as exc:
-        retry = max(1, int(exc.retry_after))
-        raise HTTPException(
-            status_code=503,
-            detail=exc.to_detail(),
-            headers={"Retry-After": str(retry)},
-        ) from exc
+    # Default read is the local model. Callers that need a GitHub-confirmed
+    # answer use GET /claims/live, which stays on the RM check.
+    result = await run_in_threadpool(read_local, bare, issue)
     await claims_shadow.observe(bare, issue, result)
     return result
 

@@ -53,7 +53,7 @@ def _scripts(rm: FakeRM) -> list[str]:
 def test_claim_check_returns_rm_json(rm: FakeRM, client: TestClient) -> None:
     held = claim_status(True, "gemini", "active lease", "2026-09-22T12:00:00+00:00")
     rm.respond("check_agent_claim", held)
-    body = client.get("/api/coordination/claims?repo=Tools&issue=12").json()
+    body = client.get("/api/coordination/claims/live?repo=Tools&issue=12").json()
     assert body["available"] is True and body["held"] is True and body["agent"] == "gemini"
     assert rm.calls()[0][1] == ["--repo", "Tools", "--issue", "12"]
 
