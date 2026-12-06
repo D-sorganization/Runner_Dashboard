@@ -389,6 +389,15 @@ def test_scheduler_submit_runs_without_scheduler_lock(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_watchdog_waits_for_orphan_then_expires(tmp_path: Path) -> None:
+    # #4916 drain: the old shape raced two sub-second windows and evicted the
+    # merge queue on 2026-12-05 and 2026-12-06 with ``assert None == 'stalled'``.
+    # (1) StaffWatchdog only records descendants while the leader is alive, so a
+    # watchdog thread starved for the fake parent's whole 0.2 s post-spawn
+    # window never learns of the orphan and breaks out via the clean-exit path.
+    # (2) The 3.0 s verdict deadline could not cover 0.3 s grace plus a
+    # terminate_process_group pass (wait_procs caps at grace_period) under load.
+    # Now deterministic: the parent reports the orphan pid after spawning, and
+    # the leader is only terminated once the watchdog has tracked that pid.
     store = RunStore(tmp_path / "wd.sqlite3")
     rec = RunRecord(
         id="run-wd",
@@ -406,15 +415,16 @@ def test_watchdog_waits_for_orphan_then_expires(tmp_path: Path) -> None:
 
     sleeper = (
         "import subprocess,sys,time;"
-        "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(5)']);"
-        "time.sleep(0.2)"
+        "c=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)']);"
+        "print(c.pid,flush=True);"
+        "time.sleep(60)"
     )
     parent = subprocess.Popen(
         [sys.executable, "-c", sleeper],
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        text=True,
     )
-    time.sleep(0.1)
     wd = StaffWatchdog(
         run_id=rec.id,
         proc=parent,
@@ -422,19 +432,36 @@ def test_watchdog_waits_for_orphan_then_expires(tmp_path: Path) -> None:
         max_seconds=30.0,
         idle_seconds=30.0,
         orphan_grace_seconds=0.3,
+        grace_period=1.0,
         check_interval=0.05,
     )
-    wd.start()
+    orphan_pid: int | None = None
     try:
-        parent.wait(timeout=2.0)
-        deadline = time.monotonic() + 3.0
+        assert parent.stdout is not None
+        line = parent.stdout.readline()
+        assert line.strip().isdigit(), f"parent did not report the orphan pid: {line!r}"
+        orphan_pid = int(line.strip())
+        wd.start()
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and orphan_pid not in wd._tracked_pids:
+            time.sleep(0.05)
+        assert orphan_pid in wd._tracked_pids, (
+            "watchdog never tracked the orphaned child while the leader was alive"
+        )
+        parent.terminate()
+        parent.wait(timeout=10)
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and wd.failure_class is None:
             time.sleep(0.05)
         assert wd.failure_class == "stalled"
     finally:
         wd.stop()
         terminate = __import__("staff.watchdog", fromlist=["terminate_process_group"]).terminate_process_group
-        terminate(parent.pid, grace_period=1.0)
+        if orphan_pid is not None:
+            terminate(orphan_pid, grace_period=1.0)
+        if parent.poll() is None:
+            parent.terminate()
+        parent.wait(timeout=5)
 
 
 def test_compute_backoff_positive() -> None:
