@@ -852,8 +852,10 @@ from routers import coordination as _coordination_router  # noqa: E402
 app.include_router(_coordination_router.router)
 
 from routers import auto_arm as _auto_arm_router  # noqa: E402
+from routers import ejection as _ejection_router  # noqa: E402
 
 app.include_router(_auto_arm_router.router)  # event-driven auto-arm (#4919)
+app.include_router(_ejection_router.router)  # merge_group ejection responder (#4920)
 
 from routers import claims_mirror as _claims_mirror_router  # noqa: E402
 from routers import fleet_friction as _fleet_friction_router  # noqa: E402

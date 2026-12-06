@@ -1590,6 +1590,86 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/ejection/dispatches": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Dispatches
+         * @description List durable fix-lane orders. This does not start a process.
+         */
+        get: operations["get_dispatches_api_coordination_ejection_dispatches_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/ejection/events": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ejection Event
+         * @description Ingest one merge_group or red-main failure.
+         */
+        post: operations["post_ejection_event_api_coordination_ejection_events_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/ejection/green-head": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Green Head
+         * @description Route one new green head to independent review.
+         */
+        post: operations["post_green_head_api_coordination_ejection_green_head_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/ejection/reconcile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Ejection Reconcile
+         * @description Run the deterministic reconcile sweep when its window has elapsed.
+         */
+        post: operations["post_ejection_reconcile_api_coordination_ejection_reconcile_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/fleet-efficiency": {
         parameters: {
             query?: never;
@@ -10908,6 +10988,36 @@ export interface components {
             board_route?: components["schemas"]["BoardRoute"] | null;
             criteria?: components["schemas"]["BoardRoutingCriteria"];
         };
+        /** EventIn */
+        EventIn: {
+            /** Action */
+            action: string;
+            /** Branch */
+            branch: string;
+            /** Conclusion */
+            conclusion: string;
+            /** Event Id */
+            event_id: string;
+            /** Evidence */
+            evidence: components["schemas"]["EvidenceIn"][];
+            /** Head Oid */
+            head_oid: string;
+            /** Occurred At */
+            occurred_at: string;
+            /** Repo */
+            repo: string;
+            /** Source */
+            source: string;
+        };
+        /** EvidenceIn */
+        EvidenceIn: {
+            /** Conclusion */
+            conclusion: string;
+            /** Job Name */
+            job_name: string;
+            /** Log Excerpt */
+            log_excerpt: string;
+        };
         /**
          * ExclusionBody
          * @description POST body. DbC: the JSON shape of ``staff.exclusions.Exclusion`` minus server-set fields.
@@ -11172,6 +11282,19 @@ export interface components {
             expires_at: number;
             /** Token */
             token: string;
+        };
+        /** GreenHeadIn */
+        GreenHeadIn: {
+            /** Author */
+            author: string;
+            /** Checks Green */
+            checks_green: boolean;
+            /** Head Oid */
+            head_oid: string;
+            /** Pr */
+            pr: number;
+            /** Repo */
+            repo: string;
         };
         /** HTTPValidationError */
         HTTPValidationError: {
@@ -12434,6 +12557,11 @@ export interface components {
             pr: number;
             /** Repo */
             repo: string;
+        };
+        /** ReconcileIn */
+        ReconcileIn: {
+            /** Events */
+            events: components["schemas"]["EventIn"][];
         };
         /** RegisterBeginRequest */
         RegisterBeginRequest: {
@@ -17317,6 +17445,133 @@ export interface operations {
         responses: {
             /** @description Successful Response */
             202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_dispatches_api_coordination_ejection_dispatches_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    post_ejection_event_api_coordination_ejection_events_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["EventIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_green_head_api_coordination_ejection_green_head_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GreenHeadIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_ejection_reconcile_api_coordination_ejection_reconcile_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReconcileIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
                 headers: {
                     [name: string]: unknown;
                 };
