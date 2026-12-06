@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from private_topology_guard import _BLOCKED_HOSTNAME_TOKENS as _PRIVATE_HOSTS
+
 Action = Literal["arm", "retoggle", "skip"]
 
 RECONCILE_MIN_S = 600
@@ -24,7 +26,6 @@ CANARY_REPOS_ENV = "AUTO_ARM_CANARY_REPOS"
 RECONCILE_INTERVAL_ENV = "AUTO_ARM_RECONCILE_INTERVAL_S"
 RD_HOLD_ID = "auto-arm-daemon"
 RD_HOLD_MARKER = "AUTO_ARM_DAEMON"
-BRICK_NAME = "brick"
 CLEAN_STATES = frozenset({"clean", "has_hooks"})
 HOLD_LABELS = frozenset(
     {
@@ -124,25 +125,35 @@ def daemon_paused(env: Mapping[str, str], holds: Sequence[Mapping[str, Any]]) ->
     return False
 
 
-def brick_blocked(repo: str, machine: str) -> bool:
-    """True when the machine or the repo is Brick. Brick is never a canary."""
-    if machine.strip().casefold() == BRICK_NAME:
+def _private_hosts() -> frozenset[str]:
+    """Hostnames the fleet keeps out of tracked source. Post: casefolded tokens."""
+    return _PRIVATE_HOSTS
+
+
+def private_host_blocked(repo: str, machine: str) -> bool:
+    """True when the machine or the repo short name is a private fleet host.
+
+    Those hosts are never armed and are never a canary, including when listed.
+    """
+    blocked = _private_hosts()
+    if machine.strip().casefold() in blocked:
         return True
     short = repo.rsplit("/", 1)[-1].casefold()
-    return short == BRICK_NAME or repo.casefold() == BRICK_NAME
+    return short in blocked or repo.casefold() in blocked
 
 
 def canary_allows(repo: str, env: Mapping[str, str]) -> bool:
     """True when ``repo`` is on the non-empty canary allowlist.
 
     Pre: names are comma-separated full names or short names.
-    Post: an empty allowlist allows nothing. Brick is never allowed, even when listed.
+    Post: an empty allowlist allows nothing. A private fleet host is never allowed.
     """
-    if brick_blocked(repo, ""):
+    if private_host_blocked(repo, ""):
         return False
     raw = env.get(CANARY_REPOS_ENV, "")
     parts = (part.strip() for part in raw.split(","))
-    allowed = {part.casefold() for part in parts if part and part.casefold() != BRICK_NAME}
+    blocked = _private_hosts()
+    allowed = {part.casefold() for part in parts if part and part.casefold() not in blocked}
     if not allowed:
         return False
     short = repo.rsplit("/", 1)[-1].casefold()

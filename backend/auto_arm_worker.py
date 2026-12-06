@@ -1,6 +1,6 @@
 """Event-driven auto-arm worker (#4919).
 
-Applies kill switch, canary, Brick, hold, and same-head gates, then delegates
+Applies kill switch, canary, private-host, hold, and same-head gates, then delegates
 the only GitHub mutation to ``scripts/safe_arm_pr.py``. One lease per action
 type keeps a second process from arming or retoggling at the same time.
 """
@@ -18,12 +18,12 @@ from auto_arm_contract import (
     ArmCandidate,
     AutoArmContractError,
     PolicyDecision,
-    brick_blocked,
     canary_allows,
     daemon_paused,
     decide,
     format_audit_comment,
     load_refusal_keys,
+    private_host_blocked,
 )
 from auto_arm_store import AutoArmStore
 
@@ -103,7 +103,7 @@ class AutoArmWorker:
     Pre: ``store`` is open and ``delegate`` returns a :class:`DelegateResult`
     without mutating labels. ``holds`` is the active RD hold list; pass ``[]``
     when the caller already knows there is no auto-arm hold.
-    Post: a paused daemon, Brick, a repo outside the canary, a hold, or a
+    Post: a paused daemon, a private fleet host, a repo outside the canary, a hold, or a
     refused head never calls ``delegate``.
     """
 
@@ -162,8 +162,8 @@ class AutoArmWorker:
     def _control_result(self, candidate: ArmCandidate) -> HandleResult | None:
         if daemon_paused(self._env, self._holds):
             return HandleResult("paused", "skip", "auto-arm daemon paused", False)
-        if brick_blocked(candidate.repo, self._machine):
-            return HandleResult("brick", "skip", "Brick is excluded", False)
+        if private_host_blocked(candidate.repo, self._machine):
+            return HandleResult("private_host", "skip", "private fleet host is excluded", False)
         if not canary_allows(candidate.repo, self._env):
             return HandleResult("canary", "skip", "repo is outside the canary allowlist", False)
         try:

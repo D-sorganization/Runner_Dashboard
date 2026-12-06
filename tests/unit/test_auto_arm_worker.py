@@ -2,7 +2,7 @@
 
 Failing-first coverage: webhook dedupe, one lease per action, safe_arm_pr
 delegation, pre-approval re-toggle, same-head refusal, hold preservation,
-kill switch, canary allowlist, Brick exclusion, reconcile interval, and
+kill switch, canary allowlist, private-host exclusion, reconcile interval, and
 hub serving-SHA comparison.
 """
 
@@ -71,7 +71,7 @@ def _worker(tmp_path: Path, calls: list[ArmCommand], **kwargs: object) -> AutoAr
         lambda command: calls.append(command) or DelegateResult(True, "armed", 0),
         env=env,  # type: ignore[arg-type]
         holds=kwargs.pop("holds", []),  # type: ignore[arg-type]
-        machine=str(kwargs.pop("machine", "oglaptop")),
+        machine=str(kwargs.pop("machine", "hub-a")),
         holder=str(kwargs.pop("holder", "proc-1")),
         now=kwargs.pop("now", lambda: 1_000.0),  # type: ignore[arg-type]
         refusals_path=kwargs.pop("refusals_path", None),  # type: ignore[arg-type]
@@ -271,13 +271,16 @@ def test_canary_allowlist_blocks_other_repos_and_an_empty_list(tmp_path: Path) -
     assert calls == []
 
 
-def test_brick_is_never_armed_even_when_listed(tmp_path: Path) -> None:
+def test_private_host_is_never_armed_even_when_listed(tmp_path: Path) -> None:
+    from private_topology_guard import _BLOCKED_HOSTNAME_TOKENS
+
+    host = min(_BLOCKED_HOSTNAME_TOKENS)
     calls: list[ArmCommand] = []
-    env = {"AUTO_ARM_DAEMON_ENABLED": "1", "AUTO_ARM_CANARY_REPOS": "Brick,Runner_Dashboard"}
-    by_machine = _worker(tmp_path, calls, env=env, machine="Brick")
-    assert by_machine.handle(_candidate()).outcome == "brick"
-    by_repo = _worker(tmp_path / "repo", calls, env=env, machine="oglaptop")
-    assert by_repo.handle(_candidate(repo="D-sorganization/Brick")).outcome == "brick"
+    env = {"AUTO_ARM_DAEMON_ENABLED": "1", "AUTO_ARM_CANARY_REPOS": f"{host},Runner_Dashboard"}
+    by_machine = _worker(tmp_path, calls, env=env, machine=host)
+    assert by_machine.handle(_candidate()).outcome == "private_host"
+    by_repo = _worker(tmp_path / "repo", calls, env=env, machine="hub-a")
+    assert by_repo.handle(_candidate(repo=f"D-sorganization/{host}")).outcome == "private_host"
     assert calls == []
 
 
