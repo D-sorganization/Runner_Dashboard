@@ -51,40 +51,56 @@ export const VoiceInputButton: React.FC<VoiceInputButtonProps> = ({
     const win = window as SpeechRecognitionWindow;
     const SpeechRecognition = win.SpeechRecognition ?? win.webkitSpeechRecognition;
 
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = true;
-      recognition.interimResults = false; // We only want final results to append
-      recognition.lang = 'en-US';
+    // Browser without Web Speech API: component renders null (see guard below)
+    if (!SpeechRecognition) return;
 
-      recognition.onresult = (event: SpeechRecognitionEvent) => {
-        let finalTranscript = '';
-        for (let i = event.resultIndex; i < event.results.length; ++i) {
-          if (event.results[i].isFinal) {
-            finalTranscript += event.results[i][0].transcript;
-          }
+    const recognition = new SpeechRecognition();
+    recognition.continuous = true;
+    recognition.interimResults = false; // We only want final results to append
+    recognition.lang = 'en-US';
+
+    recognition.onresult = (event: SpeechRecognitionEvent) => {
+      let finalTranscript = '';
+      for (let i = event.resultIndex; i < event.results.length; ++i) {
+        if (event.results[i].isFinal) {
+          finalTranscript += event.results[i][0].transcript;
         }
-        if (finalTranscript) {
-          onTranscription(finalTranscript);
-        }
-      };
+      }
+      if (finalTranscript) {
+        onTranscription(finalTranscript);
+      }
+    };
 
-      recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
-        setIsListening(false);
-        // Surface error via aria-live region rather than console
-        recognition.onend = () => {
-          setIsListening(false);
-        };
-        void event.error; // consumed — caller sees isListening→false as the signal
-      };
-
+    recognition.onerror = (event: SpeechRecognitionErrorEvent) => {
+      setIsListening(false);
+      // Surface error via aria-live region rather than console
       recognition.onend = () => {
         setIsListening(false);
       };
+      void event.error; // consumed — caller sees isListening→false as the signal
+    };
 
-      recognitionRef.current = recognition;
-    }
-    // Browser without Web Speech API: component renders null (see guard below)
+    recognition.onend = () => {
+      setIsListening(false);
+    };
+
+    recognitionRef.current = recognition;
+
+    return () => {
+      if (recognitionRef.current === recognition) {
+        recognitionRef.current = null;
+      }
+      // Detach handlers before stopping: stop() emits a late `end`, and its
+      // handler would otherwise setState on an unmounted tree (issue 4940).
+      recognition.onresult = null;
+      recognition.onerror = null;
+      recognition.onend = null;
+      try {
+        recognition.stop();
+      } catch {
+        // session already ended or never started — nothing left to silence
+      }
+    };
   }, [onTranscription]);
 
   const toggleListening = useCallback(() => {
