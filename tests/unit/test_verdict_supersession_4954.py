@@ -1,6 +1,6 @@
 """A reviewer's own later PASS at a head supersedes its veto, and a labelled unmarked PASS binds (#4954).
 
-Two ``automerge-guard`` false dequeues on 2026-12-06:
+Three ``automerge-guard`` false dequeues on 2026-12-06:
 
 - ``D-sorganization/AffineDrift#5990`` at ``bd76866f1325`` — ``d-sorgclaudeagent[bot]`` filed a
   ``CHANGES_REQUESTED`` review at 08:09:58Z, then posted three ``APPROVED`` reviews on the very
@@ -11,6 +11,12 @@ Two ``automerge-guard`` false dequeues on 2026-12-06:
   posted an ``APPROVED`` review whose body declared ``VERDICT: PASS @<sha>`` with no
   ``Independent Exact-Head Acceptance Review`` heading. Neither parser read it, so the guard
   dequeued 25 minutes later citing ``no_independent_verdict_at_head``.
+- ``D-sorganization/AffineDrift#5995`` at ``6a6c4052d26d`` — a workflow collate PR authored by the
+  deterministic bot ``d-sorg-jules[bot]``, with no ``agent-model`` label and no ``Model:``/
+  ``Agent-Id:`` trailer, so the author model never resolved. Signal 5 then held unconditionally
+  with ``author model unknown`` and never consulted the exact-head PASS rows the parsers had
+  already produced. The rebase commit ``3508336dcd1b`` records the eviction verbatim: "the reviewed
+  head carried an exact-head verdict but no declared author model, so no verdict could bind."
 
 The #4778/#4782/#4885 guard rails stay load-bearing: a *different* reviewer's PASS still cannot
 silence an objection, the hub relay login still names no provider, and a bare ``APPROVED`` click
@@ -24,8 +30,11 @@ import pytest
 from scripts import automerge_guard
 from shared_scripts.independent_exact_head_review import (
     INDEPENDENT_REVIEW_MARKER,
+    author_model_from_commit_messages,
+    author_model_from_labels,
     independent_review_hold_reason,
     latest_independent_verdict_at_head,
+    latest_independent_verdict_record_at_head,
     parse_github_reviews,
     parse_issue_comments,
     unresolved_veto_at_head,
@@ -36,8 +45,11 @@ pytestmark = pytest.mark.unit
 
 CLAUDE_BOT = "d-sorgclaudeagent[bot]"
 GEMINI_BOT = "d-sorggeminiagent[bot]"
+CODEX_BOT = "d-sorgcodexagent[bot]"
 GENERAL_BOT = "d-sorggeneralagent[bot]"
 HUB_BOT = "d-sorg-runner-dashboard[bot]"
+#: AD#5995's author: a deterministic collate App bot that declares no lane model anywhere.
+JULES_BOT = "d-sorg-jules[bot]"
 
 #: AffineDrift#5990's head while the guard dequeued it three times.
 AD_HEAD = "bd76866f1325a3f4c7d9e0b12558cc4d6e7f8091"  # pragma: allowlist secret
@@ -280,3 +292,131 @@ def test_both_issue_receipts_resolve_without_a_hold() -> None:
     ):
         rows = _rows(*reviews)
         assert independent_review_hold_reason(rows, head_sha=head, author_model=author) == []
+
+
+# ── Finding 3: with no resolvable author model, a non-author exact-head PASS binds ──
+
+
+def _unknown_author_receipt(login: str = CODEX_BOT) -> list:
+    """AD#5995 shape: a fleet App approves a collate head it did not author, modelless."""
+    return _rows(_review("APPROVED", _unmarked(f"VERDICT: PASS @{AD_HEAD}", AD_HEAD), login, "2026-12-06T14:04:23Z"))
+
+
+def test_a_non_author_pass_binds_when_the_author_model_is_unknown() -> None:
+    rows = _unknown_author_receipt()
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT) == []
+    verdict = latest_independent_verdict_at_head(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT)[0]
+    assert verdict == "PASS"
+
+
+def test_the_collate_author_resolves_to_no_model_by_label_or_trailer() -> None:
+    """The login fallback is the only path that can bind AD#5995: both model probes come up empty."""
+    assert author_model_from_labels([]) == ""
+    assert (
+        author_model_from_commit_messages(
+            ["chore(changes): collate 2 change fragment(s)\n\nworkflow-generated collation of changes/ fragments"]
+        )
+        == ""
+    )
+
+
+def test_a_marker_pass_from_another_fleet_app_also_binds_an_unknown_author() -> None:
+    rows = _rows(_review("APPROVED", _marker("PASS", "gpt-5.2"), GEMINI_BOT, "2026-12-06T14:04:23Z"))
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT) == []
+
+
+def test_the_author_s_own_app_login_is_never_the_non_author_pass() -> None:
+    """Independence survives on the unforgeable axis: the author's own bot clears nothing."""
+    rows = _unknown_author_receipt(login=CODEX_BOT)
+    reasons = independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=CODEX_BOT)
+    assert reasons == ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
+
+
+def test_the_hub_relay_still_names_no_provider_for_an_unknown_author() -> None:
+    rows = parse_issue_comments(
+        [{"body": _marker("PASS", "claude-4.6"), "created_at": "2026-12-06T14:04:23Z", "user": {"login": HUB_BOT}}]
+    )
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT)
+
+
+def test_an_unknown_author_login_keeps_the_hold_fail_closed() -> None:
+    """Nothing can be proven non-author against an empty login, so the hold stands."""
+    rows = _unknown_author_receipt()
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login="")
+
+
+def test_a_standing_veto_still_outranks_the_unknown_author_fallback() -> None:
+    """The #4778 guard rail: an unanswered objection outranks any later PASS, model known or not."""
+    rows = _rows(
+        _review("CHANGES_REQUESTED", _marker("FIX-NEEDED", "claude-opus-4-5"), CLAUDE_BOT, "2026-12-06T08:09:58Z"),
+        _review("APPROVED", _unmarked(f"VERDICT: PASS @{AD_HEAD}", AD_HEAD), CODEX_BOT, "2026-12-06T14:04:23Z"),
+    )
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT) == [
+        f"independent exact-head review is FIX-NEEDED at {AD_HEAD}"
+    ]
+
+
+def test_a_pass_at_another_head_binds_nothing_for_an_unknown_author() -> None:
+    rows = _rows(
+        _review(
+            "APPROVED",
+            _unmarked(f"VERDICT: PASS @{OTHER_HEAD}", OTHER_HEAD),
+            CODEX_BOT,
+            "2026-12-06T14:04:23Z",
+            sha=OTHER_HEAD,
+        )
+    )
+    assert independent_review_hold_reason(rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT)
+
+
+def test_the_unknown_author_pass_becomes_the_recorded_arm_evidence() -> None:
+    rows = _unknown_author_receipt()
+    row, detail = latest_independent_verdict_record_at_head(
+        rows, head_sha=AD_HEAD, author_model="", author_login=JULES_BOT
+    )
+    assert row is not None and row.verdict == "PASS" and row.reviewer_login == CODEX_BOT
+    assert "pullrequestreview" in detail
+
+
+def test_the_guard_projects_the_pr_author_login() -> None:
+    assert automerge_guard._pull_from({"user": {"login": JULES_BOT}}, 5995).author_login == JULES_BOT
+    assert automerge_guard._pull_from({}, 5995).author_login == ""
+
+
+def test_the_guard_clears_a_modelless_bot_authored_head_with_a_fleet_pass() -> None:
+    from tests.test_automerge_guard import HEAD_SHA, CleanGh
+
+    fake = CleanGh(
+        author_login=JULES_BOT,
+        reviews=[
+            _review(
+                "APPROVED",
+                f"VERDICT: PASS @{HEAD_SHA}\nSTAFF_RESULT: PASS",
+                CODEX_BOT,
+                "2026-12-06T14:04:23Z",
+                sha=HEAD_SHA,
+            )
+        ],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert not verdict.held, verdict.reasons
+    assert verdict.pass_head_sha == HEAD_SHA
+
+
+def test_the_guard_still_holds_when_the_approving_bot_is_the_author() -> None:
+    from tests.test_automerge_guard import HEAD_SHA, CleanGh
+
+    fake = CleanGh(
+        author_login=CODEX_BOT,
+        reviews=[
+            _review(
+                "APPROVED",
+                f"VERDICT: PASS @{HEAD_SHA}\nSTAFF_RESULT: PASS",
+                CODEX_BOT,
+                "2026-12-06T14:04:23Z",
+                sha=HEAD_SHA,
+            )
+        ],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True

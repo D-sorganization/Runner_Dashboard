@@ -457,6 +457,25 @@ def verdict_is_independent(row: IndependentHeadReview, author_model: str) -> boo
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
+def non_author_pass_for_unknown_author(row: IndependentHeadReview, author_login: str) -> bool:
+    """Whether ``row`` is a PASS provably filed by someone other than a modelless author (#4954).
+
+    Pre: no author *model* resolved (no ``agent-model`` label, no ``Model:``/``Agent-Id:``
+    trailer), so the model-string axis of :func:`verdict_is_independent` has nothing to
+    compare, and the gate used to hold such a head forever — the AD#5995 collate dequeue.
+    Post: True only for a PASS whose publishing App login authenticates a provider family
+    (#4804) and differs from the PR author's own login. The App login is the half the
+    commenter cannot forge; the hub relay stays excluded because it republishes other
+    reviewers' verdicts, which could be the author's own (#4746). An empty author login
+    compares against nothing, so callers without one keep the fail-closed hold.
+    """
+    if row.verdict != ACCEPT_VERDICT:
+        return False
+    reviewer = normalize_model_token(row.reviewer_login)
+    author = normalize_model_token(author_login)
+    return bool(reviewer_login_family(reviewer)) and bool(author) and reviewer != author
+
+
 def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[IndependentHeadReview]:
     """Verdict rows from GitHub PR review objects (the REST ``/pulls/{pr}/reviews`` shape).
 
@@ -724,24 +743,33 @@ def latest_independent_verdict_record_at_head(
     *,
     head_sha: str,
     author_model: str,
+    author_login: str = "",
 ) -> tuple[IndependentHeadReview | None, str]:
     """The verdict row governing ``head_sha``, or ``None`` with the reason.
 
     Same selection as :func:`latest_independent_verdict_at_head` (a standing
     objection outranks a later PASS), but returns the row itself so an arm gate
-    can cite *when* the verdict was recorded (#4831).
+    can cite *when* the verdict was recorded (#4831). With no resolvable author
+    model, a PASS published by another fleet App login still governs (#4954).
     """
     veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
         return veto, veto.html_url
-    eligible = [
-        row
-        for row in reviews
-        if row.verdict == ACCEPT_VERDICT
-        and verdict_is_independent(row, author_model)
-        and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
-        and head_sha_matches(row.head_sha, head_sha)
-    ]
+    if author_model:
+        eligible = [
+            row
+            for row in reviews
+            if row.verdict == ACCEPT_VERDICT
+            and verdict_is_independent(row, author_model)
+            and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+            and head_sha_matches(row.head_sha, head_sha)
+        ]
+    else:
+        eligible = [
+            row
+            for row in reviews
+            if head_sha_matches(row.head_sha, head_sha) and non_author_pass_for_unknown_author(row, author_login)
+        ]
     if not eligible:
         return None, "no_independent_verdict_at_head"
     latest = max(eligible, key=lambda row: row.created_at or "")
@@ -753,9 +781,12 @@ def latest_independent_verdict_at_head(
     *,
     head_sha: str,
     author_model: str,
+    author_login: str = "",
 ) -> tuple[str | None, str]:
     """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
-    row, detail = latest_independent_verdict_record_at_head(reviews, head_sha=head_sha, author_model=author_model)
+    row, detail = latest_independent_verdict_record_at_head(
+        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+    )
     return (row.verdict if row is not None else None), detail
 
 
@@ -803,13 +834,16 @@ def independent_review_hold_reason(
     labels: Sequence[str] = (),
     unreadable: bool = False,
     known_shas: Sequence[str] = (),
+    author_login: str = "",
 ) -> list[str]:
     """Signal 5: independent exact-head verdicts at the current head gate arm and merge.
 
     ``known_shas`` names the heads this PR has actually had (its current head plus
     the SHAs recorded on its commits). When supplied, an independent FIX-NEEDED
     pinned to a SHA outside that set holds the PR instead of vanishing as if it
-    were a stale verdict retired by a push.
+    were a stale verdict retired by a push. With no declared author model the gate
+    used to hold any head unreadably; now a PASS published by a fleet App login
+    other than the author's own binds it, and only that fallback clears it (#4954).
     """
     if unreadable:
         return ["independent exact-head review state is unreadable"]
@@ -822,8 +856,15 @@ def independent_review_hold_reason(
         veto = unresolved_veto_at_head(reviews, head_sha=head_sha)
         if veto is not None:
             return [f"independent exact-head review is {veto.verdict} at {head_sha}"]
+        row, _detail = latest_independent_verdict_record_at_head(
+            reviews, head_sha=head_sha, author_model="", author_login=author_login
+        )
+        if row is not None:
+            return unbound
         return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
-    verdict, detail = latest_independent_verdict_at_head(reviews, head_sha=head_sha, author_model=author_model)
+    verdict, detail = latest_independent_verdict_at_head(
+        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+    )
     if verdict in VETO_VERDICTS:
         return [f"independent exact-head review is {verdict} at {head_sha}"] + unbound
     if verdict == ACCEPT_VERDICT:
