@@ -1,0 +1,938 @@
+"""Lane-exit coalescing, atomic work leases, and OpenBot refill (#4917).
+
+Launchers POST an idempotent exit. Fast failures back off and can quarantine a
+lane or pause a provider pool. Eligible exits debounce into one signed webhook
+so Dwight's OpenBot routine is woken at most once per flight. A kill switch and
+shadow mode never send that webhook. Work leases use ``INSERT ... ON CONFLICT``
+so a sweep and an event-driven wake cannot own the same issue or PR.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import BaseModel, ConfigDict, Field
+
+log = logging.getLogger("dashboard.lane_exit")
+
+_FAST_ELAPSED_S = 90.0
+_LANE_WINDOW_S = 600.0
+_PROVIDER_WINDOW_S = 300.0
+_QUARANTINE_FASTS = 3
+_PROVIDER_PAUSE_FASTS = 2
+_HOUR_S = 3600.0
+_DELIVERY_LIMIT = 256
+_HARD_WEBHOOK_STATUSES = frozenset({400, 401, 404, 413})
+_DELIVERED_STATUSES = frozenset({200, 202})
+
+Sender = Callable[[str, dict[str, str], bytes], int]
+
+
+class ContractError(ValueError):
+    """A caller broke an input or state precondition."""
+
+
+class LeaseConflictError(RuntimeError):
+    """Another holder owns the work lease."""
+
+
+@dataclass(frozen=True)
+class LaneExitConfig:
+    """Runtime knobs. Secrets stay on this object and are never logged."""
+
+    bearer_token: str
+    webhook_url: str
+    webhook_secret: str
+    enabled: bool = True
+    shadow_mode: bool = False
+    debounce_s: float = 20.0
+    wake_budget_per_hour: int = 18
+    starvation_ttl_s: float = 300.0
+    single_flight_ttl_s: float = 60.0
+
+
+@dataclass(frozen=True)
+class _Exit:
+    host: str
+    lane_id: str
+    provider: str
+    run_id: str
+    exit_code: int
+    elapsed_s: float
+    artifact_url: str | None
+
+
+@dataclass(frozen=True)
+class _Pending:
+    row_id: int
+    run_id: str
+    host: str
+    lane_id: str
+    provider: str
+    exit_code: int
+    elapsed_s: float
+    artifact_url: str | None
+    received_at: float
+
+
+@dataclass(frozen=True)
+class _Lane:
+    consecutive_fast: int
+    cooldown_until: float
+    quarantined: bool
+
+
+def _cooldown_seconds(consecutive: int) -> float:
+    if consecutive <= 1:
+        return 120.0
+    if consecutive == 2:
+        return 240.0
+    if consecutive == 3:
+        return 480.0
+    return 1800.0
+
+
+def _flag(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _number_env(name: str, default: float) -> float:
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _read_secret(value_env: str, file_env: str) -> str:
+    raw = os.environ.get(value_env, "").strip()
+    if raw:
+        return raw
+    file_name = os.environ.get(file_env, "").strip()
+    if not file_name:
+        return ""
+    try:
+        return Path(file_name).expanduser().read_text(encoding="utf-8").strip()
+    except OSError:
+        log.error("lane-exit secret file unreadable env=%s", file_env)
+        return ""
+
+
+def default_db_path() -> Path:
+    override = os.environ.get("LANE_EXIT_DB", "").strip()
+    if override:
+        return Path(override).expanduser()
+    state = os.environ.get("DASHBOARD_STATE_DIR", "state").strip() or "state"
+    return Path(state) / "lane_exit.sqlite3"
+
+
+def sign_openbot(secret: str, timestamp: str, delivery_id: str, body: bytes) -> str:
+    """HMAC-SHA256 of ``<timestamp>.<delivery_id>.<exact body>``."""
+    signed = f"{timestamp}.{delivery_id}.".encode() + body
+    digest = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return f"sha256={digest}"
+
+
+def _require_text(value: object, field: str, limit: int) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ContractError(f"{field} is required")
+    return value.strip()
+
+
+def _require_int(value: object, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ContractError(f"{field} must be an integer")
+    return value
+
+
+def _parse_exit(payload: Mapping[str, object]) -> _Exit:
+    if "prompt" in payload:
+        raise ContractError("prompt is not accepted")
+    artifact = payload.get("artifact_url")
+    if artifact is not None and (not isinstance(artifact, str) or len(artifact) > 2048):
+        raise ContractError("artifact_url is invalid")
+    elapsed = payload.get("elapsed_s")
+    if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or elapsed < 0:
+        raise ContractError("elapsed_s must be >= 0")
+    return _Exit(
+        host=_require_text(payload.get("host"), "host", 128),
+        lane_id=_require_text(payload.get("lane_id"), "lane_id", 128),
+        provider=_require_text(payload.get("provider"), "provider", 64),
+        run_id=_require_text(payload.get("run_id"), "run_id", 128),
+        exit_code=_require_int(payload.get("exit_code"), "exit_code"),
+        elapsed_s=float(elapsed),
+        artifact_url=artifact,
+    )
+
+
+def _median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    mid = len(ordered) // 2
+    if len(ordered) % 2:
+        return float(ordered[mid])
+    return (float(ordered[mid - 1]) + float(ordered[mid])) / 2.0
+
+
+def _result(decision: str, *, duplicate: bool = False) -> dict[str, object]:
+    if decision in {"woke"}:
+        wake = "sent"
+    elif decision == "would_wake":
+        wake = "shadow"
+    elif decision in {"pending", "webhook_unavailable"}:
+        wake = "pending"
+    elif decision in {"fast_exit", "deduped"}:
+        wake = "none"
+    else:
+        wake = "suppressed"
+    return {"accepted": True, "duplicate": duplicate, "decision": decision, "wake": wake}
+
+
+def _default_sender(url: str, headers: dict[str, str], body: bytes) -> int:
+    request = urllib.request.Request(url, data=body, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return int(response.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        log.warning("lane-exit webhook unreachable")
+        return 503
+
+
+class LaneExitService:
+    """SQLite WAL store for exits, coalesced wakes, and work leases."""
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        config: LaneExitConfig,
+        clock: Callable[[], float] | None = None,
+        sender: Sender | None = None,
+    ) -> None:
+        self.config = config
+        self._clock = clock or time.time
+        self._sender = sender or _default_sender
+        self._mu = threading.Lock()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False, timeout=30.0)
+        self._db.execute("PRAGMA busy_timeout=30000")
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS lane_exits (
+              run_id TEXT PRIMARY KEY,
+              host TEXT NOT NULL,
+              lane_id TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              exit_code INTEGER NOT NULL,
+              elapsed_s REAL NOT NULL,
+              artifact_url TEXT,
+              received_at REAL NOT NULL,
+              decision TEXT NOT NULL,
+              fast INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS pending_wakes (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              run_id TEXT NOT NULL,
+              host TEXT NOT NULL,
+              lane_id TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              exit_code INTEGER NOT NULL,
+              elapsed_s REAL NOT NULL,
+              artifact_url TEXT,
+              received_at REAL NOT NULL,
+              state INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS lane_state (
+              lane_id TEXT PRIMARY KEY,
+              consecutive_fast INTEGER NOT NULL,
+              cooldown_until REAL NOT NULL,
+              quarantined INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS fast_events (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              lane_id TEXT NOT NULL,
+              provider TEXT NOT NULL,
+              at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS provider_pause (
+              provider TEXT PRIMARY KEY,
+              pause_until REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS counters (
+              name TEXT PRIMARY KEY,
+              value INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS idle_samples (
+              kind TEXT NOT NULL,
+              seconds REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS wake_log (
+              at REAL NOT NULL,
+              shadow INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS control (
+              key TEXT PRIMARY KEY,
+              value REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS work_leases (
+              repo TEXT NOT NULL,
+              item_type TEXT NOT NULL,
+              item_number INTEGER NOT NULL,
+              holder TEXT NOT NULL,
+              lane_id TEXT NOT NULL,
+              run_id TEXT NOT NULL,
+              ttl_sec INTEGER NOT NULL,
+              expires_at REAL NOT NULL,
+              claimed_at REAL NOT NULL,
+              PRIMARY KEY (repo, item_type, item_number)
+            );
+            """
+        )
+
+    @classmethod
+    def from_env(cls) -> LaneExitService:
+        config = LaneExitConfig(
+            bearer_token=_read_secret("LANE_EXIT_BEARER_TOKEN", "LANE_EXIT_BEARER_TOKEN_FILE"),
+            webhook_url=os.environ.get("LANE_EXIT_WEBHOOK_URL", "").strip(),
+            webhook_secret=_read_secret("LANE_EXIT_WEBHOOK_SECRET", "LANE_EXIT_WEBHOOK_SECRET_FILE"),
+            enabled=_flag("LANE_EXIT_ENABLED", True),
+            shadow_mode=_flag("LANE_EXIT_SHADOW_MODE", False),
+            debounce_s=_number_env("LANE_EXIT_DEBOUNCE_S", 20.0),
+            wake_budget_per_hour=int(_number_env("LANE_EXIT_WAKE_BUDGET", 18)),
+            starvation_ttl_s=_number_env("LANE_EXIT_STARVATION_TTL_S", 300.0),
+            single_flight_ttl_s=_number_env("LANE_EXIT_SINGLE_FLIGHT_TTL_S", 60.0),
+        )
+        return cls(default_db_path(), config=config)
+
+    def record_exit(self, payload: Mapping[str, object]) -> dict[str, object]:
+        with self._mu:
+            decision = self._record(payload)
+            run_id = str(decision.pop("_run_id"))
+            flush = bool(decision.pop("_flush"))
+        if flush:
+            self._flush()
+            with self._mu:
+                stored = self._decision_of(run_id)
+            if stored is not None:
+                decision["decision"] = stored
+                decision["wake"] = _result(stored)["wake"]
+        return decision
+
+    def set_starved(self, ttl_sec: float | None = None, clear: bool = False) -> dict[str, object]:
+        with self._mu:
+            now = self._clock()
+            if clear or ttl_sec == 0:
+                self._set_control("starved_until", 0.0)
+                return {"starved_until": 0.0}
+            ttl = self.config.starvation_ttl_s if ttl_sec is None else float(ttl_sec)
+            if ttl < 0:
+                raise ContractError("ttl_sec must be >= 0")
+            until = now + ttl
+            self._set_control("starved_until", until)
+            self._set_control("starved_since", now)
+            return {"starved_until": until}
+
+    def sweep(self) -> dict[str, object]:
+        with self._mu:
+            cleared = self._clear_latches()
+            self._set_control("starved_until", 0.0)
+        wakes = self._flush()
+        return {"wakes_sent": wakes, "quarantines_cleared": cleared, "starvation_cleared": True}
+
+    def metrics(self) -> dict[str, object]:
+        with self._mu:
+            dispatch = self._samples("dispatch")
+            starved = self._samples("starved")
+            claims = self._counter("claims")
+            collisions = self._counter("claim_collisions")
+            attempts = claims + collisions
+            quarantined = self._db.execute("SELECT COUNT(*) FROM lane_state WHERE quarantined=1").fetchone()
+            return {
+                "dispatch_idle": {"count": len(dispatch), "median_s": _median(dispatch)},
+                "starved_idle": {"count": len(starved), "median_s": _median(starved)},
+                "eligible_exits": self._counter("eligible_exits"),
+                "deduped_exits": self._counter("deduped_exits"),
+                "wakes_sent": self._counter("wakes_sent"),
+                "would_wakes": self._counter("would_wakes"),
+                "breaker_trips": self._counter("breaker_trips"),
+                "provider_pauses": self._counter("provider_pauses"),
+                "wake_budget_drops": self._counter("wake_budget_drops"),
+                "claim_collisions": collisions,
+                "claims": claims,
+                "quarantined_lanes": int(quarantined[0] if quarantined else 0),
+                "canary": {
+                    "eligible_exits": self._counter("eligible_exits"),
+                    "dispatch_idle_median_s": _median(dispatch),
+                    "collision_rate": (collisions / attempts) if attempts else 0.0,
+                },
+            }
+
+    def claim(self, payload: Mapping[str, object]) -> dict[str, object]:
+        repo = _require_text(payload.get("repo"), "repo", 200)
+        item_type = _require_text(payload.get("item_type"), "item_type", 16)
+        if item_type not in {"issue", "pr"}:
+            raise ContractError("item_type must be issue or pr")
+        item_number = _require_int(payload.get("item_number"), "item_number")
+        if item_number <= 0:
+            raise ContractError("item_number must be positive")
+        holder = _require_text(payload.get("holder"), "holder", 128)
+        lane_id = _require_text(payload.get("lane_id"), "lane_id", 128)
+        run_id = _require_text(payload.get("run_id"), "run_id", 128)
+        ttl_sec = _require_int(payload.get("ttl_sec"), "ttl_sec")
+        if ttl_sec <= 0 or ttl_sec > 86400:
+            raise ContractError("ttl_sec is out of range")
+        with self._mu:
+            now = self._clock()
+            expires_at = now + ttl_sec
+            cursor = self._db.execute(
+                "INSERT INTO work_leases ("
+                "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(repo, item_type, item_number) DO UPDATE SET "
+                "holder=excluded.holder, lane_id=excluded.lane_id, run_id=excluded.run_id, "
+                "ttl_sec=excluded.ttl_sec, expires_at=excluded.expires_at, claimed_at=excluded.claimed_at "
+                "WHERE work_leases.expires_at <= excluded.claimed_at OR work_leases.holder = excluded.holder",
+                (repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, now),
+            )
+            del cursor
+            changes = int(self._db.execute("SELECT changes()").fetchone()[0])
+            if changes == 0:
+                self._bump("claim_collisions")
+                raise LeaseConflictError(f"{repo} {item_type}#{item_number} is already leased")
+            self._bump("claims")
+            return {
+                "repo": repo,
+                "item_type": item_type,
+                "item_number": item_number,
+                "holder": holder,
+                "lane_id": lane_id,
+                "run_id": run_id,
+                "ttl_sec": ttl_sec,
+                "expires_at": expires_at,
+                "claimed_at": now,
+            }
+
+    def release(self, payload: Mapping[str, object]) -> None:
+        repo = _require_text(payload.get("repo"), "repo", 200)
+        item_type = _require_text(payload.get("item_type"), "item_type", 16)
+        item_number = _require_int(payload.get("item_number"), "item_number")
+        holder = _require_text(payload.get("holder"), "holder", 128)
+        with self._mu:
+            self._db.execute(
+                "DELETE FROM work_leases WHERE repo=? AND item_type=? AND item_number=? AND holder=?",
+                (repo, item_type, item_number, holder),
+            )
+            if int(self._db.execute("SELECT changes()").fetchone()[0]) == 0:
+                raise LeaseConflictError(f"{repo} {item_type}#{item_number} is not held by {holder}")
+
+    def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
+        with self._mu:
+            now = self._clock()
+            if repo:
+                rows = self._db.execute(
+                    "SELECT repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at "
+                    "FROM work_leases WHERE repo=? AND expires_at > ? ORDER BY repo, item_type, item_number",
+                    (repo, now),
+                ).fetchall()
+            else:
+                rows = self._db.execute(
+                    "SELECT repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at "
+                    "FROM work_leases WHERE expires_at > ? ORDER BY repo, item_type, item_number",
+                    (now,),
+                ).fetchall()
+        keys = (
+            "repo",
+            "item_type",
+            "item_number",
+            "holder",
+            "lane_id",
+            "run_id",
+            "ttl_sec",
+            "expires_at",
+            "claimed_at",
+        )
+        return [dict(zip(keys, row, strict=True)) for row in rows]
+
+    def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
+        exit_row = _parse_exit(payload)
+        existing = self._decision_of(exit_row.run_id)
+        if existing is not None:
+            self._bump("deduped_exits")
+            result = _result(existing, duplicate=True)
+            result["_run_id"] = exit_row.run_id
+            result["_flush"] = False
+            return result
+        now = self._clock()
+        if not self.config.enabled:
+            decision = "kill_switch"
+            self._insert_exit(exit_row, now, decision, fast=False)
+            log.info("lane-exit decision=%s run_id=%s lane_id=%s", decision, exit_row.run_id, exit_row.lane_id)
+            return self._tagged(exit_row.run_id, decision, flush=False)
+        fast = exit_row.elapsed_s < _FAST_ELAPSED_S or exit_row.exit_code != 0
+        if fast:
+            decision = self._record_fast(exit_row, now)
+            self._insert_exit(exit_row, now, decision, fast=True)
+            log.info("lane-exit decision=%s run_id=%s lane_id=%s", decision, exit_row.run_id, exit_row.lane_id)
+            return self._tagged(exit_row.run_id, decision, flush=False)
+        self._bump("eligible_exits")
+        suppressed = self._healthy_gate(exit_row.lane_id, exit_row.provider, now)
+        if suppressed is not None:
+            self._insert_exit(exit_row, now, suppressed, fast=False)
+            log.info("lane-exit decision=%s run_id=%s lane_id=%s", suppressed, exit_row.run_id, exit_row.lane_id)
+            return self._tagged(exit_row.run_id, suppressed, flush=False)
+        self._insert_exit(exit_row, now, "pending", fast=False)
+        self._db.execute(
+            "INSERT INTO pending_wakes ("
+            "run_id, host, lane_id, provider, exit_code, elapsed_s, artifact_url, received_at, state"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            (
+                exit_row.run_id,
+                exit_row.host,
+                exit_row.lane_id,
+                exit_row.provider,
+                exit_row.exit_code,
+                exit_row.elapsed_s,
+                exit_row.artifact_url,
+                now,
+            ),
+        )
+        if self._control("coalesce_not_before") <= 0:
+            self._set_control("coalesce_not_before", now + self.config.debounce_s)
+        log.info("lane-exit decision=%s run_id=%s lane_id=%s", "pending", exit_row.run_id, exit_row.lane_id)
+        return self._tagged(exit_row.run_id, "pending", flush=True)
+
+    def _tagged(self, run_id: str, decision: str, *, flush: bool) -> dict[str, object]:
+        result = _result(decision)
+        result["_run_id"] = run_id
+        result["_flush"] = flush
+        return result
+
+    def _record_fast(self, exit_row: _Exit, now: float) -> str:
+        self._db.execute(
+            "INSERT INTO fast_events (lane_id, provider, at) VALUES (?, ?, ?)",
+            (exit_row.lane_id, exit_row.provider, now),
+        )
+        lane = self._lane(exit_row.lane_id)
+        consecutive = lane.consecutive_fast + 1
+        quarantined = lane.quarantined
+        window = self._count(
+            "SELECT COUNT(*) FROM fast_events WHERE lane_id=? AND at>=?",
+            (exit_row.lane_id, now - _LANE_WINDOW_S),
+        )
+        if window >= _QUARANTINE_FASTS and not quarantined:
+            quarantined = True
+            self._bump("breaker_trips")
+        self._db.execute(
+            "INSERT INTO lane_state (lane_id, consecutive_fast, cooldown_until, quarantined) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(lane_id) DO UPDATE SET consecutive_fast=excluded.consecutive_fast, "
+            "cooldown_until=excluded.cooldown_until, quarantined=excluded.quarantined",
+            (exit_row.lane_id, consecutive, now + _cooldown_seconds(consecutive), int(quarantined)),
+        )
+        provider_hits = self._count(
+            "SELECT COUNT(*) FROM fast_events WHERE provider=? AND at>=?",
+            (exit_row.provider, now - _PROVIDER_WINDOW_S),
+        )
+        if provider_hits >= _PROVIDER_PAUSE_FASTS:
+            already = self._pause_until(exit_row.provider) > now
+            self._db.execute(
+                "INSERT INTO provider_pause (provider, pause_until) VALUES (?, ?) "
+                "ON CONFLICT(provider) DO UPDATE SET pause_until=excluded.pause_until",
+                (exit_row.provider, now + _PROVIDER_WINDOW_S),
+            )
+            if not already:
+                self._bump("provider_pauses")
+        return "fast_exit"
+
+    def _healthy_gate(self, lane_id: str, provider: str, now: float) -> str | None:
+        lane = self._lane(lane_id)
+        if now < lane.cooldown_until:
+            return "quarantine" if lane.quarantined else "cooldown"
+        if lane.quarantined or lane.consecutive_fast:
+            self._reset_lane(lane_id)
+        if self._pause_until(provider) > now:
+            return "provider_pause"
+        starved_until = self._control("starved_until")
+        if starved_until > now:
+            idle = now - self._control("starved_since")
+            if idle > 0:
+                self._db.execute("INSERT INTO idle_samples (kind, seconds) VALUES ('starved', ?)", (idle,))
+            return "starved"
+        if self._wakes_in_hour(now) >= self.config.wake_budget_per_hour:
+            self._bump("wake_budget_drops")
+            return "budget"
+        return None
+
+    def _flush(self) -> int:
+        sent = 0
+        while True:
+            with self._mu:
+                now = self._clock()
+                rows = self._open_pending()
+                not_before = self._control("coalesce_not_before")
+                in_flight = self._control("in_flight_until") > now
+                if not rows or (not_before > now and not in_flight):
+                    return sent
+                if in_flight:
+                    self._set_control("trailing", 1.0)
+                    return sent
+                keep, drop, drop_decision = self._partition(rows, now)
+                for row in drop:
+                    self._finish_rows([row], drop_decision)
+                if drop_decision == "budget" and drop and not keep:
+                    self._bump("wake_budget_drops")
+                if not keep:
+                    self._set_control("coalesce_not_before", 0.0)
+                    return sent
+                self._set_control("in_flight_until", now + self.config.single_flight_ttl_s)
+                body, headers = self._webhook(keep, now)
+                shadow = self.config.shadow_mode
+                url = self.config.webhook_url
+            if shadow:
+                with self._mu:
+                    self._note_would_wake(keep, self._clock())
+                    trailing = self._end_flight()
+                if not trailing:
+                    return sent
+                continue
+            status = self._post(url, headers, body)
+            with self._mu:
+                decision = self._apply_status(keep, status, self._clock())
+                trailing = self._end_flight()
+            if decision == "woke":
+                sent += 1
+            if trailing and decision == "woke":
+                continue
+            return sent
+
+    def _partition(self, rows: list[_Pending], now: float) -> tuple[list[_Pending], list[_Pending], str]:
+        if not self.config.enabled:
+            return [], rows, "kill_switch"
+        if self._control("starved_until") > now:
+            return [], rows, "starved"
+        if self._wakes_in_hour(now) >= self.config.wake_budget_per_hour:
+            return [], rows, "budget"
+        keep = [row for row in rows if self._pause_until(row.provider) <= now]
+        drop = [row for row in rows if self._pause_until(row.provider) > now]
+        return keep, drop, "provider_pause"
+
+    def _post(self, url: str, headers: dict[str, str], body: bytes) -> int:
+        if not url:
+            log.error("lane-exit webhook url unset")
+            return 503
+        try:
+            return self._sender(url, headers, body)
+        except Exception:
+            log.warning("lane-exit webhook send failed")
+            return 503
+
+    def _webhook(self, rows: list[_Pending], now: float) -> tuple[bytes, dict[str, str]]:
+        newest = max(rows, key=lambda row: row.row_id)
+        data: dict[str, object] = {
+            "host": newest.host,
+            "lane_id": newest.lane_id,
+            "provider": newest.provider,
+            "run_id": newest.run_id,
+            "exit_code": newest.exit_code,
+            "elapsed_s": newest.elapsed_s,
+            "coalesced_count": len(rows),
+        }
+        if newest.artifact_url:
+            data["artifact_url"] = newest.artifact_url
+        payload = {
+            "type": "lane_exit_refill",
+            "occurredAt": datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "data": data,
+        }
+        body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode()
+        timestamp = str(int(now))
+        delivery_id = f"exit{uuid.uuid4().hex}"
+        if len(delivery_id) > _DELIVERY_LIMIT:
+            delivery_id = delivery_id[:_DELIVERY_LIMIT]
+        headers = {
+            "Content-Type": "application/json",
+            "x-openbot-timestamp": timestamp,
+            "x-openbot-delivery-id": delivery_id,
+            "x-openbot-signature": sign_openbot(self.config.webhook_secret, timestamp, delivery_id, body),
+        }
+        return body, headers
+
+    def _note_would_wake(self, rows: list[_Pending], now: float) -> None:
+        self._finish_rows(rows, "would_wake")
+        self._bump("would_wakes")
+        self._record_dispatch_idle(rows, now)
+        self._set_control("coalesce_not_before", 0.0)
+        run_id = rows[-1].run_id if rows else ""
+        log.info("lane-exit would-wake run_id=%s", run_id)
+
+    def _apply_status(self, rows: list[_Pending], status: int, now: float) -> str:
+        if status in _DELIVERED_STATUSES:
+            self._finish_rows(rows, "woke")
+            self._bump("wakes_sent")
+            self._db.execute("INSERT INTO wake_log (at, shadow) VALUES (?, 0)", (now,))
+            self._record_dispatch_idle(rows, now)
+            self._set_control("coalesce_not_before", 0.0)
+            log.info("lane-exit webhook delivered status=%s", status)
+            return "woke"
+        if status in _HARD_WEBHOOK_STATUSES:
+            self._finish_rows(rows, "webhook_rejected")
+            self._set_control("coalesce_not_before", 0.0)
+            log.error("lane-exit webhook rejected status=%s", status)
+            return "webhook_rejected"
+        log.warning("lane-exit webhook unavailable status=%s", status)
+        self._mark_decision(rows, "webhook_unavailable")
+        return "webhook_unavailable"
+
+    def _end_flight(self) -> bool:
+        trailing = self._control("trailing") >= 1
+        self._set_control("trailing", 0.0)
+        self._set_control("in_flight_until", 0.0)
+        return trailing
+
+    def _finish_rows(self, rows: list[_Pending], decision: str) -> None:
+        for row in rows:
+            self._db.execute("UPDATE pending_wakes SET state=1 WHERE id=?", (row.row_id,))
+            self._db.execute("UPDATE lane_exits SET decision=? WHERE run_id=?", (decision, row.run_id))
+
+    def _mark_decision(self, rows: list[_Pending], decision: str) -> None:
+        for row in rows:
+            self._db.execute("UPDATE lane_exits SET decision=? WHERE run_id=?", (decision, row.run_id))
+
+    def _record_dispatch_idle(self, rows: list[_Pending], now: float) -> None:
+        if not rows:
+            return
+        idle = now - min(row.received_at for row in rows)
+        self._db.execute("INSERT INTO idle_samples (kind, seconds) VALUES ('dispatch', ?)", (idle,))
+
+    def _open_pending(self) -> list[_Pending]:
+        rows = self._db.execute(
+            "SELECT id, run_id, host, lane_id, provider, exit_code, elapsed_s, artifact_url, received_at "
+            "FROM pending_wakes WHERE state=0 ORDER BY id"
+        ).fetchall()
+        return [_Pending(*row) for row in rows]
+
+    def _insert_exit(self, exit_row: _Exit, now: float, decision: str, *, fast: bool) -> None:
+        self._db.execute(
+            "INSERT INTO lane_exits ("
+            "run_id, host, lane_id, provider, exit_code, elapsed_s, artifact_url, received_at, decision, fast"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                exit_row.run_id,
+                exit_row.host,
+                exit_row.lane_id,
+                exit_row.provider,
+                exit_row.exit_code,
+                exit_row.elapsed_s,
+                exit_row.artifact_url,
+                now,
+                decision,
+                int(fast),
+            ),
+        )
+
+    def _decision_of(self, run_id: str) -> str | None:
+        row = self._db.execute("SELECT decision FROM lane_exits WHERE run_id=?", (run_id,)).fetchone()
+        return str(row[0]) if row else None
+
+    def _lane(self, lane_id: str) -> _Lane:
+        row = self._db.execute(
+            "SELECT consecutive_fast, cooldown_until, quarantined FROM lane_state WHERE lane_id=?",
+            (lane_id,),
+        ).fetchone()
+        if row is None:
+            return _Lane(0, 0.0, False)
+        return _Lane(int(row[0]), float(row[1]), bool(row[2]))
+
+    def _reset_lane(self, lane_id: str) -> None:
+        self._db.execute("DELETE FROM fast_events WHERE lane_id=?", (lane_id,))
+        self._db.execute(
+            "INSERT INTO lane_state (lane_id, consecutive_fast, cooldown_until, quarantined) VALUES (?, 0, 0, 0) "
+            "ON CONFLICT(lane_id) DO UPDATE SET consecutive_fast=0, cooldown_until=0, quarantined=0",
+            (lane_id,),
+        )
+
+    def _clear_latches(self) -> int:
+        count = self._count("SELECT COUNT(*) FROM lane_state WHERE quarantined=1", ())
+        self._db.execute("UPDATE lane_state SET consecutive_fast=0, cooldown_until=0, quarantined=0")
+        self._db.execute("DELETE FROM fast_events")
+        return count
+
+    def _pause_until(self, provider: str) -> float:
+        row = self._db.execute("SELECT pause_until FROM provider_pause WHERE provider=?", (provider,)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def _wakes_in_hour(self, now: float) -> int:
+        return self._count("SELECT COUNT(*) FROM wake_log WHERE shadow=0 AND at>?", (now - _HOUR_S,))
+
+    def _count(self, sql: str, params: tuple[Any, ...]) -> int:
+        row = self._db.execute(sql, params).fetchone()
+        return int(row[0]) if row else 0
+
+    def _counter(self, name: str) -> int:
+        row = self._db.execute("SELECT value FROM counters WHERE name=?", (name,)).fetchone()
+        return int(row[0]) if row else 0
+
+    def _bump(self, name: str, amount: int = 1) -> None:
+        self._db.execute(
+            "INSERT INTO counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value=value+?",
+            (name, amount, amount),
+        )
+
+    def _samples(self, kind: str) -> list[float]:
+        rows = self._db.execute("SELECT seconds FROM idle_samples WHERE kind=?", (kind,)).fetchall()
+        return [float(row[0]) for row in rows]
+
+    def _control(self, key: str) -> float:
+        row = self._db.execute("SELECT value FROM control WHERE key=?", (key,)).fetchone()
+        return float(row[0]) if row else 0.0
+
+    def _set_control(self, key: str, value: float) -> None:
+        self._db.execute(
+            "INSERT INTO control (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+
+_SINGLETON: LaneExitService | None = None
+_SINGLETON_LOCK = threading.Lock()
+
+
+def get_service() -> LaneExitService:
+    global _SINGLETON
+    if _SINGLETON is None:
+        with _SINGLETON_LOCK:
+            if _SINGLETON is None:
+                _SINGLETON = LaneExitService.from_env()
+    return _SINGLETON
+
+
+def _tokens_match(got: str, expected: str) -> bool:
+    return hmac.compare_digest(hashlib.sha256(got.encode()).digest(), hashlib.sha256(expected.encode()).digest())
+
+
+def require_lane_exit_auth(
+    request: Request,
+    service: LaneExitService = Depends(get_service),  # noqa: B008
+) -> LaneExitService:
+    expected = service.config.bearer_token
+    if not expected:
+        raise HTTPException(status_code=503, detail="lane-exit auth is not configured")
+    header = request.headers.get("authorization", "")
+    got = header[7:] if header.startswith("Bearer ") else ""
+    if not got or not _tokens_match(got, expected):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return service
+
+
+router = APIRouter(prefix="/api/coordination", tags=["lane-exit"])
+
+
+class ExitIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    host: str = Field(min_length=1, max_length=128)
+    lane_id: str = Field(min_length=1, max_length=128)
+    provider: str = Field(min_length=1, max_length=64)
+    run_id: str = Field(min_length=1, max_length=128)
+    exit_code: int
+    elapsed_s: float = Field(ge=0)
+    artifact_url: str | None = Field(default=None, max_length=2048)
+
+
+class StarvedIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    ttl_sec: float | None = Field(default=None, ge=0, le=86400)
+    clear: bool = False
+
+
+class ClaimIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo: str = Field(min_length=1, max_length=200)
+    item_type: str = Field(pattern=r"^(issue|pr)$")
+    item_number: int = Field(gt=0)
+    holder: str = Field(min_length=1, max_length=128)
+    lane_id: str = Field(min_length=1, max_length=128)
+    run_id: str = Field(min_length=1, max_length=128)
+    ttl_sec: int = Field(ge=1, le=86400)
+
+
+class ReleaseIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    repo: str = Field(min_length=1, max_length=200)
+    item_type: str = Field(pattern=r"^(issue|pr)$")
+    item_number: int = Field(gt=0)
+    holder: str = Field(min_length=1, max_length=128)
+
+
+_LaneAuth = Depends(require_lane_exit_auth)
+
+
+def _or_contract(call: Callable[[], Any]) -> Any:
+    try:
+        return call()
+    except ContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LeaseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/lane-exit")
+def post_lane_exit(body: ExitIn, service: LaneExitService = _LaneAuth) -> dict[str, object]:
+    return _or_contract(lambda: service.record_exit(body.model_dump()))
+
+
+@router.post("/lane-exit/starved")
+def post_lane_exit_starved(body: StarvedIn, service: LaneExitService = _LaneAuth) -> dict[str, object]:
+    return _or_contract(lambda: service.set_starved(body.ttl_sec, body.clear))
+
+
+@router.post("/lane-exit/sweep")
+def post_lane_exit_sweep(service: LaneExitService = _LaneAuth) -> dict[str, object]:
+    return service.sweep()
+
+
+@router.get("/lane-exit/metrics")
+def get_lane_exit_metrics(service: LaneExitService = _LaneAuth) -> dict[str, object]:
+    return service.metrics()
+
+
+@router.post("/leases/claim")
+def post_lease_claim(body: ClaimIn, service: LaneExitService = _LaneAuth) -> dict[str, object]:
+    return _or_contract(lambda: service.claim(body.model_dump()))
+
+
+@router.post("/leases/release", status_code=204)
+def post_lease_release(body: ReleaseIn, service: LaneExitService = _LaneAuth) -> Response:
+    _or_contract(lambda: service.release(body.model_dump()))
+    return Response(status_code=204)
+
+
+@router.get("/leases")
+def get_leases(
+    service: LaneExitService = _LaneAuth,
+    repo: str | None = Query(default=None, min_length=1, max_length=200),
+) -> dict[str, object]:
+    return {"leases": service.list_leases(repo)}

@@ -31,6 +31,16 @@ def test_unknown_schema_version_fails_closed() -> None:
         envelope(schema_version=2)
 
 
+def test_has_kind_matches_only_the_stored_source_session_and_kind(tmp_path) -> None:
+    store = ActivityStore(tmp_path / "activity.sqlite")
+    assert store.has_kind(source="agent_bus", session_id="session-a", kind="session_start") is False
+    store.append(envelope(source="agent_bus", kind="session_start", event_id="event-1"))
+    assert store.has_kind(source="agent_bus", session_id="session-a", kind="session_start") is True
+    assert store.has_kind(source="agent_bus", session_id="session-a", kind="pre_push_heartbeat") is False
+    assert store.has_kind(source="recorder", session_id="session-a", kind="session_start") is False
+    assert store.has_kind(source="agent_bus", session_id="other", kind="session_start") is False
+
+
 def test_append_is_idempotent_but_conflicting_retry_is_visible(tmp_path) -> None:
     store = ActivityStore(tmp_path / "activity.sqlite")
     first = store.append(envelope())

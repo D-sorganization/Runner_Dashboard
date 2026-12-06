@@ -42,8 +42,21 @@ $a = @($AgentArgs)
 if ($PromptFile) { $a += (Get-Content -Raw -Path $PromptFile) }
 # The prompt text is never logged; only the file name is.
 Log "lane=$Lane wrapper pid=$PID ctrlc_ignore=$ok TERM=$env:TERM exe=$Exe args=$($AgentArgs -join ' ') prompt_file=$PromptFile"
+$code = 0
+$started = Get-Date
 try {
   & $Exe @a
-  Log "agent exited LASTEXITCODE=$LASTEXITCODE"
-} catch { Log "agent launch error: $_" }
-finally { Log 'wrapper end' }
+  if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
+  Log "agent exited LASTEXITCODE=$code"
+} catch {
+  $code = 1
+  Log "agent launch error: $_"
+} finally {
+  $elapsed = ((Get-Date) - $started).TotalSeconds
+  $notify = Join-Path $PSScriptRoot 'lane-exit-notify.ps1'
+  if (Test-Path -LiteralPath $notify) {
+    . $notify
+    Send-LaneExitNotify -LaneId $Lane -ExitCode ([int]$code) -ElapsedSeconds ([double]$elapsed)
+  }
+  Log 'wrapper end'
+}

@@ -224,6 +224,9 @@ _AUTH_EXEMPT_PATHS = {
     # Claims read-model ingest (#4596): same receiver contract as the ci-fix webhook —
     # X-Hub-Signature-256 against GITHUB_WEBHOOK_SECRET, fail closed when unset.
     "/api/coordination/claims/webhook",
+    # Event-driven auto-arm (#4919): X-Hub-Signature-256 against GITHUB_WEBHOOK_SECRET,
+    # fail closed when unset. Reconcile stays on the coordination writer dependency.
+    "/api/coordination/github-events/auto-arm",
     # Client error beacon (issue #1292): reports React/tab crashes so they appear in
     # the event log without operator intervention. Rate-limited by the handler.
     "/api/client-errors",

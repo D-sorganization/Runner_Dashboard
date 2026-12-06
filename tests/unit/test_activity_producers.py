@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import activity_producers
@@ -54,6 +55,37 @@ def test_explicit_seq_is_reused_so_a_retry_is_idempotent(store: ActivityStore) -
     page = store.read(session_id="run-1")
     assert len(page.items) == 1
     assert page.items[0].seq == 7
+
+
+@pytest.mark.unit
+def test_compact_session_start_reemit_does_not_conflict(store: ActivityStore, caplog: pytest.LogCaptureFixture) -> None:
+    """SessionStart:compact is a new process and re-emits session_start (#4922).
+
+    The in-memory sequence counter is gone, so the second envelope reuses seq 1
+    with a new timestamp and payload. Ingestion must stay quiet and durable.
+    """
+    session_id = "claude-DeskComputer-conv-318b4c4771a9"
+    activity_producers.emit_activity(
+        source="agent_bus",
+        session_id=session_id,
+        node="hub-a",
+        kind="session_start",
+        payload={"role": "local", "inbox_count": 0},
+    )
+    activity_producers._next_seq.clear()
+    with caplog.at_level(logging.WARNING, logger="dashboard.activity_producers"):
+        activity_producers.emit_activity(
+            source="agent_bus",
+            session_id=session_id,
+            node="hub-a",
+            kind="session_start",
+            payload={"role": "local", "inbox_count": 3},
+        )
+    assert [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING] == []
+    page = store.read(session_id=session_id)
+    assert [(item.kind, item.seq, item.payload) for item in page.items] == [
+        ("session_start", 1, {"role": "local", "inbox_count": 0})
+    ]
 
 
 @pytest.mark.unit

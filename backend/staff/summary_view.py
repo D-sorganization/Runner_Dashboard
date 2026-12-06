@@ -11,6 +11,7 @@ import asyncio
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from serving_sha import summary_fields as serving_summary_fields
 from staff.anthropic_api_alerts import summary_fields as anthropic_api_summary_fields
 from staff.classifier import format_attention_items
 from staff.credential_mirror_health import attention_items_from_mirror_health
@@ -138,4 +139,5 @@ async def build_staff_summary() -> dict[str, Any]:
         ],
         "operator_auth": _operator_auth_health(),
         **friction_store.open_counts(),
+        **serving_summary_fields(),
     }
