@@ -202,7 +202,15 @@ def _build_card(
     prs_opened = len(pr_keys_opened) + sum(
         1 for r in term_runs if pr_key(r) is None and r.artifact in ("pr_open", "pr_merged")
     )
-    coding_dispatches = sum(1 for r in term_runs if r.role in CODING_ROLES or r.target_kind in ("issue", "pr"))
+    # A run that produced a PR is a coding dispatch whatever its role, so pr_yield_rate stays within 0..1.
+    coding_dispatches = sum(
+        1
+        for r in term_runs
+        if r.role in CODING_ROLES
+        or r.target_kind in ("issue", "pr")
+        or pr_key(r) is not None
+        or r.artifact in ("pr_open", "pr_merged")
+    )
 
     in_tok = sum(int(r.input_tokens or 0) for r in runs)
     out_tok = sum(int(r.output_tokens or 0) for r in runs)
