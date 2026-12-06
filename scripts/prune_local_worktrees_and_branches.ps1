@@ -6,7 +6,7 @@
     A daily routine passes -Root, a directory of primary checkouts. Without
     -Apply the script only writes an audit. Apply skips a dirty worktree, a
     worktree whose path is in use by a live process, any name or path for
-    pr-10507 or pr-10633, the Brick repo, and branches named main, master,
+    pr-10507 or pr-10633, the Brick repo, and branches named main, master, # pragma: allowlist private-topology
     gh-pages, release/*, or the checkout's default branch.
 
     -ProcessSnapshot is a fixture process table. When it is set, the machine
@@ -180,11 +180,11 @@ function Get-PrimaryRepos {
 function Test-BrickRepo {
     param([string]$Repo)
     $leaf = Split-Path -Leaf $Repo
-    if ($leaf.Equals('Brick', [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+    if ($leaf.Equals('Brick', [System.StringComparison]::OrdinalIgnoreCase)) { return $true } # pragma: allowlist private-topology
     $remote = Invoke-Git $Repo @('remote', 'get-url', 'origin')
     if ($remote.Code -eq 0) {
         $url = $remote.Text.Trim()
-        if ($url -match '(?i)[/:]Brick(\.git)?$') { return $true }
+        if ($url -match '(?i)[/:]Brick(\.git)?$') { return $true } # pragma: allowlist private-topology
     }
     return $false
 }
@@ -424,10 +424,10 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
     $branchNames = Get-BranchNames $repo
     if (Test-BrickRepo $repo) {
         foreach ($row in $worktrees) {
-            $entries.Add((New-AuditEntry 'worktree' $repoName $row.Path (Split-Path -Leaf $row.Path) $row.Branch 'skip' 'brick' $null $repo))
+            $entries.Add((New-AuditEntry 'worktree' $repoName $row.Path (Split-Path -Leaf $row.Path) $row.Branch 'skip' 'brick' $null $repo)) # pragma: allowlist private-topology
         }
         foreach ($name in $branchNames) {
-            $entries.Add((New-AuditEntry 'branch' $repoName $null $name $name 'skip' 'brick' $null $repo))
+            $entries.Add((New-AuditEntry 'branch' $repoName $null $name $name 'skip' 'brick' $null $repo)) # pragma: allowlist private-topology
         }
         continue
     }

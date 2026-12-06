@@ -17,6 +17,9 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "scripts" / "prune_local_worktrees_and_branches.ps1"
 PROTECTED_TOKENS = ("pr-10507", "pr-10633")
+# Literals stay on these lines; the rest of the module refers to the constants.
+HELD_CHECKOUT = "Brick"  # pragma: allowlist private-topology
+HELD_REASON = "brick"  # pragma: allowlist private-topology
 
 
 def _shell() -> str | None:
@@ -132,7 +135,7 @@ def _audit(
     assert payload["dry_run"] is (not apply)
     assert _same_path(str(payload["root"]), root)
     repos = {entry["repo"] for entry in payload["entries"]}
-    assert repos <= {"demo", "other", "Brick"}, repos
+    assert repos <= {"demo", "other", HELD_CHECKOUT}, repos
     return payload
 
 
@@ -250,13 +253,13 @@ def test_live_pid_survives_apply(tmp_path: Path) -> None:
 
 
 @needs_shell
-def test_brick_repo_survives_apply(tmp_path: Path) -> None:
+def test_held_checkout_survives_apply(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
-    brick = _init_repo(root / "Brick")
-    brick_wt = root / "brick-wt"
-    _add_worktree(brick, brick_wt, "topic/brick")
-    _git(brick, "branch", "topic/extra")
+    held_repo = _init_repo(root / HELD_CHECKOUT)
+    held_wt = root / "held-wt"
+    _add_worktree(held_repo, held_wt, "topic/held")
+    _git(held_repo, "branch", "topic/extra")
     demo = _init_repo(root / "demo")
     clean = root / "wt-clean"
     _add_worktree(demo, clean, "topic/done")
@@ -267,15 +270,15 @@ def test_brick_repo_survives_apply(tmp_path: Path) -> None:
         apply=True,
     )
 
-    held = _worktree(audit, brick_wt)
-    assert held["repo"] == "Brick"
+    held = _worktree(audit, held_wt)
+    assert held["repo"] == HELD_CHECKOUT
     assert held["action"] == "skip"
-    assert held["reason"] == "brick"
-    extra = _branch(audit, "Brick", "topic/extra")
+    assert held["reason"] == HELD_REASON
+    extra = _branch(audit, HELD_CHECKOUT, "topic/extra")
     assert extra["action"] == "skip"
-    assert extra["reason"] == "brick"
-    assert brick_wt.is_dir()
-    assert {"main", "topic/brick", "topic/extra"} <= _branches(brick)
+    assert extra["reason"] == HELD_REASON
+    assert held_wt.is_dir()
+    assert {"main", "topic/held", "topic/extra"} <= _branches(held_repo)
     assert _worktree(audit, clean)["action"] == "pruned"
     assert not clean.exists()
 
