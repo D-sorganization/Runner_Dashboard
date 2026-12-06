@@ -83,7 +83,7 @@ def test_renewal_by_same_agent_and_session_is_allowed_when_rm_exposes_session(rm
 @pytest.mark.parametrize("reason", ["error:CalledProcessError", "error:uncaught"])
 def test_fail_open_error_reason_is_unavailable(rm: FakeRM, client: TestClient, reason: str) -> None:
     rm.respond("check_agent_claim", claim_status(False, "", reason))
-    body = client.get("/api/coordination/claims?repo=Tools&issue=12").json()
+    body = client.get("/api/coordination/claims/live?repo=Tools&issue=12").json()
     assert body["available"] is False and reason in body["reason"]
     resp = client.post("/api/coordination/claims", json=_CLAIM, headers=_BOT)
     assert resp.status_code == 502 and reason in resp.json()["detail"]["error"]

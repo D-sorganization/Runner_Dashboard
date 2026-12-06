@@ -1,11 +1,12 @@
 """GET /claims served from the claims read model (#4597, epic #4594).
 
-With ``CLAIMS_READ_SOURCE=mirror`` a steady-state read is a local mirror lookup:
-no RM subprocess and no GitHub call. The response carries a freshness contract
-(``source``, ``as_of``, ``stale``, ``age_sec``). A stale, slow or failing read
-model fails open: ``held`` is ``None`` (never a confirmed hold), with a jittered
-``retry_after_s``. A fresh held row still blocks. ``GET /claims/live`` keeps the
-explicit live-refresh path, and claim acquisition stays on the fenced live path.
+The default read is a local mirror lookup with no RM subprocess and no GitHub
+call, whether or not ``CLAIMS_READ_SOURCE`` is set. The response carries a
+freshness contract (``source``, ``as_of``, ``stale``, ``age_sec``). A stale,
+slow, or failing read model fails open: ``held`` is ``None`` (never a confirmed
+hold), with a jittered ``retry_after_s``. A fresh held row still blocks.
+``GET /claims/live`` keeps the explicit live-refresh path, and claim acquisition
+stays on the fenced live path.
 """
 
 from __future__ import annotations
@@ -50,6 +51,50 @@ def client(mirror: None, monkeypatch: pytest.MonkeyPatch) -> TestClient:
     from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
 
     return open_tailnet_client(monkeypatch)
+
+
+def test_default_get_uses_the_read_model_without_a_source_flag(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Steady-state GET /claims is the local read model when CLAIMS_READ_SOURCE is unset.
+
+    The response carries the freshness contract and does not call the live
+    RM/GitHub check. ``GET /claims/live`` remains the explicit refresh path.
+    """
+    monkeypatch.setenv("CLAIMS_MIRROR_DB", str(tmp_path / "mirror.sqlite3"))
+    monkeypatch.delenv("CLAIMS_READ_SOURCE", raising=False)
+    monkeypatch.setenv("CLAIMS_SHADOW_COMPARE", "off")
+    monkeypatch.delenv("CLAIMS_MIRROR_LAG_ALERT_S", raising=False)
+    reset_mirror_store()
+    claims_check_cache.reset()
+    live_calls: list[tuple[str, int]] = []
+
+    def live(repo: str, issue: int) -> dict[str, Any]:
+        live_calls.append((repo, issue))
+        return {"available": True, "held": False, "agent": "", "session": "", "reason": "", "expires_at": None}
+
+    monkeypatch.setattr(service, "check_claim", live)
+    monkeypatch.setattr(service, "check_claim_live", live)
+    monkeypatch.setattr(board_mod, "read_sessions", _no_github)
+    monkeypatch.setattr(board_mod, "cached_board_state", lambda: None)
+    try:
+        _fresh(held=True)
+        from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
+
+        response = open_tailnet_client(monkeypatch).get(_URL)
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert live_calls == []
+        assert body["held"] is True
+        assert body["available"] is True
+        assert (body["agent"], body["session"]) == ("codex", "codex-12")
+        assert body["source"] == "mirror"
+        assert body["stale"] is False
+        assert str(body["as_of"]).endswith("Z")
+        assert isinstance(body["age_sec"], int | float)
+        assert 0 <= body["age_sec"] < 60
+        assert "fail_open" not in body
+    finally:
+        reset_mirror_store()
+        claims_check_cache.reset()
 
 
 def _fresh(*, held: bool | None, agent: str = "codex", session: str = "codex-12") -> float:
