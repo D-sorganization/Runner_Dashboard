@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -95,3 +96,115 @@ def test_fixture_apply_records_removals_without_using_apply_on_protected(tmp_pat
     report = json.loads(audit.read_text(encoding="utf-8"))
     assert report["dry_run"] is False
     assert report["removed"] == [{"repo": "Tools", "name": "old/stale", "kind": "branch"}]
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
+
+
+def _make_bare_repo(path: Path) -> None:
+    """Create a minimal bare-ish git repo with one commit on main."""
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-b", "main")
+    _git(path, "config", "user.email", "test@example.com")
+    _git(path, "config", "user.name", "Test")
+    (path / "README.md").write_text("init")
+    _git(path, "add", "README.md")
+    _git(path, "commit", "-m", "init")
+
+
+@pytest.mark.unit
+def test_broken_worktree_is_skipped_not_fatal(tmp_path: Path) -> None:
+    """Bug 4953-1: a worktree whose git metadata is broken must be logged/skipped
+    without aborting the sweep — exit code must be 0 and other items still processed."""
+    pwsh = _pwsh()
+    if pwsh is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = tmp_path / "TestRepo"
+    _make_bare_repo(repo)
+
+    # Add a healthy linked worktree on a feature branch
+    healthy_wt = tmp_path / "healthy-wt"
+    _git(repo, "worktree", "add", str(healthy_wt), "-b", "feature/healthy")
+
+    # Add a second linked worktree then corrupt it so git cannot read it
+    broken_wt = tmp_path / "broken-wt"
+    _git(repo, "worktree", "add", str(broken_wt), "-b", "feature/broken")
+    # Corrupt the linked worktree by deleting its .git file
+    gitfile = broken_wt / ".git"
+    if gitfile.exists():
+        gitfile.unlink()
+
+    audit = tmp_path / "audit.json"
+    result = subprocess.run(
+        [pwsh, "-NoProfile", "-File", str(_SCRIPT), "-RepoRoot", str(repo), "-AuditPath", str(audit)],
+        capture_output=True,
+        text=True,
+    )
+    # Must not abort
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    names = {row["name"] for row in report["decisions"]}
+    # Healthy branch must still appear
+    assert "feature/healthy" in names
+    # The sweep completed with dry_run=True
+    assert report["dry_run"] is True
+
+
+@pytest.mark.unit
+def test_cim_instance_called_at_most_once_per_sweep(tmp_path: Path) -> None:
+    """Bug 4953-2: Get-CimInstance Win32_Process must be hoisted outside the
+    per-worktree loop so it is called at most once regardless of worktree count.
+    We verify by injecting a counting shim via a module file on PSModulePath."""
+    pwsh = _pwsh()
+    if pwsh is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    # Build a mini repo with two linked worktrees so the loop runs at least twice
+    repo = tmp_path / "CountRepo"
+    _make_bare_repo(repo)
+    for i in range(2):
+        wt = tmp_path / f"wt{i}"
+        _git(repo, "worktree", "add", str(wt), "-b", f"feature/wt{i}")
+
+    # Shim module that overrides Get-CimInstance and writes a counter file
+    counter_file = tmp_path / "cim_count.txt"
+    shim_dir = tmp_path / "PSModules" / "CimShim"
+    shim_dir.mkdir(parents=True)
+    shim_psm1 = shim_dir / "CimShim.psm1"
+    shim_psm1.write_text(
+        textwrap.dedent(f"""\
+        function Get-CimInstance {{
+            param([string]$ClassName, [string]$ErrorAction)
+            $count = 0
+            $cf = '{counter_file.as_posix()}'
+            if (Test-Path $cf) {{ $count = [int](Get-Content $cf) }}
+            Set-Content -Path $cf -Value ($count + 1)
+            return @()
+        }}
+        Export-ModuleMember -Function Get-CimInstance
+        """),
+        encoding="utf-8",
+    )
+
+    audit = tmp_path / "audit.json"
+    result = subprocess.run(
+        [
+            pwsh, "-NoProfile",
+            "-Command",
+            f"Import-Module CimShim -Force; & '{_SCRIPT}' -RepoRoot '{repo}' -AuditPath '{audit}'",
+        ],
+        capture_output=True,
+        text=True,
+        env={**__import__("os").environ, "PSModulePath": str(shim_dir.parent)},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+    if counter_file.exists():
+        count = int(counter_file.read_text(encoding="utf-8").strip())
+        assert count <= 1, f"Get-CimInstance called {count} times; expected at most 1"
