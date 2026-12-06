@@ -64,7 +64,11 @@ def pool_lock_path(log_dir: Path) -> Path:
 
 @contextmanager
 def _locked_pool_dir(log_dir: Path) -> Iterator[None]:
-    """Exclusive flock on ``pool.lock`` for all lane file writes in this directory (K-18)."""
+    """Exclusive flock on ``pool.lock`` for all lane file writes in this directory (K-18).
+
+    ``locked_pool_dir`` is the same lock for callers outside this module. It is
+    not re-entrant: do not call ``write_lane_file`` while holding it.
+    """
     log_dir.mkdir(parents=True, exist_ok=True)
     lock_path = pool_lock_path(log_dir)
     with lock_path.open("a+", encoding="utf-8") as lock_fh:
@@ -75,6 +79,9 @@ def _locked_pool_dir(log_dir: Path) -> Iterator[None]:
         finally:
             if fcntl is not None:
                 fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+
+
+locked_pool_dir = _locked_pool_dir
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -183,7 +190,7 @@ def _v2_payload(
     }
 
 
-def write_lane_file(
+def write_lane_file_holding_lock(
     log_dir: Path,
     session: str,
     role: str,
@@ -199,7 +206,10 @@ def write_lane_file(
     deadline_at: float | None = None,
     state_reason: str = "",
 ) -> Path:
-    """Create or replace the lane file (idempotent initial write before spawn)."""
+    """Write one lane file. Precondition: the caller holds ``locked_pool_dir(log_dir)``.
+
+    Does not acquire the pool lock. ``write_lane_file`` is the locking wrapper.
+    """
     st = state if isinstance(state, LaneState) else LaneState(str(state).strip())
     path = lane_file_path(log_dir, session)
     resolved_host = host if host is not None else socket.gethostname()
@@ -219,9 +229,43 @@ def write_lane_file(
         deadline_at=deadline_at,
         state_reason=state_reason,
     )
-    with _locked_pool_dir(log_dir):
-        _atomic_write_json(path, record)
+    _atomic_write_json(path, record)
     return path
+
+
+def write_lane_file(
+    log_dir: Path,
+    session: str,
+    role: str,
+    state: LaneState | str,
+    *,
+    pid: int | None = None,
+    push_id: str = "",
+    host: str | None = None,
+    provider: str | None = None,
+    model: str | None = None,
+    pid_started_at: float | None = None,
+    claim: LaneClaimRef | None = None,
+    deadline_at: float | None = None,
+    state_reason: str = "",
+) -> Path:
+    """Create or replace the lane file (idempotent initial write before spawn)."""
+    with _locked_pool_dir(log_dir):
+        return write_lane_file_holding_lock(
+            log_dir,
+            session,
+            role,
+            state,
+            pid=pid,
+            push_id=push_id,
+            host=host,
+            provider=provider,
+            model=model,
+            pid_started_at=pid_started_at,
+            claim=claim,
+            deadline_at=deadline_at,
+            state_reason=state_reason,
+        )
 
 
 def read_lane_file(path: Path) -> LaneFileRecord:
