@@ -31,7 +31,7 @@ def test_body_hold_is_appended_without_sorting_or_replacing(tmp_path: Path) -> N
         path,
         repo="D-sorganization/Runner_Dashboard",
         pr=4926,
-        head_sha="bcd38bb62136f43a983cca465820e26b20694f3e",
+        head_sha="bcd38bb62136f43a983cca465820e26b20694f3e",  # pragma: allowlist secret
         reason="REFUSED body_hold: matched 'do not merge'",
     )
     stored = json.loads(path.read_text(encoding="utf-8"))
@@ -44,7 +44,7 @@ def test_body_hold_is_appended_without_sorting_or_replacing(tmp_path: Path) -> N
         path,
         repo="D-sorganization/Runner_Dashboard",
         pr=4926,
-        head_sha="bcd38bb62136f43a983cca465820e26b20694f3e",
+        head_sha="bcd38bb62136f43a983cca465820e26b20694f3e",  # pragma: allowlist secret
         reason="a later reason",
     )
     assert again is False
@@ -60,7 +60,7 @@ def test_author_boilerplate_is_not_recorded(tmp_path: Path) -> None:
         path,
         repo="D-sorganization/UpstreamDrift",
         pr=16299,
-        head_sha="c73635a82be81c6fe586130295d97173f22ebb48",
+        head_sha="c73635a82be81c6fe586130295d97173f22ebb48",  # pragma: allowlist secret
         reason="author handoff: Do not arm this head",
     )
     assert wrote is False
