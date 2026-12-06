@@ -46,6 +46,15 @@ def _reserve_seq(source: str, session_id: str) -> int:
         return seq
 
 
+def _session_start_already_recorded(source: str, session_id: str) -> bool:
+    """True when this source session already has a durable ``session_start``.
+
+    Pre: ``source`` and ``session_id`` identify one producer session.
+    Post: no write. True only for a stored ``session_start`` of that pair.
+    """
+    return get_activity_store().has_kind(source=source, session_id=session_id, kind="session_start")
+
+
 def emit_activity(
     *,
     source: ActivitySource,
@@ -68,8 +77,14 @@ def emit_activity(
     ``seq`` lets a caller reuse a sequence number it already owns (e.g. the staff
     run event log's own per-run counter) so a retried call stays idempotent;
     otherwise this process's own per-``(source, session_id)`` counter is used.
+
+    A duplicate ``session_start`` for an existing session (SessionStart:compact
+    re-enters a fresh process and would reuse seq 1) keeps the stored event
+    instead of conflicting with it.
     """
     try:
+        if seq is None and kind == "session_start" and _session_start_already_recorded(source, session_id):
+            return
         resolved_seq = seq if seq is not None else _reserve_seq(source, session_id)
         envelope = ActivityEnvelope(
             schema_version=1,
