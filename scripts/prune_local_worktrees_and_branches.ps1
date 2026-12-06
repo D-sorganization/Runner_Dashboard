@@ -478,15 +478,9 @@ function Invoke-FixtureOrRepoRootPrune {
     }
 
     function Test-PathHeldByProcess {
-        param([string]$PathValue)
+        param([string]$PathValue, [object[]]$Processes = @())
         if ([string]::IsNullOrWhiteSpace($PathValue)) { return $false }
-        try {
-            $procs = Get-CimInstance -ClassName Win32_Process -ErrorAction Stop
-        }
-        catch {
-            return $true
-        }
-        foreach ($proc in @($procs)) {
+        foreach ($proc in $Processes) {
             $command = [string]$proc.CommandLine
             if ($command -and $command.Contains($PathValue)) { return $true }
         }
@@ -521,13 +515,15 @@ function Invoke-FixtureOrRepoRootPrune {
             }
         }
         if ($current.Contains("path")) { $items += [pscustomobject]$current }
+        $allProcs = @()
+        try { $allProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) } catch {}
         $built = @()
         foreach ($item in $items) {
             if ([string]::IsNullOrWhiteSpace([string]$item.name)) { continue }
             $checkedOut[[string]$item.name] = $true
             $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain")
             $item.dirty = -not [string]::IsNullOrWhiteSpace($status)
-            $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path)
+            $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path) -Processes $allProcs
             $stamp = Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", [string]$item.name)
             if ($stamp) {
                 $item.age_days = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays
