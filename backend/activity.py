@@ -289,6 +289,24 @@ class ActivityStore:
                 conn.close()
         return row is not None
 
+    def has_kind(self, *, source: str, session_id: str, kind: str) -> bool:
+        """True when this source session already stored an event of ``kind``.
+
+        Pre: ``source``, ``session_id``, and ``kind`` identify one envelope, not a cursor.
+        Post: reads only; does not append or rewrite the log.
+        """
+        with self._lock:
+            conn = self._connection()
+            try:
+                row = conn.execute(
+                    "SELECT 1 FROM activity_events WHERE source=? AND session_id=? "
+                    "AND json_extract(envelope, '$.kind')=? LIMIT 1",
+                    (source, session_id, kind),
+                ).fetchone()
+            finally:
+                conn.close()
+        return row is not None
+
     def scan_recent(
         self,
         *,
