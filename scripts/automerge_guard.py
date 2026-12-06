@@ -253,6 +253,10 @@ class _PullRequest:
     #: Issue-comment count GitHub declares for the PR, or ``None`` when the
     #: payload did not say. Fewer comments than this means a truncated read (#4746).
     comment_count: int | None = None
+    #: The PR author's GitHub login, or ``""`` when the payload did not say. Only consulted
+    #: when no author *model* resolves: a fleet App login other than the author's own is
+    #: then the unforgeable independence axis (#4954, the AD#5995 collate dequeue).
+    author_login: str = ""
 
 
 class IncompleteCommentHistory(RuntimeError):
@@ -350,6 +354,7 @@ def _pull_from(raw: dict[str, Any], pr: int) -> _PullRequest:
         body=str(raw.get("body") or ""),
         head_sha=str(_obj(raw.get("head")).get("sha") or ""),
         comment_count=int(declared) if isinstance(declared, int) and not isinstance(declared, bool) else None,
+        author_login=str(_obj(raw.get("user")).get("login") or ""),
     )
 
 
@@ -646,10 +651,11 @@ def _independent_review_state(
         author_model=author_model,
         labels=pull.labels,
         known_shas=known_shas,
+        author_login=pull.author_login,
     )
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
     winner, approval_link = latest_independent_verdict_record_at_head(
-        reviews, head_sha=pull.head_sha, author_model=author_model
+        reviews, head_sha=pull.head_sha, author_model=author_model, author_login=pull.author_login
     )
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
     return (

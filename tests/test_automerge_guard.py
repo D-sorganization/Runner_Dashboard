@@ -69,11 +69,13 @@ class FakeGh:
         commit_messages: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
+        author_login: str = "",
     ) -> None:
         self.pull = {
             "draft": draft,
             "labels": [{"name": name} for name in labels],
             "body": body,
+            "user": {"login": author_login},
             "head": {
                 "sha": HEAD_SHA,
                 "ref": "feat/x",
