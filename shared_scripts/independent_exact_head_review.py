@@ -73,6 +73,15 @@ _STAFF_RESULT = re.compile(
 )
 _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
+#: A verdict declaration that carries no marker header (#4954). The ``VERDICT`` label has to open
+#: the line, so narrative such as ``LGTM, PASS@<sha>`` stays prose and approves nothing (#4885).
+#: Decorative markup (``**``, backticks, list dashes, heading hashes) is allowed around the label,
+#: the verdict word and the ``@``, because fleet lanes format the line several ways.
+_UNMARKED_VERDICT = re.compile(
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)"
+    r"[ \t*`]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
 #: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance
 #: reviews that never write ``FIX-NEEDED @sha`` (RM#3152, GM#5994). Only blocking verdicts are
 #: read this way, so the form can hold a head but never approve or retract anything. The commit
@@ -306,6 +315,48 @@ def parse_staff_result_comment(
     )
 
 
+def _unmarked_approval_verdict(
+    item: Mapping[str, Any],
+    *,
+    created_at: str,
+    html_url: str,
+) -> IndependentHeadReview | None:
+    """A formal ``APPROVED`` review whose body declares its verdict without a marker header (#4954).
+
+    Pre: ``item`` is a REST review object in state ``APPROVED``; the caller has already tried the
+    marker block and found nothing.
+    Post: a PASS row bound to ``commit_id`` only when the publisher's App login authenticates a
+    provider family (the hub relay republishes another provider, so it names no reviewer, #4323),
+    a line-opening ``VERDICT: PASS @<sha>`` survives fence and quotation stripping (a relayed
+    quotation cannot approve), and the named commit is the one GitHub attests the review was
+    filed against. Anything else yields nothing: the approval *state* alone is still not evidence
+    (#4885), and a declaration about a different commit contradicts the review it sits on.
+    """
+    login = comment_author_login(item)
+    if not reviewer_login_family(login):
+        return None
+    text = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", str(item.get("body") or "")))
+    match = None
+    for line in reversed(text.splitlines()):
+        match = _UNMARKED_VERDICT.match(line)
+        if match is not None:
+            break
+    if match is None or match.group("verdict").upper() != ACCEPT_VERDICT:
+        return None
+    declared = match.group("sha")
+    commit_id = str(item.get("commit_id") or "").strip()
+    if commit_id and not head_sha_matches(declared, commit_id):
+        return None
+    return IndependentHeadReview(
+        verdict=ACCEPT_VERDICT,
+        head_sha=commit_id or declared,
+        reviewer_model=login,
+        created_at=created_at,
+        html_url=html_url,
+        reviewer_login=login,
+    )
+
+
 # A metadata key may contain spaces, hyphens, or underscores (``Reviewer model``,
 # ``Review-Pass``, ``reviewer_model``). Those fields stay inside the list (#4897).
 _FIELD_META = re.compile(
@@ -411,9 +462,11 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
 
     A CHANGES_REQUESTED submission is a formal objection bound to its commit whatever
     its body says: the dashboard publishes its own FIX-NEEDED verdict as a
-    REQUEST_CHANGES review, so a comment-only read never sees it (#4782). Other states
-    contribute only marker verdicts from trusted publishers, the same rule as issue
-    comments (#4323). DISMISSED and APPROVED say nothing about an objection.
+    REQUEST_CHANGES review, so a comment-only read never sees it (#4782). COMMENTED
+    contributes only marker verdicts from trusted publishers, the same rule as issue
+    comments (#4323). An APPROVED submission adds the markerless verdict line too,
+    because the lane's own approval click already pins the commit it judged (#4954).
+    DISMISSED says nothing about an objection.
     """
     rows: list[IndependentHeadReview] = []
     for item in reviews:
@@ -443,6 +496,8 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
         if state not in {"COMMENTED", "APPROVED"}:
             continue
         parsed = _parse_published_verdict(item, created_at=created_at)
+        if parsed is None and state == "APPROVED":
+            parsed = _unmarked_approval_verdict(item, created_at=created_at, html_url=html_url)
         if parsed is not None:
             rows.append(parsed)
     return rows
@@ -509,6 +564,48 @@ def _latest_withdrawals(
     return latest
 
 
+def _latest_self_approvals(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+) -> dict[str, datetime]:
+    """Newest dated PASS per provider-naming App login at ``head_sha`` (#4954).
+
+    Keyed on the App login alone, and only for a login that authenticates a provider family. The
+    model token is free text in the comment body, so it cannot prove who changed their mind: the
+    hub relay republishes other reviewers' verdicts, which is why a PASS it carries under the same
+    model token as its own earlier objection still answers nothing (#4746). A lane's own App bot
+    can neither forge another lane's login nor disown its own, so the login is the identity that
+    makes a later approval the reviewer's last word.
+    """
+    stamps: dict[str, datetime] = {}
+    for row in reviews:
+        if row.verdict != ACCEPT_VERDICT or not head_sha_matches(row.head_sha, head_sha):
+            continue
+        login = normalize_model_token(row.reviewer_login)
+        if not reviewer_login_family(login):
+            continue
+        stamp = _parse_stamp(row.created_at)
+        if stamp is None:
+            continue
+        if login not in stamps or stamp > stamps[login]:
+            stamps[login] = stamp
+    return stamps
+
+
+def _self_approval_stamp(
+    row: IndependentHeadReview,
+    approvals: Mapping[str, datetime],
+) -> datetime | None:
+    """The PASS filed at the head by the same App login that objects in ``row``, or ``None``.
+
+    A different login answers nothing, however it signs the objection, and a login that names no
+    provider family (the hub relay, an external account) never supersedes at all.
+    """
+    login = normalize_model_token(row.reviewer_login)
+    return approvals.get(login) if reviewer_login_family(login) else None
+
+
 def _retirement_stamp(
     row: IndependentHeadReview,
     withdrawals: Mapping[tuple[str, str], datetime],
@@ -534,18 +631,27 @@ def _retirement_stamp(
 def _veto_is_retired(
     row: IndependentHeadReview,
     withdrawals: Mapping[tuple[str, str], datetime],
+    approvals: Mapping[str, datetime],
 ) -> bool:
-    """True when ``row``'s objection at its head is cleared by the retraction answering it.
+    """True when ``row``'s objection at its head is cleared by that reviewer's own later word.
 
-    Two fail-closed conditions: the retraction has to answer *this* publisher (see
-    :func:`_retirement_stamp`), and it has to postdate the objection (#4782) — an equal timestamp
-    proves nothing about which came last.
+    Two answers retire a veto: the retraction that answers it (see :func:`_retirement_stamp`) and
+    a PASS the same reviewer's App login posted at the same head *after* objecting (#4954). Another
+    reviewer's approval answers nothing — outranking a detailed objection with a shallow PASS is
+    how UD#16059 merged (#4778) — and neither does a PASS relayed under the same model token by the
+    hub, which is what keeps a held PR out of the queue (#4746). Both candidates fail closed on
+    ordering: the answer has to postdate the objection, since an equal timestamp proves nothing
+    about which came last (#4782).
     """
-    stamp = _retirement_stamp(row, withdrawals)
-    if stamp is None:
+    candidates = [
+        stamp
+        for stamp in (_retirement_stamp(row, withdrawals), _self_approval_stamp(row, approvals))
+        if stamp is not None
+    ]
+    if not candidates:
         return False
     veto_stamp = _parse_stamp(row.created_at)
-    return veto_stamp is not None and veto_stamp < stamp
+    return veto_stamp is not None and veto_stamp < max(candidates)
 
 
 def withdrawn_reviewer_models(
@@ -553,12 +659,13 @@ def withdrawn_reviewer_models(
     *,
     head_sha: str,
 ) -> frozenset[str]:
-    """Reviewers whose named retraction is their last word at ``head_sha`` (normalised tokens).
+    """Reviewers whose objection at ``head_sha`` is retired by their own later word (normalised tokens).
 
     An unnamed retraction retires nothing, an undated one retires nothing, and — the
     ordering rule from #4782 — a WITHDRAWN recorded *before* the reviewer's own veto
     never clears it: retraction t=1 then objection t=2 leaves the objection standing.
-    A retraction can only retire an objection it postdates.
+    A PASS the objecting reviewer posts at the same head after objecting clears it the
+    same way, without a separate retraction (#4954).
 
     The model token is the only identity this set can return, so a model is listed only when
     *every* objection filed under it is retired by its own publisher; a veto that another bot's
@@ -566,16 +673,20 @@ def withdrawn_reviewer_models(
     objection survives (arm paths) read :func:`unresolved_veto_at_head`, which is publisher-aware.
     """
     withdrawals = _latest_withdrawals(reviews, head_sha=head_sha)
+    approvals = _latest_self_approvals(reviews, head_sha=head_sha)
     retired = {model for model, _login in withdrawals}
+    standing: set[str] = set()
     for row in reviews:
         if row.verdict not in VETO_VERDICTS or not head_sha_matches(row.head_sha, head_sha):
             continue
         model = normalize_model_token(row.reviewer_model)
-        if model not in retired:
+        if not model:
             continue
-        if not _veto_is_retired(row, withdrawals):
-            retired.discard(model)
-    return frozenset(retired)
+        if _veto_is_retired(row, withdrawals, approvals):
+            retired.add(model)
+        else:
+            standing.add(model)
+    return frozenset(retired - standing)
 
 
 def unresolved_veto_at_head(
@@ -588,17 +699,18 @@ def unresolved_veto_at_head(
 
     Arrival-order ranking lets one shallow PASS erase a detailed objection written against the
     very commit it names, which is how UD#16059 merged (#4778). Only a push (the objection stops
-    matching the moved head) or an explicit WITHDRAWN from the same reviewer retires it. Without
-    ``author_model`` every named reviewer's objection binds.
+    matching the moved head), an explicit WITHDRAWN, or the objecting reviewer's own later PASS at
+    that head retires it (#4954). Without ``author_model`` every named reviewer's objection binds.
     """
     if not head_sha:
         return None
     withdrawals = _latest_withdrawals(reviews, head_sha=head_sha)
+    approvals = _latest_self_approvals(reviews, head_sha=head_sha)
     vetoes = [
         row
         for row in reviews
         if row.verdict in VETO_VERDICTS
-        and not _veto_is_retired(row, withdrawals)
+        and not _veto_is_retired(row, withdrawals, approvals)
         and head_sha_matches(row.head_sha, head_sha)
         and (not author_model or verdict_is_independent(row, author_model))
     ]
