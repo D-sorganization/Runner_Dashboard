@@ -12,10 +12,10 @@ The process serving the hub API holds `CLAIM_STATE_DB` (see
 `backend/coordination/claim_state.py`). Two write paths take that compare-and-set
 before they mirror to GitHub:
 
-| Entry | Code |
-| --- | --- |
+| Entry                           | Code                                                |
+| ------------------------------- | --------------------------------------------------- |
 | `POST /api/coordination/claims` | `coordination.service.claim_issue` → `claims.claim` |
-| Job-board claim | `coordination.service.claim_job` → `jobs.claim_job` |
+| Job-board claim                 | `coordination.service.claim_job` → `jobs.claim_job` |
 
 `claims.claim` calls `acquire_compare_and_set`. A second session loses with
 `ClaimHeldError`. The same agent and session may renew the row and retry the
