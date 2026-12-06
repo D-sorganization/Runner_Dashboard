@@ -47,8 +47,8 @@ BOARD_SECRETARY_SEATS: tuple[str, ...] = ("alpha", "bravo", "charlie", "delta")
 BOARD_SECRETARY_DISPOSITIONS: tuple[str, ...] = ("accept", "defer", "decline", "needs-info")
 BOARD_SECRETARY_REPOS: tuple[str, ...] = tuple(
     "UpstreamDrift,AffineDrift,Gasification_Model,Tools,Tools_Private,Repository_Management,Runner_Dashboard,"
-    "Design-Procedures,ICR-Operations,Launch-Monitor-Data,Launch-Monitor-Flight-Model-Campaign,"
-    "Operations_Manual_and_Training,REE-Recovery".split(",")
+    "Work_Design_Procedures,Work_ICR_Operations,Launch-Monitor-Data,Launch-Monitor-Flight-Model-Campaign,"
+    "Work_Operations_Manual_and_Training,Work_REE_Recovery".split(",")
 )
 
 
