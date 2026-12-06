@@ -5,7 +5,7 @@
 .DESCRIPTION
   Keeps main, the default branch, master, gh-pages, release/*, pr-10507, and pr-10633.
   Keeps dirty worktrees and worktrees whose path is in a live process command line.
-  Brick is excluded. A branch is removable when it is merged or older than 14 days.
+  Brick is excluded. A branch is removable when it is merged or older than 14 days. # pragma: allowlist private-topology
   Pass -Apply only after reading the audit. Without -Apply nothing is removed.
 
 .EXAMPLE
@@ -61,7 +61,7 @@ function Get-LocalPruneDecision {
     if ($Item.PSObject.Properties.Name -contains "kind") { $kind = [string]$Item.kind }
     $reason = "young"
     $action = "keep"
-    if ($repo -eq "Brick") {
+    if ($repo -eq "Brick") { # pragma: allowlist private-topology
         $reason = "excluded"
     }
     elseif (Test-ProtectedPruneName -Name $name -PathValue $pathValue -DefaultBranch "main") {
@@ -117,8 +117,8 @@ function Get-GitOutput {
 function Get-LivePruneItems {
     param([string]$Root)
     $repo = Split-Path -Leaf $Root
-    if ($repo -eq "Brick") {
-        return @([pscustomobject]@{ repo = "Brick"; name = "."; kind = "repo"; dirty = $false; pid_alive = $false; merged = $false; age_days = 0 })
+    if ($repo -eq "Brick") { # pragma: allowlist private-topology
+        return @([pscustomobject]@{ repo = "Brick"; name = "."; kind = "repo"; dirty = $false; pid_alive = $false; merged = $false; age_days = 0 }) # pragma: allowlist private-topology
     }
     $items = @()
     $checkedOut = @{}

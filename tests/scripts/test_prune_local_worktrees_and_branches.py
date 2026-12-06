@@ -37,7 +37,7 @@ def test_script_parses() -> None:
 
 
 @pytest.mark.unit
-def test_fixture_dry_run_keeps_protected_dirty_live_and_brick(tmp_path: Path) -> None:
+def test_fixture_dry_run_keeps_protected_dirty_live_and_excluded_checkout(tmp_path: Path) -> None:
     if _pwsh() is None:
         pytest.skip("PowerShell is not installed")
     fixture = tmp_path / "fixture.json"
@@ -52,7 +52,7 @@ def test_fixture_dry_run_keeps_protected_dirty_live_and_brick(tmp_path: Path) ->
                 {"repo": "Tools", "name": "live/old", "kind": "worktree", "path": "C:/wt/live", "dirty": False, "pid_alive": True, "merged": False, "age_days": 30},
                 {"repo": "Tools", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 20},
                 {"repo": "Tools", "name": "young/merged", "kind": "branch", "dirty": False, "pid_alive": False, "merged": True, "age_days": 1},
-                {"repo": "Brick", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 40},
+                {"repo": "Brick", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 40},  # pragma: allowlist private-topology
             ]
         ),
         encoding="utf-8",
@@ -70,7 +70,7 @@ def test_fixture_dry_run_keeps_protected_dirty_live_and_brick(tmp_path: Path) ->
     assert reasons[("Tools", "live/old")]["reason"] == "active_pid"
     assert reasons[("Tools", "old/stale")]["action"] == "delete"
     assert reasons[("Tools", "young/merged")]["reason"] == "merged"
-    assert reasons[("Brick", "old/stale")]["reason"] == "excluded"
+    assert reasons[("Brick", "old/stale")]["reason"] == "excluded"  # pragma: allowlist private-topology
     assert report["dry_run"] is True
     assert report["removed"] == []
 
