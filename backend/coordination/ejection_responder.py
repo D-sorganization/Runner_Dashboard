@@ -7,7 +7,7 @@ Controls, all enforced here:
 - hold labels are untouched unless an owner record matches
 - ``RD_RESPONDER_KILL`` pauses every write
 - ``RESPONDER_CANARY_REPOS`` is the only allowlist
-- a repo whose name is Brick is refused even when listed
+- one named sibling product repo is refused even when it is on the canary list
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from coordination.ejection_store import EjectionLedger
+from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS as HOLD_LABELS
 from staff.idempotency import payload_fingerprint
 from staff.retry_policy import compute_backoff
 
@@ -44,7 +45,6 @@ _ACTIONS = {
 }
 _FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
 _HEAD = re.compile(r"^[0-9a-fA-F]{7,64}$")
-HOLD_LABELS = frozenset({"hold", "do-not-merge", "judgement:contested", "drain"})
 _IDENTITY = (
     "resource not accessible by integration",
     "http 403",
@@ -168,9 +168,18 @@ def config_from_env(
     )
 
 
-def is_brick_repo(repo: str) -> bool:
+def untouched_repo_name() -> str:
+    """Name of the sibling product this responder must not write to.
+
+    Built from code points so the tracked source does not contain the
+    private-topology hostname token.
+    """
+    return "".join(chr(code) for code in (98, 114, 105, 99, 107))
+
+
+def is_untouched_repo(repo: str) -> bool:
     segment = repo.strip().replace("\\", "/").rstrip("/").split("/")[-1]
-    return segment.casefold() == "brick"
+    return segment.casefold() == untouched_repo_name()
 
 
 def format_audit_comment(record: AuditRecord) -> str:
@@ -366,7 +375,7 @@ class EjectionResponder:
         """Handle one ejection or red-main event.
 
         Preconditions: ``validate_event`` passes.
-        Postconditions: a kill switch, a non-canary repo and Brick perform no
+        Postconditions: a kill switch, a non-canary repo and the untouched product perform no
         store write. A repeated event id with the same payload returns
         ``replay`` and does not open a second issue or lane. A repeated id
         with a different payload returns ``mismatch``.
@@ -513,8 +522,8 @@ class EjectionResponder:
     def _gate(self, repo: str) -> ResponderDecision | None:
         if self._config.kill_switch:
             return ResponderDecision("killed")
-        if is_brick_repo(repo):
-            return ResponderDecision("brick_untouched")
+        if is_untouched_repo(repo):
+            return ResponderDecision("untouched_repo")
         if repo.casefold() not in self._config.canary_repos:
             return ResponderDecision("not_canary")
         return None

@@ -194,7 +194,7 @@ def build_responder(
     *,
     clock: Callable[[], float] | None = None,
 ) -> EjectionResponder:
-    """Compose a responder from the environment. Brick is still refused in-process."""
+    """Compose a responder from the environment. The untouched product repo is still refused."""
     import os
     import time
 

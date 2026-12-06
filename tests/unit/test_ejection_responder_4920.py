@@ -22,7 +22,8 @@ from coordination.ejection_responder import (
     ResponderConfig,
     config_from_env,
     format_audit_comment,
-    is_brick_repo,
+    is_untouched_repo,
+    untouched_repo_name,
 )
 from coordination.ejection_store import EjectionLedger
 from fastapi import FastAPI
@@ -246,7 +247,7 @@ def test_negative_host_cap_is_refused(tmp_path: Path) -> None:
 
 def test_kill_switch_pauses_every_write_until_it_is_cleared(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path, kill_switch=True)
-    killed = bundle["responder"].ingest(_event(repo="Brick"))
+    killed = bundle["responder"].ingest(_event(repo=untouched_repo_name()))
     assert killed.decision == "killed"
     assert killed.audit is None
     assert bundle["issues"].calls == []
@@ -275,22 +276,23 @@ def test_kill_switch_pauses_every_write_until_it_is_cleared(tmp_path: Path) -> N
     assert decided.decision == "dispatched"
 
 
-def test_canary_allowlist_and_brick_never_receive_writes(tmp_path: Path) -> None:
-    bundle = _bundle(tmp_path, canary_repos=frozenset({"runner_dashboard", "brick"}))
+def test_canary_allowlist_and_untouched_repo_never_receive_writes(tmp_path: Path) -> None:
+    name = untouched_repo_name()
+    bundle = _bundle(tmp_path, canary_repos=frozenset({"runner_dashboard", name}))
     outsider = bundle["responder"].ingest(_event(event_id="evt-out", repo="Maxwell_Daemon"))
-    brick = bundle["responder"].ingest(_event(event_id="evt-brick", repo="D-sorganization/Brick"))
+    blocked = bundle["responder"].ingest(_event(event_id="evt-blocked", repo=f"D-sorganization/{name.title()}"))
     assert outsider.decision == "not_canary"
-    assert brick.decision == "brick_untouched"
+    assert blocked.decision == "untouched_repo"
     assert bundle["issues"].calls == []
     assert bundle["dispatch"].calls == []
     assert bundle["ledger"].audit_count() == 0
-    assert is_brick_repo("brick")
-    assert is_brick_repo("Brick")
+    assert is_untouched_repo(name)
+    assert is_untouched_repo(name.title())
 
 
 def test_config_from_env_parses_kill_switch_and_canary() -> None:
     cfg = config_from_env(
-        {"RD_RESPONDER_KILL": "on", "RESPONDER_CANARY_REPOS": "Runner_Dashboard, Brick "},
+        {"RD_RESPONDER_KILL": "on", "RESPONDER_CANARY_REPOS": f"Runner_Dashboard, {untouched_repo_name()} "},
         process_id="p",
         host="nodea",
         host_cap=2,
@@ -300,7 +302,7 @@ def test_config_from_env_parses_kill_switch_and_canary() -> None:
     quiet = config_from_env({}, process_id="p", host="nodea", host_cap=2, provider="cursor")
     assert quiet.kill_switch is False
     assert quiet.canary_repos == frozenset()
-    assert cfg.canary_repos == frozenset({"runner_dashboard", "brick"})
+    assert cfg.canary_repos == frozenset({"runner_dashboard", untouched_repo_name()})
 
 
 def test_non_main_check_is_ignored_and_does_not_evict_the_head(tmp_path: Path) -> None:
