@@ -267,6 +267,30 @@ def _board_claim_override(repo: str, issue: int, *, allow_fetch: bool = True) ->
     return None
 
 
+def read_local(repo: str, issue: int) -> dict[str, Any]:
+    """Default ``GET /claims`` lookup from the webhook-fed read model (#4597).
+
+    Pre: ``repo`` is a non-empty bare name and ``issue`` is positive. The
+    caller does not set ``CLAIMS_READ_SOURCE``; that flag does not gate this
+    function.
+
+    Post: no RM subprocess and no GitHub call, and this function does not
+    raise for a stale, empty, slow, or failing model. The body always carries
+    ``source``, ``as_of``, ``stale``, and ``age_sec``. ``held is True`` only
+    for a fresh mirror row or a cached reserving board session. Otherwise a
+    degraded read returns ``available`` false, ``held`` None, ``fail_open``
+    true, and a jittered ``retry_after_s``. That answer is not a confirmed
+    hold. Acquisition stays on :func:`check` and :func:`claim`, so a fail-open
+    read cannot create a second reservation.
+    """
+    if not str(repo).strip() or issue <= 0:
+        raise ValueError("read_local requires a bare repo and a positive issue")
+    # Lazy import: claims_read imports this module for the cached board hold.
+    from coordination import claims_read
+
+    return claims_read.read(repo, issue)
+
+
 def check(repo: str, issue: int) -> dict[str, Any]:
     """``{available, held, agent, session, reason, expires_at}``; unavailable when RM cannot answer."""
     res = run_module("check_agent_claim", "--repo", repo, "--issue", str(issue))

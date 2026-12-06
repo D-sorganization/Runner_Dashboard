@@ -225,7 +225,7 @@ def test_get_claims_attributes_its_subprocess_on_the_baseline(
     baseline = tmp_path / "claims.jsonl"
     monkeypatch.setenv("CLAIMS_BASELINE_FILE", str(baseline))
     rm.respond("check_agent_claim", claim_status(False))
-    client.get("/api/coordination/claims?repo=Tools&issue=3")
+    client.get("/api/coordination/claims/live?repo=Tools&issue=3")
     with baseline.open("a", encoding="utf-8") as handle:
         for _ in range(100):
             handle.write(
@@ -248,7 +248,7 @@ def test_get_claims_attributes_its_subprocess_on_the_baseline(
 @pytest.mark.unit
 def test_get_claims_records_latency_result_and_subprocess(rm: FakeRM, client: TestClient) -> None:
     rm.respond("check_agent_claim", claim_status(False))
-    body = client.get("/api/coordination/claims?repo=Tools&issue=3").json()
+    body = client.get("/api/coordination/claims/live?repo=Tools&issue=3").json()
     assert body["available"] is True
     summary = telemetry.summary()
     assert summary["claims_requests_total"] == 1
@@ -260,7 +260,7 @@ def test_get_claims_records_latency_result_and_subprocess(rm: FakeRM, client: Te
 @pytest.mark.unit
 def test_get_claims_held_is_classified(rm: FakeRM, client: TestClient) -> None:
     rm.respond("check_agent_claim", claim_status(True, agent="codex", reason="claim:codex"))
-    body = client.get("/api/coordination/claims?repo=Tools&issue=3").json()
+    body = client.get("/api/coordination/claims/live?repo=Tools&issue=3").json()
     assert body["held"] is True
     assert telemetry.summary()["by_result"] == {"held": 1}
 
@@ -273,7 +273,7 @@ def test_claim_timeout_records_blocked_exit(rm: FakeRM, client: TestClient) -> N
         rc=130,
         stderr="Command timed out after 15 seconds",
     )
-    client.get("/api/coordination/claims?repo=Tools&issue=3")
+    client.get("/api/coordination/claims/live?repo=Tools&issue=3")
     summary = telemetry.summary()
     assert summary["rm_subprocess_timeouts"] == {"check_agent_claim": 1}
     assert summary["blocked_exits"] == {"timeout:check_agent_claim": 1}
