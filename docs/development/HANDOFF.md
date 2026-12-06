@@ -9,6 +9,14 @@
 - **Blockers:** none. Do not arm this PR. Do not touch #4896, #2657, #2658, or #2880.
 - **Next step:** Wait for a fresh exact-head review on the new SHA; do not self-approve.
 
+## Prior handoff — PR #4900 noreply identity CI
+
+- **Repository / worktree:** Runner_Dashboard, `C:\Users\diete\Repositories\Runner_Dashboard-worktrees\grok-rd-4900`; branch `cursor/rm-3143-cli-verdict-intake`; commit SELF; PR https://github.com/D-sorganization/Runner_Dashboard/pull/4900 (open).
+- **Governing issue:** Repository_Management#3143. Objective: make the noreply identity guard pass without rewriting published history.
+- **Completed:** `ffa9dd720bc8e9508fb54f3177fe65fdbc5babd9` pairs general-agent id `289268526` with `d-sorgclaudeagent[bot]`. GitHub ruleset rejects force-push on the PR branch. The guard skips that SHA only; `validate_noreply_email` still rejects the address.
+- **Validation:** `pytest tests/test_check_noreply_identities.py tests/test_staff_review_arm_cli_verdict.py`; `ruff check` and `mypy` on the touched Python files; `scripts/check_noreply_identities.py` against base `1c2080f7` and `801e4cc2d`.
+- **Next step:** Confirm the noreply identity guard is green on PR #4900, then leave merge to the existing review path. Do not re-arm automerge.
+
 ## Prior handoff — Provider CLI test isolation (#2239)
 
 - **Repository / worktree:** Runner_Dashboard, assigned isolated worktree; branch `staff/issue-remediator-2239-819de2`; commit pending; PR pending.

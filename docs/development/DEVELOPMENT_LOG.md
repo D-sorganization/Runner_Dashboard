@@ -13,6 +13,7 @@ feature, from proposal to ship. See the `development-logs` section of
 <!-- #4904: No material development-log change — quoted PASS and foreign-pin dequeue hold; no feature entry paths changed. -->
 <!-- #1873: No material development-log change — main merged and the generated API snapshot regenerated; DL-#1871 is unchanged. -->
 <!-- #2485: No material development-log change — staff run env and scheduler cursor bug fix; no feature state changes. -->
+<!-- #4900: No material development-log change — noreply guard skips one published unrewriteable SHA; feature state unchanged. -->
 
 ## States
 
