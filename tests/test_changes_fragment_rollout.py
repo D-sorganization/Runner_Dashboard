@@ -7,6 +7,7 @@ tell agents to write ``changes/<issue>-<slug>.md`` instead of editing them.
 
 from __future__ import annotations
 
+import re
 import shutil
 from datetime import date
 from pathlib import Path
@@ -19,6 +20,11 @@ from scripts import changes_fragment, development_log, spec_changelog
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TODAY = date(2026, 10, 4)
 SHA = "0123456789abcdef0123456789abcdef01234567"  # pragma: allowlist secret
+# The pattern ci-spec-check.yml uses to decide whether a changed path counts as
+# a fragment; only such a file (or SPEC.md itself) waives its stale-spec failure.
+# It lives inline in that workflow's bash, so this constant is the single place
+# it is pinned and the first test below fails if the two drift.
+SPEC_CHECK_FRAGMENT_RX = re.compile(r"^changes/[0-9]+(-[a-z0-9-]+)?\.md$")
 VENDORED = (
     "changes_fragment",
     "changes_fragment_schema",
@@ -91,3 +97,26 @@ def test_agent_guidance_points_at_fragments() -> None:
             text = (REPO_ROOT / "AGENTS.md").read_text("utf-8")
         assert "changes/<issue>-<slug>.md" in text, name
         assert "scripts/changes_fragment.py new" in text, name
+
+
+def test_spec_check_gate_pattern_matches_the_shipped_workflow() -> None:
+    """A fragment the gate cannot see is worse than none: the PR still fails
+    Spec Check while believing it is covered (#4957)."""
+    workflow = (REPO_ROOT / ".github" / "workflows" / "ci-spec-check.yml").read_text("utf-8")
+    assert SPEC_CHECK_FRAGMENT_RX.pattern in workflow, (
+        "ci-spec-check.yml changed its fragment pattern; update SPEC_CHECK_FRAGMENT_RX deliberately"
+    )
+
+
+def test_fragment_names_are_visible_to_the_spec_check_gate(tmp_path: Path) -> None:
+    """Names must satisfy the gate in both directions: what the vendored
+    generator writes, and every fragment already committed."""
+    generated = changes_fragment.new_fragment(tmp_path, issue=1894, summary="Gate visibility probe")
+    generated_name = generated.relative_to(tmp_path).as_posix()
+    assert SPEC_CHECK_FRAGMENT_RX.match(generated_name), generated_name
+
+    shipped = sorted(
+        p.relative_to(REPO_ROOT).as_posix() for p in (REPO_ROOT / "changes").glob("*.md") if p.name != "README.md"
+    )
+    assert shipped, "no fragments found; this test would pass vacuously"
+    assert [n for n in shipped if not SPEC_CHECK_FRAGMENT_RX.match(n)] == []
