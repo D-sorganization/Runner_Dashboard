@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from private_topology_guard import scan_text
 
 _REPO = Path(__file__).resolve().parents[2]
 _SCRIPT = _REPO / "scripts" / "safe_remote_branch_prune.py"
@@ -71,7 +73,7 @@ def test_protected_open_live_and_young_are_kept() -> None:
 
 
 @pytest.mark.unit
-def test_stale_unreferenced_and_merged_are_deletes_and_brick_is_excluded() -> None:
+def test_stale_unreferenced_and_merged_are_deletes_and_out_of_scope_repo_is_excluded() -> None:
     mod = _load()
     snapshot = {
         "repos": {
@@ -81,7 +83,7 @@ def test_stale_unreferenced_and_merged_are_deletes_and_brick_is_excluded() -> No
                     _branch("young/merged", YOUNG, merged=True),
                 ]
             ),
-            "Brick": _repo(branches=[_branch("old/stale", STALE)]),
+            "HeldOut": _repo(branches=[_branch("old/stale", STALE)]),
         }
     }
     plan = mod.plan_prune(snapshot, now=NOW, dry_run=True)
@@ -89,9 +91,10 @@ def test_stale_unreferenced_and_merged_are_deletes_and_brick_is_excluded() -> No
     assert chosen[("Tools", "old/stale")]["action"] == "delete"
     assert chosen[("Tools", "old/stale")]["reason"] == "stale_unreferenced"
     assert chosen[("Tools", "young/merged")]["reason"] == "merged"
-    assert chosen[("Brick", "old/stale")]["action"] == "keep"
-    assert chosen[("Brick", "old/stale")]["reason"] == "excluded"
-    assert "Brick" in mod.EXCLUDED_REPOS
+    assert chosen[("HeldOut", "old/stale")]["action"] == "keep"
+    assert chosen[("HeldOut", "old/stale")]["reason"] == "excluded"
+    assert mod.repo_excluded("HeldOut")
+    assert not mod.repo_excluded("Tools")
     assert set(mod.CORE_REPOS) == {
         "UpstreamDrift",
         "Tools",
@@ -158,7 +161,14 @@ def test_workflow_is_weekly_dry_run_for_six_repos() -> None:
         "AffineDrift",
     ):
         assert repo in text
-    assert "Brick is excluded" in text
+    assert "Repos outside that allowlist are excluded." in text
+    assert "ubuntu-latest" not in text
+    assert "d-sorg-fleet-bulk" in text
+    assert scan_text(text) == []
+    assert scan_text(_SCRIPT.read_text(encoding="utf-8")) == []
+    policy = json.loads((_REPO / "config" / "workflow_runner_routing_policy.json").read_text(encoding="utf-8"))
+    classified = [name for class_policy in policy["workflow_classes"].values() for name in class_policy["workflows"]]
+    assert "safe-remote-branch-prune.yml" in classified
     assert "cron:" in text
     assert "timeout-minutes:" in text
     assert "cancel-in-progress: true" in text

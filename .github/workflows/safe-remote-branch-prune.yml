@@ -1,8 +1,8 @@
 name: Safe remote branch prune
 
-# Weekly dry-run for UpstreamDrift, Tools, Runner_Dashboard,
-# Repository_Management, Gasification_Model, and AffineDrift.
-# Brick is excluded. Apply is workflow_dispatch only and requires a live-ref map.
+# Weekly dry-run for the six core repos.
+# Repos outside that allowlist are excluded.
+# Apply is workflow_dispatch only and requires a live-ref map.
 # A missing app credential skips the run and deletes nothing.
 
 on:
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   prune:
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, d-sorg-fleet-bulk]
     timeout-minutes: 20
     steps:
       - name: Preflight app credentials

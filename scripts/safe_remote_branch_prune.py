@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Weekly safe remote-branch pruner for the six core repos (issue 4927).
 
-Dry-run unless ``--apply`` is set. Brick is excluded. A delete is allowed only
-when the branch is not protected, not an open pull-request head or base, and
-not in a known live-ref list, and it is either already merged or its last
-commit is older than 14 days. When the live-ref list is missing, stale
-branches are kept.
+Dry-run unless ``--apply`` is set. Repos outside that allowlist are excluded.
+A delete is allowed only when the branch is not protected, not an open
+pull-request head or base, and not in a known live-ref list, and it is either
+already merged or its last commit is older than 14 days. When the live-ref
+list is missing, stale branches are kept.
 """
 
 from __future__ import annotations
@@ -29,7 +29,6 @@ CORE_REPOS = (
     "Gasification_Model",
     "AffineDrift",
 )
-EXCLUDED_REPOS = frozenset({"Brick"})
 STALE_DAYS = 14
 _PROTECTED_EXACT = frozenset({"main", "master", "gh-pages"})
 _PROTECTED_PREFIXES = ("release/", "releases/")
@@ -37,6 +36,11 @@ _PROTECTED_MARKERS = ("pr-10507", "pr-10633")
 _DELETE_REASONS = frozenset({"merged", "stale_unreferenced"})
 
 Deleter = Callable[[str, str], None]
+
+
+def repo_excluded(repo: str) -> bool:
+    """Return True when the repo is outside the core allowlist and must be kept."""
+    return repo not in CORE_REPOS
 
 
 def _now(value: str | None) -> datetime:
@@ -69,7 +73,7 @@ def _decision(repo: str, name: str, sha: str, action: str, reason: str) -> dict[
 
 def classify_repo(repo: str, payload: dict, *, now: datetime, stale_days: int) -> list[dict[str, str]]:
     """Classify one repo snapshot. Unknown live refs block stale deletes."""
-    if repo in EXCLUDED_REPOS:
+    if repo_excluded(repo):
         return [
             _decision(repo, branch.get("name", ""), branch.get("sha", ""), "keep", "excluded")
             for branch in payload.get("branches", [])
@@ -115,7 +119,7 @@ def plan_prune(snapshot: dict, *, now: datetime, dry_run: bool, stale_days: int 
     for item in decisions:
         if item["action"] != "delete":
             continue
-        if item["repo"] in EXCLUDED_REPOS or item["reason"] not in _DELETE_REASONS:
+        if repo_excluded(item["repo"]) or item["reason"] not in _DELETE_REASONS:
             raise ValueError(f"unsafe plan: {item}")
     return {
         "dry_run": dry_run,
@@ -198,7 +202,7 @@ def fetch_snapshot(owner: str, repos: list[str], token: str, live_refs: dict | N
     """Read branch dates and open pull requests. Does not delete."""
     snapshot: dict[str, dict] = {}
     for repo in repos:
-        if repo in EXCLUDED_REPOS:
+        if repo_excluded(repo):
             continue
         branches: list[dict] = []
         default_branch = "main"
@@ -249,7 +253,7 @@ def fetch_snapshot(owner: str, repos: list[str], token: str, live_refs: dict | N
 
 def delete_branch(owner: str, repo: str, name: str, token: str) -> None:
     """Delete one remote branch. Caller must already have classified it."""
-    if repo in EXCLUDED_REPOS or protected_reason(name, "main"):
+    if repo_excluded(repo) or protected_reason(name, "main"):
         raise ValueError(f"refusing delete {repo}:{name}")
     quoted = urllib.parse.quote(name, safe="")
     url = f"https://api.github.com/repos/{owner}/{repo}/git/refs/heads/{quoted}"
@@ -271,7 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--assume-no-live-refs", action="store_true")
     parser.add_argument("--now")
     args = parser.parse_args(argv)
-    repos = [repo for repo in args.repos if repo not in EXCLUDED_REPOS]
+    repos = [repo for repo in args.repos if not repo_excluded(repo)]
     now = _now(args.now)
     token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
     audit_path = Path(args.audit)
