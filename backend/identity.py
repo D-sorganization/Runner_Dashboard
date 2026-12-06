@@ -354,6 +354,21 @@ def _presented_bearer(header_token: str | None) -> str:
     return header_token[len("Bearer ") :].strip()
 
 
+def fleet_bearer_matches(header_token: str | None) -> bool:
+    """True when the header presents the configured ``HUB_FLEET_TOKEN`` (#4850).
+
+    Both sides are trimmed, agreeing with ``fleet_auth_headers``, which sends the
+    stripped value. A whitespace-only token is unset, so no bearer authenticates
+    against it. Gates that must answer differently when the token is unset call
+    :func:`_hub_fleet_token` and :func:`_presented_bearer` themselves.
+    """
+    hub_token = _hub_fleet_token()
+    presented = _presented_bearer(header_token)
+    if not hub_token or not presented:
+        return False
+    return hmac.compare_digest(presented, hub_token)
+
+
 def _reject_unauthenticated_bearer(header_token: str | None) -> None:
     """Fail closed when a Bearer token was sent but did not authenticate (#2068)."""
     if not header_token or not header_token.startswith("Bearer "):
