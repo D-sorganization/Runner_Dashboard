@@ -4720,7 +4720,7 @@
       },
       "PanelCreateRequest": {
         "additionalProperties": false,
-        "description": "``POST /api/v1/staff/panels`` body.\n\nPre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,\na non-blank topic, and read-only providers for every seat.",
+        "description": "``POST /api/v1/staff/panels`` body.\n\nPre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,\na non-blank topic, and a read-only chat mode for every seat. A seat whose provider is\nswitched off on this node still starts the panel and falls back at turn time (#4944),\nexcept under ``require_verified_subscription``, where every seat and the moderator must\nalso be enabled -- that path never substitutes a provider.",
         "properties": {
           "confirm_cost": {
             "default": false,
@@ -4863,7 +4863,7 @@
       },
       "PanelExpert": {
         "additionalProperties": false,
-        "description": "One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.",
+        "description": "One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.\n\nA provider switched off on this node is not rejected here (#4944): ``seat_fallback.steps_for_speaker``\nstands the seat in on a live provider when its turn runs. Only the opt-in ``require_verified_subscription``\npath refuses a disabled provider up front, where no substitution is allowed.",
         "properties": {
           "model": {
             "anyOf": [
