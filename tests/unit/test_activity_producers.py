@@ -68,7 +68,7 @@ def test_compact_session_start_reemit_does_not_conflict(store: ActivityStore, ca
     activity_producers.emit_activity(
         source="agent_bus",
         session_id=session_id,
-        node="DeskComputer",
+        node="hub-a",
         kind="session_start",
         payload={"role": "local", "inbox_count": 0},
     )
@@ -77,7 +77,7 @@ def test_compact_session_start_reemit_does_not_conflict(store: ActivityStore, ca
         activity_producers.emit_activity(
             source="agent_bus",
             session_id=session_id,
-            node="DeskComputer",
+            node="hub-a",
             kind="session_start",
             payload={"role": "local", "inbox_count": 3},
         )
