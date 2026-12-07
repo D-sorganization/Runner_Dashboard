@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
-import os
 import time
 from typing import Annotated, Any
 
@@ -20,6 +18,7 @@ from identity import (
     _loopback_auth_enabled,
     _resolve_principal_optional,
     auth_header,
+    fleet_bearer_matches,
     principal_has_scope,
     require_fleet_peer,
 )
@@ -64,11 +63,8 @@ def _fleet_or_writer(
     if prin is not None and principal_has_scope(prin, "coordination.write"):
         mint = not (prin.type == "bot" and prin.id.startswith("agent-"))
         return prin, mint
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if hub_token and header_token and header_token.startswith("Bearer "):
-        presented = header_token[len("Bearer ") :]
-        if hmac.compare_digest(presented, hub_token):
-            return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"]), True
+    if fleet_bearer_matches(header_token):
+        return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"]), True
     _reject_unauthenticated_bearer(header_token)
     if _loopback_auth_enabled() and _is_loopback_request(request):
         return Principal(id="__loopback__", type="bot", name="loopback", roles=["loopback"]), True

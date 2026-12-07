@@ -354,6 +354,15 @@ def _presented_bearer(header_token: str | None) -> str:
     return header_token[len("Bearer ") :].strip()
 
 
+def hub_fleet_token_configured() -> bool:
+    """True when a usable ``HUB_FLEET_TOKEN`` is set; a whitespace-only value is unset (#4850).
+
+    Gates that answer "not configured" must test this rather than the raw environment
+    value so they agree with :func:`fleet_bearer_matches` about what configured means.
+    """
+    return bool(_hub_fleet_token())
+
+
 def fleet_bearer_matches(header_token: str | None) -> bool:
     """True when the header presents the configured ``HUB_FLEET_TOKEN`` (#4850).
 

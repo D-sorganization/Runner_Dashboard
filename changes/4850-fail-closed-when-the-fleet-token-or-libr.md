@@ -4,7 +4,7 @@ summary: "Trim-consistent fleet bearers; peer probes present the token; #4851 po
 dl_state: "in_review"
 next_step: "Independent non-Codex exact-head review with auto-merge off."
 branch: "qwen/rd-4850-fail-closed"
-paths: "backend/identity.py, backend/middleware.py, backend/proxy_utils.py, backend/routers/fleet.py, backend/staff/on_behalf_of.py"
+paths: "backend/identity.py, backend/middleware.py, backend/proxy_utils.py, backend/routers/fleet.py, backend/routers/library.py, backend/routers/agent_bus.py, backend/staff/dispatch_auth.py, backend/staff/on_behalf_of.py"
 ---
 
 PR #4851 shipped fail-closed coordination reads while fleet telemetry stays
@@ -28,3 +28,14 @@ whitespace-only token let a padded blank bearer pass. It now calls the shared
 `verify_on_behalf_of` still key on the untrimmed token on purpose: trimming the
 signing key would invalidate signed headers already in flight across nodes
 during rollout, which needs an owner ruling rather than a drive-by change.
+
+Three more gates compared the same secret against the raw environment value and
+were repaired the same way: `require_library_peer`, the agent-bus register
+authenticator `_fleet_or_writer`, and `require_staff_run_dispatch`. Each now
+calls `identity.fleet_bearer_matches`, and `require_library_peer` asks
+`identity.hub_fleet_token_configured` before answering 503 so "configured" means
+the trimmed value everywhere. `tests/api/test_fleet_bearer_gate_consistency.py`
+pins the invariant by feeding each gate the header that
+`proxy_utils.fleet_auth_headers` actually puts on the wire, which is the shape
+that regressed: a padded `HUB_FLEET_TOKEN` made those three routes reject the
+hub's own bearer with 401s where the pre-PR code admitted it.
