@@ -2915,11 +2915,17 @@ _leader_lock_fd = None
 
 
 def _leader_lock_candidate_paths() -> list[str]:
-    """Ordered lock-file paths for single-leader election (#666, #3172)."""
+    """Ordered lock-file paths for single-leader election (#666, #3172).
+
+    The per-user candidate is resolved lazily: ``os.getuid`` exists only on
+    POSIX, and interpolating it eagerly raised ``AttributeError`` for every
+    Windows caller of the startup hook before any filtering could apply (#4977).
+    """
+    getuid = getattr(os, "getuid", None)
     raw = [
         os.environ.get("DASHBOARD_LEADER_LOCK_PATH"),
         "/var/run/runner-dashboard-leader.lock",
-        f"/run/user/{os.getuid()}/runner-dashboard-leader.lock",  # type: ignore[attr-defined]
+        f"/run/user/{getuid()}/runner-dashboard-leader.lock" if getuid is not None else None,
         os.path.expanduser("~/.cache/runner-dashboard-leader.lock"),
         "/tmp/runner-dashboard-leader.lock",
     ]
@@ -2931,7 +2937,14 @@ def _acquire_leader_lock() -> bool:
 
     Returns True when this process holds the lock (leader). False when another
     process holds a reachable lock path — do not try alternate paths (#3172).
+
+    Raises ``ImportError`` on non-POSIX platforms, where ``flock`` does not
+    exist; the startup hook turns that into "run as leader without a file
+    lock". The guard is explicit so a stubbed ``fcntl`` module under test (the
+    Windows conftest injects a MagicMock) cannot fake a lock acquisition (#4977).
     """
+    if os.name != "posix":
+        raise ImportError("flock-based leader lock requires a POSIX platform")
     import fcntl
 
     global _leader_lock_fd

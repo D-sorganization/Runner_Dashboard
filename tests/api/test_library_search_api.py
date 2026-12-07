@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from identity import Principal, require_scope
@@ -76,6 +78,10 @@ def test_library_verify_endpoints(tmp_path: Path, monkeypatch) -> None:
     assert client.post("/api/v1/library/verify", json={"content": 123}, headers=_XHR).status_code == 422
 
 
+@pytest.mark.requires_posix
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlink creation needs SeCreateSymbolicLinkPrivilege on Windows (#4977)"
+)
 def test_verify_links_use_only_the_explicit_trusted_checkout(tmp_path: Path, monkeypatch) -> None:
     client = TestClient(_app(tmp_path, monkeypatch))
     repos = tmp_path / "repos"
