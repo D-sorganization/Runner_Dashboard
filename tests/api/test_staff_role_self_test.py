@@ -156,3 +156,32 @@ def test_self_test_rejects_principal_without_dispatch_scope(
     store_mod.reset_store()
     assert resp.status_code == 403
     assert resp.json()["detail"]["required_scope"] == "staff.dispatch"
+
+
+def test_persona_drill_releases_continuity_store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4977: the drill must close its sqlite handle before the caller's temp dir is removed.
+
+    POSIX tolerates unlinking an open file, Windows answers WinError 32, so the
+    ``TemporaryDirectory`` cleanup in ``run_role_self_test`` failed the drill on
+    every Windows lane run.
+    """
+    import sqlite3  # noqa: PLC0415
+
+    from staff import role_self_test as self_test_mod  # noqa: PLC0415
+
+    opened: list = []
+    real_cls = self_test_mod.BarbContinuityStore
+
+    class _SpyStore(real_cls):
+        def __init__(self, db_path: Path) -> None:
+            super().__init__(db_path)
+            opened.append(self)
+
+    monkeypatch.setattr(self_test_mod, "BarbContinuityStore", _SpyStore)
+
+    self_test_mod._run_persona_drill("bob", tmp_path)  # noqa: SLF001
+
+    assert opened
+    for store in opened:
+        with pytest.raises(sqlite3.ProgrammingError):
+            store._conn.execute("SELECT 1")  # noqa: SLF001

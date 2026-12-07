@@ -78,77 +78,82 @@ def _run_persona_drill(role: str, work_dir: Path) -> dict[str, Any]:
     health = RoleHealthStore(work_dir / "role-health.json")
     notify = _noop_notify_opts(work_dir / "notify-state.json")
 
-    if role == "bob":
-        return bob_persona.run_bob_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T17:00",
-            scorecard_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=16, minute=40, second=0, microsecond=0),
-        )
-    if role == "night-watch":
-        return night_watch_persona.run_night_watch_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T22:00",
-            overnight_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=21, minute=50, second=0, microsecond=0),
-        )
-    if role == "issue-remediator":
-        return issue_remediator_persona.run_issue_remediator_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T23:00",
-            run_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=22, minute=50, second=0, microsecond=0),
-        )
-    if role == "pr-remediator":
-        return pr_remediator_persona.run_pr_remediator_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T23:30",
-            run_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=23, minute=20, second=0, microsecond=0),
-        )
-    if role == "cartographer":
-        return cartographer_persona.run_cartographer_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T04:00",
-            sweep_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=3, minute=50, second=0, microsecond=0),
-        )
-    if role == "board-secretary":
-        return board_secretary_persona.run_board_secretary_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T20:00",
-            meeting_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=19, minute=50, second=0, microsecond=0),
-        )
-    if role == "sanitation":
-        return sanitation_persona.run_sanitation_fallback_drill(
-            continuity,
-            capsules,
-            health,
-            slot=f"{la.date().isoformat()}T04:30",
-            sweep_date=la.date().isoformat(),
-            notify_opts=notify,
-            base_time=la.replace(hour=4, minute=20, second=0, microsecond=0),
-        )
-    raise ValueError(f"no persona drill registered for role {role!r}")
+    # The drill runs synchronously against the passed store; closing it here is
+    # what lets the caller's TemporaryDirectory be removed on Windows (#4977).
+    try:
+        if role == "bob":
+            return bob_persona.run_bob_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T17:00",
+                scorecard_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=16, minute=40, second=0, microsecond=0),
+            )
+        if role == "night-watch":
+            return night_watch_persona.run_night_watch_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T22:00",
+                overnight_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=21, minute=50, second=0, microsecond=0),
+            )
+        if role == "issue-remediator":
+            return issue_remediator_persona.run_issue_remediator_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T23:00",
+                run_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=22, minute=50, second=0, microsecond=0),
+            )
+        if role == "pr-remediator":
+            return pr_remediator_persona.run_pr_remediator_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T23:30",
+                run_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=23, minute=20, second=0, microsecond=0),
+            )
+        if role == "cartographer":
+            return cartographer_persona.run_cartographer_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T04:00",
+                sweep_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=3, minute=50, second=0, microsecond=0),
+            )
+        if role == "board-secretary":
+            return board_secretary_persona.run_board_secretary_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T20:00",
+                meeting_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=19, minute=50, second=0, microsecond=0),
+            )
+        if role == "sanitation":
+            return sanitation_persona.run_sanitation_fallback_drill(
+                continuity,
+                capsules,
+                health,
+                slot=f"{la.date().isoformat()}T04:30",
+                sweep_date=la.date().isoformat(),
+                notify_opts=notify,
+                base_time=la.replace(hour=4, minute=20, second=0, microsecond=0),
+            )
+        raise ValueError(f"no persona drill registered for role {role!r}")
+    finally:
+        continuity.close()
 
 
 async def run_role_self_test(
