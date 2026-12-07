@@ -7,6 +7,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Lane,
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "qwen3.8-flash",
+    [ValidateSet("plan", "default", "auto-edit", "auto", "yolo")]
+    [string]$ApprovalMode = "auto",
     [string]$WorkDir = "C:\Users\diete\Documents\GitHub\UpstreamDrift",
     [ValidateSet("tdd-implement", "exact-head-review", "pr-fix-rebase", "visual-qc-gate")]
     [string]$Role = "tdd-implement"
@@ -40,6 +42,7 @@ $promptLines = @(
     "- Always use gh (fleet App wrapper; verify gh api user returns HTTP 403). Never use gh-personal or dieterolson.",
     "- Work ONLY in a clean git worktree created from origin/main inside $WorkDir (never touch main checkout or PRs/worktrees pr-10507/pr-10633).",
     "- Engineering: TDD (failing test first), Design by Contract, Law of Demeter, DRY. Run pytest/ruff/mypy on touched files before pushing.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: qwen`"; RD exact-head review binds the author model from these trailers.",
     "- One issue -> one non-draft PR targeting main, <500 changed lines, zero human reviewer requests. Never self-approve your own head; leave independent review for another provider (e.g. Claude/Grok/DeepSeek).",
     "- Never touch held PRs/issues (consult Repository_Management config/live_fleet_manifest.json; never touch do-not-merge, needs-owner, needs-canonical-model, Sidekick #14276, RD#2657/#2880, or worktrees pr-10507/pr-10633).",
     "- Clean up your temporary worktree after pushing your PR branch.",
@@ -68,6 +71,9 @@ $logFile = Join-Path $dir 'session.log'
 Set-Content -Path $promptFile -Value ($promptLines -join "`r`n") -Encoding UTF8
 
 $runner = Join-Path $dir 'runner.ps1'
+# Permission guardrails (#4967): 'auto' lets the CLI classifier block risky shell actions instead of
+# blanket auto-approval; the excluded tools survive every approval mode, so a one-shot lane can never
+# schedule wake-ups, keep work alive past its session, or message other sessions.
 $runnerLines = @(
     "param([string]`$RdSessionId)",
     "Set-Location -LiteralPath '$dir'",
@@ -91,7 +97,7 @@ $runnerLines = @(
     "Set-Location -LiteralPath '$WorkDir'",
     "`$rc = 0",
     "try {",
-    "    Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai --yolo --output-format stream-json --model '$Model' --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
+    "    Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai --approval-mode '$ApprovalMode' --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "    `$rc = `$LASTEXITCODE",
     "} catch {",
     "    Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXCEPTION ' + (Protect-RdSecrets `$_.Exception.Message))",
@@ -129,6 +135,7 @@ $meta = [ordered]@{
     host = $HostName
     provider = 'qwen'
     model = $Model
+    approval_mode = $ApprovalMode
     mode = 'work'
     lane = $Lane
     status = 'running'
