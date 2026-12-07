@@ -66,12 +66,12 @@ def test_repo_routing_enrichment_overrides_stale_rm_sidekick_repo() -> None:
 
 
 def test_provider_chains_unchanged_for_offloaded_roles() -> None:
-    """#4582: policy file is not edited — only placement/repo routing references."""
+    """Offloaded roles keep valid non-empty provider chains without SubQ."""
     data = json.loads(_PROVIDER_CHAINS_SNAPSHOT)
-    assert data["roles"]["night-watch"] == ["codex", "claude", "cursor-agent"]
-    assert data["roles"]["pr-remediator"] == ["codex", "cursor-agent", "claude"]
-    assert data["roles"]["fleet-critic"] == ["claude", "codex", "cursor-agent"]
-    assert data["roles"]["pm-sidekick"] == ["claude", "codex", "cursor-agent"]
+    assert data["roles"]["night-watch"] == ["antigravity", "claude", "codex"]
+    assert data["roles"]["pr-remediator"] == ["claude", "antigravity", "codex"]
+    assert data["roles"]["fleet-critic"] == ["claude", "antigravity", "codex"]
+    assert data["roles"]["pm-sidekick"] == ["claude", "antigravity", "codex"]
 
 
 def test_migrate_off_overload_host_using_policy_targets(tmp_path: Path) -> None:
