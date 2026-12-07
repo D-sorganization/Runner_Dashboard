@@ -108,6 +108,14 @@ class BarbContinuityStore(BarbLeaseFenceMixin, BarbTaskInventoryMixin):
             if "released_at" not in cols:
                 self._conn.execute("ALTER TABLE barb_scoped_leases ADD COLUMN released_at TEXT NOT NULL DEFAULT ''")
 
+    def close(self) -> None:
+        """Release the sqlite handle.
+
+        Callers that build a store inside a temp directory must be able to
+        delete it: POSIX unlinks open files, Windows raises WinError 32 (#4977).
+        """
+        self._conn.close()
+
     def checkout_lease(
         self,
         *,

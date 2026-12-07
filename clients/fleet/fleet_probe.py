@@ -82,9 +82,11 @@ def install_shell_shims(
     block = render_shell_shims(shell=shell, python_exe=python_exe, fleet_rec_path=fleet_rec_path)
     existing = target.read_text(encoding="utf-8") if target.exists() else ""
     if SHIM_BEGIN in existing and SHIM_END in existing:
-        updated = _SHIM_BLOCK_RE.sub(
-            ("\n" if existing and not existing.startswith(SHIM_BEGIN) else "") + block, existing
-        )
+        prefix = "\n" if existing and not existing.startswith(SHIM_BEGIN) else ""
+        # A callable replacement skips re's repl-template escaping, which would
+        # otherwise misread Windows paths in the rendered block (C:\Users\...)
+        # as bad escapes (#4977).
+        updated = _SHIM_BLOCK_RE.sub(lambda _match: prefix + block, existing)
     else:
         sep = "" if (not existing or existing.endswith("\n")) else "\n"
         updated = f"{existing}{sep}{block}"
