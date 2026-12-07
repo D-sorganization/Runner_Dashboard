@@ -226,6 +226,27 @@ Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
 → 502 with RM's errors.
 
+### `GET /api/coordination/pr-duplicates?repo=&issue=&branch=`
+
+Pre-open duplicate check (#4966): call it before `gh pr create` with the issue you are shipping and the branch
+you are about to push (at least one is required, else **422**). Returns
+`{repo, issue, branch, available, duplicate, action, candidates, generated_at}`. Each candidate carries
+`matched` (any of `same_branch`, `closing_issue`, `issue_reference`) and `strength` (`hard` for the first two,
+`soft` for a mention). `action` is `iterate_existing_pr` when a hard twin exists, `confirm_before_opening` for
+soft evidence only, `open_pr` when nothing matches, and `unknown` when GitHub could not be read
+(`available: false`; an unreadable API never reports "safe to open").
+
+### `POST /api/coordination/pr-duplicates/supersede`
+
+Body `{repo, merged_pr, dry_run}` (`dry_run` defaults to `true`). Closes the open PRs that merging `merged_pr`
+superseded — the twins a repository would otherwise keep stacked on a delivered issue. **422** `not_merged`
+when that PR has no `merged_at`, and **422** `no_closing_issue` when its title/body closes nothing; **503** when
+GitHub is unreadable. A PR is closed only when its author is a bot, its base equals the merged PR's base, and its
+closing-issue set is a non-empty subset of the merged PR's; otherwise it is reported in `skipped` with the reason
+(`no_shared_issue`, `distinct_scope`, `different_base`, `human_author`, `close_failed`). Returns
+`{repo, merged_pr, closing_issues, dry_run, available, superseded, closed, skipped, generated_at}`; `superseded`
+lists every proven twin, `closed` only those the call actually closed. Requires `coordination.write`.
+
 ### Claims read model (#4596)
 
 A hub-side SQLite mirror of GitHub claim state (`backend/coordination/claims_mirror.py`, distinct from the

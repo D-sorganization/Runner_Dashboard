@@ -10820,6 +10820,30 @@
         "title": "TriageRequest",
         "type": "object"
       },
+      "TwinSupersedeBody": {
+        "additionalProperties": false,
+        "description": "Close the open PRs that ``merged_pr`` superseded (#4966). Dry run unless told otherwise.",
+        "properties": {
+          "dry_run": {
+            "default": true,
+            "title": "Dry Run",
+            "type": "boolean"
+          },
+          "merged_pr": {
+            "exclusiveMinimum": 0.0,
+            "title": "Merged Pr",
+            "type": "integer"
+          },
+          "repo": {
+            "pattern": "^(?:[A-Za-z0-9-]{1,39}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "merged_pr"],
+        "title": "TwinSupersedeBody",
+        "type": "object"
+      },
       "UpdateThreadRequest": {
         "properties": {
           "status": {
@@ -16311,6 +16335,139 @@
           }
         ],
         "summary": "Get Postman Reports",
+        "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/pr-duplicates": {
+      "get": {
+        "description": "Would a PR for ``repo``/``issue``/``branch`` be a twin? Read before ``gh pr create`` (#4966).",
+        "operationId": "get_pr_duplicates_api_coordination_pr_duplicates_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:[A-Za-z0-9-]{1,39}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "issue",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "exclusiveMinimum": 0,
+                  "type": "integer"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Issue"
+            }
+          },
+          {
+            "in": "query",
+            "name": "branch",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Branch"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Pr Duplicates Api Coordination Pr Duplicates Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Pr Duplicates",
+        "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/pr-duplicates/supersede": {
+      "post": {
+        "description": "Close the open PRs ``merged_pr`` superseded; nothing is closed unless ``dry_run`` is false (#4966).",
+        "operationId": "post_pr_duplicates_supersede_api_coordination_pr_duplicates_supersede_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TwinSupersedeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Pr Duplicates Supersede Api Coordination Pr Duplicates Supersede Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "summary": "Post Pr Duplicates Supersede",
         "tags": ["coordination"]
       }
     },

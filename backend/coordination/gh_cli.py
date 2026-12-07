@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess  # noqa: S404
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import quote
 
@@ -18,6 +19,7 @@ from github_rate_governor import (
 )
 
 GH_TIMEOUT_SECONDS = 20
+WRITE_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 
 
 def gh_api_json_all(path: str) -> list[Any]:
@@ -80,3 +82,39 @@ def remove_issue_label(repo_full: str, issue: int, label: str) -> None:
     if looks_rate_limited_output(output):
         record_github_rate_limit(retry_after_seconds=parse_gh_cli_retry_after_seconds(output))
     raise RuntimeError((output or f"gh api DELETE {path} failed").strip()[:300])
+
+
+def gh_api_write(path: str, method: str, fields: Mapping[str, str] | None = None) -> Any:
+    """One rate-governed ``gh api`` mutation (coordination closures, #4966).
+
+    Pre: ``method`` is a write verb and no field name is blank.
+    Post: the decoded response (``{}`` for a silent 204). Raises ``RuntimeError``
+    on any gh failure, recording a rate-limit backoff when the output shows one.
+    """
+    verb = method.upper()
+    if verb not in WRITE_METHODS:
+        raise ValueError(f"gh_api_write needs a write method, got {method!r}")
+    if any(not str(key).strip() for key in (fields or {})):
+        raise ValueError("gh_api_write field names must not be blank")
+    try:
+        acquire_before_github_call()
+    except GitHubGovernorExhausted as exc:
+        raise RuntimeError(f"github rate governor exhausted; retry after {int(exc.retry_after_seconds)}s") from exc
+    args = ["gh", "api", "-X", verb, path]  # noqa: S607
+    for key, value in (fields or {}).items():
+        args += ["-f", f"{key}={value}"]
+    proc = subprocess.run(  # noqa: S603
+        args,
+        capture_output=True,
+        text=True,
+        timeout=GH_TIMEOUT_SECONDS,
+        check=False,
+        env=_rm_env(),
+    )
+    if proc.returncode != 0:
+        output = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
+        if looks_rate_limited_output(output):
+            record_github_rate_limit(retry_after_seconds=parse_gh_cli_retry_after_seconds(output))
+        raise RuntimeError((output or f"gh api {verb} {path} failed").strip()[:300])
+    out = proc.stdout.strip()
+    return json.loads(out) if out else {}
