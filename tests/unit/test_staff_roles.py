@@ -430,7 +430,10 @@ def test_missing_overlay_roles_dir_falls_back(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("RD_OVERLAY_PATH", str(overlay_path))
 
     # No sibling checkout present either in this sandbox: falls all the way through to None,
-    # proving the overlay miss didn't raise (it just didn't supply a directory).
+    # proving the overlay miss didn't raise (it just didn't supply a directory). The sibling
+    # scan is rooted at the module's own location, so an operator-host Repository_Management
+    # checkout must be anchored out of it too, not just Path.home (#4977).
+    monkeypatch.setattr(roles_mod, "__file__", str(tmp_path / "a" / "b" / "c" / "roles.py"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "no-such-home")
     assert roles_mod.roles_dir() is None
 
@@ -440,6 +443,7 @@ def test_no_overlay_configured_leaves_roles_dir_unchanged(tmp_path: Path, monkey
     """Unset RD_OVERLAY_PATH: behaviour is unchanged (overlay_contract's backward-compat contract)."""
     monkeypatch.delenv("RD_OVERLAY_PATH", raising=False)
     monkeypatch.delenv(roles_mod.ROLES_DIR_ENV, raising=False)
+    monkeypatch.setattr(roles_mod, "__file__", str(tmp_path / "a" / "b" / "c" / "roles.py"))
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "no-such-home")
 
     assert roles_mod.roles_dir() is None
