@@ -232,6 +232,61 @@ def count_queue_bounces(node: Mapping[str, Any]) -> int:
     return bounces
 
 
+def same_head_ejection_stop(
+    timeline_events: Sequence[Mapping[str, Any]],
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    head_committed_at: str = "",
+    ejections_cap: int = BOUNCE_LIMIT,
+) -> str:
+    """Return ``ejection_cap_unchanged_head`` once this head spent its bounce budget (#4976).
+
+    Pre: ``timeline_events`` are queue timeline rows carrying ``createdAt`` and
+    ``reason`` (REST shape; a missing reason is not an ejection); ``comments`` are
+    the PR's comment rows. ``head_committed_at`` is the GitHub-side arrival of the
+    unchanged head; empty counts every ejection (fail closed, as in
+    :func:`count_queue_bounces`).
+    Post: manual dequeues and :data:`NOT_A_BOUNCE` reasons never spend the budget;
+    any other removal of this head does. An ``authorized retry`` from
+    :data:`_RETRY_AUTHORIZERS` after the newest counted ejection lifts the stop;
+    a new push lifts it because older events stop matching the head. A review
+    PASS lifts nothing here — the PASS is what re-triggers the arm in the
+    ejection loop this rule exists to break.
+    """
+    comment_rows: list[tuple[str, str, str]] = []
+    for comment in comments or []:
+        if not isinstance(comment, Mapping):
+            continue
+        created_at = str(comment.get("createdAt") or comment.get("created_at") or "")
+        body_lower = str(comment.get("body") or "").lower()
+        if created_at and body_lower:
+            comment_rows.append((created_at, body_lower, _comment_login(comment)))
+    ejected_at = [
+        created_at
+        for created_at, reason in (
+            (str(event.get("createdAt") or ""), str(event.get("reason") or "").casefold())
+            for event in timeline_events
+            if isinstance(event, Mapping)
+        )
+        if created_at
+        and reason
+        and reason not in NOT_A_BOUNCE
+        and reason not in _MANUAL_DEQUEUE_REASONS
+        and _on_current_head(created_at, head_committed_at)
+    ]
+    if len(ejected_at) < max(1, int(ejections_cap)):
+        return ""
+    latest = max(ejected_at)
+    for created_at, body_lower, login in comment_rows:
+        if login not in _RETRY_AUTHORIZERS:
+            continue
+        if not any(phrase in body_lower for phrase in _RETRY_PHRASES):
+            continue
+        if created_at > latest:
+            return ""
+    return "ejection_cap_unchanged_head"
+
+
 def _comment_triples_from_mappings(
     comments: Sequence[Mapping[str, Any]] | None,
 ) -> tuple[tuple[str, str, str], ...]:
