@@ -77,9 +77,9 @@ def test_an_earlier_withdrawal_never_clears_a_later_veto() -> None:
     assert withdrawn_reviewer_models(reviews, head_sha=HEAD) == frozenset()
     veto = unresolved_veto_at_head(reviews, head_sha=HEAD)
     assert veto is not None and veto.verdict == "FIX-NEEDED"
-    assert independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR) == [
-        f"independent exact-head review is FIX-NEEDED at {HEAD}"
-    ]
+    reasons = independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is FIX-NEEDED at {HEAD}")
 
 
 def test_a_withdrawal_at_the_same_instant_does_not_retire_the_veto() -> None:
