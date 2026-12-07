@@ -1,14 +1,22 @@
-"""Append real arm refusals without reordering existing keys (issue 4931)."""
+"""Append real arm refusals without reordering existing keys (issue 4931).
+
+The auto-arm worker shares the writer in ``backend/auto_arm_contract.py``;
+this module is the lane-facing entrypoint for the same contract.
+"""
 
 from __future__ import annotations
 
-import json
-from datetime import UTC, datetime
+import sys
 from pathlib import Path
 
+_ROOT = Path(__file__).resolve().parents[1]
+_BACKEND = _ROOT / "backend"
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
-def refusal_key(repo: str, pr: int, head_sha: str) -> str:
-    return f"{repo}#{pr}@{head_sha[:12]}"
+from auto_arm_contract import append_refusal, refusal_key  # noqa: E402
+
+__all__ = ["record_refusal", "refusal_key"]
 
 
 def record_refusal(path: Path, *, repo: str, pr: int, head_sha: str, reason: str) -> bool:
@@ -17,21 +25,4 @@ def record_refusal(path: Path, *, repo: str, pr: int, head_sha: str, reason: str
     Postcondition: an existing key is left unchanged. New keys are appended.
     The file is not sorted.
     """
-    if reason.lower().startswith("author handoff:"):
-        return False
-    data: dict[str, dict[str, object]] = {}
-    if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8"))
-    key = refusal_key(repo, pr, head_sha)
-    if key in data:
-        return False
-    data[key] = {
-        "repo": repo,
-        "pr": pr,
-        "head_sha": head_sha,
-        "reason": reason,
-        "recorded_at": datetime.now(UTC).isoformat(),
-    }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-    return True
+    return append_refusal(path, repo=repo, pr=pr, head_sha=head_sha, reason=reason)

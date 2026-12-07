@@ -240,6 +240,66 @@ def test_do_not_arm_body_skips_without_delegate(tmp_path: Path) -> None:
     assert calls == []
 
 
+def test_body_hold_refusal_is_recorded_in_ledger(tmp_path: Path) -> None:
+    path = tmp_path / "arm-refusals.json"
+    calls: list[ArmCommand] = []
+    worker = _worker(tmp_path, calls, refusals_path=path)
+    result = worker.handle(_candidate(body="Owner ruling: do not merge until the follow-up ships."))
+    assert result.outcome == "hold"
+    assert calls == []
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    key = f"{REPO}#10@{HEAD[:12]}"
+    assert list(stored) == [key]
+    assert stored[key]["reason"] == "REFUSED body_hold: matched 'do not merge'"
+
+
+def test_hold_label_refusal_is_recorded_in_ledger(tmp_path: Path) -> None:
+    path = tmp_path / "arm-refusals.json"
+    calls: list[ArmCommand] = []
+    worker = _worker(tmp_path, calls, refusals_path=path)
+    result = worker.handle(_candidate(hold_labels=("needs-owner",)))
+    assert result.outcome == "hold"
+    assert calls == []
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert stored[f"{REPO}#10@{HEAD[:12]}"]["reason"] == "REFUSED label_hold: matched 'needs-owner'"
+
+
+def test_author_boilerplate_is_not_a_refusal(tmp_path: Path) -> None:
+    path = tmp_path / "arm-refusals.json"
+    calls: list[ArmCommand] = []
+    worker = _worker(tmp_path, calls, refusals_path=path)
+    result = worker.handle(
+        _candidate(body="Handoff\nNext step: independent exact-head review. Do not arm (this head).")
+    )
+    assert result.outcome == "armed"
+    assert len(calls) == 1
+    assert not path.exists()
+
+
+def test_recorder_shaped_ledger_blocks_the_worker(tmp_path: Path) -> None:
+    path = tmp_path / "arm-refusals.json"
+    path.write_text(
+        json.dumps(
+            {
+                f"{REPO}#10@{HEAD[:12]}": {
+                    "repo": REPO,
+                    "pr": 10,
+                    "head_sha": HEAD,
+                    "reason": "REFUSED body_hold: matched 'do not merge'",
+                    "recorded_at": "2026-12-06T00:00:00+00:00",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (REPO.lower(), 10, HEAD.lower()) in load_refusal_keys(path)
+    calls: list[ArmCommand] = []
+    worker = _worker(tmp_path, calls, refusals_path=path)
+    result = worker.handle(_candidate())
+    assert result.outcome == "refused_same_head"
+    assert calls == []
+
+
 def test_kill_switch_pauses_before_any_delegate(tmp_path: Path) -> None:
     calls: list[ArmCommand] = []
     audits: list[dict[str, str]] = []
