@@ -1,5 +1,5 @@
 <#
-fleet-cli-inventory.ps1 - Fast, truthful live inventory of active and newly-offline headless CLI lanes
+fleet-cli-session-inventory.ps1 - Fast, truthful live inventory of active and newly-offline headless CLI lanes
 across the hosts in the fleet host table (documented example names by default).
 Verifies real process ownership + session.log liveness (never fooled by stale/reused PIDs).
 Persists last-seen active set to fleet-cli-inventory-last.json to flag offline transitions immediately.

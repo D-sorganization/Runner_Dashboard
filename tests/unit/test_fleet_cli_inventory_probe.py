@@ -42,6 +42,16 @@ def test_probe_keeps_private_fleet_topology_out_of_the_tracked_script() -> None:
     assert "fleet-cli-hosts.json" in text, "live host names must come from the config override"
 
 
+def test_script_doc_header_names_its_own_file() -> None:
+    """Anti-phantom Rule 3 matches issue-body paths against PR files, and issue writers copy
+    this header — naming the sibling SSH probe here makes every #4968 PR fail Rule 3."""
+    header = SCRIPT.read_text(encoding="utf-8").splitlines()[1]
+    assert SCRIPT.name in header, f"doc header must self-identify as {SCRIPT.name}, got: {header!r}"
+    assert "fleet-cli-inventory.ps1" not in header, (
+        "the header claimed to be scripts/fleet-cli-inventory.ps1, the unrelated SSH CLI probe"
+    )
+
+
 def test_probe_reads_every_session_file_through_the_shared_helper() -> None:
     """#4968: an unshared read can throw mid-rewrite and silently drop a live lane."""
     probe = _remote_probe_source()
