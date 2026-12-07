@@ -209,6 +209,11 @@ class HoldVerdict:
     #: independent exact-head PASS recorded *after* a manual dequeue makes that
     #: hold stale, so the guard arms the head the reviewer has since approved.
     pass_created_at: str = ""
+    #: Login of the App that recorded the PASS behind ``pass_head_sha``, empty
+    #: without one. The #4831 supersession only answers a named manual dequeue
+    #: when this login is the dequeuer's own (#4972); another reviewer's PASS
+    #: leaves the reviewer's veto standing.
+    pass_author_login: str = ""
 
     def describe(self) -> str:
         if not self.held:
@@ -603,7 +608,7 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
 
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
-) -> tuple[list[str], str, str, str]:
+) -> tuple[list[str], str, str, str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
     Both verdict surfaces are read, the same set the review-arm hub binds on
@@ -612,11 +617,13 @@ def _independent_review_state(
     only repeated in a comment, so comments alone dequeued approved heads and armed
     rejected ones (#4802).
 
-    Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at)``.
-    ``pass_head_sha`` is the PR head when the latest independent verdict at that
-    head is PASS, else empty. ``approval_link`` is the GitHub html_url of the
-    approval comment; ``pass_created_at`` is that PASS row's UTC stamp — the
-    evidence the #4831 stale-dequeue supersession is measured against (#4831).
+    Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at,
+    pass_author_login)``. ``pass_head_sha`` is the PR head when the latest
+    independent verdict at that head is PASS, else empty. ``approval_link`` is the
+    GitHub html_url of the approval comment; ``pass_created_at`` is that PASS row's
+    UTC stamp — the evidence the #4831 stale-dequeue supersession is measured
+    against (#4831) — and ``pass_author_login`` names who filed it, which #4972
+    requires before that supersession may answer a named manual dequeue.
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
@@ -633,9 +640,9 @@ def _independent_review_state(
         review_rows = _pr_reviews(run, repo, pr)
         messages = _commit_messages(run, repo, pr)
     except IncompleteCommentHistory as exc:
-        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", ""
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], "", "", ""
+        return ["independent exact-head review state is unreadable"], "", "", "", ""
     try:
         commit_shas = _commit_shas(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -663,6 +670,7 @@ def _independent_review_state(
         pull.head_sha if accepted else "",
         approval_link if accepted else "",
         winner.created_at if accepted and winner is not None else "",
+        winner.reviewer_login if accepted and winner is not None else "",
     )
 
 
@@ -1073,6 +1081,7 @@ def _verdict_from(
     pass_head_sha: str = "",
     approval_link: str = "",
     pass_created_at: str = "",
+    pass_author_login: str = "",
 ) -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
@@ -1089,6 +1098,7 @@ def _verdict_from(
         pass_head_sha="" if reasons else pass_head_sha,
         approval_link="" if reasons else approval_link,
         pass_created_at="" if reasons else pass_created_at,
+        pass_author_login="" if reasons else pass_author_login,
     )
 
 
@@ -1153,13 +1163,15 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
             reasons.append("PR is a draft (mark ready first)")
         reasons += _disarm_reasons(run, repo, pr, pull.head_sha, pull.comment_count)
         reasons += _deletion_reasons(run, repo, pr, pull)
-        review_reasons, pass_head_sha, approval_link, pass_created_at = _independent_review_state(run, repo, pr, pull)
+        review_reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login = _independent_review_state(
+            run, repo, pr, pull
+        )
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
-    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link, pass_created_at)
+    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login)
 
 
 def _deletions_acknowledged(lowered_labels: set[str], body: str) -> bool:
@@ -1328,7 +1340,7 @@ _QUEUE_TIMELINE_EVENTS = frozenset({"added_to_merge_queue", "removed_from_merge_
 
 _REQUEUE_TIMELINE_JQ = (
     '.[] | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") '
-    '| "\\(.created_at)\\t\\(.event)\\t\\(.reason // "")"'
+    '| "\\(.created_at)\\t\\(.event)\\t\\(.reason // "")\\t\\(.actor.login // "")"'
 )
 
 
@@ -1390,6 +1402,41 @@ def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -
     return stamp if age <= timedelta(hours=max(1, DEFAULT_REVIEW_PASS_TTL_HOURS)) else ""
 
 
+def _login_family(login: str) -> str:
+    """One App account across API shapes: lowercased, ``[bot]`` suffix dropped."""
+    return str(login).strip().casefold().removesuffix("[bot]")
+
+
+def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_author_login: str) -> bool:
+    """Whether the PASS author's own login answers every manual dequeue that names an actor.
+
+    Pre: ``events`` are the parsed re-queue timeline rows (createdAt/event/reason/actor);
+    ``pass_author_login`` is the login that recorded the superseding PASS, empty when the
+    caller cannot name one.
+    Post: True when no manual dequeue names an actor (an unattributed removal keeps today's
+    #4831 release), when every named dequeuer is the PASS author's own App account, or when
+    the PASS author is unknown. False means a named reviewer pulled this unchanged head out
+    of the queue and nobody but that reviewer has approved it — their veto is unresolved,
+    and #4778's rule ("another reviewer's approval answers nothing") forbids supersession.
+    When the canonical reason set cannot be read the gate stands down, matching the
+    evaluator-absent posture below.
+    """
+    if not pass_author_login:
+        return True
+    manual = _merge_shepherd_symbol("_MANUAL_DEQUEUE_REASONS")
+    if not isinstance(manual, (frozenset, set, tuple, list)):
+        return True
+    reasons = {str(row).casefold() for row in manual}
+    author = _login_family(pass_author_login)
+    for event in events:
+        if str(event.get("reason", "")).casefold() not in reasons:
+            continue
+        actor = _login_family(str(event.get("actor", "")))
+        if actor and actor != author:
+            return False
+    return True
+
+
 def requeue_suppression_reason(
     repo: str,
     pr: int,
@@ -1397,6 +1444,7 @@ def requeue_suppression_reason(
     head_sha: str,
     runner: CommandRunner | None = None,
     superseding_pass_at: str = "",
+    pass_author_login: str = "",
 ) -> str:
     """Why the fleet's #4678 gate forbids re-queuing ``repo#pr``'s unchanged head.
 
@@ -1404,6 +1452,10 @@ def requeue_suppression_reason(
     ``superseding_pass_at`` is the UTC stamp of a verified independent PASS at
     that head; a stamp that postdates the newest manual dequeue makes that hold
     stale (#4831) and is passed through the same freshness rule the planner uses.
+    ``pass_author_login`` names who filed that PASS: since #4972 the stamp only
+    supersedes a manual dequeue that names no actor or names the PASS author's own
+    App account, so a reviewer's dequeue of an unchanged head stays an unresolved
+    veto no other reviewer's approval answers (#4778).
     Post: a non-empty return is one of the canonical evaluator's reasons
     (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
     ``manual_dequeue_without_authorization``) or the #4976 same-head ejection
@@ -1436,7 +1488,13 @@ def requeue_suppression_reason(
         cols = line.split("\t")
         if len(cols) < 2 or cols[1] not in _QUEUE_TIMELINE_EVENTS:
             continue
-        events.append({"createdAt": cols[0], "reason": cols[2] if len(cols) > 2 else ""})
+        events.append(
+            {
+                "createdAt": cols[0],
+                "reason": cols[2] if len(cols) > 2 else "",
+                "actor": cols[3] if len(cols) > 3 else "",
+            }
+        )
     comment_rows = [
         {
             "createdAt": str(comment.get("created_at") or ""),
@@ -1445,13 +1503,16 @@ def requeue_suppression_reason(
         }
         for comment in comments
     ]
+    stamp = _superseding_pass_at(superseding_pass_at)
+    if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
+        stamp = ""
     try:
         suppressed, reason = evaluate(
             events,
             comment_rows,
             head_sha=head_sha,
             head_committed_at=arrived,
-            superseding_pass_at=_superseding_pass_at(superseding_pass_at),
+            superseding_pass_at=stamp,
         )
     except (TypeError, ValueError, KeyError):
         return ""
@@ -1474,6 +1535,7 @@ def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: 
         head_sha=verdict.head_sha,
         runner=run,
         superseding_pass_at=verdict.pass_created_at,
+        pass_author_login=verdict.pass_author_login,
     )
     if not reason:
         return ""
@@ -1528,7 +1590,10 @@ def arm_auto_merge(
     (``--arm``, staff_pr_hygiene rearm, merge shepherd, ``enqueue_stalled_pr``)
     inherits that gate here; unreadable evidence stands the gate down. A fresh
     independent PASS the verdict certifies at the head supersedes a stale manual
-    dequeue (#4831); it never overrules an owner unarmed instruction or a
+    dequeue (#4831); since #4972 it only answers a dequeue that names the PASS
+    author's own App account, so a named reviewer's dequeue of an unchanged head
+    blocks merge-queue admission until that reviewer approves or the owner
+    authorizes a retry. It never overrules an owner unarmed instruction or a
     deterministic merge-group failure.
     """
     run = runner or _default_runner
