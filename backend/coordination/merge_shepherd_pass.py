@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -55,6 +56,8 @@ from coordination.merge_shepherd_exact_head import (
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
 from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_low_risk_line_cap
 from coordination.merge_shepherd_requeue import (
+    MAX_CHECK_RUN_PAGES,
+    MAX_CHECK_SUITE_PAGES,
     attach_removal_checks,
     complete_check_runs,
     complete_check_suites,
@@ -430,6 +433,85 @@ def _connection_limit_before(query: str, brace_at: int) -> int:
                 return max(limits) if limits else 0
         cursor -= 1
     return 0
+
+
+#: Rows GitHub charges for one request of each kind the check walk issues, measured from
+#: the document itself. The open-PR snapshot has :data:`OPEN_PR_PAGE_BUDGET`; the check
+#: walk had no cost model, so nothing priced the requests its page caps authorise (#4974).
+CHECK_RETRIEVAL_ROWS: dict[str, int] = {
+    "removal_checks": graphql_connection_node_count(REMOVAL_CHECKS_QUERY),
+    "suite_page": graphql_connection_node_count(CHECK_SUITES_PAGE_QUERY),
+    "run_page": graphql_connection_node_count(CHECK_RUNS_PAGE_QUERY),
+}
+
+
+@dataclass
+class CheckRetrievalProfile:
+    """What one repository's check walk actually spent, so a budget change needs evidence.
+
+    Pre: the driver records every check request it issues, each paged request under the
+    id of the connection it pages.
+    Post: :attr:`requests` counts the GraphQL reads and :meth:`rows_charged` prices them
+    with :data:`CHECK_RETRIEVAL_ROWS`. ``*_walks_at_cap`` counts walks that stopped
+    exactly at :data:`MAX_CHECK_SUITE_PAGES` / :data:`MAX_CHECK_RUN_PAGES` — those alone
+    say a larger page budget could change a verdict instead of only costing more requests.
+    """
+
+    removal_checks: int = 0
+    suite_pages: dict[str, int] = field(default_factory=dict)
+    run_pages: dict[str, int] = field(default_factory=dict)
+    seconds: float = 0.0
+
+    def record(self, kind: str, key: str = "") -> None:
+        """Charge one issued request of ``kind``.
+
+        Pre: ``kind`` is priced in :data:`CHECK_RETRIEVAL_ROWS`; a paged kind requires a
+        non-empty ``key`` naming the commit or suite being paged.
+        Post: the kind's count rises by one, and a paged key's own walk length by one.
+        """
+        if kind not in CHECK_RETRIEVAL_ROWS:
+            raise ValueError(f"unknown check-retrieval kind: {kind!r}")
+        if kind == "removal_checks":
+            self.removal_checks += 1
+            return
+        if not isinstance(key, str) or not key.strip():
+            raise ValueError(f"{kind} needs the non-empty key of the connection it pages, got {key!r}")
+        buckets = self.suite_pages if kind == "suite_page" else self.run_pages
+        ident = key.strip()
+        buckets[ident] = buckets.get(ident, 0) + 1
+
+    def add_seconds(self, seconds: float) -> None:
+        """Charge wall-clock the walk consumed. Pre: a finite, non-negative span."""
+        value = float(seconds)
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"seconds must be a finite non-negative span, got {seconds!r}")
+        self.seconds += value
+
+    @property
+    def requests(self) -> int:
+        return self.removal_checks + sum(self.suite_pages.values()) + sum(self.run_pages.values())
+
+    def rows_charged(self) -> int:
+        return (
+            self.removal_checks * CHECK_RETRIEVAL_ROWS["removal_checks"]
+            + sum(self.suite_pages.values()) * CHECK_RETRIEVAL_ROWS["suite_page"]
+            + sum(self.run_pages.values()) * CHECK_RETRIEVAL_ROWS["run_page"]
+        )
+
+    def as_dict(self) -> dict[str, Any]:
+        """Post: JSON-serialisable, safe for a workflow summary."""
+        return {
+            "requests": self.requests,
+            "rows": self.rows_charged(),
+            "seconds": round(self.seconds, 3),
+            "removal_checks": self.removal_checks,
+            "suite_pages": sum(self.suite_pages.values()),
+            "run_pages": sum(self.run_pages.values()),
+            "suite_walks": len(self.suite_pages),
+            "run_walks": len(self.run_pages),
+            "suite_walks_at_cap": sum(1 for n in self.suite_pages.values() if n >= MAX_CHECK_SUITE_PAGES),
+            "run_walks_at_cap": sum(1 for n in self.run_pages.values() if n >= MAX_CHECK_RUN_PAGES),
+        }
 
 
 def _node_has_queue_removal(node: Mapping[str, Any]) -> bool:
@@ -1510,6 +1592,9 @@ def run_merge_shepherd_pass(
             "planned_disarms": len(disarm_actions),
             "skipped": len(skips),
         }
+        reported = payload.get("check_retrieval")
+        if isinstance(reported, Mapping):
+            repo_row["check_retrieval"] = dict(reported)
         summary.repos.append(repo_row)
         summary.skipped.extend(skips)
         summary.escalations.extend(row for row in skips if row.get("reason") == IneligibleReason.FIX_PASS_CAP.value)
