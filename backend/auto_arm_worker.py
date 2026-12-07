@@ -18,10 +18,12 @@ from auto_arm_contract import (
     ArmCandidate,
     AutoArmContractError,
     PolicyDecision,
+    append_refusal,
     canary_allows,
     daemon_paused,
     decide,
     format_audit_comment,
+    hold_refusal_reason,
     load_refusal_keys,
     private_host_blocked,
 )
@@ -139,8 +141,10 @@ class AutoArmWorker:
             return paused
         decision = decide(candidate)
         if decision.action == "skip":
-            outcome = "hold" if decision.reason == "hold" else "skip"
-            return HandleResult(outcome, "skip", decision.reason, False)
+            if decision.reason == "hold":
+                self._record_hold_refusal(candidate)
+                return HandleResult("hold", "skip", decision.reason, False)
+            return HandleResult("skip", "skip", decision.reason, False)
         return self._delegate_action(candidate, decision)
 
     def reconcile(self, candidates: Sequence[ArmCandidate]) -> list[HandleResult]:
@@ -192,6 +196,29 @@ class AutoArmWorker:
             self.store.finish_event(candidate.event_id, "refused", reason)
             self._audit(candidate, "refuse", "refused_same_head", reason)
         return HandleResult("refused_same_head", "skip", reason, False)
+
+    def _record_hold_refusal(self, candidate: ArmCandidate) -> None:
+        """Append one real hold refusal to the arm-refusals ledger (issue 4931).
+
+        Pre: only refusals matched by :func:`hold_refusal_reason` are written;
+        author boilerplate never reaches this method as a hold. A ledger write
+        failure is logged, never raised: the skip already stands.
+        """
+        if self._refusals_path is None:
+            return
+        reason = hold_refusal_reason(candidate)
+        if reason is None:
+            return
+        try:
+            append_refusal(
+                self._refusals_path,
+                repo=candidate.repo,
+                pr=candidate.pr,
+                head_sha=candidate.head_sha,
+                reason=reason,
+            )
+        except (OSError, ValueError) as exc:
+            log.warning("auto-arm could not record refusal for %s#%s: %s", candidate.repo, candidate.pr, exc)
 
     def _delegate_action(self, candidate: ArmCandidate, decision: PolicyDecision) -> HandleResult:
         action: ActionName = "retoggle" if decision.action == "retoggle" else "arm"

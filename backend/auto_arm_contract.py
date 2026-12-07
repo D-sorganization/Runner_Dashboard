@@ -39,6 +39,17 @@ HOLD_LABELS = frozenset(
     }
 )
 _DO_NOT_ARM = "do-not-arm"
+#: Substrings that mark a real owner hold in a PR body (issue 4931). Author
+#: boilerplate such as "Do not arm (this head)" is not a hold; the hyphenated
+#: ``do-not-arm`` opt-out mirrors the hold label.
+OWNER_HOLD_PHRASES: tuple[str, ...] = (
+    "do not merge",
+    "leave unarmed",
+    "deliberately unarmed",
+    "intentionally unarmed",
+    "needs-owner",
+    _DO_NOT_ARM,
+)
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUDIT_MARKER = "<!-- auto-arm-audit #4919 -->"
@@ -181,9 +192,11 @@ def load_refusal_keys(path: Path) -> set[tuple[str, int, str]]:
     """Load ``arm-refusals.json`` same-head keys.
 
     Pre: a missing file means there are no refusals.
-    Post: keys are ``(repo.casefold(), pr, head_sha.casefold())``. A present file
-    that is not JSON, or whose ``refusals`` value is not a list, raises
-    ``AutoArmContractError`` so the worker fails closed.
+    Post: keys are ``(repo.casefold(), pr, head_sha.casefold())``, read from
+    either the ``{"refusals": [...]}`` shape or the keyed ledger shape written by
+    :func:`append_refusal`. A present file that is not JSON, or whose
+    ``refusals`` value is not a list, raises ``AutoArmContractError`` so the
+    worker fails closed.
     """
     if not path.exists():
         return set()
@@ -193,7 +206,7 @@ def load_refusal_keys(path: Path) -> set[tuple[str, int, str]]:
         raise AutoArmContractError(f"arm-refusals unreadable: {exc}") from exc
     rows: Any
     if isinstance(data, dict):
-        rows = data.get("refusals", [])
+        rows = data["refusals"] if "refusals" in data else list(data.values())
     else:
         rows = data
     if not isinstance(rows, list):
@@ -211,6 +224,39 @@ def load_refusal_keys(path: Path) -> set[tuple[str, int, str]]:
         if repo and pr > 0 and sha:
             keys.add((repo.casefold(), pr, sha.casefold()))
     return keys
+
+
+def refusal_key(repo: str, pr: int, head_sha: str) -> str:
+    """Ledger key for one head. Post: SHA is the 12-character prefix."""
+    return f"{repo}#{pr}@{head_sha[:12]}"
+
+
+def append_refusal(path: Path, *, repo: str, pr: int, head_sha: str, reason: str) -> bool:
+    """Append one real refusal to ``arm-refusals.json`` and report whether it wrote.
+
+    Pre: a reason starting with ``author handoff:`` is author boilerplate, not a
+    refusal, and is never stored.
+    Post: an existing key is left unchanged, new keys are appended, and the file
+    is never sorted. A refusal that is not written never creates the file.
+    """
+    if reason.strip().casefold().startswith("author handoff:"):
+        return False
+    data: dict[str, Any] = {}
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+    key = refusal_key(repo, pr, head_sha)
+    if key in data:
+        return False
+    data[key] = {
+        "repo": repo,
+        "pr": pr,
+        "head_sha": head_sha,
+        "reason": reason,
+        "recorded_at": datetime.now(UTC).isoformat(),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    return True
 
 
 def _parse_time(value: str) -> datetime:
@@ -233,11 +279,38 @@ def _enabled_before(enabled_at: str | None, approved_at: str | None) -> bool:
         return False
 
 
-def _has_hold(candidate: ArmCandidate) -> bool:
+def body_hold_phrase(body: str) -> str | None:
+    """Return the first :data:`OWNER_HOLD_PHRASES` substring of ``body``, else ``None``."""
+    lowered = body.casefold()
+    for phrase in OWNER_HOLD_PHRASES:
+        if phrase in lowered:
+            return phrase
+    return None
+
+
+def _matched_hold_label(candidate: ArmCandidate) -> str | None:
     labels = {label.strip().casefold() for label in candidate.hold_labels}
-    if labels & HOLD_LABELS:
-        return True
-    return _DO_NOT_ARM in candidate.body.casefold()
+    matched = sorted(labels & HOLD_LABELS)
+    return matched[0] if matched else None
+
+
+def hold_refusal_reason(candidate: ArmCandidate) -> str | None:
+    """Return the ledger reason when the candidate is refused by a real hold.
+
+    Post: ``None`` when nothing holds the PR; author boilerplate such as
+    "Do not arm (this head)" never holds and is never a reason (issue 4931).
+    """
+    label = _matched_hold_label(candidate)
+    if label is not None:
+        return f"REFUSED label_hold: matched '{label}'"
+    phrase = body_hold_phrase(candidate.body)
+    if phrase is not None:
+        return f"REFUSED body_hold: matched '{phrase}'"
+    return None
+
+
+def _has_hold(candidate: ArmCandidate) -> bool:
+    return hold_refusal_reason(candidate) is not None
 
 
 def decide(candidate: ArmCandidate) -> PolicyDecision:
@@ -247,7 +320,7 @@ def decide(candidate: ArmCandidate) -> PolicyDecision:
     Post: ``retoggle`` only when auto-merge is on, the PR is known to be outside
     the merge queue, and auto-merge was enabled before approval. Unknown queue
     membership never selects ``retoggle``. ``arm`` requires an open non-draft PR,
-    known labels, no hold label and no ``do-not-arm`` body, green checks, and
+    known labels, no hold label and no owner-hold body phrase, green checks, and
     mergeable state ``CLEAN`` or ``HAS_HOOKS``. This function does not arm.
     """
     if candidate.evicted:
