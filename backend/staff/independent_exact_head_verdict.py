@@ -335,6 +335,7 @@ def publish_independent_exact_head_verdict(
     verdict: str,
     head_sha: str,
     reviewer_model: str,
+    seat: str = "code-reviewer",
 ) -> None:
     """Publish one exact-head verdict and read it back; raises :class:`VerdictPostError` on failure.
 
@@ -350,6 +351,7 @@ def publish_independent_exact_head_verdict(
         verdict=verdict,
         head_sha=head_sha,
         reviewer_model=reviewer_model,
+        seat=seat,
     )
     log.info(
         "Posting independent exact-head verdict %s for %s#%s at %s",

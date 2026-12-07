@@ -175,43 +175,38 @@ precondition (409) as `messages`.
 
 ### `GET /api/coordination/claims?repo=&issue=`
 
-RM `check_agent_claim`: `{available, held, agent, session, reason, expires_at, as_of, stale, age_sec?, generated_at}`.
-Fresh reads set `stale: false`; `as_of` is when the underlying RM check finished. Concurrent callers for the same
-`repo#issue` share one subprocess; results stay cached briefly (default ~45s, env
-`CLAIMS_CHECK_CACHE_TTL_SECONDS`). If a fresh read cannot finish within the request budget (default ~8s,
-`CLAIMS_CHECK_REQUEST_BUDGET_SECONDS`), the hub returns the last known payload with `stale: true`, `as_of`, and
-`age_sec`. When no prior payload exists yet, the hub returns **503** with `Retry-After` and guidance to retry once
-with jitter (not lockstep). Claim/release writes and presence release invalidate the cache for that issue or repo.
-RM fails open
-(`held: false, reason: "error:<Exception>"`) when GitHub cannot be read; the API reports that as
-`available: false`, never as a free issue. `held: true` may carry an empty `agent` (`do-not-automate` label, an
-open PR or a branch referencing the issue).
-
-Shadow compare (#4597, the approved read-only rollout before any live cutover): when `CLAIMS_SHADOW_COMPARE` is
-unset or `shadow` (`off` disables it; any other token, including `live`, is also off), the handler still returns
-the RM payload above and also reads the local mirror. The read is bounded by `CLAIMS_SHADOW_COMPARE_TIMEOUT_S`
-(default 0.25s, hard cap 1s). It logs parity (`true` / `false` / `missing` / `incomparable`), freshness
-(`as_of`, `age_sec`, `stale` against `CLAIMS_MIRROR_LAG_ALERT_S`, default 900s), and a fail-open `timeout` or
-`error`. That log is not part of the response. A mirror miss, mismatch, timeout, or read error never changes the
-body, never counts as a confirmed hold, and never answers a GitHub **503**. The compare does not call GitHub and
-does not write the mirror.
-
-Read-model cutover (#4597): with `CLAIMS_READ_SOURCE=mirror` (exact token; anything else, including unset, keeps
-the RM path above) this route answers from the local mirror and makes **no** RM or GitHub call. Every answer adds
-`source: "mirror"` and the freshness contract `as_of` (last webhook delivery or successful reconcile, ISO-8601 UTC),
-`stale`, and `age_sec`. A fresh held row, or a reserving session in the _cached_ board read, returns `held: true`
-and still blocks. When the mirror is past `CLAIMS_MIRROR_LAG_ALERT_S`, was never synced, takes longer than
-`CLAIMS_READ_TIMEOUT_S` (default 0.5s, capped at 2s), or errors, the answer is `available: false, held: null,
-stale: true, fail_open: true` with `retry_after_s` jittered over `[base, 1.5 × base]` (`CLAIMS_READ_RETRY_AFTER_S`,
-default 5s): warn, proceed, and retry; it is never a confirmed hold. Shadow compare skips these answers. Claim
-acquisition (`POST`) keeps the fenced live check, so a fail-open read cannot create a second reservation. Roll back
-by unsetting `CLAIMS_READ_SOURCE`.
+Default read is the local claims read model (#4597). It makes **no** RM or GitHub call.
+`CLAIMS_READ_SOURCE` does not gate this route. Every answer includes `source: "mirror"` and the freshness
+contract `as_of` (last webhook delivery or successful reconcile, ISO-8601 UTC, or null), `stale`, and `age_sec`.
+A fresh held row, or a reserving session in the cached board read, returns `held: true` and still blocks. When
+the mirror is past `CLAIMS_MIRROR_LAG_ALERT_S`, was never synced, takes longer than `CLAIMS_READ_TIMEOUT_S`
+(default 0.5s, capped at 2s), or errors, the answer is `available: false, held: null, stale: true, fail_open: true`
+with `retry_after_s` jittered over `[base, 1.5 × base]` (`CLAIMS_READ_RETRY_AFTER_S`, default 5s): warn, proceed,
+and retry; it is never a confirmed hold. Shadow compare skips these answers. Claim acquisition (`POST`) keeps the
+fenced live check, so a fail-open read cannot create a second reservation.
 
 ### `GET /api/coordination/claims/live?repo=&issue=`
 
-Explicit live refresh: always the RM `check_agent_claim` path and cache described under `GET /claims`, including
-its **503** with `Retry-After`, whatever `CLAIMS_READ_SOURCE` says. Use it when a caller needs a GitHub-confirmed
-answer, not as the default poll.
+Explicit live refresh: always RM `check_agent_claim` and its cache, whatever `CLAIMS_READ_SOURCE` says.
+`{available, held, agent, session, reason, expires_at, as_of, stale, age_sec?, generated_at}`. Fresh reads set
+`stale: false`; `as_of` is when the RM check finished. Concurrent callers for the same `repo#issue` share one
+subprocess; results stay cached briefly (default ~45s, `CLAIMS_CHECK_CACHE_TTL_SECONDS`). If a fresh read cannot
+finish within the request budget (default ~8s, `CLAIMS_CHECK_REQUEST_BUDGET_SECONDS`), the hub returns the last
+known payload with `stale: true`, `as_of`, and `age_sec`. When no prior payload exists yet, the hub returns
+**503** with `Retry-After` and guidance to retry once with jitter (not lockstep). Claim/release writes and
+presence release invalidate the cache for that issue or repo. RM fails open
+(`held: false, reason: "error:<Exception>"`) when GitHub cannot be read; the API reports that as
+`available: false`, never as a free issue. `held: true` may carry an empty `agent` (`do-not-automate` label, an
+open PR or a branch referencing the issue). Use this route when a caller needs a GitHub-confirmed answer, not
+as the default poll.
+
+When `CLAIMS_SHADOW_COMPARE` is unset or `shadow` (`off` disables it; any other token, including `live`, is also
+off), a live answer can be compared with the local mirror. The read is bounded by
+`CLAIMS_SHADOW_COMPARE_TIMEOUT_S` (default 0.25s, hard cap 1s). It logs parity
+(`true` / `false` / `missing` / `incomparable`), freshness (`as_of`, `age_sec`, `stale` against
+`CLAIMS_MIRROR_LAG_ALERT_S`, default 900s), and a fail-open `timeout` or `error`. That log is not part of the
+response. A mirror miss, mismatch, timeout, or read error never changes the body and never counts as a confirmed
+hold. The compare does not call GitHub and does not write the mirror.
 
 ### `POST /api/coordination/claims`
 

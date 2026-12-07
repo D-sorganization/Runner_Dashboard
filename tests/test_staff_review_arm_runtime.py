@@ -98,3 +98,45 @@ def test_scheduler_bootstrap_starts_review_arm() -> None:
     from routers import staff_schedule
 
     assert "start_review_arm(loop)" in inspect.getsource(staff_schedule.start_scheduler)
+
+
+def test_start_after_shutdown_began_does_not_deadlock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A start that lands after the SIGTERM sweep began must return, not self-deadlock.
+
+    ``register_shutdown_hook`` fires a late hook immediately, and the hook
+    (``stop_review_arm``) takes ``runtime._lock``. Registering while that
+    non-reentrant lock is held hung the process forever; in the suite it hung any
+    run where an earlier ``TestClient`` lifespan had left the sweep flag set.
+    """
+    import asyncio
+    import threading
+
+    import graceful_shutdown
+
+    monkeypatch.setenv("RD_REVIEW_ARM_HOST", "hub-a")
+    # A private lock: if this regresses, only this copy stays held. The module lock is
+    # put back in ``finally`` (before the fixture's teardown), so a failure reports
+    # instead of hanging the session.
+    module_lock = runtime._lock
+    monkeypatch.setattr(runtime, "_lock", threading.Lock())
+    graceful_shutdown.reset_state()
+    asyncio.run(graceful_shutdown.shutdown_all(grace=0.05))
+    assert graceful_shutdown.is_shutting_down()
+
+    loop = asyncio.new_event_loop()
+    result: dict[str, bool] = {}
+    worker = threading.Thread(
+        target=lambda: result.update(started=runtime.start_review_arm(loop, machine="hub-a")),
+        daemon=True,
+    )
+    try:
+        worker.start()
+        worker.join(5.0)
+        assert not worker.is_alive(), "start_review_arm deadlocked on its own lock"
+        assert result["started"] is True
+        # The late hook ran at once and stopped the loop the sweep would have stopped.
+        assert runtime.status()["started"] is False
+    finally:
+        monkeypatch.setattr(runtime, "_lock", module_lock)
+        graceful_shutdown.reset_state()
+        loop.close()

@@ -77,9 +77,9 @@ def test_an_earlier_withdrawal_never_clears_a_later_veto() -> None:
     assert withdrawn_reviewer_models(reviews, head_sha=HEAD) == frozenset()
     veto = unresolved_veto_at_head(reviews, head_sha=HEAD)
     assert veto is not None and veto.verdict == "FIX-NEEDED"
-    assert independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR) == [
-        f"independent exact-head review is FIX-NEEDED at {HEAD}"
-    ]
+    reasons = independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is FIX-NEEDED at {HEAD}")
 
 
 def test_a_withdrawal_at_the_same_instant_does_not_retire_the_veto() -> None:
@@ -123,7 +123,7 @@ def test_a_withdrawal_after_the_veto_still_clears_it() -> None:
 def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
     passes = (
         HeadReviewPass(42, HEAD, "withdraw", T_EARLY, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW) == (False, "rejected_at_head")
@@ -131,8 +131,8 @@ def test_pass_at_head_ignores_a_withdrawal_dated_before_the_veto() -> None:
 
 def test_pass_at_head_still_honours_a_later_withdrawal() -> None:
     passes = (
-        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A),
-        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A),
+        HeadReviewPass(42, HEAD, "reject", T_VETO, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, HEAD, "withdraw", T_WITHDRAW, REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, HEAD, "approve", T_PASS, REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=HEAD, now=NOW)[0] is True

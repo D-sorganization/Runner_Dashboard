@@ -33,6 +33,7 @@ from ci_fix_events import (
     verify_github_signature,
 )
 from ci_fix_service import (
+    BranchSyncRefusedError,
     CIFixAttemptCapError,
     CIFixBusyError,
     CIFixDispatchRequest,
@@ -144,12 +145,15 @@ async def dispatch_ci_fix_endpoint(
 ) -> dict[str, Any]:
     """Launch a capped CI-fix session for an open pull request through the staff dispatch path.
 
-    409 while another CI-fix session holds the PR; 501 when the routed provider is not
-    installed on this node (nothing is launched and the lock is released).
+    409 while another CI-fix session holds the PR or when a branch sync is refused (#4965:
+    never a draft PR, only a live conflict or a queue-eviction proof); 501 when the routed
+    provider is not installed on this node (nothing is launched and the lock is released).
     """
     try:
         return await dispatch_ci_fix(body, principal)
     except CIFixBusyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except BranchSyncRefusedError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except CIFixLaunchUnavailableError as exc:
         raise HTTPException(status_code=501, detail=str(exc)) from exc

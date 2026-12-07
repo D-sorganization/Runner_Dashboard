@@ -26,7 +26,9 @@ def git(root: Path, *args: str) -> str:
 def fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SearchFixture:
     root = tmp_path / "UpstreamDrift"
     root.mkdir()
-    (root / "SPEC.md").write_text("# Solver contracts\nEnergy contracts preserve timing. " + "界" * 900 + "\n")
+    (root / "SPEC.md").write_text(
+        "# Solver contracts\nEnergy contracts preserve timing. " + "界" * 900 + "\n", encoding="utf-8"
+    )
     git(root, "init", "-q")
     git(root, "add", ".")
     git(root, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture")

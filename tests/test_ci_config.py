@@ -597,6 +597,9 @@ SCOPE_PREFIX_NOUNS = {
     ".github/": ".github",
     "config/": "config",
     "fleet-hooks/": "fleet-hooks",
+    # #4893: docs/project leaks are scanned by pytest on the PR head, not only
+    # after the merge queue forces the Python lane.
+    "docs/project/": "docs/project",
 }
 
 # Jobs whose `if:` gates on the detector. Losing any of these on a mis-detected
@@ -711,6 +714,23 @@ def test_h04_paths_run_python_lane(path: str) -> None:
     tests, the lock and image checks), so skipping the lane merges it untested.
     """
     assert _detector_selects([path]), f"a PR touching only {path} skips quality-gate's Python lane"
+
+
+def test_docs_project_pr_runs_private_topology_on_the_pr_head() -> None:
+    """#4893: a docs/project-only PR must run the private-topology scan before the queue.
+
+    ``tests/test_no_private_topology_in_repo.py`` runs inside the ``tests`` job
+    (``pytest tests/``), which is gated on ``run_python_tests``. merge_group
+    forces that lane on, so a leak in ``docs/project/STATUS.md`` used to pass
+    PR-head CI and fail only in the queue.
+    """
+    assert _detector_selects(["docs/project/STATUS.md"]), (
+        "a PR that only changes docs/project skips the private-topology test on the PR head"
+    )
+    tests_job = _workflow_yaml(CI_WORKFLOW)["jobs"]["tests"]
+    assert "run_python_tests" in str(tests_job.get("if", ""))
+    script = "\n".join(step.get("run", "") for step in tests_job["steps"] if isinstance(step, dict))
+    assert "pytest tests/" in script
 
 
 def test_docs_only_pr_still_skips_python_lane() -> None:

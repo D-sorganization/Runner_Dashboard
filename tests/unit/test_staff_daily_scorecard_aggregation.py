@@ -73,6 +73,21 @@ def test_a_run_is_bucketed_by_its_utc_day_not_the_local_one() -> None:
     assert [r["date"] for r in daily_scorecard(runs, {})["rows"]] == ["2026-11-18", "2026-11-19"]
 
 
+def test_utc_day_of_an_offset_stamp_is_the_instant_utc_day_not_the_offset_wall_day() -> None:
+    # #4943: parse_github_ts keeps an explicit offset, so the calendar day must be taken
+    # after converting to UTC — in both offset directions.
+    assert scorecard.utc_day("2026-11-19T04:00:00Z") == "2026-11-19"
+    assert scorecard.utc_day("2026-11-18T20:00:00-08:00") == "2026-11-19"
+    assert scorecard.utc_day("2026-11-19T01:00:00+09:00") == "2026-11-18"
+
+
+def test_the_same_instant_as_z_and_minus_0800_lands_in_one_day_bucket() -> None:
+    # #4943: one instant expressed two ways must not split into two rows.
+    runs = [run("z", created_at="2026-11-19T04:00:00Z"), run("west", created_at="2026-11-18T20:00:00-08:00")]
+    rows = daily_scorecard(runs, {})["rows"]
+    assert [(r["date"], r["runs"]) for r in rows] == [("2026-11-19", 2)]
+
+
 def test_runs_without_a_model_or_with_a_fallback_only_model_land_in_unknown() -> None:
     runs = [run("a", model=None), run("b", model="  "), run("c", model="")]
     rows = daily_scorecard(runs, {})["rows"]

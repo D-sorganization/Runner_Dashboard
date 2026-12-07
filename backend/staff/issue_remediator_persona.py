@@ -54,8 +54,8 @@ ISSUE_REMEDIATOR_SKIPS: tuple[str, ...] = (
 )
 ISSUE_REMEDIATOR_REPOS: tuple[str, ...] = tuple(
     "UpstreamDrift,Tools,AffineDrift,Gasification_Model,Tools_Private,Repository_Management,Runner_Dashboard,"
-    "Design-Procedures,ICR-Operations,Launch-Monitor-Data,Launch-Monitor-Flight-Model-Campaign,"
-    "Operations_Manual_and_Training,REE-Recovery".split(",")
+    "Work_Design_Procedures,Work_ICR_Operations,Launch-Monitor-Data,Launch-Monitor-Flight-Model-Campaign,"
+    "Work_Operations_Manual_and_Training,Work_REE_Recovery".split(",")
 )
 
 

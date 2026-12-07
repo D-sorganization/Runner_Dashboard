@@ -1631,6 +1631,62 @@
         "title": "ClaimBody",
         "type": "object"
       },
+      "ClaimIn": {
+        "additionalProperties": false,
+        "properties": {
+          "holder": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Holder",
+            "type": "string"
+          },
+          "item_number": {
+            "exclusiveMinimum": 0.0,
+            "title": "Item Number",
+            "type": "integer"
+          },
+          "item_type": {
+            "pattern": "^(issue|pr)$",
+            "title": "Item Type",
+            "type": "string"
+          },
+          "lane_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lane Id",
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          },
+          "run_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          },
+          "ttl_sec": {
+            "maximum": 86400.0,
+            "minimum": 1.0,
+            "title": "Ttl Sec",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "repo",
+          "item_type",
+          "item_number",
+          "holder",
+          "lane_id",
+          "run_id",
+          "ttl_sec"
+        ],
+        "title": "ClaimIn",
+        "type": "object"
+      },
       "ClaimReleaseBody": {
         "additionalProperties": false,
         "description": "Release this agent's lease on ``repo#issue``.",
@@ -2303,6 +2359,33 @@
         "title": "DetectStalledRequest",
         "type": "object"
       },
+      "DirectCliVerdictRequest": {
+        "additionalProperties": false,
+        "description": "One desk-CLI ``STAFF_RESULT`` line. The head and PR come from that line.",
+        "properties": {
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          },
+          "result": {
+            "maxLength": 60000,
+            "minLength": 1,
+            "title": "Result",
+            "type": "string"
+          },
+          "reviewer_model": {
+            "maxLength": 80,
+            "minLength": 1,
+            "title": "Reviewer Model",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "result", "reviewer_model"],
+        "title": "DirectCliVerdictRequest",
+        "type": "object"
+      },
       "DirectiveBody": {
         "description": "One directive as sent by an operator or agent. DbC: the JSON shape of ``priorities.directives.Directive``.",
         "properties": {
@@ -2540,6 +2623,101 @@
         "title": "EvaluateBoardPayload",
         "type": "object"
       },
+      "EventIn": {
+        "properties": {
+          "action": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Action",
+            "type": "string"
+          },
+          "branch": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Branch",
+            "type": "string"
+          },
+          "conclusion": {
+            "maxLength": 40,
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "event_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "evidence": {
+            "items": {
+              "$ref": "#/components/schemas/EvidenceIn"
+            },
+            "maxItems": 20,
+            "title": "Evidence",
+            "type": "array"
+          },
+          "head_oid": {
+            "maxLength": 64,
+            "minLength": 7,
+            "title": "Head Oid",
+            "type": "string"
+          },
+          "occurred_at": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Occurred At",
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          },
+          "source": {
+            "maxLength": 40,
+            "minLength": 1,
+            "title": "Source",
+            "type": "string"
+          }
+        },
+        "required": [
+          "event_id",
+          "repo",
+          "source",
+          "action",
+          "head_oid",
+          "branch",
+          "conclusion",
+          "occurred_at",
+          "evidence"
+        ],
+        "title": "EventIn",
+        "type": "object"
+      },
+      "EvidenceIn": {
+        "properties": {
+          "conclusion": {
+            "maxLength": 40,
+            "title": "Conclusion",
+            "type": "string"
+          },
+          "job_name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Job Name",
+            "type": "string"
+          },
+          "log_excerpt": {
+            "maxLength": 4000,
+            "title": "Log Excerpt",
+            "type": "string"
+          }
+        },
+        "required": ["job_name", "conclusion", "log_excerpt"],
+        "title": "EvidenceIn",
+        "type": "object"
+      },
       "ExclusionBody": {
         "description": "POST body. DbC: the JSON shape of ``staff.exclusions.Exclusion`` minus server-set fields.",
         "properties": {
@@ -2713,6 +2891,66 @@
         "enum": ["ollama", "cli", "strong"],
         "title": "ExecutorTier",
         "type": "string"
+      },
+      "ExitIn": {
+        "additionalProperties": false,
+        "properties": {
+          "artifact_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Artifact Url"
+          },
+          "elapsed_s": {
+            "minimum": 0.0,
+            "title": "Elapsed S",
+            "type": "number"
+          },
+          "exit_code": {
+            "title": "Exit Code",
+            "type": "integer"
+          },
+          "host": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "lane_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lane Id",
+            "type": "string"
+          },
+          "provider": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Provider",
+            "type": "string"
+          },
+          "run_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Run Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host",
+          "lane_id",
+          "provider",
+          "run_id",
+          "exit_code",
+          "elapsed_s"
+        ],
+        "title": "ExitIn",
+        "type": "object"
       },
       "FleetRunTokenRequest": {
         "properties": {
@@ -3108,6 +3346,39 @@
         },
         "required": ["token", "expires_at"],
         "title": "GithubCredentialResponse",
+        "type": "object"
+      },
+      "GreenHeadIn": {
+        "properties": {
+          "author": {
+            "maxLength": 200,
+            "title": "Author",
+            "type": "string"
+          },
+          "checks_green": {
+            "title": "Checks Green",
+            "type": "boolean"
+          },
+          "head_oid": {
+            "maxLength": 64,
+            "minLength": 7,
+            "title": "Head Oid",
+            "type": "string"
+          },
+          "pr": {
+            "minimum": 1.0,
+            "title": "Pr",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "pr", "head_oid", "checks_green", "author"],
+        "title": "GreenHeadIn",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -4449,7 +4720,7 @@
       },
       "PanelCreateRequest": {
         "additionalProperties": false,
-        "description": "``POST /api/v1/staff/panels`` body.\n\nPre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,\na non-blank topic, and read-only providers for every seat.",
+        "description": "``POST /api/v1/staff/panels`` body.\n\nPre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,\na non-blank topic, and a read-only chat mode for every seat. A seat whose provider is\nswitched off on this node still starts the panel and falls back at turn time (#4944),\nexcept under ``require_verified_subscription``, where every seat and the moderator must\nalso be enabled -- that path never substitutes a provider.",
         "properties": {
           "confirm_cost": {
             "default": false,
@@ -4592,7 +4863,7 @@
       },
       "PanelExpert": {
         "additionalProperties": false,
-        "description": "One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.",
+        "description": "One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.\n\nA provider switched off on this node is not rejected here (#4944): ``seat_fallback.steps_for_speaker``\nstands the seat in on a live provider when its turn runs. Only the opt-in ``require_verified_subscription``\npath refuses a disabled provider up front, where no substitution is allowed.",
         "properties": {
           "model": {
             "anyOf": [
@@ -5895,6 +6166,146 @@
         "title": "QuotaUpdateRequest",
         "type": "object"
       },
+      "ReconcileBody": {
+        "description": "Candidates for one 10\u201315 minute durability sweep.",
+        "properties": {
+          "candidates": {
+            "items": {
+              "$ref": "#/components/schemas/ReconcileCandidate"
+            },
+            "title": "Candidates",
+            "type": "array"
+          }
+        },
+        "title": "ReconcileBody",
+        "type": "object"
+      },
+      "ReconcileCandidate": {
+        "description": "One sweep fact row. Unknown queue membership stays null.",
+        "properties": {
+          "approved_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Approved At"
+          },
+          "auto_merge_enabled_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Auto Merge Enabled At"
+          },
+          "auto_merge_on": {
+            "default": false,
+            "title": "Auto Merge On",
+            "type": "boolean"
+          },
+          "body": {
+            "default": "",
+            "title": "Body",
+            "type": "string"
+          },
+          "checks_green": {
+            "default": false,
+            "title": "Checks Green",
+            "type": "boolean"
+          },
+          "draft": {
+            "default": false,
+            "title": "Draft",
+            "type": "boolean"
+          },
+          "event_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Event Id",
+            "type": "string"
+          },
+          "evicted": {
+            "default": false,
+            "title": "Evicted",
+            "type": "boolean"
+          },
+          "head_sha": {
+            "maxLength": 40,
+            "minLength": 40,
+            "title": "Head Sha",
+            "type": "string"
+          },
+          "hold_labels": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hold Labels",
+            "type": "array"
+          },
+          "in_merge_queue": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "In Merge Queue"
+          },
+          "is_open": {
+            "default": true,
+            "title": "Is Open",
+            "type": "boolean"
+          },
+          "labels_known": {
+            "default": true,
+            "title": "Labels Known",
+            "type": "boolean"
+          },
+          "mergeable_state": {
+            "default": "",
+            "title": "Mergeable State",
+            "type": "string"
+          },
+          "pr": {
+            "exclusiveMinimum": 0.0,
+            "title": "Pr",
+            "type": "integer"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 3,
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": ["event_id", "repo", "pr", "head_sha"],
+        "title": "ReconcileCandidate",
+        "type": "object"
+      },
+      "ReconcileIn": {
+        "properties": {
+          "events": {
+            "items": {
+              "$ref": "#/components/schemas/EventIn"
+            },
+            "maxItems": 50,
+            "title": "Events",
+            "type": "array"
+          }
+        },
+        "required": ["events"],
+        "title": "ReconcileIn",
+        "type": "object"
+      },
       "RegisterBeginRequest": {
         "properties": {
           "label": {
@@ -6129,6 +6540,36 @@
         },
         "required": ["run_id", "role", "status"],
         "title": "RelayRunCardRequest",
+        "type": "object"
+      },
+      "ReleaseIn": {
+        "additionalProperties": false,
+        "properties": {
+          "holder": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Holder",
+            "type": "string"
+          },
+          "item_number": {
+            "exclusiveMinimum": 0.0,
+            "title": "Item Number",
+            "type": "integer"
+          },
+          "item_type": {
+            "pattern": "^(issue|pr)$",
+            "title": "Item Type",
+            "type": "string"
+          },
+          "repo": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Repo",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "item_type", "item_number", "holder"],
+        "title": "ReleaseIn",
         "type": "object"
       },
       "ReleaseRequest": {
@@ -9899,6 +10340,18 @@
             "title": "Operator Auth",
             "type": "object"
           },
+          "origin_main_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "origin/main SHA compared with the hub (#4919)",
+            "title": "Origin Main Sha"
+          },
           "owner_questions_open": {
             "default": 0,
             "description": "Owner questions awaiting an answer",
@@ -9936,6 +10389,30 @@
             },
             "title": "Roles",
             "type": "array"
+          },
+          "serving_matches_origin_main": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "True when the serving SHA matches origin/main (#4919)",
+            "title": "Serving Matches Origin Main"
+          },
+          "serving_sha": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Hub process commit SHA (#4919)",
+            "title": "Serving Sha"
           },
           "spend_today_usd": {
             "additionalProperties": {
@@ -10249,6 +10726,31 @@
           }
         },
         "title": "StaffV1RunsPage",
+        "type": "object"
+      },
+      "StarvedIn": {
+        "additionalProperties": false,
+        "properties": {
+          "clear": {
+            "default": false,
+            "title": "Clear",
+            "type": "boolean"
+          },
+          "ttl_sec": {
+            "anyOf": [
+              {
+                "maximum": 86400.0,
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ttl Sec"
+          }
+        },
+        "title": "StarvedIn",
         "type": "object"
       },
       "TokenCreateRequest": {
@@ -14456,6 +14958,186 @@
         "tags": ["coordination", "claims-mirror"]
       }
     },
+    "/api/coordination/ejection/dispatches": {
+      "get": {
+        "description": "List durable fix-lane orders. This does not start a process.",
+        "operationId": "get_dispatches_api_coordination_ejection_dispatches_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Dispatches Api Coordination Ejection Dispatches Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Dispatches",
+        "tags": ["ejection-responder"]
+      }
+    },
+    "/api/coordination/ejection/events": {
+      "post": {
+        "description": "Ingest one merge_group or red-main failure.",
+        "operationId": "post_ejection_event_api_coordination_ejection_events_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EventIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Ejection Event Api Coordination Ejection Events Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Post Ejection Event",
+        "tags": ["ejection-responder"]
+      }
+    },
+    "/api/coordination/ejection/green-head": {
+      "post": {
+        "description": "Route one new green head to independent review.",
+        "operationId": "post_green_head_api_coordination_ejection_green_head_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GreenHeadIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Green Head Api Coordination Ejection Green Head Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Post Green Head",
+        "tags": ["ejection-responder"]
+      }
+    },
+    "/api/coordination/ejection/reconcile": {
+      "post": {
+        "description": "Run the deterministic reconcile sweep when its window has elapsed.",
+        "operationId": "post_ejection_reconcile_api_coordination_ejection_reconcile_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Ejection Reconcile Api Coordination Ejection Reconcile Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Post Ejection Reconcile",
+        "tags": ["ejection-responder"]
+      }
+    },
     "/api/coordination/fleet-efficiency": {
       "get": {
         "description": "Read-only fleet efficiency knobs: wake coalescing, brief cap, planned reset (#4562).",
@@ -14484,6 +15166,123 @@
         ],
         "summary": "Get Fleet Efficiency",
         "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/github-events/auto-arm": {
+      "post": {
+        "description": "Accept a signed ``pull_request_review`` or ``check_suite`` delivery.\n\nPost: a bad signature is 401 and a missing secret is 503. Duplicate delivery\nids do not call the arming script a second time.",
+        "operationId": "auto_arm_webhook_api_coordination_github_events_auto_arm_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Hub-Signature-256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Hub-Signature-256"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-GitHub-Event",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Github-Event",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-GitHub-Delivery",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Github-Delivery",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Auto Arm Webhook Api Coordination Github Events Auto Arm Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Auto Arm Webhook",
+        "tags": ["coordination", "auto-arm"]
+      }
+    },
+    "/api/coordination/github-events/auto-arm/reconcile": {
+      "post": {
+        "description": "One durability sweep. The interval is fixed at 10\u201315 minutes (default 720s).",
+        "operationId": "auto_arm_reconcile_api_coordination_github_events_auto_arm_reconcile_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReconcileBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Auto Arm Reconcile Api Coordination Github Events Auto Arm Reconcile Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          }
+        ],
+        "summary": "Auto Arm Reconcile",
+        "tags": ["coordination", "auto-arm"]
       }
     },
     "/api/coordination/inbox": {
@@ -14836,6 +15635,130 @@
         "tags": ["coordination"]
       }
     },
+    "/api/coordination/lane-exit": {
+      "post": {
+        "operationId": "post_lane_exit_api_coordination_lane_exit_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExitIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Api Coordination Lane Exit Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lane Exit",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/metrics": {
+      "get": {
+        "operationId": "get_lane_exit_metrics_api_coordination_lane_exit_metrics_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Lane Exit Metrics Api Coordination Lane Exit Metrics Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Lane Exit Metrics",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/starved": {
+      "post": {
+        "operationId": "post_lane_exit_starved_api_coordination_lane_exit_starved_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StarvedIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Starved Api Coordination Lane Exit Starved Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lane Exit Starved",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/lane-exit/sweep": {
+      "post": {
+        "operationId": "post_lane_exit_sweep_api_coordination_lane_exit_sweep_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lane Exit Sweep Api Coordination Lane Exit Sweep Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Post Lane Exit Sweep",
+        "tags": ["lane-exit"]
+      }
+    },
     "/api/coordination/lane-prompts/catalog": {
       "get": {
         "operationId": "get_lane_prompt_catalog_api_coordination_lane_prompts_catalog_get",
@@ -15119,6 +16042,130 @@
         ],
         "summary": "Post Lane Prompt Release",
         "tags": ["coordination"]
+      }
+    },
+    "/api/coordination/leases": {
+      "get": {
+        "operationId": "get_leases_api_coordination_leases_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Repo"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Leases Api Coordination Leases Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Leases",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/leases/claim": {
+      "post": {
+        "operationId": "post_lease_claim_api_coordination_leases_claim_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClaimIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Lease Claim Api Coordination Leases Claim Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lease Claim",
+        "tags": ["lane-exit"]
+      }
+    },
+    "/api/coordination/leases/release": {
+      "post": {
+        "operationId": "post_lease_release_api_coordination_leases_release_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReleaseIn"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Post Lease Release",
+        "tags": ["lane-exit"]
       }
     },
     "/api/coordination/messages": {
@@ -19465,7 +20512,7 @@
     },
     "/api/remediation/ci-fix/dispatch": {
       "post": {
-        "description": "Launch a capped CI-fix session for an open pull request through the staff dispatch path.\n\n409 while another CI-fix session holds the PR; 501 when the routed provider is not\ninstalled on this node (nothing is launched and the lock is released).",
+        "description": "Launch a capped CI-fix session for an open pull request through the staff dispatch path.\n\n409 while another CI-fix session holds the PR or when a branch sync is refused (#4965:\nnever a draft PR, only a live conflict or a queue-eviction proof); 501 when the routed\nprovider is not installed on this node (nothing is launched and the lock is released).",
         "operationId": "dispatch_ci_fix_endpoint_api_remediation_ci_fix_dispatch_post",
         "requestBody": {
           "content": {
@@ -22129,6 +23176,56 @@
           }
         ],
         "summary": "Review Arm Status",
+        "tags": ["staff"]
+      }
+    },
+    "/api/staff/review-arm/verdicts": {
+      "post": {
+        "description": "Publish a direct-CLI independent-review verdict. Does not arm the pull request.",
+        "operationId": "post_direct_cli_verdict_api_staff_review_arm_verdicts_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DirectCliVerdictRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Post Direct Cli Verdict Api Staff Review Arm Verdicts Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Post Direct Cli Verdict",
         "tags": ["staff"]
       }
     },

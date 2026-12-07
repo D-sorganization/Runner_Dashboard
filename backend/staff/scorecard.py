@@ -59,12 +59,21 @@ def window(now: datetime | None = None, *, days: int = DEFAULT_DAYS) -> tuple[st
 
 
 def utc_day(created_at: str) -> str | None:
-    """The UTC calendar day (``YYYY-MM-DD``) of a run stamp, or None when it cannot be read."""
+    """The UTC calendar day (``YYYY-MM-DD``) of a run stamp, or None when it cannot be read.
+
+    Pre: ``created_at`` is a GitHub ISO-8601 stamp. ``parse_github_ts`` keeps an explicit
+    offset, so the day is taken only after converting to UTC (issue #4943); a naive stamp
+    is read as already UTC.
+    """
     try:
         stamp = parse_github_ts(created_at or "")
     except ValueError:
         return None
-    return None if stamp is None else stamp.strftime("%Y-%m-%d")
+    if stamp is None:
+        return None
+    if stamp.tzinfo is not None:
+        stamp = stamp.astimezone(UTC)
+    return stamp.strftime("%Y-%m-%d")
 
 
 def model_of(rec: RunRecord) -> str:

@@ -253,6 +253,10 @@ class _PullRequest:
     #: Issue-comment count GitHub declares for the PR, or ``None`` when the
     #: payload did not say. Fewer comments than this means a truncated read (#4746).
     comment_count: int | None = None
+    #: The PR author's GitHub login, or ``""`` when the payload did not say. Only consulted
+    #: when no author *model* resolves: a fleet App login other than the author's own is
+    #: then the unforgeable independence axis (#4954, the AD#5995 collate dequeue).
+    author_login: str = ""
 
 
 class IncompleteCommentHistory(RuntimeError):
@@ -350,6 +354,7 @@ def _pull_from(raw: dict[str, Any], pr: int) -> _PullRequest:
         body=str(raw.get("body") or ""),
         head_sha=str(_obj(raw.get("head")).get("sha") or ""),
         comment_count=int(declared) if isinstance(declared, int) and not isinstance(declared, bool) else None,
+        author_login=str(_obj(raw.get("user")).get("login") or ""),
     )
 
 
@@ -469,9 +474,7 @@ def _reviewer_disarms(
     return [d for d in pending if not _is_guard_own(d, marks)]
 
 
-def _disarm_reasons(
-    run: CommandRunner, repo: str, pr: int, sha: str, comment_count: int | None = None
-) -> list[str]:
+def _disarm_reasons(run: CommandRunner, repo: str, pr: int, sha: str, comment_count: int | None = None) -> list[str]:
     """Signal 3: an account disarmed auto-merge since the head arrived.
 
     Any account counts, bot or human (#4249 B-04). Not counted: the side effect
@@ -619,7 +622,6 @@ def _independent_review_state(
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         author_model_from_commit_messages,
         author_model_from_labels,
-        head_sha_matches,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
         parse_github_reviews,
@@ -649,10 +651,11 @@ def _independent_review_state(
         author_model=author_model,
         labels=pull.labels,
         known_shas=known_shas,
+        author_login=pull.author_login,
     )
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
     winner, approval_link = latest_independent_verdict_record_at_head(
-        reviews, head_sha=pull.head_sha, author_model=author_model
+        reviews, head_sha=pull.head_sha, author_model=author_model, author_login=pull.author_login
     )
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
     return (
@@ -747,9 +750,7 @@ def _merge_queue_probe(run: CommandRunner, repo: str, pr: int) -> tuple[bool | N
     return pull.get("mergeQueueEntry") is not None, str(pull.get("id") or ""), ""
 
 
-def _try_dequeue_routes(
-    repo: str, pr: int, run: CommandRunner, *, node_id: str, reason: str = ""
-) -> tuple[bool, str]:
+def _try_dequeue_routes(repo: str, pr: int, run: CommandRunner, *, node_id: str, reason: str = "") -> tuple[bool, str]:
     """Take ``repo#pr`` out of the merge queue; return ``(attempted, error)``.
 
     Precondition: ``reason`` names why the caller is removing the PR. An empty
@@ -925,8 +926,7 @@ def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -
 
 
 _MERGE_QUEUE_EVENTS_JQ = (
-    '.[] | select(.event == "added_to_merge_queue" '
-    'or .event == "removed_from_merge_queue") | .event'
+    '.[] | select(.event == "added_to_merge_queue" or .event == "removed_from_merge_queue") | .event'
 )
 
 
@@ -1332,8 +1332,8 @@ _REQUEUE_TIMELINE_JQ = (
 )
 
 
-def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
-    """Load the canonical #4678 evaluator from ``backend/coordination`` when present.
+def _merge_shepherd_symbol(name: str) -> Any | None:
+    """Load one evaluator symbol from ``backend/coordination`` when present.
 
     Same optional-backend posture as :func:`_import_arm_cap_module`: a vendored
     copy without the backend package returns ``None`` and the gate stands down,
@@ -1346,10 +1346,20 @@ def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
     if path not in sys.path:
         sys.path.insert(0, path)
     try:
-        from coordination.merge_shepherd import has_deterministic_failure_or_unauthorized_requeue  # noqa: PLC0415
+        from coordination import merge_shepherd  # noqa: PLC0415
     except ImportError:
         return None
-    return has_deterministic_failure_or_unauthorized_requeue
+    return getattr(merge_shepherd, name, None)
+
+
+def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
+    """The canonical #4678 evaluator, or ``None`` when the backend is absent."""
+    return _merge_shepherd_symbol("has_deterministic_failure_or_unauthorized_requeue")
+
+
+def _ejection_stop_evaluator() -> Callable[..., str] | None:
+    """The canonical #4976 same-head ejection stop, or ``None`` when unavailable."""
+    return _merge_shepherd_symbol("same_head_ejection_stop")
 
 
 def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -> str:
@@ -1396,7 +1406,8 @@ def requeue_suppression_reason(
     stale (#4831) and is passed through the same freshness rule the planner uses.
     Post: a non-empty return is one of the canonical evaluator's reasons
     (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
-    ``manual_dequeue_without_authorization``), all anchored to this head. When
+    ``manual_dequeue_without_authorization``) or the #4976 same-head ejection
+    stop (``ejection_cap_unchanged_head``), all anchored to this head. When
     the evidence, the head-arrival time, or the evaluator module cannot be
     read, ``""`` is returned: this gate never blocks an arm its callers made
     before #4784, and never invents a hold from a failed read.
@@ -1444,7 +1455,15 @@ def requeue_suppression_reason(
         )
     except (TypeError, ValueError, KeyError):
         return ""
-    return reason if suppressed else ""
+    if suppressed:
+        return reason
+    stop = _ejection_stop_evaluator()
+    if stop is None:
+        return ""
+    try:
+        return stop(events, comment_rows, head_committed_at=arrived) or ""
+    except (TypeError, ValueError, KeyError):
+        return ""
 
 
 def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
@@ -1496,12 +1515,16 @@ def arm_auto_merge(
     head the hold verdict was computed against, so GitHub refuses it if the head
     moved. A caller's ``match_head_commit`` must name that same head. With
     ``require_pass`` no arm is attempted unless an independent PASS is recorded
-    at that head; without it a missing PASS only sets ``pass_missing``.
+    at that head; without it a missing PASS only sets ``pass_missing``. On the
+    protected fleet mains (UpstreamDrift / Runner_Dashboard /
+    Repository_Management, see :data:`PASS_GATE_REPO_SLUGS`) the PASS
+    requirement is forced on regardless of the caller (#4976).
 
-    Re-queue suppression (#4678 enforcement extended by #4784): an arm is also
-    refused while the canonical evaluator reports the unchanged head suppressed
-    — an unauthorized manual dequeue, a head-anchored deterministic-failure
-    note, or an owner unarmed direction. Every guard-based arm/re-queue caller
+    Re-queue suppression (#4678 enforcement extended by #4784 and #4976): an arm
+    is also refused while the canonical evaluator reports the unchanged head
+    suppressed — an unauthorized manual dequeue, a head-anchored
+    deterministic-failure note, an owner unarmed direction, or a head that has
+    already spent its bounce budget on two queue ejections. Every guard-based arm/re-queue caller
     (``--arm``, staff_pr_hygiene rearm, merge shepherd, ``enqueue_stalled_pr``)
     inherits that gate here; unreadable evidence stands the gate down. A fresh
     independent PASS the verdict certifies at the head supersedes a stale manual
@@ -1513,6 +1536,8 @@ def arm_auto_merge(
     if verdict.held:
         logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, verdict.describe())
         return ArmResult(False, verdict, "held")
+    if pass_gate_required(repo, verdict.base_ref):
+        require_pass = True
     refusal = _pin_refusal(verdict, match_head_commit, require_pass=require_pass)
     if refusal:
         logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, refusal)
@@ -1669,6 +1694,30 @@ def _import_arm_cap_module() -> Any:
 #: Set to 1/true/yes to make ``--arm`` require an independent PASS at the head.
 REQUIRE_PASS_ENV = "AUTOMERGE_GUARD_REQUIRE_PASS"
 
+#: Fleet repos whose ``main`` may never be armed without an independent exact-head
+#: PASS, whoever the caller is (#4976: unreviewed merges and rejection bypasses on
+#: the auto-arm paths). Slugs match case-insensitively with ``-`` as ``_``; the
+#: short fleet forms are accepted because lanes cite repos by slug.
+PASS_GATE_REPO_SLUGS = frozenset({"upstreamdrift", "ud", "runner_dashboard", "rd", "repository_management", "rm"})
+
+
+def pass_gate_required(repo: str, base_ref: str) -> bool:
+    """True when ``repo``'s ``base_ref`` is a protected fleet main needing a PASS.
+
+    Pre: ``repo`` is ``owner/name`` (or a bare slug); ``base_ref`` may be empty.
+    Post: only UpstreamDrift / Runner_Dashboard / Repository_Management targeting
+    ``main`` gate; every other repo/base keeps the pre-#4976 opt-in semantics.
+    """
+    slug = str(repo).strip().split("/")[-1].casefold().replace("-", "_")
+    return slug in PASS_GATE_REPO_SLUGS and str(base_ref).strip().casefold() == "main"
+
+
+def pass_gate_block_reason(repo: str, verdict: HoldVerdict) -> str:
+    """Why the #4976 PASS gate forbids arming this not-held verdict, or ``""``."""
+    if not pass_gate_required(repo, verdict.base_ref):
+        return ""
+    return _pin_refusal(verdict, "", require_pass=True)
+
 
 def pass_required(env: Mapping[str, str] | None = None) -> bool:
     """True when the environment asks every arm to require a PASS at the head."""
@@ -1736,6 +1785,7 @@ def _arm_cli(
         delete_branch=delete_branch,
         match_head_commit=match_head_commit,
         require_pass=require_pass,
+        **({"runner": runner} if runner else {}),
     )
     if arm_cap is not None and cap_token:
         store_path = (
@@ -1764,7 +1814,7 @@ def _arm_cli(
     return 1
 
 
-def main(argv: Sequence[str] | None = None) -> int:
+def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = None) -> int:
     """CLI: ``automerge_guard.py <owner/repo> <pr> [--arm] [--strategy squash]``.
 
     Without ``--arm`` this only reports. Exit code 0 means "safe to arm", 1
@@ -1772,7 +1822,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ``--require-app-token`` refused a non-App token (GOV-1, #1917), 3 means
     an unverified REST arm could not be revoked (auto-merge may still be ON), 4
     is the armed-PR cap refusal, and 5 means a hold appeared after merge or
-    enqueue completed (#4315).
+    enqueue completed (#4315). On the protected fleet mains a not-held head
+    without an independent exact-head PASS also reports 1: exit 0 there means
+    the PASS gate is satisfied too (#4976).
     """
     import argparse
 
@@ -1822,7 +1874,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
 
-    if not check_token_identity(require_app_token=args.require_app_token):
+    runner_kwargs = {"runner": runner} if runner else {}
+    identity_ok = (
+        check_token_identity(require_app_token=args.require_app_token, runner=runner)
+        if runner
+        else check_token_identity(require_app_token=args.require_app_token)
+    )
+    if not identity_ok:
         return EXIT_IDENTITY_REFUSED
 
     if args.arm:
@@ -1836,12 +1894,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             repo_root=args.repo_root,
             match_head_commit=args.match_head_commit,
             require_pass=args.require_pass or pass_required(),
+            **runner_kwargs,
         )
 
     if args.disarm_if_held:
-        verdict = disarm_if_held(args.repo, args.pr)
-    else:
-        verdict = evaluate_hold(args.repo, args.pr)
+        verdict = disarm_if_held(args.repo, args.pr, **runner_kwargs)
+        _emit(f"{args.repo}#{args.pr}: {verdict.describe()}")
+        return 1 if verdict.held else 0
+    verdict = evaluate_hold(args.repo, args.pr, **runner_kwargs)
+    gate = "" if verdict.held else pass_gate_block_reason(args.repo, verdict)
+    if gate:
+        _emit(f"{args.repo}#{args.pr}: {gate}")
+        return 1
     _emit(f"{args.repo}#{args.pr}: {verdict.describe()}")
     return 1 if verdict.held else 0
 

@@ -61,9 +61,9 @@ def test_blocked_counts_as_a_veto_without_needing_a_companion_pass() -> None:
     reviews = parse_issue_comments([_comment("BLOCKED", REVIEWER_A, "2026-11-29T17:29:43Z")])
     veto = unresolved_veto_at_head(reviews, head_sha=HEAD)
     assert veto is not None and veto.verdict == "BLOCKED" and veto.html_url
-    assert independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR) == [
-        f"independent exact-head review is BLOCKED at {HEAD}"
-    ]
+    reasons = independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is BLOCKED at {HEAD}")
 
 
 def test_later_pass_does_not_void_the_earlier_fix_needed_at_the_same_head() -> None:
@@ -75,9 +75,9 @@ def test_later_pass_does_not_void_the_earlier_fix_needed_at_the_same_head() -> N
         ]
     )
     assert latest_independent_verdict_at_head(reviews, head_sha=HEAD, author_model=AUTHOR)[0] == "FIX-NEEDED"
-    assert independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR) == [
-        f"independent exact-head review is FIX-NEEDED at {HEAD}"
-    ]
+    reasons = independent_review_hold_reason(reviews, head_sha=HEAD, author_model=AUTHOR)
+    assert len(reasons) == 1
+    assert reasons[0].startswith(f"independent exact-head review is FIX-NEEDED at {HEAD}")
 
 
 def test_arrival_order_does_not_decide_whether_a_head_is_clear() -> None:
@@ -199,7 +199,7 @@ def _queued_candidate(passes: tuple[HeadReviewPass, ...]) -> PRCandidate:
 
 def test_shepherd_disarms_a_queued_pr_whose_veto_a_later_approve_voided() -> None:
     passes = (
-        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A),
+        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
     )
     decision = evaluate_pr_shepherd_eligibility(_queued_candidate(passes))
@@ -216,8 +216,8 @@ def test_shepherd_still_clears_a_veto_answered_by_a_new_head() -> None:
 
 def test_shepherd_honours_an_explicit_withdrawal_at_the_same_head() -> None:
     passes = (
-        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A),
-        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-29T18:00:00Z", REVIEWER_A),
+        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-29T18:00:00Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
         HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=SHEP_HEAD, now=NOW)[0] is True

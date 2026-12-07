@@ -53,6 +53,12 @@ PROVIDER_FAMILY: dict[str, str] = {
     "grok-chat": "xai",  # legacy author ids on pre-registry runs
 }
 
+# ``_login_provider``'s answer for ``d-sorggeneralagent[bot]``: one App account that several CLI
+# lanes push under, so it names no single vendor family. It is deliberately absent from
+# ``PROVIDER_FAMILY`` and still counts as PR provenance: its presence means the author's family
+# cannot be attributed, which fails closed instead of laundering a self-review (#4900).
+SHARED_FLEET_PROVIDER = "fleet"
+
 # Alternates must be CLI-accepted ids or aliases; a provider without an entry reviews on its default model.
 ALTERNATE_MODELS: dict[str, str] = {
     "claude": "haiku",
@@ -138,6 +144,14 @@ class GhCliCommitProbe(GhCliPrProbe):
         full = repo if "/" in repo else f"{self.org}/{repo}"
         commits = self._api(f"/repos/{full}/pulls/{int(pr_number)}/commits?per_page=100") or []
         return [str((c.get("commit") or {}).get("message") or "") for c in commits]
+
+    def get_pull_provenance(self, repo: str, pr_number: int) -> tuple[list[str], list[str]]:
+        """(every commit message, every login on the PR): the opener plus each commit's author and committer."""
+        full = repo if "/" in repo else f"{self.org}/{repo}"
+        commits = self._api(f"/repos/{full}/pulls/{int(pr_number)}/commits?per_page=100") or []
+        opener = str(((self._api(f"/repos/{full}/pulls/{int(pr_number)}") or {}).get("user") or {}).get("login") or "")
+        logins = [str((c.get(k) or {}).get("login") or "") for c in commits for k in ("author", "committer")]
+        return [str((c.get("commit") or {}).get("message") or "") for c in commits], [opener, *logins]
 
     def get_pull_head_sha(self, repo: str, pr_number: int) -> str:
         full = repo if "/" in repo else f"{self.org}/{repo}"
@@ -290,6 +304,24 @@ def detect_author_provider(
             return from_branch
 
     return None
+
+
+def pull_provenance_providers(repo: str, pr_number: int, probe: Any) -> frozenset[str]:
+    """Every ``PROVIDER_FAMILY`` provider on the PR, plus ``SHARED_FLEET_PROVIDER`` for the shared bot.
+
+    Trailers and fleet App logins are read together: author-written text only adds providers, so a
+    forged trailer cannot hide the lane's own login. Unresolvable logins (a human, ``web-flow``) name
+    no provider and are dropped; the shared fleet bot is kept because callers must fail closed on it.
+    Raises ``PermissionError`` when the history is too long to read whole.
+    """
+    from coordination.merge_shepherd_exact_head import _login_provider  # noqa: PLC0415
+
+    messages, logins = probe.get_pull_provenance(repo, pr_number)
+    if len(messages) >= 100:  # one REST page: refuse a longer history, never truncate it
+        raise PermissionError("PR commit history is too long to prove reviewer independence")
+    found = {canonical_author_provider(t.lower()) for m in messages for t in _TRAILER_RE.findall(m)}
+    found |= {_login_provider(login) for login in logins}
+    return frozenset(p for p in found if p in PROVIDER_FAMILY or p == SHARED_FLEET_PROVIDER)
 
 
 def is_same_provider_review(prompt: str) -> bool:

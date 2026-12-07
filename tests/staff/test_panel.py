@@ -215,6 +215,70 @@ def test_presets_are_valid_panels() -> None:
         PanelCreateRequest.model_validate({"topic": "t", "experts": preset["experts"]})
 
 
+# ── disabled seat providers (#4944) ─────────────────────────────────────────
+def _codex_seat(**overrides: Any) -> dict[str, Any]:
+    seat: dict[str, Any] = {
+        "name": "Astra",
+        "perspective": "architecture",
+        "provider": "codex",
+        "model": "gpt-6.2-astra",
+    }
+    seat.update(overrides)
+    return seat
+
+
+@pytest.mark.unit
+def test_a_disabled_seat_provider_is_accepted_for_turn_time_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4944: panel start no longer rejects a seat or moderator whose provider is switched off here."""
+    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "codex")
+    request = _request(
+        experts=[*EXPERTS[:2], _codex_seat()],
+        moderator_provider="codex",
+    )
+    assert request.experts[-1].provider == "codex" and request.moderator_provider == "codex"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("seat", ["expert", "moderator"])
+def test_the_verified_subscription_request_still_rejects_a_disabled_provider(
+    monkeypatch: pytest.MonkeyPatch, seat: str
+) -> None:
+    """#4223 x #4944: the opt-in path stays fail-closed -- a disabled seat or moderator rejects the request."""
+    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "codex")
+    overrides: dict[str, Any] = {"require_verified_subscription": True}
+    if seat == "expert":
+        overrides["experts"] = [*EXPERTS[:2], _codex_seat()]
+    else:
+        overrides["moderator_provider"] = "codex"
+    with pytest.raises(ValidationError, match="disabled on this node"):
+        _request(**overrides)
+
+
+@pytest.mark.unit
+def test_a_disabled_seat_speaks_through_the_fallback_chain(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4944 first failing check: the seat pinned to a disabled provider is recorded on a live one."""
+    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "codex")
+    seen: list[tuple[str, str]] = []
+
+    class RecordingRunner(ScriptedRunner):
+        async def __call__(
+            self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str
+        ) -> TurnOutcome:
+            seen.append((speaker.name, speaker.provider))
+            return await super().__call__(speaker, prompt, thread_id, message_id)
+
+    request = _request(rounds=1, experts=[*EXPERTS[:2], _codex_seat()])
+    thread_id = _run(request, RecordingRunner())
+
+    result = panel_result(get_conversation_store(), thread_id)
+    assert result is not None and result["status"] == "complete"
+    astra_providers = [provider for name, provider in seen if name == "Astra"]
+    assert astra_providers and set(astra_providers) <= {"claude", "antigravity"}
+    astra_turn = next(t for t in result["turns"] if t["expert"] == "Astra")
+    assert astra_turn["status"] == "ok"
+    assert "degraded to" in astra_turn["body_md"]
+
+
 @pytest.mark.unit
 def test_cost_grows_with_rounds_and_experts() -> None:
     small = estimate_panel_cost(_request(rounds=1))

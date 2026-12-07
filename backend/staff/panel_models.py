@@ -57,16 +57,27 @@ def default_quorum(seats: int) -> int:
     return seats // 2 + 1
 
 
-def _check_provider(provider: str) -> str:
+def _check_read_only_mode(provider: str) -> str:
     if provider not in PANEL_PROVIDERS:
         raise ValueError(f"provider {provider!r} has no read-only chat mode; use one of {', '.join(PANEL_PROVIDERS)}")
+    return provider
+
+
+def _check_provider(provider: str) -> str:
+    """Full strict check: read-only chat mode and not switched off on this node (#4223 path)."""
+    _check_read_only_mode(provider)
     if provider_switch.is_disabled(provider):
         raise ValueError(f"provider {provider!r} is {provider_switch.DISABLED_DETAIL}")
     return provider
 
 
 class PanelExpert(BaseModel):
-    """One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it."""
+    """One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.
+
+    A provider switched off on this node is not rejected here (#4944): ``seat_fallback.steps_for_speaker``
+    stands the seat in on a live provider when its turn runs. Only the opt-in ``require_verified_subscription``
+    path refuses a disabled provider up front, where no substitution is allowed.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -79,7 +90,7 @@ class PanelExpert(BaseModel):
     @classmethod
     def _read_only_provider(cls, v: str, info: ValidationInfo) -> str:
         try:
-            return _check_provider(v)
+            return _check_read_only_mode(v)
         except ValueError as exc:
             raise ValueError(f"seat {info.data.get('name', '?')!r}: {exc}") from exc
 
@@ -93,7 +104,10 @@ class PanelCreateRequest(BaseModel):
     """``POST /api/v1/staff/panels`` body.
 
     Pre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,
-    a non-blank topic, and read-only providers for every seat.
+    a non-blank topic, and a read-only chat mode for every seat. A seat whose provider is
+    switched off on this node still starts the panel and falls back at turn time (#4944),
+    except under ``require_verified_subscription``, where every seat and the moderator must
+    also be enabled -- that path never substitutes a provider.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -142,7 +156,7 @@ class PanelCreateRequest(BaseModel):
     @field_validator("moderator_provider")
     @classmethod
     def _read_only_moderator(cls, v: str) -> str:
-        return _check_provider(v)
+        return _check_read_only_mode(v)
 
     @field_validator("moderator_model")
     @classmethod
@@ -169,6 +183,24 @@ class PanelCreateRequest(BaseModel):
             raise ValueError(f"{MODERATOR_NAME!r} is reserved for the synthesis turn")
         if self.quorum is not None and self.quorum > len(self.experts):
             raise ValueError(f"quorum {self.quorum} exceeds the {len(self.experts)} seats")
+        return self
+
+    @model_validator(mode="after")
+    def _strict_policy_rejects_disabled(self) -> PanelCreateRequest:
+        """#4944 keeps the #4223 opt-in path fail-closed: it never substitutes a provider, so a seat
+        or the moderator switched off on this node rejects the request instead of degrading at turn time.
+        """
+        if not self.require_verified_subscription:
+            return self
+        for expert in self.experts:
+            try:
+                _check_provider(expert.provider)
+            except ValueError as exc:
+                raise ValueError(f"seat {expert.name!r}: {exc}") from exc
+        try:
+            _check_provider(self.moderator_provider)
+        except ValueError as exc:
+            raise ValueError(f"seat {MODERATOR_NAME!r}: {exc}") from exc
         return self
 
 

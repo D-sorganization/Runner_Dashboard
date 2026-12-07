@@ -16,7 +16,12 @@ def _parse_frontmatter(text: str) -> dict[str, object]:
     parts = stripped.split("---", 2)
     if len(parts) < 3:
         return {}
-    meta = yaml.safe_load(parts[1])
+    try:
+        meta = yaml.safe_load(parts[1])
+    except yaml.YAMLError as exc:
+        # Registry indexing catches SkillValidationError per file (#4938); letting the raw
+        # YAMLError escape aborts every sibling skill in the same directory.
+        raise SkillValidationError(f"frontmatter YAML invalid: {exc}") from exc
     return meta if isinstance(meta, dict) else {}
 
 

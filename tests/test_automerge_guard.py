@@ -69,11 +69,13 @@ class FakeGh:
         commit_messages: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
+        author_login: str = "",
     ) -> None:
         self.pull = {
             "draft": draft,
             "labels": [{"name": name} for name in labels],
             "body": body,
+            "user": {"login": author_login},
             "head": {
                 "sha": HEAD_SHA,
                 "ref": "feat/x",
@@ -1299,3 +1301,54 @@ def test_evaluate_hold_rejects_pr_body_closing_coordination_board(
     body_clean = "Some normal fix\nCloses #4574"
     reasons_clean = automerge_guard._closing_board_reasons(body_clean, {3029, 2539, 2851})
     assert reasons_clean == []
+
+
+def test_fix_needed_reason_quotes_comment_id_and_snippet() -> None:
+    comment = _independent_fix_needed_comment()
+    comment["id"] = "IC_kwDO12345"
+    fake = CleanGh(
+        labels=["agent-model:agy-desk-001"],
+        issue_comments=[comment],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held
+    desc = verdict.describe()
+    assert "FIX-NEEDED" in desc
+    assert "IC_kwDO12345" in desc
+    assert f"FIX-NEEDED @{HEAD_SHA}" in desc
+
+
+def test_unknown_author_model_same_reviewer_later_pass_supersedes_fix_needed() -> None:
+    from shared_scripts.independent_exact_head_review import (
+        IndependentHeadReview,
+        independent_review_hold_reason,
+    )
+
+    reviews = [
+        IndependentHeadReview(
+            verdict="FIX-NEEDED",
+            head_sha=HEAD_SHA,
+            reviewer_model="claude-sonnet-4-6",
+            created_at="2026-12-06T22:16:17Z",
+            reviewer_login="d-sorgclaudeagent[bot]",
+            source_id="IC_kwDO111",
+            source_snippet=f"FIX-NEEDED @{HEAD_SHA}",
+        ),
+        IndependentHeadReview(
+            verdict="PASS",
+            head_sha=HEAD_SHA,
+            reviewer_model="claude-sonnet-4-6",
+            created_at="2026-12-06T22:23:27Z",
+            reviewer_login="d-sorgclaudeagent[bot]",
+            source_id="IC_kwDO222",
+            source_snippet=f"PASS @{HEAD_SHA}",
+        ),
+    ]
+    reasons = independent_review_hold_reason(
+        reviews,
+        head_sha=HEAD_SHA,
+        author_model="",
+        labels=[],
+    )
+    assert not any("FIX-NEEDED" in r for r in reasons)
+

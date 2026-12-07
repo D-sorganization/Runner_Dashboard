@@ -59,8 +59,16 @@ export default defineConfig({
   // (fixtures.ts networkChangedGate, #3861); every other failure fails first time.
   retries: process.env.CI ? 1 : 0,
   reporter: process.env.CI ? [["github"], ["list"]] : "list",
-  timeout: 45_000,
-  expect: { timeout: 10_000 },
+  // The suite runs 41 tests sequentially on a shared, contended browser runner, and the
+  // network-change gate (fixtures.ts, #3861) denies a retry to anything that is not an
+  // ERR_NETWORK_CHANGED abort. A wait that only needs more time therefore fails the
+  // required check outright, so the ceilings here are sized to the observed latency
+  // envelope rather than to an idle machine: 30s matches the slowest legitimate step the
+  // spec already grants explicitly, and 120s keeps three or four such waits head-to-head
+  // from turning an expect flake into a test-timeout flake. Pinned by
+  // tests/frontend/test_staff_e2e_timeout_budget.py.
+  timeout: 120_000,
+  expect: { timeout: 30_000 },
 
   use: {
     ...devices["Desktop Chrome"],

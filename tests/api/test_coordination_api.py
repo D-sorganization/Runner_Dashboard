@@ -239,7 +239,7 @@ def test_presence_register_passes_every_field_and_invalidates_cache(rm: FakeRM, 
 @pytest.mark.unit
 def test_owner_prefixed_repo_is_normalised_to_the_bare_name(rm: FakeRM, client: TestClient) -> None:
     rm.respond("check_agent_claim", claim_status(False))
-    assert client.get("/api/coordination/claims?repo=D-sorganization/Tools&issue=3").json()["available"] is True
+    assert client.get("/api/coordination/claims/live?repo=D-sorganization/Tools&issue=3").json()["available"] is True
     rm.respond("agent_communicate:release", {"ok": True})
     rel = {"session": "codex-1", "repo": "D-sorganization/Tools"}
     assert client.post("/api/coordination/presence/release", json=rel, headers=_BOT).status_code == 200

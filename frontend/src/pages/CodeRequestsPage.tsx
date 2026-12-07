@@ -118,9 +118,14 @@ export function CodeRequestsPage(): React.ReactElement {
       });
   }, []);
 
-  const dispatchCodeRequest = useCallback((payload: CodeDispatchPayload) => {
-    return submitStaffRequest(buildCodeRequest(payload));
-  }, []);
+  // The tab owns the submit intent, so its key is the one the hub deduplicates on; minting a
+  // fresh key per call would turn a retried dispatch into a second request (#4942).
+  const dispatchCodeRequest = useCallback(
+    (payload: CodeDispatchPayload, options?: { idempotencyKey?: string }) => {
+      return submitStaffRequest(buildCodeRequest(payload), options?.idempotencyKey);
+    },
+    [],
+  );
 
   const savePromptTemplate = useCallback(
     (template: PromptTemplate) => {

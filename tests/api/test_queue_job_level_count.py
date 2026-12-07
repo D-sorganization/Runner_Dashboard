@@ -253,6 +253,78 @@ def test_queue_reuses_run_keyed_job_counts(monkeypatch: pytest.MonkeyPatch) -> N
     assert job_calls == 1
 
 
+async def test_count_queued_jobs_paginates_past_first_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A queued job on page two must still count (Runner_Dashboard#4941).
+
+    The old single-fetch counted only the first 100 jobs, so a run with 100
+    completed jobs on page one and one queued job on page two reported depth
+    0 — the dashboard undercounted real queue depth.
+    """
+    from routers import queue as queue_router  # noqa: PLC0415
+
+    monkeypatch.setattr(queue_router, "cache_get", lambda *a, **k: None)
+    monkeypatch.setattr(queue_router, "cache_set", lambda *a, **k: None)
+    pages_fetched: list[int] = []
+
+    async def fake_gh_api(url: str) -> Any:
+        assert "/jobs" in url
+        page = int(url.split("&page=")[1]) if "&page=" in url else 1
+        pages_fetched.append(page)
+        if page == 1:
+            return _jobs_payload(["completed"] * 100)
+        if page == 2:
+            return _jobs_payload(["queued"])
+        raise AssertionError(f"unexpected third page requested: {url}")
+
+    monkeypatch.setattr(queue_router, "_gh_api", fake_gh_api)
+    run = {"id": 300, "status": "in_progress", "repository": {"name": "RepoA"}}
+
+    assert await queue_router._count_queued_jobs_for_run(run) == 1
+    assert pages_fetched == [1, 2]
+
+
+async def test_count_queued_jobs_single_short_page_fetches_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short first page is complete — no extra page request may be made."""
+    from routers import queue as queue_router  # noqa: PLC0415
+
+    monkeypatch.setattr(queue_router, "cache_get", lambda *a, **k: None)
+    cached: dict[str, Any] = {}
+    monkeypatch.setattr(queue_router, "cache_set", lambda k, v: cached.__setitem__(k, v))
+    calls = 0
+
+    async def fake_gh_api(url: str) -> Any:
+        nonlocal calls
+        calls += 1
+        return _jobs_payload(["queued", "completed", "completed"])
+
+    monkeypatch.setattr(queue_router, "_gh_api", fake_gh_api)
+    run = {"id": 301, "status": "in_progress", "repository": {"name": "RepoA"}}
+
+    assert await queue_router._count_queued_jobs_for_run(run) == 1
+    assert calls == 1
+    assert cached == {"queue:jobs:RepoA:301": 1}
+
+
+async def test_count_queued_jobs_page_cap_exceeded_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An exhausted page budget must raise, never return an incomplete count."""
+    from routers import queue as queue_router  # noqa: PLC0415
+
+    monkeypatch.setattr(queue_router, "cache_get", lambda *a, **k: None)
+    cache_written: list[str] = []
+    monkeypatch.setattr(queue_router, "cache_set", lambda k, v: cache_written.append(k))
+    monkeypatch.setattr(queue_router, "_QUEUE_JOB_MAX_PAGES", 3, raising=False)
+
+    async def fake_gh_api(url: str) -> Any:
+        return _jobs_payload(["completed"] * 100)  # every page looks full
+
+    monkeypatch.setattr(queue_router, "_gh_api", fake_gh_api)
+    run = {"id": 302, "status": "in_progress", "repository": {"name": "RepoA"}}
+
+    with pytest.raises(RuntimeError):
+        await queue_router._count_queued_jobs_for_run(run)
+    assert cache_written == []
+
+
 def test_queue_refresh_budget_bounds_stalled_job_details(monkeypatch: pytest.MonkeyPatch) -> None:
     """Job enrichment falls back to the run-level lower bound at deadline."""
     from routers import queue as queue_router  # noqa: PLC0415

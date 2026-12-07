@@ -35,10 +35,10 @@ from staff.actions import (
 from staff.audit import reset_audit_store
 from staff.conversations import get_conversation_store, reset_conversation_store
 from staff.dashboard_navigation import DASHBOARD_NAV_TABS
-from staff.roles import RoleSpec
 from staff.runner import StaffRunner, reset_runner
 from staff.store import reset_store
 
+from staff.roles import RoleSpec
 from tests.staff_proposal_hash import reviewed_hash
 
 UTC = getattr(_dt, "UTC", _dt.UTC)
@@ -126,7 +126,7 @@ def test_approved_dashboard_navigation_publishes_the_registered_tab_result() -> 
     store = get_conversation_store()
     thread = store.create_thread(title="Barb", kind="auto", participants=["barb", "user"])
     proposal = store.create_proposal(
-        message_id="msg_nav",
+        message_id=store.add_message(thread.id, author_kind="role", author="barb").id,
         thread_id=thread.id,
         action="dashboard.navigate",
         params={"tab_id": "projects"},
@@ -187,7 +187,7 @@ def test_approval_policy_matrix() -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Test Policy", kind="direct", participants=["barb", "user"])
     prop_low = store.create_proposal(
-        message_id="msg_1",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.review_pr",
         params={"repo": "Tools", "pr": 10},
@@ -195,7 +195,7 @@ def test_approval_policy_matrix() -> None:
         principal="barb",
     )
     prop_medium = store.create_proposal(
-        message_id="msg_2",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.dispatch",
         params={"role": "librarian", "repo": "Tools"},
@@ -203,7 +203,7 @@ def test_approval_policy_matrix() -> None:
         principal="barb",
     )
     prop_high = store.create_proposal(
-        message_id="msg_3",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.hold",
         params={"text": "no deployments", "applies_to": ["*"]},
@@ -236,7 +236,7 @@ def test_approval_policy_accepts_role_presets_for_approve() -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Preset Approvals", kind="direct", participants=["barb", "user"])
     prop_medium = store.create_proposal(
-        message_id="msg_preset",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.dispatch",
         params={"role": "librarian", "repo": "Tools"},
@@ -359,7 +359,7 @@ def test_proposal_expiry_24h() -> None:
     th = store.create_thread(title="Test Expiry", kind="direct", participants=["barb", "user"])
 
     prop = store.create_proposal(
-        message_id="msg_exp",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.dispatch",
         params={"role": "librarian", "repo": "Tools"},
@@ -392,7 +392,7 @@ def test_proposal_replay_protection() -> None:
     th = store.create_thread(title="Test Replay", kind="direct", participants=["barb", "user"])
 
     prop = store.create_proposal(
-        message_id="msg_rep",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="maintenance.diagnose",
         params={},
@@ -409,7 +409,7 @@ def test_proposal_replay_protection() -> None:
 
     # Expired proposal cannot be executed
     prop2 = store.create_proposal(
-        message_id="msg_rep2",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="maintenance.diagnose",
         params={},
@@ -430,7 +430,7 @@ def test_execute_staff_dispatch_success_and_thread_messages(staff_cli_installed)
     th = store.create_thread(title="Test Dispatch", kind="direct", participants=["barb", "user"])
 
     prop = store.create_proposal(
-        message_id="msg_disp",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.dispatch",
         params={"role": "ad-hoc", "repo": "Repository_Management", "prompt": "check catalog"},
@@ -495,7 +495,7 @@ def test_executor_failure_marks_proposal_failed_and_permits_retry() -> None:
     ACTION_REGISTRY.register(failing_action)
 
     prop = store.create_proposal(
-        message_id="msg_f",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="test.fail_then_retry",
         params={"should_fail": True},
@@ -553,7 +553,7 @@ def test_verifier_mismatch_fails_action() -> None:
     ACTION_REGISTRY.register(mismatch_action)
 
     prop = store.create_proposal(
-        message_id="msg_v",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="test.verifier_mismatch",
         params={},
@@ -578,7 +578,7 @@ def test_staff_hold_and_unhold_lifecycle() -> None:
     th = store.create_thread(title="Test Holds", kind="direct", participants=["barb", "user"])
 
     hold_prop = store.create_proposal(
-        message_id="msg_h1",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.hold",
         params={"text": "Emergency freeze on deployments", "applies_to": ["*"]},
@@ -599,7 +599,7 @@ def test_staff_hold_and_unhold_lifecycle() -> None:
 
     # Unhold proposal
     unhold_prop = store.create_proposal(
-        message_id="msg_h2",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="staff.unhold",
         params={"text": "Emergency freeze on deployments"},
@@ -647,7 +647,7 @@ def test_code_request_update_draft_and_triage() -> None:
     th = store.create_thread(title="Test Update", kind="direct", participants=["barb", "user"])
 
     prop_draft = store.create_proposal(
-        message_id="msg_draft",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="code_request.update",
         params={"id": "cr-up-draft", "description": "Updated PRD draft"},
@@ -671,7 +671,7 @@ def test_code_request_update_draft_and_triage() -> None:
     assert matching_draft["prompt"] == "Updated PRD draft"
 
     prop_triage = store.create_proposal(
-        message_id="msg_triage",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="code_request.update",
         params={"id": "cr-up-triage", "description": "Updated PRD triage"},
@@ -698,7 +698,7 @@ def test_code_request_update_rejects_extra_field() -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Test Extra", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg_extra",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="code_request.update",
         params={"id": "cr-up-extra", "description": "New PRD", "title": "disallowed"},
@@ -720,7 +720,7 @@ def test_code_request_update_rejects_non_draft_triage_state() -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Test Non Draft", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg_plan",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="code_request.update",
         params={"id": "cr-up-plan", "description": "New PRD"},
@@ -739,7 +739,7 @@ def test_code_request_update_rejects_unknown_id() -> None:
     store = get_conversation_store()
     th = store.create_thread(title="Test Unknown", kind="direct", participants=["barb", "user"])
     prop = store.create_proposal(
-        message_id="msg_unk",
+        message_id=store.add_message(th.id, author_kind="role", author="barb").id,
         thread_id=th.id,
         action="code_request.update",
         params={"id": "cr-nonexistent-404", "description": "New PRD"},
@@ -772,11 +772,12 @@ def test_code_request_update_role_permission_denial() -> None:
 
     store = get_conversation_store()
     th = store.create_thread(title="Test Role Denial", kind="direct", participants=["intern_bot", "user"])
+    msg = store.add_message(thread_id=th.id, author_kind="role", author="intern_bot", body_md="Update request")
     prop = store.create_proposal(
-        message_id="msg_denied",
+        message_id=msg.id,
         thread_id=th.id,
         action="code_request.update",
-        params={"id": "cr-1", "description": "New PRD", "proposing_role": "intern_bot"},
+        params={"id": "cr-1", "description": "New PRD", "proposing_role": "product-owner"},
         risk="medium",
         principal="intern_bot",
     )

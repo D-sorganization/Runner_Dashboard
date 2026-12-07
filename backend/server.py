@@ -851,6 +851,16 @@ from routers import coordination as _coordination_router  # noqa: E402
 # app.include_router would double-register its routes.
 app.include_router(_coordination_router.router)
 
+import lane_exit as _lane_exit_router  # noqa: E402
+
+app.include_router(_lane_exit_router.router)  # lane-exit coalescing and work leases (#4917)
+
+from routers import auto_arm as _auto_arm_router  # noqa: E402
+from routers import ejection as _ejection_router  # noqa: E402
+
+app.include_router(_auto_arm_router.router)  # event-driven auto-arm (#4919)
+app.include_router(_ejection_router.router)  # merge_group ejection responder (#4920)
+
 from routers import claims_mirror as _claims_mirror_router  # noqa: E402
 from routers import fleet_friction as _fleet_friction_router  # noqa: E402
 
@@ -2905,11 +2915,17 @@ _leader_lock_fd = None
 
 
 def _leader_lock_candidate_paths() -> list[str]:
-    """Ordered lock-file paths for single-leader election (#666, #3172)."""
+    """Ordered lock-file paths for single-leader election (#666, #3172).
+
+    The per-user candidate is resolved lazily: ``os.getuid`` exists only on
+    POSIX, and interpolating it eagerly raised ``AttributeError`` for every
+    Windows caller of the startup hook before any filtering could apply (#4977).
+    """
+    getuid = getattr(os, "getuid", None)
     raw = [
         os.environ.get("DASHBOARD_LEADER_LOCK_PATH"),
         "/var/run/runner-dashboard-leader.lock",
-        f"/run/user/{os.getuid()}/runner-dashboard-leader.lock",  # type: ignore[attr-defined]
+        f"/run/user/{getuid()}/runner-dashboard-leader.lock" if getuid is not None else None,
         os.path.expanduser("~/.cache/runner-dashboard-leader.lock"),
         "/tmp/runner-dashboard-leader.lock",
     ]
@@ -2921,7 +2937,14 @@ def _acquire_leader_lock() -> bool:
 
     Returns True when this process holds the lock (leader). False when another
     process holds a reachable lock path — do not try alternate paths (#3172).
+
+    Raises ``ImportError`` on non-POSIX platforms, where ``flock`` does not
+    exist; the startup hook turns that into "run as leader without a file
+    lock". The guard is explicit so a stubbed ``fcntl`` module under test (the
+    Windows conftest injects a MagicMock) cannot fake a lock acquisition (#4977).
     """
+    if os.name != "posix":
+        raise ImportError("flock-based leader lock requires a POSIX platform")
     import fcntl
 
     global _leader_lock_fd

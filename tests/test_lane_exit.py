@@ -1,0 +1,441 @@
+"""Contract tests for lane-exit coalescing, work leases, and OpenBot refill (#4917).
+
+Exercises the production router and ``lane_exit`` service. Webhook delivery is
+injected so the suite never touches the network.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import logging
+import re
+import threading
+from pathlib import Path
+
+import lane_exit
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from lane_exit import LaneExitConfig, LaneExitService, get_service
+
+TOKEN = "test-bearer-token"  # pragma: allowlist secret
+SECRET = "test-webhook-secret"  # pragma: allowlist secret
+REPO = Path(__file__).resolve().parents[1]
+
+
+class Clock:
+    def __init__(self, start: float = 1_700_000_000.0) -> None:
+        self.t = start
+
+    def __call__(self) -> float:
+        return self.t
+
+
+def _config(**overrides: object) -> LaneExitConfig:
+    raw: dict[str, object] = {
+        "bearer_token": TOKEN,
+        "webhook_url": "http://127.0.0.1:9/openbot",
+        "webhook_secret": SECRET,
+        "enabled": True,
+        "shadow_mode": False,
+        "debounce_s": 0.0,
+        "wake_budget_per_hour": 18,
+        "starvation_ttl_s": 300.0,
+    }
+    raw.update(overrides)
+    return LaneExitConfig(**raw)  # type: ignore[arg-type]
+
+
+def _world(tmp_path: Path, **cfg: object):
+    sent: list[tuple[str, dict[str, str], bytes]] = []
+
+    def sender(url: str, headers: dict[str, str], body: bytes) -> int:
+        sent.append((url, headers, body))
+        return 202
+
+    clock = Clock()
+    service = LaneExitService(tmp_path / "lane_exit.sqlite3", config=_config(**cfg), clock=clock, sender=sender)
+    app = FastAPI()
+    app.dependency_overrides[get_service] = lambda: service
+    app.include_router(lane_exit.router)
+    return TestClient(app), service, clock, sent
+
+
+def _exit(run_id: str = "run-1", **overrides: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "host": "desk",
+        "lane_id": "lane-a",
+        "provider": "grok",
+        "run_id": run_id,
+        "exit_code": 0,
+        "elapsed_s": 120,
+    }
+    body.update(overrides)
+    return body
+
+
+def _post(client: TestClient, body: dict[str, object], token: str = TOKEN):
+    return client.post("/api/coordination/lane-exit", json=body, headers={"Authorization": f"Bearer {token}"})
+
+
+def test_server_registers_lane_exit_router() -> None:
+    source = (REPO / "backend" / "server.py").read_text(encoding="utf-8")
+    assert "include_router(_lane_exit_router.router)" in source
+
+
+def test_claim_sql_uses_on_conflict() -> None:
+    source = (REPO / "backend" / "lane_exit.py").read_text(encoding="utf-8")
+    assert "ON CONFLICT" in source
+    assert "INSERT" in source
+
+
+def test_launcher_finally_notifies_with_three_second_timeout() -> None:
+    helper = (REPO / "scripts" / "lanes" / "lane-exit-notify.ps1").read_text(encoding="utf-8")
+    launch = (REPO / "scripts" / "lanes" / "lane-launch.ps1").read_text(encoding="utf-8")
+    assert "TimeoutSec 3" in helper
+    assert "Send-LaneExitNotify" in helper
+    assert "launch-grok-lane.ps1" in helper
+    assert "launch-claude-sub-lane.ps1" in helper
+    assert "Send-LaneExitNotify" in launch
+    assert "finally" in launch
+
+
+def test_auth_and_payload_preconditions(tmp_path: Path) -> None:
+    client, _service, _clock, sent = _world(tmp_path)
+    assert client.post("/api/coordination/lane-exit", json=_exit()).status_code == 401
+    assert _post(client, _exit(), token="nope").status_code == 401
+    assert _post(client, _exit(elapsed_s=-1)).status_code == 422
+    assert _post(client, _exit(host="")).status_code == 422
+    rejected = _exit()
+    rejected["prompt"] = "do not store"
+    assert _post(client, rejected).status_code == 422
+    assert sent == []
+
+
+def test_unconfigured_bearer_fails_closed(tmp_path: Path) -> None:
+    client, _service, _clock, _sent = _world(tmp_path, bearer_token="")
+    assert _post(client, _exit(), token="anything").status_code == 503
+
+
+def test_idempotent_run_id(tmp_path: Path) -> None:
+    client, _service, _clock, sent = _world(tmp_path)
+    first = _post(client, _exit("same"))
+    second = _post(client, _exit("same", elapsed_s=10, exit_code=1))
+    assert first.status_code == 200
+    assert first.json()["duplicate"] is False
+    assert second.status_code == 200
+    assert second.json()["duplicate"] is True
+    assert len(sent) == 1
+    assert (
+        client.get("/api/coordination/lane-exit/metrics", headers={"Authorization": f"Bearer {TOKEN}"}).json()[
+            "deduped_exits"
+        ]
+        == 1
+    )
+
+
+def test_debounce_coalesces_to_one_signed_webhook(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path, debounce_s=20.0)
+    assert _post(client, _exit("a", lane_id="lane-a")).json()["decision"] == "pending"
+    assert _post(client, _exit("b", lane_id="lane-b", provider="claude")).json()["decision"] == "pending"
+    assert sent == []
+    clock.t += 19
+    assert (
+        client.post("/api/coordination/lane-exit/sweep", headers={"Authorization": f"Bearer {TOKEN}"}).json()[
+            "wakes_sent"
+        ]
+        == 0
+    )
+    clock.t += 1
+    swept = client.post("/api/coordination/lane-exit/sweep", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert swept.status_code == 200
+    assert swept.json()["wakes_sent"] == 1
+    assert len(sent) == 1
+    url, headers, body = sent[0]
+    assert url.endswith("/openbot")
+    assert headers["Content-Type"] == "application/json"
+    delivery = headers["x-openbot-delivery-id"]
+    timestamp = headers["x-openbot-timestamp"]
+    assert re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}", delivery)
+    assert abs(int(timestamp) - int(clock.t)) <= 300
+    mac = hmac.new(SECRET.encode(), f"{timestamp}.{delivery}.".encode() + body, hashlib.sha256).hexdigest()
+    assert headers["x-openbot-signature"] == f"sha256={mac}"
+    payload = json.loads(body)
+    assert payload["type"] == "lane_exit_refill"
+    assert payload["occurredAt"].endswith("Z")
+    assert payload["data"]["coalesced_count"] == 2
+    assert "prompt" not in json.dumps(payload)
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert metrics["eligible_exits"] == 2
+    assert metrics["wakes_sent"] == 1
+    assert metrics["dispatch_idle"]["count"] == 1
+    assert metrics["dispatch_idle"]["median_s"] == pytest.approx(20.0)
+
+
+def test_single_flight_schedules_trailing_recheck(tmp_path: Path) -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    sent: list[bytes] = []
+
+    def sender(url: str, headers: dict[str, str], body: bytes) -> int:
+        sent.append(body)
+        if len(sent) == 1:
+            entered.set()
+            assert release.wait(2)
+        return 202
+
+    clock = Clock()
+    service = LaneExitService(
+        tmp_path / "lane_exit.sqlite3",
+        config=_config(debounce_s=0.0),
+        clock=clock,
+        sender=sender,
+    )
+    worker = threading.Thread(target=lambda: service.record_exit(_exit("first")))
+    worker.start()
+    assert entered.wait(2)
+    second = service.record_exit(_exit("second", lane_id="lane-b"))
+    assert second["decision"] == "pending"
+    assert len(sent) == 1
+    release.set()
+    worker.join(2)
+    assert not worker.is_alive()
+    assert len(sent) == 2
+    assert json.loads(sent[1])["data"]["run_id"] == "second"
+
+
+def test_fast_exit_cooldown_and_quarantine(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path)
+    assert _post(client, _exit("fast-1", elapsed_s=10)).json()["decision"] == "fast_exit"
+    assert _post(client, _exit("healthy-early")).json()["decision"] == "cooldown"
+    clock.t += 119
+    assert _post(client, _exit("healthy-119")).json()["decision"] == "cooldown"
+    clock.t += 1
+    assert _post(client, _exit("healthy-120")).json()["decision"] == "woke"
+    assert len(sent) == 1
+
+    # A second consecutive fast exit (no healthy run between them) extends the lane cooldown to 4 minutes.
+    clock.t += 10
+    assert _post(client, _exit("fast-2", elapsed_s=1)).json()["decision"] == "fast_exit"
+    clock.t += 120
+    assert _post(client, _exit("fast-3", elapsed_s=1)).json()["decision"] == "fast_exit"
+    clock.t += 239
+    assert _post(client, _exit("cooldown-4m")).json()["decision"] == "cooldown"
+    clock.t += 1
+    assert _post(client, _exit("pool-still-paused", lane_id="lane-other")).json()["decision"] == "provider_pause"
+
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    burst = {"provider": "claude", "lane_id": "lane-q", "elapsed_s": 1}
+    assert _post(client, _exit("q1", **burst)).json()["decision"] == "fast_exit"
+    assert _post(client, _exit("q2", **burst)).json()["decision"] == "fast_exit"
+    assert _post(client, _exit("q3", **burst)).json()["decision"] == "fast_exit"
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers=headers).json()
+    assert metrics["quarantined_lanes"] == 1
+    assert metrics["breaker_trips"] >= 1
+    assert _post(client, _exit("q-blocked", provider="claude", lane_id="lane-q")).json()["decision"] == "quarantine"
+    cleared = client.post("/api/coordination/lane-exit/sweep", headers=headers)
+    assert cleared.json()["quarantines_cleared"] == 1
+    clock.t += 300  # provider-pool pause from the burst expires; sweep already cleared the lane latch
+    assert _post(client, _exit("q-after-sweep", provider="claude", lane_id="lane-q")).json()["decision"] == "woke"
+
+
+def test_healthy_run_clears_quarantine(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    burst = {"provider": "codex", "lane_id": "lane-h", "elapsed_s": 1}
+    for index in range(3):
+        assert _post(client, _exit(f"h{index}", **burst)).json()["decision"] == "fast_exit"
+    clock.t += 480
+    assert _post(client, _exit("h-ok", provider="codex", lane_id="lane-h")).json()["decision"] == "woke"
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers=headers).json()
+    assert metrics["quarantined_lanes"] == 0
+    assert len(sent) == 1
+
+
+def test_provider_pool_pause(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path)
+    assert _post(client, _exit("p1", lane_id="lane-a", elapsed_s=5)).json()["decision"] == "fast_exit"
+    clock.t += 30
+    assert _post(client, _exit("p2", lane_id="lane-b", elapsed_s=5)).json()["decision"] == "fast_exit"
+    paused = _post(client, _exit("p3", lane_id="lane-c", provider="grok"))
+    assert paused.json()["decision"] == "provider_pause"
+    other = _post(client, _exit("p4", lane_id="lane-d", provider="claude"))
+    assert other.json()["decision"] == "woke"
+    clock.t += 300
+    assert _post(client, _exit("p5", lane_id="lane-c", provider="grok")).json()["decision"] == "woke"
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert metrics["provider_pauses"] >= 1
+    assert len(sent) == 2
+
+
+def test_starvation_suppresses_until_ttl_or_clear(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    armed = client.post("/api/coordination/lane-exit/starved", json={"ttl_sec": 300}, headers=headers)
+    assert armed.status_code == 200
+    assert _post(client, _exit("hungry")).json()["decision"] == "starved"
+    clock.t += 30
+    assert _post(client, _exit("still-hungry")).json()["decision"] == "starved"
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers=headers).json()
+    assert metrics["starved_idle"]["count"] >= 1
+    assert metrics["starved_idle"]["median_s"] == pytest.approx(30.0)
+    cleared = client.post("/api/coordination/lane-exit/starved", json={"clear": True}, headers=headers)
+    assert cleared.status_code == 200
+    assert _post(client, _exit("fed")).json()["decision"] == "woke"
+    assert len(sent) == 1
+
+
+def test_sweep_clears_starvation(tmp_path: Path) -> None:
+    client, _service, _clock, _sent = _world(tmp_path)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    client.post("/api/coordination/lane-exit/starved", json={}, headers=headers)
+    assert _post(client, _exit("s1")).json()["decision"] == "starved"
+    client.post("/api/coordination/lane-exit/sweep", headers=headers)
+    assert _post(client, _exit("s2")).json()["decision"] == "woke"
+
+
+def test_wake_budget_degrades_to_sweep_only(tmp_path: Path) -> None:
+    client, _service, clock, sent = _world(tmp_path, wake_budget_per_hour=1)
+    assert _post(client, _exit("b1")).json()["decision"] == "woke"
+    dropped = _post(client, _exit("b2", lane_id="lane-b"))
+    assert dropped.json()["decision"] == "budget"
+    assert len(sent) == 1
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert metrics["wake_budget_drops"] == 1
+    clock.t += 3600
+    assert _post(client, _exit("b3", lane_id="lane-c")).json()["decision"] == "woke"
+
+
+def test_shadow_mode_logs_would_wake_without_posting(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    client, _service, _clock, sent = _world(tmp_path, shadow_mode=True)
+    with caplog.at_level(logging.INFO, logger="dashboard.lane_exit"):
+        body = _post(client, _exit("shadow")).json()
+    assert body["decision"] == "would_wake"
+    assert sent == []
+    assert "would-wake" in caplog.text
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers={"Authorization": f"Bearer {TOKEN}"}).json()
+    assert metrics["would_wakes"] == 1
+    assert metrics["wakes_sent"] == 0
+
+
+def test_kill_switch_accepts_and_never_wakes(tmp_path: Path) -> None:
+    client, _service, _clock, sent = _world(tmp_path, enabled=False)
+    body = _post(client, _exit("off"))
+    assert body.status_code == 200
+    assert body.json()["accepted"] is True
+    assert body.json()["decision"] == "kill_switch"
+    assert sent == []
+
+
+def test_webhook_503_is_retried_by_sweep_and_400_is_not(tmp_path: Path) -> None:
+    clock = Clock()
+    calls: list[int] = []
+
+    def sender(url: str, headers: dict[str, str], body: bytes) -> int:
+        calls.append(1)
+        return 503
+
+    service = LaneExitService(tmp_path / "a.sqlite3", config=_config(), clock=clock, sender=sender)
+    app = FastAPI()
+    app.dependency_overrides[get_service] = lambda: service
+    app.include_router(lane_exit.router)
+    client = TestClient(app)
+    assert _post(client, _exit("retry")).json()["decision"] == "webhook_unavailable"
+    client.post("/api/coordination/lane-exit/sweep", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert len(calls) == 2
+
+    calls.clear()
+
+    def reject(url: str, headers: dict[str, str], body: bytes) -> int:
+        calls.append(1)
+        return 400
+
+    service_bad = LaneExitService(tmp_path / "b.sqlite3", config=_config(), clock=clock, sender=reject)
+    app2 = FastAPI()
+    app2.dependency_overrides[get_service] = lambda: service_bad
+    app2.include_router(lane_exit.router)
+    client2 = TestClient(app2)
+    assert _post(client2, _exit("bad")).json()["decision"] == "webhook_rejected"
+    client2.post("/api/coordination/lane-exit/sweep", headers={"Authorization": f"Bearer {TOKEN}"})
+    assert len(calls) == 1
+
+
+def test_secrets_are_not_logged(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    client, _service, _clock, _sent = _world(tmp_path)
+    with caplog.at_level(logging.DEBUG, logger="dashboard.lane_exit"):
+        assert _post(client, _exit("logged")).status_code == 200
+    assert TOKEN not in caplog.text
+    assert SECRET not in caplog.text
+
+
+def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
+    client, service, clock, _sent = _world(tmp_path)
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    claim = {
+        "repo": "Runner_Dashboard",
+        "item_type": "issue",
+        "item_number": 4917,
+        "holder": "cursor",
+        "lane_id": "lane-a",
+        "run_id": "run-1",
+        "ttl_sec": 30,
+    }
+    first = client.post("/api/coordination/leases/claim", json=claim, headers=headers)
+    assert first.status_code == 200
+    other = dict(claim, holder="claude", run_id="run-2")
+    conflict = client.post("/api/coordination/leases/claim", json=other, headers=headers)
+    assert conflict.status_code == 409
+    renewed = client.post("/api/coordination/leases/claim", json=claim, headers=headers)
+    assert renewed.status_code == 200
+    listed = client.get("/api/coordination/leases", params={"repo": "Runner_Dashboard"}, headers=headers)
+    assert listed.status_code == 200
+    assert len(listed.json()["leases"]) == 1
+    released = client.post(
+        "/api/coordination/leases/release",
+        json={"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 4917, "holder": "cursor"},
+        headers=headers,
+    )
+    assert released.status_code == 204
+    assert client.post("/api/coordination/leases/claim", json=other, headers=headers).status_code == 200
+    wrong = client.post(
+        "/api/coordination/leases/release",
+        json={"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 4917, "holder": "cursor"},
+        headers=headers,
+    )
+    assert wrong.status_code == 409
+
+    clock.t += 31
+    takeover = dict(claim, holder="cursor", run_id="run-3", ttl_sec=30)
+    assert client.post("/api/coordination/leases/claim", json=takeover, headers=headers).status_code == 200
+    metrics = client.get("/api/coordination/lane-exit/metrics", headers=headers).json()
+    assert metrics["claim_collisions"] == 1
+
+    barrier = threading.Barrier(2)
+    results: list[int] = []
+
+    def race(holder: str) -> None:
+        barrier.wait(2)
+        try:
+            service.claim(
+                {
+                    "repo": "Runner_Dashboard",
+                    "item_type": "pr",
+                    "item_number": 10,
+                    "holder": holder,
+                    "lane_id": "lane-z",
+                    "run_id": holder,
+                    "ttl_sec": 60,
+                }
+            )
+            results.append(200)
+        except lane_exit.LeaseConflictError:
+            results.append(409)
+
+    threads = [threading.Thread(target=race, args=(name,)) for name in ("one", "two")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(2)
+    assert sorted(results) == [200, 409]

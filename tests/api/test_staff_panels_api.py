@@ -216,25 +216,56 @@ def test_presets_leave_out_providers_switched_off_on_this_node(
     assert "claude" in providers
 
 
-def _gemini_expert() -> dict[str, Any]:
-    return {**BODY, "experts": [{**BODY["experts"][0], "provider": "gemini"}, *BODY["experts"][1:]]}
+def _codex_expert() -> dict[str, Any]:
+    seat = {**BODY["experts"][0], "provider": "codex", "model": "gpt-6.2-astra"}
+    return {**BODY, "experts": [seat, *BODY["experts"][1:]]}
 
 
-def _gemini_moderator() -> dict[str, Any]:
-    return {**BODY, "moderator_provider": "gemini"}
+def _codex_moderator() -> dict[str, Any]:
+    return {**BODY, "moderator_provider": "codex"}
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("make_body", [_gemini_expert, _gemini_moderator], ids=["expert", "moderator"])
-def test_a_seat_on_a_disabled_provider_is_422_like_an_unknown_one(
+@pytest.mark.parametrize("make_body", [_codex_expert, _codex_moderator], ids=["expert", "moderator"])
+def test_a_disabled_provider_seat_starts_and_speaks_on_a_live_provider(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, make_body: Any
 ) -> None:
-    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "gemini")
+    """#4944: with codex off, the panel starts (202) and the pinned seat is recorded on claude or antigravity."""
+    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "codex")
+    seen: list[tuple[str, str]] = []
+
+    async def recording_runner(speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str) -> TurnOutcome:
+        seen.append((speaker.name, speaker.provider))
+        return await agreeing_runner(speaker, prompt, thread_id, message_id)
+
+    monkeypatch.setattr(staff_panels, "_turn_runner", lambda: recording_runner)
     res = client.post("/api/v1/staff/panels", json=make_body())
+    assert res.status_code == 202, res.text
+    result = _wait_done(client, res.json()["thread"]["id"])
+    assert result["status"] == "complete"
+    assert seen and all(provider != "codex" for _, provider in seen)
+    assert {provider for _, provider in seen} <= {"claude", "antigravity"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("make_body", [_codex_expert, _codex_moderator], ids=["expert", "moderator"])
+def test_a_disabled_provider_still_rejects_a_verified_subscription_panel(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, make_body: Any
+) -> None:
+    """#4223 x #4944: the opt-in no-substitution path keeps rejecting disabled seats, like unknown ones."""
+    monkeypatch.setenv("STAFF_DISABLED_PROVIDERS", "codex")
+    res = client.post("/api/v1/staff/panels", json={**make_body(), "require_verified_subscription": True})
     assert res.status_code == 422, res.text
     assert "disabled on this node" in res.text
-    monkeypatch.delenv("STAFF_DISABLED_PROVIDERS")
-    assert client.post("/api/v1/staff/panels", json=make_body()).status_code == 202
+    assert get_conversation_store().list_threads() == []
+
+
+@pytest.mark.unit
+def test_a_provider_without_read_only_chat_mode_is_still_422(client: TestClient) -> None:
+    experts = [{**BODY["experts"][0], "provider": "no-such-cli"}, *BODY["experts"][1:]]
+    res = client.post("/api/v1/staff/panels", json={**BODY, "experts": experts})
+    assert res.status_code == 422, res.text
+    assert "no read-only chat mode" in res.text
 
 
 @pytest.mark.unit

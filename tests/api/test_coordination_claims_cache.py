@@ -34,7 +34,7 @@ def client(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> TestClient:
 
 def test_get_claims_includes_cache_metadata(rm: FakeRM, client: TestClient) -> None:
     rm.respond("check_agent_claim", claim_status(False))
-    body = client.get("/api/coordination/claims?repo=Tools&issue=12").json()
+    body = client.get("/api/coordination/claims/live?repo=Tools&issue=12").json()
     assert body["available"] is True
     assert body["stale"] is False
     assert "as_of" in body
@@ -58,7 +58,7 @@ def test_concurrent_get_claims_one_subprocess(rm: FakeRM, client: TestClient, mo
     monkeypatch.setenv("CLAIMS_CHECK_REQUEST_BUDGET_SECONDS", "20")
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        futures = [pool.submit(client.get, "/api/coordination/claims?repo=Tools&issue=12") for _ in range(6)]
+        futures = [pool.submit(client.get, "/api/coordination/claims/live?repo=Tools&issue=12") for _ in range(6)]
         assert started.wait(timeout=2.0)
         gate.set()
         responses = [f.result(timeout=10.0) for f in as_completed(futures)]
@@ -78,7 +78,7 @@ def test_get_claims_503_with_retry_after(rm: FakeRM, client: TestClient, monkeyp
     cache_mod.reset()
     monkeypatch.setenv("CLAIMS_CHECK_REQUEST_BUDGET_SECONDS", "0.05")
 
-    resp = client.get("/api/coordination/claims?repo=Tools&issue=88")
+    resp = client.get("/api/coordination/claims/live?repo=Tools&issue=88")
     gate.set()
     assert resp.status_code == 503
     assert resp.headers.get("Retry-After") is not None
@@ -99,9 +99,9 @@ def test_post_claim_invalidates_cached_get(rm: FakeRM, client: TestClient, monke
     monkeypatch.setattr(cache_mod, "_loader", counting_loader)
     cache_mod.reset()
 
-    client.get("/api/coordination/claims?repo=Tools&issue=12")
-    client.get("/api/coordination/claims?repo=Tools&issue=12")
+    client.get("/api/coordination/claims/live?repo=Tools&issue=12")
+    client.get("/api/coordination/claims/live?repo=Tools&issue=12")
     assert loader_calls == 1
     client.post("/api/coordination/claims", json=_CLAIM, headers=_BOT)
-    client.get("/api/coordination/claims?repo=Tools&issue=12")
+    client.get("/api/coordination/claims/live?repo=Tools&issue=12")
     assert loader_calls == 2

@@ -139,4 +139,58 @@ describe("safeOpen", () => {
     expect(open).not.toHaveBeenCalled()
     expect(err).toHaveBeenCalled()
   })
+
+  it("keeps trusting a localhost origin that carries a port and path (#4939)", () => {
+    const open = vi.fn()
+    vi.stubGlobal("window", { ...window, open })
+    safeOpen("http://localhost:8321/path")
+    expect(open).toHaveBeenCalledWith(
+      "http://localhost:8321/path",
+      "_blank",
+      "noopener,noreferrer",
+    )
+    vi.unstubAllGlobals()
+  })
+
+  it("blocks a look-alike host that only starts with the localhost prefix (#4939)", () => {
+    const open = vi.fn()
+    const err = vi.spyOn(console, "error").mockImplementation(() => {})
+    vi.stubGlobal("window", { ...window, open })
+    safeOpen("http://localhost.evil.example")
+    expect(open).not.toHaveBeenCalled()
+    expect(err).toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it("blocks a URL that abuses localhost as userinfo (#4939)", () => {
+    const open = vi.fn()
+    vi.stubGlobal("window", { ...window, open })
+    safeOpen("http://localhost@evil.example/dashboard")
+    expect(open).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it("blocks a look-alike github host and keeps api.github.com trusted (#4939)", () => {
+    const open = vi.fn()
+    vi.stubGlobal("window", { ...window, open })
+    safeOpen("https://github.com.evil.example/org/repo")
+    expect(open).not.toHaveBeenCalled()
+    safeOpen("https://api.github.com/repos/org/repo")
+    expect(open).toHaveBeenCalledWith(
+      "https://api.github.com/repos/org/repo",
+      "_blank",
+      "noopener,noreferrer",
+    )
+    vi.unstubAllGlobals()
+  })
+
+  it("blocks non-HTTP schemes and relative paths (#4939)", () => {
+    const open = vi.fn()
+    vi.stubGlobal("window", { ...window, open })
+    safeOpen("javascript:alert(1)//http://localhost")
+    expect(open).not.toHaveBeenCalled()
+    safeOpen("/runs/local")
+    expect(open).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
 })

@@ -8,29 +8,29 @@
 
 ## Progress
 
-| ID       | Feature                                                            | Status  | Progress | Last change                                                                                     |
-| -------- | ------------------------------------------------------------------ | ------- | -------- | ----------------------------------------------------------------------------------------------- |
-| F1       | Fleet Monitoring and Machine Inventory                             | shipped | 100%     | Epic #1324; inventory gzip probe transport and PS 5.1 fallback (#4867)                          |
-| F2       | Operations Console and Unified Dispatch                            | shipped | 100%     | Epic #1325 (operations console)                                                                 |
-| F3       | Queue Health and Automated Job Reaper                              | shipped | 100%     | Stale queue detection and periodic reaper scripts on main                                       |
+| ID       | Feature                                                            | Status  | Progress | Last change                                                                                         |
+| -------- | ------------------------------------------------------------------ | ------- | -------- | --------------------------------------------------------------------------------------------------- |
+| F1       | Fleet Monitoring and Machine Inventory                             | shipped | 100%     | Epic #1324; inventory gzip probe transport and PS 5.1 fallback (#4867)                              |
+| F2       | Operations Console and Unified Dispatch                            | shipped | 100%     | Epic #1325 (operations console)                                                                     |
+| F3       | Queue Health and Automated Job Reaper                              | shipped | 100%     | Stale queue detection and periodic reaper scripts on main                                           |
 | F4       | Authentication and RBAC Perimeter                                  | shipped | 100%     | Fail closed on missing fleet token or intake signing key (#4851); personal-identity refusal (#4848) |
-| F5       | Staff Console Conversation Engine                                  | shipped | 100%     | Epic SC-B closed 2026-10-14 (#1348); chat child-env secret scrub (#4879)                        |
-| F6       | Barb Routing and Follow-Up Engine                                  | shipped | 100%     | Epic SC-C closed 2026-10-14 (#1349)                                                             |
-| F7       | Fleet Maintenance Automation                                       | shipped | 100%     | Epic SC-E closed 2026-10-14 (#1351); remote fleet_control hosts refused before dispatch (#4877) |
-| F8       | Staff Agent and Tooling APIs                                       | shipped | 100%     | Epic SC-F closed 2026-10-14 (#1352); per-model scorecard endpoint (#4585)                       |
-| F9       | Staff Console Shell and Navigation                                 | shipped | 100%     | Epic SC-D closed 2026-10-14 (#1350)                                                             |
-| F10      | UI Modernization and Legacy Pruning                                | shipped | 100%     | Epic SC-G closed 2026-10-14 (#1353); HTTP 410 stubs removed after 2026-11-23 sunset (#4649)     |
-| F11      | Code Requests and Proposals Pipeline                               | shipped | 100%     | Epic #1279 closed (#1432, #1443, #1456)                                                         |
-| F12      | Multi-Host Node Infrastructure                                     | shipped | 100%     | Epic #1258 closed; per-host 10 GiB disk scheduling floor (#4775)                                |
-| F13      | Projects and Fleet Stewardship                                     | shipped | 100%     | Epic #1248 closed (#1254)                                                                       |
-| F14      | Staff Hub Reliability and Watchdogs                                | shipped | 100%     | Epic SC-A closed (#1347); SIGTERM exits <5s (#4753); fail-closed exclusions store (#4881)        |
-| F15      | Maxwell Control Plane Proxy                                        | shipped | 100%     | See Decisions Needed: no Maxwell router remains in `backend/routers/`                           |
-| F16      | Fleet Coordination and Priorities                                  | shipped | 100%     | Claims webhook ingest + reconcile (#4781); read-only claims shadow compare (#4883)              |
-| F17      | Board Deliberation and Group Threads                               | shipped | 100%     | Epic #1339 closed (#1480, #1763, #1772)                                                         |
-| F18      | Offline Release Artifact Pipeline                                  | parked  | 15%      | Tracking #1085 closed 2026-08-27; no change this period                                         |
-| DV-#2613 | Security scanner: real scan-VM end-to-end validation               | parked  | -        | Deferred-validation record; see catalog                                                         |
-| DV-#2511 | Fleet-decision panel preset: live hub run with Barb turnover       | parked  | -        | Deferred-validation record; see catalog                                                         |
-| DV-#4312 | Per-runner resource shaping: live single-host go/no-go measurement | parked  | -        | Deferred-validation record added by #4834; see catalog                                          |
+| F5       | Staff Console Conversation Engine                                  | shipped | 100%     | Epic SC-B closed 2026-10-14 (#1348); chat child-env secret scrub (#4879)                            |
+| F6       | Barb Routing and Follow-Up Engine                                  | shipped | 100%     | Epic SC-C closed 2026-10-14 (#1349)                                                                 |
+| F7       | Fleet Maintenance Automation                                       | shipped | 100%     | Epic SC-E closed 2026-10-14 (#1351); remote fleet_control hosts refused before dispatch (#4877)     |
+| F8       | Staff Agent and Tooling APIs                                       | shipped | 100%     | Epic SC-F closed 2026-10-14 (#1352); per-model scorecard endpoint (#4585)                           |
+| F9       | Staff Console Shell and Navigation                                 | shipped | 100%     | Epic SC-D closed 2026-10-14 (#1350)                                                                 |
+| F10      | UI Modernization and Legacy Pruning                                | shipped | 100%     | Epic SC-G closed 2026-10-14 (#1353); HTTP 410 stubs removed after 2026-11-23 sunset (#4649)         |
+| F11      | Code Requests and Proposals Pipeline                               | shipped | 100%     | Epic #1279 closed (#1432, #1443, #1456)                                                             |
+| F12      | Multi-Host Node Infrastructure                                     | shipped | 100%     | Epic #1258 closed; per-host 10 GiB disk scheduling floor (#4775)                                    |
+| F13      | Projects and Fleet Stewardship                                     | shipped | 100%     | Epic #1248 closed (#1254)                                                                           |
+| F14      | Staff Hub Reliability and Watchdogs                                | shipped | 100%     | Epic SC-A closed (#1347); SIGTERM exits <5s (#4753); fail-closed exclusions store (#4881)           |
+| F15      | Maxwell Control Plane Proxy                                        | shipped | 100%     | See Decisions Needed: no Maxwell router remains in `backend/routers/`                               |
+| F16      | Fleet Coordination and Priorities                                  | shipped | 100%     | Claims webhook ingest + reconcile (#4781); read-only claims shadow compare (#4883)                  |
+| F17      | Board Deliberation and Group Threads                               | shipped | 100%     | Epic #1339 closed (#1480, #1763, #1772)                                                             |
+| F18      | Offline Release Artifact Pipeline                                  | parked  | 15%      | Tracking #1085 closed 2026-08-27; no change this period                                             |
+| DV-#2613 | Security scanner: real scan-VM end-to-end validation               | parked  | -        | Deferred-validation record; see catalog                                                             |
+| DV-#2511 | Fleet-decision panel preset: live hub run with Barb turnover       | parked  | -        | Deferred-validation record; see catalog                                                             |
+| DV-#4312 | Per-runner resource shaping: live single-host go/no-go measurement | parked  | -        | Deferred-validation record added by #4834; see catalog                                              |
 
 ## Blockers
 

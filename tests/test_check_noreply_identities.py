@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+import scripts.check_noreply_identities as noreply_identities
 from scripts.check_noreply_identities import (
     check_range,
     load_allowlist,
@@ -24,9 +25,12 @@ GENERAL_EMAIL = "289268526+d-sorggeneralagent[bot]@users.noreply.github.com"
 CLAUDE_EMAIL = "289268093+d-sorgclaudeagent[bot]@users.noreply.github.com"
 # Merge of #4754 (bb33f51) was authored by this app and failed merge_group run 46241490487.
 RUNNER_DASHBOARD_EMAIL = "275798569+d-sorg-runner-dashboard[bot]@users.noreply.github.com"
+OPENBOT_EMAIL = "335604065+openbotgit[bot]@users.noreply.github.com"
 UNNUMBERED_CURSOR = "d-sorgcursoragent[bot]@users.noreply.github.com"
 UNNUMBERED_GEMINI = "d-sorggeminiagent[bot]@users.noreply.github.com"
 UNKNOWN_EMAIL = "106227221+derHoizer@users.noreply.github.com"
+MISMATCHED_CLAUDE = "289268526+d-sorgclaudeagent[bot]@users.noreply.github.com"
+PUBLISHED_UNREWRITABLE = "ffa9dd720bc8e9508fb54f3177fe65fdbc5babd9"  # pragma: allowlist secret
 
 
 def test_allowlisted_numbered_noreply_passes() -> None:
@@ -41,6 +45,16 @@ def test_runner_dashboard_merge_bot_passes_noreply_guard() -> None:
     d-sorg-runner-dashboard[bot], which then failed Main CI auto-release.
     """
     assert validate_noreply_email(RUNNER_DASHBOARD_EMAIL, ALLOWLIST) is None
+
+
+def test_openbot_co_author_passes_noreply_guard() -> None:
+    """Co-author trailers written by the OpenBot app must not fail the guard.
+
+    PR #4971 commit 519bef5 was rejected on this address. GitHub resolves login
+    ``openbotgit[bot]`` to id 335604065 with type Bot, the same app the
+    allowlist already carries under the bare ``openbotgit`` spelling.
+    """
+    assert validate_noreply_email(OPENBOT_EMAIL, ALLOWLIST) is None
 
 
 def test_unnumbered_noreply_fails() -> None:
@@ -208,3 +222,29 @@ def test_allowlisted_commit_range_passes(tmp_path: Path) -> None:
         author_email=GENERAL_EMAIL,
     )
     assert check_range(repo, base, _rev(repo), ALLOWLIST) == []
+
+
+def test_published_unrewriteable_commit_is_the_4900_merge() -> None:
+    """Branch rules reject force-push, so this published SHA cannot be rewritten."""
+    assert noreply_identities.UNREWRITABLE_COMMITS == frozenset({PUBLISHED_UNREWRITABLE})
+
+
+def test_unrewriteable_sha_skips_only_that_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The mismatched address still fails on every commit except the published SHA."""
+    repo = tmp_path / "grandfather"
+    _init_repo(repo)
+    base = _seed(repo)
+    (repo / "f").write_text("b\n", encoding="utf-8")
+    _git(repo, "add", "f")
+    _commit(repo, "published mismatch", author_email=MISMATCHED_CLAUDE)
+    published = _rev(repo)
+    monkeypatch.setattr(noreply_identities, "UNREWRITABLE_COMMITS", frozenset({published}))
+    assert check_range(repo, base, published, ALLOWLIST) == []
+
+    (repo / "f").write_text("c\n", encoding="utf-8")
+    _git(repo, "add", "f")
+    _commit(repo, "later mismatch", author_email=MISMATCHED_CLAUDE)
+    later = _rev(repo)
+    violations = check_range(repo, base, later, ALLOWLIST)
+    assert {item.commit for item in violations} == {later}
+    assert {item.field for item in violations} == {"author email", "committer email"}
