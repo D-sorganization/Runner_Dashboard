@@ -1,8 +1,12 @@
 <#
-fleet-cli-inventory.ps1 - Fast, truthful live inventory of active and newly-offline headless CLI lanes
+fleet-cli-session-inventory.ps1 - Fast, truthful live inventory of active and newly-offline headless CLI lanes
 across the hosts in the fleet host table (documented example names by default).
 Verifies real process ownership + session.log liveness (never fooled by stale/reused PIDs).
 Persists last-seen active set to fleet-cli-inventory-last.json to flag offline transitions immediately.
+#4968 follow-up: the probe answers with a {rows, skips} envelope, every session file is read
+FileShare.ReadWrite, and every swallowed failure (live session without/with unreadable/invalid
+state file, empty or envelope-less payload, non-zero exit) lands in probe_warnings — a partial
+probe can never report "0 Desk lanes" and refresh the snapshot.
 #>
 param(
     [switch]$Json,
@@ -70,6 +74,7 @@ function Read-TailFast([string]$path, [int]$maxBytes = 8192) {
 }
 
 $rows = New-Object System.Collections.Generic.List[object]
+$skips = New-Object System.Collections.Generic.List[string]
 if (Test-Path $root) {
     $liveDirs = @()
     $seenNames = @{}
@@ -86,11 +91,15 @@ if (Test-Path $root) {
     foreach ($dir in $dirs) {
         $sf = Join-Path $dir.FullName 'state.json'
         if (-not [System.IO.File]::Exists($sf)) { $sf = Join-Path $dir.FullName 'meta.json' }
-        if (-not [System.IO.File]::Exists($sf)) { continue }
+        if (-not [System.IO.File]::Exists($sf)) {
+            # A live PID claims this session but its state file vanished — a lane drop, not noise.
+            if ($liveSidPids.ContainsKey($dir.Name)) { $skips.Add("$($dir.Name): live session has no state file") }
+            continue
+        }
         $rawJson = Read-AllTextShared $sf
-        if (-not $rawJson) { continue }
+        if (-not $rawJson) { $skips.Add("$($dir.Name): state file unreadable (shared open failed)"); continue }
         $st = $null
-        try { $st = $rawJson | ConvertFrom-Json } catch { continue }
+        try { $st = $rawJson | ConvertFrom-Json } catch { $skips.Add("$($dir.Name): state JSON invalid"); continue }
         $sid = if ($st.session_id) { [string]$st.session_id } else { $dir.Name }
         $pidInt = 0
         if ($st.pid) { [void][int]::TryParse([string]$st.pid, [ref]$pidInt) }
@@ -126,11 +135,14 @@ if (Test-Path $root) {
                 $jp = Join-Path $dir.FullName $jf
                 if ([System.IO.File]::Exists($jp)) {
                     try {
-                        $obj = [System.IO.File]::ReadAllText($jp) | ConvertFrom-Json
-                        $obj | Add-Member -NotePropertyName status -NotePropertyValue 'exited' -Force
-                        if (-not $obj.stopped_at) { $obj | Add-Member -NotePropertyName stopped_at -NotePropertyValue $reconciledAt -Force }
-                        $obj | Add-Member -NotePropertyName reconciled_by -NotePropertyValue 'fleet-cli-inventory' -Force
-                        [System.IO.File]::WriteAllText($jp, ($obj | ConvertTo-Json -Depth 4), [System.Text.Encoding]::UTF8)
+                        $rawObj = Read-AllTextShared $jp
+                        $obj = if ($rawObj) { $rawObj | ConvertFrom-Json } else { $null }
+                        if ($null -ne $obj) {
+                            $obj | Add-Member -NotePropertyName status -NotePropertyValue 'exited' -Force
+                            if (-not $obj.stopped_at) { $obj | Add-Member -NotePropertyName stopped_at -NotePropertyValue $reconciledAt -Force }
+                            $obj | Add-Member -NotePropertyName reconciled_by -NotePropertyValue 'fleet-cli-inventory' -Force
+                            [System.IO.File]::WriteAllText($jp, ($obj | ConvertTo-Json -Depth 4), [System.Text.Encoding]::UTF8)
+                        }
                     } catch {}
                 }
             }
@@ -158,12 +170,16 @@ if (Test-Path $root) {
             }
         }
         $focus = ""
-        $pf = Join-Path $dir.FullName 'prompt.txt'
-        if ($alive -and [System.IO.File]::Exists($pf)) {
-            $nextIsFocus = $false
-            foreach ($pl in [System.IO.File]::ReadLines($pf)) {
-                if ($nextIsFocus) { $focus = $pl.Trim(); break }
-                if ($pl -eq "OPERATOR FOCUS:") { $nextIsFocus = $true }
+        if ($alive) {
+            # Shared read: an unshared ReadLines here threw while the launcher held
+            # prompt.txt and aborted the loop body — dropping the live lane's row.
+            $promptRaw = Read-AllTextShared (Join-Path $dir.FullName 'prompt.txt')
+            if ($promptRaw) {
+                $nextIsFocus = $false
+                foreach ($pl in ($promptRaw -split "`r?`n")) {
+                    if ($nextIsFocus) { $focus = $pl.Trim(); break }
+                    if ($pl -eq "OPERATOR FOCUS:") { $nextIsFocus = $true }
+                }
             }
         }
         $focus = ($focus -replace '[\x00-\x1f\x7f]', ' ').Trim()
@@ -182,7 +198,9 @@ if (Test-Path $root) {
         })
     }
 }
-$rows | ConvertTo-Json -Depth 3 -Compress
+# .ToArray(): the 5.1 PSObject adapter throws "Argument types do not match" on
+# @(List[pscustomobject]) — a silent total lane drop under SilentlyContinue (#4968).
+@{ rows = $rows.ToArray(); skips = $skips.ToArray() } | ConvertTo-Json -Depth 3 -Compress
 '@.Replace('__HOURS__', [string]$LookbackHours)
 
 function Start-BoundedProbe {
@@ -260,17 +278,29 @@ foreach ($j in $jobs) {
     $out = $j.stdoutTask.GetAwaiter().GetResult()
     $err = $j.stderrTask.GetAwaiter().GetResult()
     $trimmed = if ($out) { $out.Trim() } else { "" }
-    if ($j.proc.ExitCode -ne 0 -and -not $trimmed) {
+    # Fail closed: a non-zero exit truncates the row list mid-scan, so its partial
+    # payload may under-report lanes; warn even when some JSON came back (#4968).
+    if ($j.proc.ExitCode -ne 0) {
         $errBrief = ($err -replace '\s+', ' ').Trim()
         if ($errBrief.Length -gt 80) { $errBrief = $errBrief.Substring(0, 80) }
         $probeWarnings += "$($j.label): probe failed (exit=$($j.proc.ExitCode)) $errBrief"
-    } elseif ($trimmed) {
+    }
+    if ($trimmed) {
         $parsed = $null
         $parseErr = ""
         try { $parsed = $trimmed | ConvertFrom-Json } catch { $parsed = $null; $parseErr = $_.Exception.Message }
         if ($parseErr) {
             $probeWarnings += "$($j.label): invalid JSON from probe ($parseErr)"
-        } elseif ($parsed -is [Array]) { $allRows += $parsed } elseif ($parsed) { $allRows += @($parsed) }
+        } elseif ($null -eq $parsed -or $null -eq $parsed.PSObject.Properties['rows']) {
+            $probeWarnings += "$($j.label): probe payload lacks rows envelope"
+        } else {
+            $allRows += @($parsed.rows)
+            foreach ($sk in @($parsed.skips)) {
+                if ($sk) { $probeWarnings += "$($j.label): session excluded from probe ($sk)" }
+            }
+        }
+    } elseif ($j.proc.ExitCode -eq 0) {
+        $probeWarnings += "$($j.label): empty probe payload (exit=0)"
     }
 }
 
