@@ -20512,7 +20512,7 @@
     },
     "/api/remediation/ci-fix/dispatch": {
       "post": {
-        "description": "Launch a capped CI-fix session for an open pull request through the staff dispatch path.\n\n409 while another CI-fix session holds the PR; 501 when the routed provider is not\ninstalled on this node (nothing is launched and the lock is released).",
+        "description": "Launch a capped CI-fix session for an open pull request through the staff dispatch path.\n\n409 while another CI-fix session holds the PR or when a branch sync is refused (#4965:\nnever a draft PR, only a live conflict or a queue-eviction proof); 501 when the routed\nprovider is not installed on this node (nothing is launched and the lock is released).",
         "operationId": "dispatch_ci_fix_endpoint_api_remediation_ci_fix_dispatch_post",
         "requestBody": {
           "content": {
