@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hmac
 import os
 import re
 import sqlite3
@@ -21,6 +20,8 @@ from identity import (
     _resolve_principal_optional,
     auth_cookie,
     auth_header,
+    fleet_bearer_matches,
+    hub_fleet_token_configured,
     require_principal,
     require_scope,
 )
@@ -93,13 +94,11 @@ def require_library_peer(
             status_code=403,
             detail={"error": "Fleet authorization failed", "required_scope": "fleet.read", "principal": prin.id},
         )
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if hub_token and header_token and header_token.startswith("Bearer "):
-        if hmac.compare_digest(header_token[7:], hub_token):
-            return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+    if fleet_bearer_matches(header_token):
+        return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
     if _loopback_auth_enabled() and _is_loopback_request(request):
         return _loopback_principal()
-    if not hub_token:
+    if not hub_fleet_token_configured():
         raise HTTPException(status_code=503, detail="Fleet token not configured")
     raise HTTPException(status_code=401, detail="Fleet authentication required")
 

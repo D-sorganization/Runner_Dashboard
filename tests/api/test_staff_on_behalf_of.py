@@ -381,3 +381,50 @@ def test_forwarded_dispatch_with_tailscale_principal_and_fleet_bearer_preserves_
     dispatch_entry = next(e for e in audit_store.list_entries(limit=10) if e.action == "dispatch")
     assert dispatch_entry.principal == "fleet-peer"
     assert dispatch_entry.on_behalf_of == "agent-codex-hands"
+
+
+# ── 4. Fleet bearer compare is trim-consistent with the outbound header (#4850) ─
+
+
+@pytest.mark.unit
+def test_hub_fleet_bearer_accepts_the_trimmed_outbound_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A padded ``HUB_FLEET_TOKEN`` must still authenticate the bearer it sends.
+
+    ``fleet_auth_headers`` strips the token before putting it on the wire, so a
+    raw compare here would reject the hub's own outbound bearer.
+    """
+    padded = "  test-fleet-token  "  # pragma: allowlist secret
+    monkeypatch.setenv("HUB_FLEET_TOKEN", padded)
+
+    assert fleet_mod.hub_fleet_bearer_authenticated("Bearer test-fleet-token") is True
+
+
+@pytest.mark.unit
+def test_hub_fleet_bearer_accepts_a_padded_inbound_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Trimming is symmetric: padding on the presented bearer is ignored."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-fleet-token")  # pragma: allowlist secret
+
+    assert fleet_mod.hub_fleet_bearer_authenticated("Bearer  test-fleet-token ") is True
+
+
+@pytest.mark.unit
+def test_hub_fleet_bearer_whitespace_only_token_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whitespace-only ``HUB_FLEET_TOKEN`` is unset, so no bearer authenticates."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "   ")
+    attacker = "Bearer    "
+
+    assert fleet_mod.hub_fleet_bearer_authenticated(attacker) is False
+
+
+@pytest.mark.unit
+def test_hub_fleet_bearer_rejects_unauthenticated_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Negative control: the trim must not degrade into an accept-all compare."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-fleet-token")  # pragma: allowlist secret
+
+    assert fleet_mod.hub_fleet_bearer_authenticated("Bearer wrong-token") is False
+    assert fleet_mod.hub_fleet_bearer_authenticated("Basic dXNlcjpwYXNz") is False
+    assert fleet_mod.hub_fleet_bearer_authenticated("Bearer ") is False
+    assert fleet_mod.hub_fleet_bearer_authenticated(None) is False
+
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    assert fleet_mod.hub_fleet_bearer_authenticated("Bearer test-fleet-token") is False

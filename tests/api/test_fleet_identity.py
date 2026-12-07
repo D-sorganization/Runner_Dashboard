@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from fleet_test_auth import fleet_read_headers
 
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
@@ -121,7 +122,7 @@ def test_get_fleet_identity_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MACHINE_ROLE", "node")
     monkeypatch.setattr(mr, "load_machine_registry", lambda: _SAMPLE_REGISTRY)
 
-    client = TestClient(app)
+    client = TestClient(app, headers=fleet_read_headers(monkeypatch))
     resp = client.get("/api/fleet/identity")
     assert resp.status_code == 200
     data = resp.json()
@@ -141,7 +142,7 @@ def test_get_fleet_identity_unregistered(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setenv("MACHINE_ROLE", "node")
     monkeypatch.setattr(mr, "load_machine_registry", lambda: _SAMPLE_REGISTRY)
 
-    client = TestClient(app)
+    client = TestClient(app, headers=fleet_read_headers(monkeypatch))
     resp = client.get("/api/fleet/identity")
     assert resp.status_code == 200
     data = resp.json()
@@ -182,7 +183,7 @@ def test_get_fleet_nodes_does_not_proxy_to_hub(monkeypatch: pytest.MonkeyPatch) 
     proxy_mock = AsyncMock(return_value={"nodes": [{"name": "node-a", "is_local": True}]})
     monkeypatch.setattr(proxy_utils, "proxy_to_hub", proxy_mock)
 
-    client = TestClient(app)
+    client = TestClient(app, headers=fleet_read_headers(monkeypatch))
     resp = client.get("/api/fleet/nodes")
     assert resp.status_code == 200
     data = resp.json()

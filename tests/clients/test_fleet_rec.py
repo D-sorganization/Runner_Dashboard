@@ -137,6 +137,7 @@ def test_bounded_local_spool_emits_overflow_gap_and_replays_on_reconnect(
     assert {"session_start", "OverflowGap", "chunk", "session_end"}.issubset(sent_kinds)
 
 
+@pytest.mark.requires_posix
 def test_real_pty_preserves_interactivity_tty_and_exit_code() -> None:
     captured: list[bytes] = []
     py = "import os,sys;l=sys.stdin.readline().strip();print(f'TTY={os.isatty(0)},{os.isatty(1)} GOT={l}');sys.exit(19)"

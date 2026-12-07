@@ -353,7 +353,7 @@ async def test_system_metrics_snapshot_exposes_host_volume_unconflated() -> None
 
 
 @pytest.mark.asyncio
-async def test_fleet_status_serialization_with_host_volume() -> None:
+async def test_fleet_status_serialization_with_host_volume(monkeypatch: pytest.MonkeyPatch) -> None:
     """GET /api/fleet/status includes host_volume and flags scheduling inhibition when critical."""
     from httpx import ASGITransport, AsyncClient
     from server import app
@@ -374,6 +374,7 @@ async def test_fleet_status_serialization_with_host_volume() -> None:
         "reasons": ["Host volume F: free space 2.0% is below hard floor 5.0%"],
     }
 
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-key")
     headers = {
         "Authorization": "Bearer test-key",
         "X-Requested-With": "XMLHttpRequest",

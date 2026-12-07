@@ -26,7 +26,9 @@ def test_file_verification_posts_exact_content_and_sets_exit_status(
 ) -> None:
     path = tmp_path / "document.md"
     content = "# Claim\n\nCitation evidence in Unicode: λ.\n"
-    path.write_text(content, encoding="utf-8")
+    # fleetctl opens the document with newline="" and posts the exact on-disk text,
+    # so the fixture must not let the platform translate \n on write.
+    path.write_text(content, encoding="utf-8", newline="")
     calls: list[dict[str, Any]] = []
 
     def request(method: str, route: str, **kwargs: Any) -> dict[str, Any]:

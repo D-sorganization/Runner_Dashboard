@@ -358,7 +358,8 @@ def test_get_queue_merge_settings_route(monkeypatch: pytest.MonkeyPatch, sample_
 
     app = FastAPI()
     app.include_router(queue.router)
-    client = TestClient(app)
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "test-key")
+    client = TestClient(app, headers={"Authorization": "Bearer test-key"})
 
     # Monkeypatch fleet:merge_settings cache
     mock_report = {

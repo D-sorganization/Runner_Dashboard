@@ -43,6 +43,12 @@ an unset token fails closed, and an unauthenticated tailnet caller receives
 routes, set `HUB_FLEET_TOKEN` on the hub (and on every spoke, so their proxied
 calls carry it).
 
+**Token whitespace (#4850).** Both sides of the compare trim the token: the hub
+strips surrounding whitespace before the constant-time compare, and intra-fleet
+callers — proxied reads plus the hub's peer-status probes — send the trimmed
+bearer. A whitespace-only value counts as unset, so a blank `Bearer ` can never
+authenticate as a fleet peer.
+
 > Currently gated: `GET /api/fleet/status`. Additional hub-reachable read routes
 > are being brought under the same dependency; see issue #924 for the structural
 > "all `/api/*` routes authenticated" follow-up.

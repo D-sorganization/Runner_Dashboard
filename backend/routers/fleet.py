@@ -36,6 +36,7 @@ from identity import require_fleet_peer  # issue #922 — intra-fleet auth gate
 from machine_registry import load_machine_registry
 from node_auto_deploy_status import read_auto_deploy_fleet_status
 from proxy_utils import (
+    fleet_auth_headers,
     proxy_to_hub,
     should_mark_hub_circuit_degraded,
     should_proxy_fleet_to_hub,
@@ -165,7 +166,7 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
         single_key = False
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.get(peer_url, timeout=_node_probe_timeout())
+            resp = await client.get(peer_url, timeout=_node_probe_timeout(), headers=fleet_auth_headers())
             if resp.status_code == 200:
                 payload = resp.json()
                 if single_key and isinstance(payload, dict):

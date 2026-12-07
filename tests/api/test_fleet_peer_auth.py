@@ -5,9 +5,13 @@ spokes sent into the void — the hub never validated it, and proxied fleet-read
 routes had no auth dependency at all, so the fleet trust boundary did not exist
 in code.
 
-`require_fleet_peer` enforces: when HUB_FLEET_TOKEN is set, a caller must present
-either a valid principal OR `Authorization: Bearer <HUB_FLEET_TOKEN>` (constant-
-time compare); when the token is unset, fleet reads stay tailnet-public.
+`require_fleet_peer` enforces the #4851 policy split: when HUB_FLEET_TOKEN is
+set, a caller must present either a valid principal, `Authorization: Bearer
+<HUB_FLEET_TOKEN>` (constant-time compare), or an enabled loopback GET; when the
+token is unset, non-coordination fleet telemetry stays tailnet-public while
+coordination reads (`require_coordination_reader`) fail closed with 401.
+Surrounding whitespace on the token is ignored on both sides of the compare, and
+a whitespace-only token is unset (#4850).
 """
 
 from __future__ import annotations
@@ -15,6 +19,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -26,7 +31,7 @@ if str(_BACKEND) not in sys.path:
 os.environ.setdefault("DASHBOARD_API_KEY", "test-key")
 
 from fastapi import HTTPException  # noqa: E402
-from identity import Principal, require_fleet_peer  # noqa: E402
+from identity import Principal, require_coordination_reader, require_fleet_peer  # noqa: E402
 
 
 def _request(*, session: dict | None = None) -> MagicMock:
@@ -35,13 +40,95 @@ def _request(*, session: dict | None = None) -> MagicMock:
     return req
 
 
-# ── No token configured → tailnet-public (no-op) ─────────────────────────────
+# ── No token configured → #4851 split: telemetry tailnet-public, coordination fail-closed ──
 
 
 def test_no_token_configured_allows_anonymous(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4851 policy: unset fleet token keeps non-coordination telemetry tailnet-public."""
     monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
     label = require_fleet_peer(_request(), header_token=None)
     assert label == "anonymous:tailnet"
+
+
+def test_no_token_configured_coordination_reader_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4850/#4851: coordination reads are not tailnet-public telemetry; unset token → 401."""
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    with pytest.raises(HTTPException) as exc:
+        require_coordination_reader(_request(), header_token=None, cookie_token=None)
+    assert exc.value.status_code == 401
+
+
+def test_no_token_configured_blank_bearer_never_authenticates_as_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`Bearer ` with an empty token must never match as an authenticated fleet peer."""
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    label = require_fleet_peer(_request(), header_token="Bearer ", cookie_token=None)
+    assert label != "fleet-peer"
+
+
+def test_padded_fleet_token_authenticates_outgoing_bearer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Peer probes send ``fleet_auth_headers()``; the gate must accept that header.
+
+    A token with surrounding whitespace is stripped before it is placed on the
+    wire. Comparing that header to the raw environment value returns 401 and
+    the hub marks the peer pool offline.
+    """
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "  the-fleet-token  ")  # pragma: allowlist secret
+    from identity import require_orchestrator_peer, require_scope
+    from proxy_utils import fleet_auth_headers
+
+    headers = fleet_auth_headers()
+    assert headers == {"Authorization": "Bearer the-fleet-token"}
+    header = headers["Authorization"]
+    assert require_fleet_peer(_request(), header_token=header, cookie_token=None) == "fleet-peer"
+    assert require_coordination_reader(_request(), header_token=header, cookie_token=None) == "fleet-peer"
+    assert require_orchestrator_peer(_request(), header_token=header) == "fleet-peer"
+
+    req = _request()
+    req.app.dependency_overrides = {}
+    req.session = {}
+    principal = require_scope("fleet.read")(req, header_token=header, cookie_token=None)
+    assert principal.id == "fleet-peer"
+
+
+def test_whitespace_only_fleet_token_is_treated_as_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A whitespace-only token is unset: telemetry follows the unset split, and a
+    blank bearer still cannot authenticate as a fleet peer."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "   ")
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    from proxy_utils import fleet_auth_headers
+
+    assert fleet_auth_headers() == {}
+    for header in (None, "Bearer ", "Bearer    "):
+        assert require_fleet_peer(_request(), header_token=header, cookie_token=None) == "anonymous:tailnet"
+        with pytest.raises(HTTPException) as exc:
+            require_coordination_reader(_request(), header_token=header, cookie_token=None)
+        assert exc.value.status_code == 401
+
+
+def test_no_token_configured_accepts_authenticated_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    import identity
+
+    prin = Principal(id="alice", type="human", name="Alice", roles=["operator"])
+    monkeypatch.setitem(identity.identity_manager.principals, "alice", prin)
+    monkeypatch.setattr(identity.sm, "touch_session", lambda sid: True)
+
+    req = _request(session={"principal_id": "alice", "session_id": "sess1"})
+    label = require_fleet_peer(req, header_token=None)
+    assert label == "principal:alice"
+
+
+def test_no_token_configured_accepts_enabled_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.setenv("DASHBOARD_LOOPBACK_AUTH", "1")
+    req = _request()
+    req.method = "GET"
+    req.client = SimpleNamespace(host="127.0.0.1")
+    label = require_fleet_peer(req, header_token=None, cookie_token=None)
+    assert label == "principal:__loopback__"
 
 
 # ── Token configured → unauthenticated caller rejected ───────────────────────
@@ -59,6 +146,15 @@ def test_token_configured_rejects_wrong_token(monkeypatch: pytest.MonkeyPatch) -
     with pytest.raises(HTTPException) as exc:
         require_fleet_peer(_request(), header_token="Bearer wrong-token")
     assert exc.value.status_code == 401
+
+
+def test_token_configured_coordination_reader_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """With a token set, an unauthenticated coordination read is rejected too."""
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "the-fleet-token")  # pragma: allowlist secret
+    for header in (None, "Bearer ", "Bearer wrong-token"):
+        with pytest.raises(HTTPException) as exc:
+            require_coordination_reader(_request(), header_token=header, cookie_token=None)
+        assert exc.value.status_code == 401
 
 
 # ── Token configured → correct fleet token accepted ──────────────────────────
@@ -160,4 +256,27 @@ def test_fleet_status_route_accepts_fleet_token(monkeypatch: pytest.MonkeyPatch)
     resp = client.get("/api/fleet/status", headers={"Authorization": "Bearer the-fleet-token"})
     # Not 401/403 — the auth gate passed (handler may still 5xx on gh calls in
     # this minimal harness, but the perimeter is what we assert).
+    assert resp.status_code not in (401, 403)
+
+
+def test_fleet_status_route_allows_anonymous_when_token_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#4851 policy at the route level: unset HUB_FLEET_TOKEN keeps telemetry
+    tailnet-public (not 401); single-node hubs keep answering peer fan-out."""
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+    monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
+    monkeypatch.setenv("MACHINE_ROLE", "hub")
+
+    import routers.fleet as fleet_mod
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from starlette.middleware.sessions import SessionMiddleware
+
+    app = FastAPI()
+    app.add_middleware(SessionMiddleware, secret_key="test-secret-key")  # pragma: allowlist secret
+    app.include_router(fleet_mod.router)
+    client = TestClient(app, raise_server_exceptions=False)
+
+    resp = client.get("/api/fleet/status")
+    # The gate passed; the handler may still 5xx on gh calls in this minimal
+    # harness, but it must not answer 401/403.
     assert resp.status_code not in (401, 403)

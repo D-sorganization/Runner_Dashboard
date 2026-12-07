@@ -11,15 +11,18 @@ import os
 import time
 from typing import Any
 
+from identity import fleet_bearer_matches
+
 log = logging.getLogger("dashboard.staff.on_behalf_of")
 
 
 def hub_fleet_bearer_authenticated(header_token: str | None) -> bool:
-    """True when ``Authorization`` presents the configured ``HUB_FLEET_TOKEN`` (#4025)."""
-    hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-    if not hub_token or not header_token or not header_token.startswith("Bearer "):
-        return False
-    return hmac.compare_digest(header_token[7:], hub_token)
+    """True when ``Authorization`` presents the configured ``HUB_FLEET_TOKEN`` (#4025).
+
+    Delegates to the shared trim-consistent compare so this trusted-forwarder gate
+    cannot disagree with ``require_fleet_peer`` about the same bearer (#4850).
+    """
+    return fleet_bearer_matches(header_token)
 
 
 def _signing_key(secret: str | None) -> str | None:

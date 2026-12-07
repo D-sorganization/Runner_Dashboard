@@ -9,8 +9,6 @@ bearer on dispatch: even with ``DASHBOARD_LOOPBACK_AUTH=1``, callers must send
 from __future__ import annotations
 
 import functools
-import hmac
-import os
 from collections.abc import Callable
 
 from fastapi import Depends, HTTPException, Request
@@ -19,6 +17,7 @@ from identity import (
     _resolve_principal_optional,
     auth_cookie,
     auth_header,
+    fleet_bearer_matches,
     principal_has_scope,
     require_principal,
 )
@@ -51,17 +50,14 @@ def require_staff_run_dispatch() -> Callable[..., Principal]:
                     },
                 )
 
-        hub_token = os.environ.get("HUB_FLEET_TOKEN", "")
-        if hub_token and header_token and header_token.startswith("Bearer "):
-            if hmac.compare_digest(header_token[7:], hub_token):
-                prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
-                if principal_has_scope(prin, _DISPATCH_SCOPE):
-                    return prin
+        if fleet_bearer_matches(header_token):
+            prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+            if principal_has_scope(prin, _DISPATCH_SCOPE):
+                return prin
 
         prin = _resolve_principal_optional(request, header_token)
-        if prin is None and hub_token and header_token and header_token.startswith("Bearer "):
-            if hmac.compare_digest(header_token[7:], hub_token):
-                prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
+        if prin is None and fleet_bearer_matches(header_token):
+            prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
 
         if prin is None:
             raise HTTPException(status_code=401, detail="Authentication required")
