@@ -80,6 +80,10 @@ class CIFixStaleHeadError(Exception):
     """The failing workflow run's head SHA does not match the PR's current head (#4273)."""
 
 
+class BranchSyncRefusedError(Exception):
+    """A caller-requested branch sync is not admitted: draft, or no conflict/eviction evidence (#4965)."""
+
+
 class CIFixDispatchRequest(BaseModel):
     """Flat, validated input of one CI-fix dispatch (DbC for ``POST /dispatch`` and the webhook)."""
 
@@ -152,6 +156,42 @@ def _queue_note(repo: str, pr_number: int) -> str:
     )
 
 
+def branch_sync_admission(*, draft: bool, mergeable_state: str) -> str:
+    """Why the orchestrator must not sync this PR's branch; ``""`` when a sync is admitted (#4965).
+
+    Pre: ``mergeable_state`` is GitHub's REST ``mergeable_state`` for the current head
+    (``""`` when GitHub has not computed it yet).
+    Post: a draft is never admitted, even with a live conflict; a ready PR is admitted only on a
+    live conflict; anything else fails closed, so "keep it fresh" branch churn never dispatches.
+    A merge-queue eviction is admitted by its caller, which holds the dequeue proof.
+    """
+    if draft:
+        return "draft_pr_forbidden: never sync a draft PR's branch (mark the PR ready first)"
+    if str(mergeable_state).strip().lower() == "dirty":
+        return ""
+    return (
+        "sync_needs_conflict_or_eviction: a ready PR is branch-synced only on a live conflict or a "
+        f"merge-queue eviction; mergeable_state={mergeable_state.strip().lower() or 'unknown'}"
+    )
+
+
+async def _direct_branch_sync_refusal(req: CIFixDispatchRequest) -> str:
+    """Gate a caller-requested sync on the PR's live state (#4965); fail closed when unreadable.
+
+    Post: ``""`` only when GitHub currently shows this open PR as conflicting with its base.
+    """
+    target = f"{ORG}/{req.repo}#{req.pr_number}"
+    try:
+        pr = await gh_client.get(f"/repos/{ORG}/{req.repo}/pulls/{req.pr_number}")
+    except Exception as exc:  # noqa: BLE001 - a missing fact is never a licence to sync
+        return f"cannot read PR {target} to gate the branch sync: {exc}"
+    if not isinstance(pr, dict):
+        return f"PR {target} returned no object; cannot gate the branch sync"
+    if str(pr.get("state") or "open").lower() != "open":
+        return f"PR {target} is not open"
+    return branch_sync_admission(draft=bool(pr.get("draft")), mergeable_state=str(pr.get("mergeable_state") or ""))
+
+
 async def dispatch_ci_fix(
     req: CIFixDispatchRequest,
     caller: Principal,
@@ -161,12 +201,19 @@ async def dispatch_ci_fix(
     """Launch one capped CI-fix session for a PR.
 
     Pre: ``req`` is validated; ``caller`` is the authenticated principal (rate limit, audit).
+    A direct ``merge_conflict`` request (not a queue-eviction webhook) is first gated on the
+    PR's live state: never a draft, only a real conflict (#4965); ``from_queue`` requests carry
+    their dequeue proof and skip the re-read.
     Post: on success exactly one staff run was admitted, the PR lock is bound to it, and one
     audit row names it. On any refusal the lock and attempt reservation are released and nothing
     is audited.
-    Raises :class:`CIFixBusyError`, :class:`CIFixLaunchUnavailableError`, or the staff path's
-    ``HTTPException``.
+    Raises :class:`CIFixBusyError`, :class:`BranchSyncRefusedError`,
+    :class:`CIFixLaunchUnavailableError`, or the staff path's ``HTTPException``.
     """
+    if req.kind == "merge_conflict" and not req.from_queue:
+        refusal = await _direct_branch_sync_refusal(req)
+        if refusal:
+            raise BranchSyncRefusedError(refusal)
     locks = GLOBAL_CI_FIX_LOCK_MGR
     session_id = req.session_id or f"ci-fix-{req.repo}-{req.pr_number}"
     if not locks.acquire(req.repo, req.pr_number, session_id=session_id):
