@@ -6,8 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PREFLIGHT = REPO_ROOT / "deploy" / "fleet-env-preflight.py"
+pytestmark = pytest.mark.requires_posix
 
 
 def _repo_root_with_synthetic_registry(tmp_path: Path, registry_yaml: str) -> Path:

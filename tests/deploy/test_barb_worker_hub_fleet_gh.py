@@ -13,13 +13,15 @@ ROOT = Path(__file__).resolve().parents[2]
 INSTALLER = ROOT / "scripts" / "barb-worker" / "install-hub-fleet-gh.sh"
 
 
+@pytest.mark.requires_posix
 def test_install_hub_fleet_gh_hook_contract() -> None:
     text = INSTALLER.read_text(encoding="utf-8")
     assert INSTALLER.stat().st_mode & 0o111
     assert "barb_github_hub_token.py" in text
-    assert "echo \"${TOKEN}" not in text and "printf '%s' \"${TOKEN}\"" not in text
+    assert 'echo "${TOKEN}' not in text and "printf '%s' \"${TOKEN}\"" not in text
 
 
+@pytest.mark.requires_posix
 def test_install_hub_fleet_gh_dry_run(tmp_path: Path) -> None:
     bash = shutil.which("bash")
     if not bash:
