@@ -1835,6 +1835,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/lane-exit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Lane Exit */
+        post: operations["post_lane_exit_api_coordination_lane_exit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/lane-exit/metrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Lane Exit Metrics */
+        get: operations["get_lane_exit_metrics_api_coordination_lane_exit_metrics_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/lane-exit/starved": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Lane Exit Starved */
+        post: operations["post_lane_exit_starved_api_coordination_lane_exit_starved_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/lane-exit/sweep": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Lane Exit Sweep */
+        post: operations["post_lane_exit_sweep_api_coordination_lane_exit_sweep_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/lane-prompts/catalog": {
         parameters: {
             query?: never;
@@ -1940,6 +2008,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/leases": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Leases */
+        get: operations["get_leases_api_coordination_leases_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/leases/claim": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Lease Claim */
+        post: operations["post_lease_claim_api_coordination_leases_claim_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/leases/release": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Post Lease Release */
+        post: operations["post_lease_release_api_coordination_leases_release_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/messages": {
         parameters: {
             query?: never;
@@ -1988,6 +2107,46 @@ export interface paths {
         get: operations["get_postman_reports_api_coordination_postman_reports_get"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/pr-duplicates": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Pr Duplicates
+         * @description Would a PR for ``repo``/``issue``/``branch`` be a twin? Read before ``gh pr create`` (#4966).
+         */
+        get: operations["get_pr_duplicates_api_coordination_pr_duplicates_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/pr-duplicates/supersede": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Post Pr Duplicates Supersede
+         * @description Close the open PRs ``merged_pr`` superseded; nothing is closed unless ``dry_run`` is false (#4966).
+         */
+        post: operations["post_pr_duplicates_supersede_api_coordination_pr_duplicates_supersede_post"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4089,8 +4248,9 @@ export interface paths {
          * Dispatch Ci Fix Endpoint
          * @description Launch a capped CI-fix session for an open pull request through the staff dispatch path.
          *
-         *     409 while another CI-fix session holds the PR; 501 when the routed provider is not
-         *     installed on this node (nothing is launched and the lock is released).
+         *     409 while another CI-fix session holds the PR or when a branch sync is refused (#4965:
+         *     never a draft PR, only a live conflict or a queue-eviction proof); 501 when the routed
+         *     provider is not installed on this node (nothing is launched and the lock is released).
          */
         post: operations["dispatch_ci_fix_endpoint_api_remediation_ci_fix_dispatch_post"];
         delete?: never;
@@ -10604,6 +10764,23 @@ export interface components {
             /** Session */
             session: string;
         };
+        /** ClaimIn */
+        ClaimIn: {
+            /** Holder */
+            holder: string;
+            /** Item Number */
+            item_number: number;
+            /** Item Type */
+            item_type: string;
+            /** Lane Id */
+            lane_id: string;
+            /** Repo */
+            repo: string;
+            /** Run Id */
+            run_id: string;
+            /** Ttl Sec */
+            ttl_sec: number;
+        };
         /**
          * ClaimReleaseBody
          * @description Release this agent's lease on ``repo#issue``.
@@ -11139,6 +11316,23 @@ export interface components {
          * @enum {string}
          */
         ExecutorTier: "ollama" | "cli" | "strong";
+        /** ExitIn */
+        ExitIn: {
+            /** Artifact Url */
+            artifact_url?: string | null;
+            /** Elapsed S */
+            elapsed_s: number;
+            /** Exit Code */
+            exit_code: number;
+            /** Host */
+            host: string;
+            /** Lane Id */
+            lane_id: string;
+            /** Provider */
+            provider: string;
+            /** Run Id */
+            run_id: string;
+        };
         /** FleetRunTokenRequest */
         FleetRunTokenRequest: {
             /** Run Id */
@@ -11885,7 +12079,10 @@ export interface components {
          * @description ``POST /api/v1/staff/panels`` body.
          *
          *     Pre: 3-4 experts with unique names (case-insensitive, never ``Moderator``), 1-6 rounds,
-         *     a non-blank topic, and read-only providers for every seat.
+         *     a non-blank topic, and a read-only chat mode for every seat. A seat whose provider is
+         *     switched off on this node still starts the panel and falls back at turn time (#4944),
+         *     except under ``require_verified_subscription``, where every seat and the moderator must
+         *     also be enabled -- that path never substitutes a provider.
          */
         PanelCreateRequest: {
             /**
@@ -11947,6 +12144,10 @@ export interface components {
         /**
          * PanelExpert
          * @description One panelist: a display name, the perspective it argues from, and the CLI seat that speaks for it.
+         *
+         *     A provider switched off on this node is not rejected here (#4944): ``seat_fallback.steps_for_speaker``
+         *     stands the seat in on a live provider when its turn runs. Only the opt-in ``require_verified_subscription``
+         *     path refuses a disabled provider up front, where no substitution is allowed.
          */
         PanelExpert: {
             /** Model */
@@ -12695,6 +12896,17 @@ export interface components {
              * @description Per-run card version; the authority dedupes on (run_id, version).
              */
             version?: number | null;
+        };
+        /** ReleaseIn */
+        ReleaseIn: {
+            /** Holder */
+            holder: string;
+            /** Item Number */
+            item_number: number;
+            /** Item Type */
+            item_type: string;
+            /** Repo */
+            repo: string;
         };
         /** ReleaseRequest */
         ReleaseRequest: {
@@ -14788,6 +15000,16 @@ export interface components {
                 [key: string]: unknown;
             }[];
         };
+        /** StarvedIn */
+        StarvedIn: {
+            /**
+             * Clear
+             * @default false
+             */
+            clear: boolean;
+            /** Ttl Sec */
+            ttl_sec?: number | null;
+        };
         /** TokenCreateRequest */
         TokenCreateRequest: {
             /** Expires In Days */
@@ -14823,6 +15045,21 @@ export interface components {
              * @description one of new, confirmed, inconclusive, false_positive, accepted_risk, fixed
              */
             state: string;
+        };
+        /**
+         * TwinSupersedeBody
+         * @description Close the open PRs that ``merged_pr`` superseded (#4966). Dry run unless told otherwise.
+         */
+        TwinSupersedeBody: {
+            /**
+             * Dry Run
+             * @default true
+             */
+            dry_run: boolean;
+            /** Merged Pr */
+            merged_pr: number;
+            /** Repo */
+            repo: string;
         };
         /** UpdateThreadRequest */
         UpdateThreadRequest: {
@@ -17924,6 +18161,120 @@ export interface operations {
             };
         };
     };
+    post_lane_exit_api_coordination_lane_exit_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ExitIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_lane_exit_metrics_api_coordination_lane_exit_metrics_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    post_lane_exit_starved_api_coordination_lane_exit_starved_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["StarvedIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_lane_exit_sweep_api_coordination_lane_exit_sweep_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_lane_prompt_catalog_api_coordination_lane_prompts_catalog_get: {
         parameters: {
             query?: never;
@@ -18121,6 +18472,105 @@ export interface operations {
             };
         };
     };
+    get_leases_api_coordination_leases_get: {
+        parameters: {
+            query?: {
+                repo?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_lease_claim_api_coordination_leases_claim_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ClaimIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_lease_release_api_coordination_leases_release_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ReleaseIn"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     post_message_api_coordination_messages_post: {
         parameters: {
             query?: never;
@@ -18201,6 +18651,76 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_pr_duplicates_api_coordination_pr_duplicates_get: {
+        parameters: {
+            query: {
+                repo: string;
+                issue?: number | null;
+                branch?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    post_pr_duplicates_supersede_api_coordination_pr_duplicates_supersede_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TwinSupersedeBody"];
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
