@@ -443,6 +443,8 @@ function Invoke-FixtureOrRepoRootPrune {
         if ($Item.PSObject.Properties.Name -contains "merged") { $merged = [bool]$Item.merged }
         $age = 0
         if ($Item.PSObject.Properties.Name -contains "age_days") { $age = [int]$Item.age_days }
+        $unreadable = $false
+        if ($Item.PSObject.Properties.Name -contains "unreadable") { $unreadable = [bool]$Item.unreadable }
         $kind = "branch"
         if ($Item.PSObject.Properties.Name -contains "kind") { $kind = [string]$Item.kind }
         $reason = "young"
@@ -452,6 +454,9 @@ function Invoke-FixtureOrRepoRootPrune {
         }
         elseif (Test-ProtectedPruneName -Name $name -PathValue $pathValue -DefaultBranch "main") {
             $reason = "protected"
+        }
+        elseif ($unreadable) {
+            $reason = "git_error"
         }
         elseif ($dirty) {
             $reason = "dirty"
@@ -489,66 +494,68 @@ function Invoke-FixtureOrRepoRootPrune {
 
     function Get-GitOutput {
         param([string]$RepoPath, [string[]]$GitArgs)
-        $output = & git -C $RepoPath @GitArgs 2>$null
-        if ($LASTEXITCODE -ne 0) { return "" }
-        return (($output | Out-String).Trim())
+        return Invoke-Git -Repo $RepoPath -GitArgs $GitArgs
     }
 
     function Get-LivePruneItems {
-        param([string]$Root)
+        param([string]$Root, [object[]]$Processes = @())
         $repo = Split-Path -Leaf $Root
         if ($repo -eq "Brick") { # pragma: allowlist private-topology
-            return @([pscustomobject]@{ repo = "Brick"; name = "."; kind = "repo"; dirty = $false; pid_alive = $false; merged = $false; age_days = 0 }) # pragma: allowlist private-topology
+            return @([pscustomobject]@{ repo = "Brick"; name = "."; kind = "repo"; dirty = $false; pid_alive = $false; merged = $false; age_days = 0; unreadable = $false }) # pragma: allowlist private-topology
         }
         $items = @()
         $checkedOut = @{}
-        $porcelain = Get-GitOutput -RepoPath $Root -GitArgs @("worktree", "list", "--porcelain")
+        $porcelain = (Get-GitOutput -RepoPath $Root -GitArgs @("worktree", "list", "--porcelain")).Text
         $current = @{}
         foreach ($line in ($porcelain -split "`n")) {
             $trimmed = $line.Trim()
             if ($trimmed.StartsWith("worktree ")) {
                 if ($current.Contains("path")) { $items += [pscustomobject]$current }
-                $current = @{ repo = $repo; kind = "worktree"; path = $trimmed.Substring(9).Trim(); dirty = $false; pid_alive = $false; merged = $false; age_days = 0; name = "" }
+                $current = @{ repo = $repo; kind = "worktree"; path = $trimmed.Substring(9).Trim(); dirty = $false; pid_alive = $false; merged = $false; age_days = 0; name = ""; unreadable = $false }
             }
             elseif ($trimmed.StartsWith("branch refs/heads/")) {
                 $current["name"] = $trimmed.Substring(18).Trim()
             }
         }
         if ($current.Contains("path")) { $items += [pscustomobject]$current }
-        $allProcs = @()
-        try { $allProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) } catch {}
         $built = @()
         foreach ($item in $items) {
             if ([string]::IsNullOrWhiteSpace([string]$item.name)) { continue }
             $checkedOut[[string]$item.name] = $true
+            # A worktree that cannot answer for itself stays on disk: an empty
+            # git status from a failed probe must never read as "clean".
             $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain")
-            $item.dirty = -not [string]::IsNullOrWhiteSpace($status)
-            $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path) -Processes $allProcs
-            $stamp = Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", [string]$item.name)
+            if ($status.Code -ne 0) {
+                $item.unreadable = $true
+            } else {
+                $item.dirty = -not [string]::IsNullOrWhiteSpace($status.Text)
+            }
+            $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path) -Processes $Processes
+            $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", [string]$item.name)).Text
             if ($stamp) {
                 $item.age_days = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays
             }
             $ancestor = Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", [string]$item.name, "main")
-            $item.merged = ($LASTEXITCODE -eq 0 -and $ancestor -eq "")
+            $item.merged = ($ancestor.Code -eq 0)
             $built += $item
         }
-        $refs = Get-GitOutput -RepoPath $Root -GitArgs @("for-each-ref", "--format=%(refname:short)", "refs/heads")
+        $refs = (Get-GitOutput -RepoPath $Root -GitArgs @("for-each-ref", "--format=%(refname:short)", "refs/heads")).Text
         foreach ($name in ($refs -split "`n")) {
             $branch = $name.Trim()
             if ([string]::IsNullOrWhiteSpace($branch) -or $checkedOut.ContainsKey($branch)) { continue }
-            $stamp = Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", $branch)
+            $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", $branch)).Text
             $age = 0
             if ($stamp) { $age = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays }
-            & git -C $Root merge-base --is-ancestor $branch main 1>$null 2>$null
-            $merged = ($LASTEXITCODE -eq 0)
+            $merged = (Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", $branch, "main")).Code -eq 0
             $built += [pscustomobject]@{
-                repo      = $repo
-                name      = $branch
-                kind      = "branch"
-                dirty     = $false
-                pid_alive = $false
-                merged    = $merged
-                age_days  = $age
+                repo       = $repo
+                name       = $branch
+                kind       = "branch"
+                dirty      = $false
+                pid_alive  = $false
+                merged     = $merged
+                age_days   = $age
+                unreadable = $false
             }
         }
         return $built
@@ -557,13 +564,14 @@ function Invoke-FixtureOrRepoRootPrune {
     function Invoke-LocalPruneRemoval {
         param($Decision, [string]$Root)
         if ($Decision.kind -eq "worktree") {
-            if ([string]::IsNullOrWhiteSpace([string]$Decision.path)) { throw "worktree path missing for $($Decision.name)" }
-            & git -C $Root worktree remove -- $Decision.path
-            if ($LASTEXITCODE -ne 0) { throw "worktree remove failed for $($Decision.name)" }
-            return
+            if ([string]::IsNullOrWhiteSpace([string]$Decision.path)) { return "worktree path missing for $($Decision.name)" }
+            $removed = Invoke-Git -Repo $Root -GitArgs @("worktree", "remove", "--", [string]$Decision.path)
+            if ($removed.Code -ne 0) { return "worktree remove failed for $($Decision.name)" }
+            return $null
         }
-        & git -C $Root branch -d -- $Decision.name
-        if ($LASTEXITCODE -ne 0) { throw "branch delete failed for $($Decision.name)" }
+        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", "-d", "--", [string]$Decision.name)
+        if ($deleted.Code -ne 0) { return "branch delete failed for $($Decision.name)" }
+        return $null
     }
 
     $items = @()
@@ -572,9 +580,13 @@ function Invoke-FixtureOrRepoRootPrune {
         $items = @($parsed)
     }
     else {
+        # One process scan per sweep: enumerating Win32_Process per root or per
+        # worktree made the prune cost O(worktrees).
+        $allProcs = @()
+        try { $allProcs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop) } catch {}
         foreach ($root in @($RepoRoot)) {
             if ([string]::IsNullOrWhiteSpace($root) -or -not (Test-Path -LiteralPath $root)) { continue }
-            $items += @(Get-LivePruneItems -Root $root)
+            $items += @(Get-LivePruneItems -Root $root -Processes $allProcs)
         }
     }
 
@@ -586,7 +598,17 @@ function Invoke-FixtureOrRepoRootPrune {
         if ($Apply -and $decision.action -eq "delete") {
             if (-not $FixturePath) {
                 $root = @($RepoRoot) | Where-Object { (Split-Path -Leaf $_) -eq $decision.repo } | Select-Object -First 1
-                if ($root) { Invoke-LocalPruneRemoval -Decision $decision -Root $root }
+                if ($root) {
+                    # Report the failure and carry on: one stuck worktree must not
+                    # end the sweep or lose the audit for the repos behind it.
+                    $failure = Invoke-LocalPruneRemoval -Decision $decision -Root $root
+                    if ($failure) {
+                        [Console]::Error.WriteLine("prune: $($decision.repo)/$($decision.name): $failure")
+                        $decision["action"] = "keep"
+                        $decision["reason"] = "git_error"
+                        continue
+                    }
+                }
             }
             $removed += [ordered]@{ repo = $decision.repo; name = $decision.name; kind = $decision.kind }
         }
