@@ -47,6 +47,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
     SHEPHERD_REPOS,
+    CheckRetrievalProfile,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
@@ -394,6 +395,8 @@ def _graphql(
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
     sleep: Callable[[float], None] = time.sleep,
     page_sizes: Sequence[int] = OPEN_PR_PAGE_LADDER,
+    profile: CheckRetrievalProfile | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> Mapping[str, Any]:
     """Read one repo's snapshot, checkpointing every connection across blips.
 
@@ -404,7 +407,12 @@ def _graphql(
     are now kept and only the failed page is asked for again. A *verdict* — an unparseable
     payload, a missing end cursor — is never retried, so #4547's fail-closed polarity
     survives (#4788).
+
+    ``profile`` accounts the check walk: one entry per page issued, so a retried page is
+    charged once in ``requests`` and again in wall-clock ``seconds`` — the retry is time,
+    not a deeper walk (#4974). Omit it and the payload still reports a profile.
     """
+    ledger = profile if profile is not None else CheckRetrievalProfile()
     pages, first_repo = _read_open_pr_pages(
         owner,
         name,
@@ -445,10 +453,12 @@ def _graphql(
     incomplete_reads: list[str] = []
 
     def fetch_checks(pr_number: int) -> list[Mapping[str, Any]]:
+        ledger.record("removal_checks")
         payload = read(REMOVAL_CHECKS_QUERY, owner, name, number=pr_number)
         return _removal_check_events(payload)
 
     def fetch_suite_page(commit_oid: str, cursor: str) -> Mapping[str, Any]:
+        ledger.record("suite_page", commit_oid)
         payload = read(
             CHECK_SUITES_PAGE_QUERY,
             owner,
@@ -465,6 +475,7 @@ def _graphql(
         ``hasNextPage`` set: that removal alone keeps the ``incomplete_check_page``
         verdict instead of turning the whole repo into a scan error.
         """
+        ledger.record("run_page", suite_id)
         try:
             payload = _repository(
                 CHECK_RUNS_PAGE_QUERY,
@@ -497,18 +508,29 @@ def _graphql(
         return block if isinstance(block, Mapping) else {}
 
     refreshed = dict(stitch_connection_pages(pages))
+    completed = [
+        complete_comments(node, fetch_comment_page)
+        for node in (refreshed.get("nodes") or [])
+        if isinstance(node, Mapping)
+    ]
+    started = clock()
     refreshed["nodes"] = enrich_open_pr_nodes(
-        [
-            complete_comments(node, fetch_comment_page)
-            for node in (refreshed.get("nodes") or [])
-            if isinstance(node, Mapping)
-        ],
+        completed,
         fetch_checks=fetch_checks,
         fetch_suite_page=fetch_suite_page,
         fetch_run_page=fetch_run_page,
     )
+    ledger.add_seconds(clock() - started)
+    report = ledger.as_dict()
+    if report["suite_walks_at_cap"] or report["run_walks_at_cap"]:
+        log.warning(
+            "merge shepherd %s/%s check paging stopped at its page cap: %s",
+            owner,
+            name,
+            json.dumps(report, sort_keys=True),
+        )
     merged_repo["pullRequests"] = refreshed
-    payload = {"repository": merged_repo}
+    payload = {"repository": merged_repo, "check_retrieval": report}
     if incomplete_reads:
         return {**payload, "incomplete_pr_reads": incomplete_reads}
     return payload
