@@ -1,13 +1,13 @@
 <#
 launch-claude-api-lane.ps1 - Launch a headless Claude CLI lane on the hub host billed to
-RD_ANTHROPIC_API_KEY (platform.claude.com organization credits) using cheap Sonnet (claude-sonnet-4-6).
+RD_ANTHROPIC_API_KEY (platform.claude.com organization credits) using cheap Sonnet (claude-sonnet-5-5).
 Never writes the API key to disk; loads it in memory inside the child runner process and pipes
 all output through rd_session_redact.ps1. Tracked natively by fleet-cli-inventory.ps1.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Lane,
     [Parameter(Mandatory = $true)][string]$Focus,
-    [string]$Model = "claude-sonnet-4-6",
+    [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
     [string]$Effort = "medium"
 )
@@ -40,6 +40,7 @@ $promptLines = @(
     "- Always use gh (fleet App wrapper; verify gh api user returns HTTP 403). Never use gh-personal or dieterolson.",
     "- Work ONLY in a clean git worktree created from origin/main inside $WorkDir (never touch main checkout or PRs/worktrees pr-10507/pr-10633).",
     "- Engineering: TDD (failing test first), Design by Contract, Law of Demeter, DRY. Run pytest/ruff/mypy on touched files before pushing.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: claude`"; RD exact-head review binds the author model from these trailers.",
     "- One issue -> one non-draft PR targeting main, <500 changed lines, zero human reviewer requests. Never self-approve your own head; leave independent review for another provider (e.g. Codex/Grok/Qwen/DeepSeek).",
     "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick, C3, UD#15585, UD#15592, node-c's Necromatcher PRs).",
     "- Clean up your temporary worktree after pushing your PR branch.",

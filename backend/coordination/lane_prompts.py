@@ -83,6 +83,7 @@ _DEFAULT_CURSOR_MODEL = "composer-2.5"
 _DEFAULT_GROK_CURSOR_MODEL = "grok-4.7-high"
 _DEFAULT_QWEN_MODEL = "qwen3.8-flash"
 _DEFAULT_DEEPSEEK_MODEL = "deepseek-v4-pro"
+_DEFAULT_CLAUDE_MODEL = "claude-sonnet-5-5"
 
 DEFAULT_LANE_ASSIGNMENTS: tuple[dict[str, Any], ...] = (
     {
@@ -190,7 +191,7 @@ DEFAULT_LANE_ASSIGNMENTS: tuple[dict[str, Any], ...] = (
         "repos": ["UpstreamDrift", "Runner_Dashboard", "Repository_Management"],
         "release_sha": _DEFAULT_RELEASE_SHA,
         "package_hash": _DEFAULT_PACKAGE_HASH,
-        "subagent_model": "claude-sonnet-4-6",
+        "subagent_model": _DEFAULT_CLAUDE_MODEL,
         "max_children": 2,
         "task_focus": "hub-a host Claude CLI lane 2 (UpstreamDrift Epic #15660 & backlog).",
         "enabled": True,
@@ -201,7 +202,7 @@ DEFAULT_LANE_ASSIGNMENTS: tuple[dict[str, Any], ...] = (
         "repos": ["UpstreamDrift", "Runner_Dashboard", "Repository_Management"],
         "release_sha": _DEFAULT_RELEASE_SHA,
         "package_hash": _DEFAULT_PACKAGE_HASH,
-        "subagent_model": "claude-sonnet-4-6",
+        "subagent_model": _DEFAULT_CLAUDE_MODEL,
         "max_children": 2,
         "task_focus": "hub-a host Claude CLI lane 3 (UpstreamDrift Epic #15660 & backlog).",
         "enabled": True,
@@ -212,7 +213,7 @@ DEFAULT_LANE_ASSIGNMENTS: tuple[dict[str, Any], ...] = (
         "repos": ["UpstreamDrift", "Runner_Dashboard", "Repository_Management"],
         "release_sha": _DEFAULT_RELEASE_SHA,
         "package_hash": _DEFAULT_PACKAGE_HASH,
-        "subagent_model": "claude-sonnet-4-6",
+        "subagent_model": _DEFAULT_CLAUDE_MODEL,
         "max_children": 2,
         "task_focus": "hub-a host Claude CLI lane 4 (UpstreamDrift Epic #15660 & backlog).",
         "enabled": True,
@@ -223,7 +224,7 @@ DEFAULT_LANE_ASSIGNMENTS: tuple[dict[str, Any], ...] = (
         "repos": ["UpstreamDrift", "Tools", "Gasification_Model"],
         "release_sha": _DEFAULT_RELEASE_SHA,
         "package_hash": _DEFAULT_PACKAGE_HASH,
-        "subagent_model": "claude-sonnet-4-6",
+        "subagent_model": _DEFAULT_CLAUDE_MODEL,
         "max_children": 2,
         "task_focus": "node-b host Claude CLI lane 2 (UpstreamDrift & Tools).",
         "enabled": True,

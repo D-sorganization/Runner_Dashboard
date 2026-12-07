@@ -6,7 +6,7 @@ bills exhausted API credits. Tracked natively by fleet-cli-inventory.ps1.
 param(
     [Parameter(Mandatory = $true)][string]$Lane,
     [Parameter(Mandatory = $true)][string]$Focus,
-    [string]$Model = "claude-sonnet-4-6",
+    [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
     [string]$Effort = "medium",
     [int]$MaxConcurrent = 0
@@ -77,6 +77,7 @@ $promptLines = @(
     "- Always use gh (fleet App wrapper; verify gh api user returns HTTP 403). Never use gh-personal or dieterolson.",
     "- Work ONLY in a clean git worktree created from origin/main inside $WorkDir (never touch main checkout or PRs/worktrees pr-10507/pr-10633).",
     "- Engineering: TDD (failing test first), Design by Contract, Law of Demeter, DRY. Run pytest/ruff/mypy on touched files before pushing.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: claude`"; RD exact-head review binds the author model from these trailers.",
     "- One issue -> one non-draft PR targeting main, <500 changed lines, zero human reviewer requests. Never self-approve your own head.",
     "- In the pull request body write exactly: Next step: independent exact-head review. Do not write Do not arm (this head). Real owner holds still stay: do not merge, leave unarmed, deliberately unarmed, intentionally unarmed, needs-owner.",
     "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick #14276, UD#15585, UD#15592, UD#15609).",
