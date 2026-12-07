@@ -27,7 +27,10 @@ PRIORITY_LIMIT = 5
 CLAIMS_HINT = (
     "Before editing: GET /api/coordination/claims?repo=&issue= then POST /api/coordination/claims "
     "{repo, issue, agent, session}; 409 means another agent holds it — pick other work. Register presence with "
-    "POST /api/coordination/presence and read GET /api/coordination/inbox?session= at each checkpoint."
+    "POST /api/coordination/presence and read GET /api/coordination/inbox?session= at each checkpoint. "
+    "Before opening a PR: GET /api/coordination/pr-duplicates?repo=&issue=&branch= and iterate the twin it names "
+    "instead of opening a second one (#4966). After your PR merges, POST /api/coordination/pr-duplicates/supersede "
+    "{repo, merged_pr} closes the siblings that merge superseded."
 )
 JOBS_HINT = (
     "Find unassigned fleet work on GET /api/coordination/jobs (Fleet Command job board or this briefing's "
@@ -44,6 +47,8 @@ ENDPOINTS = {
     "messages_ack": "POST /api/coordination/messages/ack",
     "claims": "GET|POST /api/coordination/claims",
     "claims_release": "POST /api/coordination/claims/release",
+    "pr_duplicates": "GET /api/coordination/pr-duplicates?repo=&issue=&branch=",
+    "pr_supersede": "POST /api/coordination/pr-duplicates/supersede",
     "jobs": "GET /api/coordination/jobs?repo=&limit=&include_excluded=",
     "jobs_releases": "GET /api/coordination/jobs/releases?since=&limit=",
     "priorities": "GET /api/priorities",

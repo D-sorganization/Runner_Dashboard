@@ -225,3 +225,16 @@ class HubSessionRegisterBody(_Body):
     @classmethod
     def _repo(cls, value: str | None) -> str | None:
         return bare_repo(value) if value else None
+
+
+class TwinSupersedeBody(_Body):
+    """Close the open PRs that ``merged_pr`` superseded (#4966). Dry run unless told otherwise."""
+
+    repo: str = Field(pattern=REPO_PATTERN)
+    merged_pr: int = Field(gt=0)
+    dry_run: bool = True
+
+    @field_validator("repo")
+    @classmethod
+    def _repo(cls, value: str) -> str:
+        return bare_repo(value)

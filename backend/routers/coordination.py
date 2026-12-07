@@ -13,6 +13,8 @@ Routes (all under ``/api/coordination``):
                            Live GitHub refresh stays on GET /claims/live.
   POST /claims              Check then lease; 409 when another agent holds it.
   POST /claims/release      Release the lease (RM ``release_agent_lease``).
+  GET  /pr-duplicates       Pre-open duplicate PR check for ``?repo=&issue=&branch=`` (#4966).
+  POST /pr-duplicates/supersede  Close the open PRs a merged PR superseded (#4966; dry run unless told).
   GET  /jobs                Claimable work (``?repo=&limit=&include_excluded=``); read-only (epic #2781 S1).
   POST /jobs/claim          Atomically claim a listed job with fencing (#2784).
   POST /jobs/release        Release a job-board claim (current fence required, #2784).
@@ -42,7 +44,7 @@ import time
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from coordination import claim_telemetry, claims_shadow, postman_runner, service
+from coordination import claim_telemetry, claims_shadow, postman_runner, pr_duplicates, service
 from coordination import job_releases as job_releases_mod
 from coordination import jobs as jobs_mod
 from coordination import lane_prompts as lane_prompts_mod
@@ -56,6 +58,7 @@ from coordination.fleet_efficiency import BriefValidationError, fleet_efficiency
 from coordination.jobs import JobIneligibleError, StaleFenceError
 from coordination.models import (
     AGENT_PATTERN,
+    BRANCH_PATTERN,
     REPO_PATTERN,
     SESSION_PATTERN,
     AckBody,
@@ -68,6 +71,7 @@ from coordination.models import (
     MessageBody,
     PresenceBody,
     ReleaseBody,
+    TwinSupersedeBody,
 )
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
@@ -188,6 +192,36 @@ async def post_claim(body: ClaimBody, caller: Caller = WRITER) -> dict[str, Any]
 @router.post("/claims/release")
 async def post_claim_release(body: ClaimReleaseBody, caller: Caller = WRITER) -> dict[str, Any]:
     return await _write(lambda: service.release_claim(body, caller), caller, f"release {body.repo}#{body.issue}")
+
+
+@router.get("/pr-duplicates")
+async def get_pr_duplicates(
+    repo: str = Query(pattern=REPO_PATTERN),
+    issue: int | None = Query(default=None, gt=0),
+    branch: str | None = Query(default=None, pattern=BRANCH_PATTERN),
+    _peer: str = Depends(require_coordination_reader),
+) -> dict[str, Any]:
+    """Would a PR for ``repo``/``issue``/``branch`` be a twin? Read before ``gh pr create`` (#4966)."""
+    if not issue and not branch:
+        raise HTTPException(status_code=422, detail={"error": "issue or branch is required"})
+    return await _bounded(
+        run_in_threadpool(pr_duplicates.find_duplicate_open_prs, _repo(repo) or "", issue=issue, branch=branch)
+    )
+
+
+@router.post("/pr-duplicates/supersede")
+async def post_pr_duplicates_supersede(body: TwinSupersedeBody, caller: Caller = WRITER) -> dict[str, Any]:
+    """Close the open PRs ``merged_pr`` superseded; nothing is closed unless ``dry_run`` is false (#4966)."""
+    try:
+        return await _write(
+            lambda: pr_duplicates.close_superseded_twins(body.repo, body.merged_pr, dry_run=body.dry_run),
+            caller,
+            f"supersede twins {body.repo}#{body.merged_pr}",
+        )
+    except pr_duplicates.TwinClosureError as exc:
+        raise HTTPException(status_code=422, detail=exc.to_detail()) from exc
+    except pr_duplicates.PrEvidenceUnavailable as exc:
+        raise HTTPException(status_code=503, detail=exc.to_detail()) from exc
 
 
 @router.get("/jobs")
