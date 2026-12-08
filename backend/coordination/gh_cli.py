@@ -47,7 +47,7 @@ def gh_api_json_all_etag(path: str, etag: str | None = None) -> tuple[str | None
     args = ["gh", "api", "-i", _with_per_page(path), "-H", "Accept: application/vnd.github+json"]
     if etag:
         args += ["-H", f"If-None-Match: {etag}"]
-    status, headers, body = _split_http_response(_run_gh_api(args, f"gh api -i {path}"))
+    status, headers, body = _split_http_response(_run_gh_api(args, f"gh api -i {path}", allow_not_modified=True))
     new_etag = headers.get("etag") or etag
     if status == 304:
         return new_etag, None
@@ -58,7 +58,16 @@ def gh_api_json_all_etag(path: str, etag: str | None = None) -> tuple[str | None
     return new_etag, json.loads(body)
 
 
-def _run_gh_api(args: list[str], label: str) -> str:
+def _run_gh_api(args: list[str], label: str, *, allow_not_modified: bool = False) -> str:
+    """Run one ``gh api`` invocation and return its stdout.
+
+    Pre: ``allow_not_modified`` is set only by callers that use ``-i`` and parse
+    the status line themselves (conditional GETs). ``gh api -i`` exits 1 for a
+    ``304 Not Modified`` while still printing the response to stdout.
+    Post: ``proc.stdout``. With ``allow_not_modified`` set, an exit-1 answer whose
+    status line is 304 is success; every other non-zero exit raises ``RuntimeError``
+    (recording a rate-limit backoff when the output shows one).
+    """
     try:
         acquire_before_github_call()
     except GitHubGovernorExhausted as exc:
@@ -72,6 +81,8 @@ def _run_gh_api(args: list[str], label: str) -> str:
         env=_rm_env(),
     )
     if proc.returncode != 0:
+        if allow_not_modified and _split_http_response(proc.stdout)[0] == 304:
+            return proc.stdout
         output = "\n".join(part for part in (proc.stderr, proc.stdout) if part)
         if looks_rate_limited_output(output):
             retry_after = parse_gh_cli_retry_after_seconds(output)
