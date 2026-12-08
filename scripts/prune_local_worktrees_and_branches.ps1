@@ -288,8 +288,9 @@ function Get-BranchNames {
 
 function Test-DirtyWorktree {
     param([string]$Worktree)
-    # Untracked-only files are safe to abandon; check tracked changes only.
-    $status = Invoke-Git $Worktree @('status', '--porcelain', '--untracked-files=no')
+    # Issue 4995: clean means `git status --porcelain` is empty. Untracked
+    # files are work in progress and must block any forced removal.
+    $status = Invoke-Git $Worktree @('status', '--porcelain')
     if ($status.Code -ne 0) { return $true }
     return -not [string]::IsNullOrWhiteSpace($status.Text)
 }
@@ -528,7 +529,7 @@ function Invoke-FixtureOrRepoRootPrune {
             $checkedOut[[string]$item.name] = $true
             # A worktree that cannot answer for itself stays on disk: an empty
             # git status from a failed probe must never read as "clean".
-            $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain", "--untracked-files=no")
+            $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain")
             if ($status.Code -ne 0) {
                 $item.unreadable = $true
             } else {

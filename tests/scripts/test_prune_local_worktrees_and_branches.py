@@ -417,11 +417,12 @@ def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_stale_worktree_force_removed_on_apply(tmp_path: Path) -> None:
-    """Bug 4995-2: stale worktrees must be force-removed on -Apply.
+    """Bug 4995-2: stale, clean worktrees must be force-removed on -Apply.
 
-    git worktree remove without --force refuses if the worktree has
-    untracked files. The script must use --force for clean, non-live,
-    non-protected worktrees.
+    The worktree is clean, non-live and unprotected, so the script must
+    remove it with `git worktree remove --force`. A worktree carrying
+    untracked files is dirty per issue 4995 and is covered by the
+    dirty-worktree skip test instead.
     """
     if _pwsh() is None:
         pytest.skip("PowerShell is not installed")
@@ -432,9 +433,6 @@ def test_stale_worktree_force_removed_on_apply(tmp_path: Path) -> None:
 
     stale_wt = tmp_path / "stale-wt"
     _git(repo, "worktree", "add", str(stale_wt), "-b", "topic/stale")
-
-    # Add an untracked file — git worktree remove refuses without --force
-    (stale_wt / "untracked.tmp").write_text("leftover")
 
     audit = tmp_path / "audit.json"
     result = _run_repo_roots([repo], audit, apply=True)
