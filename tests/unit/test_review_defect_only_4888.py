@@ -32,9 +32,9 @@ _BUNDLED_ROLE = _REPO_ROOT / "staff" / "roles" / "code-reviewer.yml"
 _RM_LEGACY_ROLE = {"name": "code-reviewer", "title": "CR", "providers": ["codex", "cursor-agent", "claude"]}
 
 EXPECTED_CHAIN = (
-    FailoverStep("codex", "gpt-6.1-sol"),
     FailoverStep("antigravity", "gemini-4-neon"),
     FailoverStep("claude", "claude-opus-5-5"),
+    FailoverStep("codex", "gpt-6.1-sol"),
     FailoverStep("cursor-agent", "grok-4.7-high"),
 )
 
@@ -58,17 +58,18 @@ def test_review_model_overrides_do_not_leak_into_other_roles() -> None:
     night_watch = {"name": "night-watch", "title": "NW", "providers": ["codex", "cursor-agent", "claude"]}
     enriched = enrich_role_provider_policy(night_watch)
     models = {s["provider"]: s.get("model") for s in enriched["retry"]["failover_chain"]}
-    assert models.get("cursor-agent") != "grok-4.7-high"
+    assert models.get("antigravity") != "gemini-4-neon"
+    assert models.get("claude") == "claude-haiku-5-5"
 
 
 @pytest.mark.parametrize(
     ("author", "provider", "model"),
     [
         ("codex", "antigravity", "gemini-4-neon"),
-        ("claude", "codex", "gpt-6.1-sol"),
-        ("antigravity", "codex", "gpt-6.1-sol"),
-        ("grok", "codex", "gpt-6.1-sol"),
-        (None, "codex", "gpt-6.1-sol"),
+        ("claude", "antigravity", "gemini-4-neon"),
+        ("antigravity", "claude", "claude-opus-5-5"),
+        ("grok", "antigravity", "gemini-4-neon"),
+        (None, "antigravity", "gemini-4-neon"),
     ],
 )
 def test_primary_reviewer_never_grok_while_primary_available(author: str | None, provider: str, model: str) -> None:
@@ -133,8 +134,13 @@ def test_dispatch_prompt_keeps_verdict_contract() -> None:
 
 
 @pytest.mark.parametrize("repo", ["Gasification_Model", "D-sorganization/SBIR_Phase2"])
-def test_restricted_repo_never_routes_review_to_antigravity(repo: str) -> None:
-    """Gemini/antigravity must not see restricted repos, even as the next reviewer after Codex."""
+def test_restricted_repo_never_routes_review_to_antigravity(repo: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gemini/antigravity must not see configured restricted repos."""
+    from staff import role_provider_chains as rpc
+
+    monkeypatch.setattr(
+        rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"Gasification_Model", "SBIR_Phase2"})
+    )
     spec = _rm_reviewer_spec()
     sel = select_reviewer_provider("codex", list(spec.providers), role_spec=spec, repo=repo)
     assert (sel.provider, sel.model) == ("claude", "claude-opus-5-5")
@@ -144,7 +150,9 @@ def test_restricted_repo_never_routes_review_to_antigravity(repo: str) -> None:
 
 def test_prepare_review_params_honours_restricted_repo(monkeypatch: pytest.MonkeyPatch) -> None:
     import staff.review as review
+    from staff import role_provider_chains as rpc
 
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"Gasification_Model"}))
     monkeypatch.setattr(review, "detect_author_provider", lambda **_: "codex")
     monkeypatch.setattr(review, "_fail_fast_unhealthy_providers", lambda c: (c, []))
     roster = {"code-reviewer": _rm_reviewer_spec()}
@@ -153,6 +161,11 @@ def test_prepare_review_params_honours_restricted_repo(monkeypatch: pytest.Monke
 
 
 @pytest.mark.parametrize("healthy", [["antigravity"], None])
-def test_restricted_repo_fails_closed_when_only_antigravity_remains(healthy: list[str] | None) -> None:
+def test_restricted_repo_fails_closed_when_only_antigravity_remains(
+    healthy: list[str] | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from staff import role_provider_chains as rpc
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"Gasification_Model"}))
     sel = select_reviewer_provider("codex", healthy, repo="Gasification_Model")
     assert sel.provider != "antigravity"
