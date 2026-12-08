@@ -163,12 +163,14 @@ def test_credential_gated_providers_declare_an_install_override() -> None:
     """A provider that bills an API plan must not look installed from PATH alone.
 
     The seat CLIs resolve through PATH, so ``installed()`` is enough for them.
-    ``anthropic-api`` needs a key, ``deepseek-api`` a host opt-in (#4231) and
-    ``qwen`` a Token Plan key, so each declares a probe instead.
+    ``anthropic-api`` needs a key, ``deepseek-api`` a host opt-in (#4231),
+    ``qwen`` a Token Plan key, and ``subq`` a prepaid SubQ balance, so each
+    declares a probe instead.
     """
     overrides = {pid for pid, adapter in ADAPTERS.items() if adapter.installed_override}
-    assert overrides == {"anthropic-api", "deepseek-api", "qwen"}
+    assert overrides == {"anthropic-api", "deepseek-api", "qwen", "subq"}
     assert ADAPTERS["qwen"].installed_override is adapters_mod.qwen_available
+    assert ADAPTERS["subq"].installed_override is adapters_mod.subq_available
 
 
 # ── expected CLI flags ──────────────────────────────────────────────────────
