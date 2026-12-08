@@ -15,6 +15,7 @@ closed until cleared, notifying once via :func:`notify_dieter_relay_stub`
 from __future__ import annotations
 
 import contextlib
+import io
 import json
 import logging
 import os
@@ -25,10 +26,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import IO, Any, Literal
 
-try:
-    import fcntl  # type: ignore[import-not-found,unused-ignore]
-except ImportError:  # pragma: no cover - Windows-only
-    fcntl = None  # type: ignore[assignment]
+from fcntl_compat import fcntl
 
 log = logging.getLogger("dashboard.private_role_lease")
 
@@ -107,21 +105,32 @@ def _now_iso(now: datetime | None) -> str:
     return (now or datetime.now(UTC)).isoformat()
 
 
+def _lease_lock_path(path: Path) -> Path:
+    """Stable sidecar for flock; the data file is swapped with ``os.replace`` (#4273 J-08)."""
+    return path.with_name(path.name + ".lock")
+
+
 @contextlib.contextmanager
 def _locked_json_file(path: Path) -> Iterator[IO[str]]:
-    """Hold an exclusive advisory lock across one read-modify-write (mirrors runner_lease.py)."""
+    """Hold an exclusive advisory lock across one read-modify-write (mirrors runner_lease.py).
+
+    The lock lives on a stable sidecar: the data file itself is swapped with
+    ``os.replace``, and Windows cannot replace a path whose handle is still open
+    (``WinError 5``), while a lock on the data inode would not survive the swap.
+    The content is buffered so the write can replace the file unheld.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
-    with open(path, "r+", encoding="utf-8") as fh:
+    with _lease_lock_path(path).open("a+", encoding="utf-8") as lock_fh:
         if fcntl is not None:
             with contextlib.suppress(OSError):
-                fcntl.flock(fh, fcntl.LOCK_EX)
+                fcntl.flock(lock_fh, fcntl.LOCK_EX)
         try:
-            yield fh
+            yield io.StringIO(path.read_text(encoding="utf-8"))
         finally:
             if fcntl is not None:
                 with contextlib.suppress(OSError):
-                    fcntl.flock(fh, fcntl.LOCK_UN)
+                    fcntl.flock(lock_fh, fcntl.LOCK_UN)
 
 
 def _read_json(fh: IO[str]) -> dict[str, Any]:
