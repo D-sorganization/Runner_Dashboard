@@ -81,7 +81,9 @@ def sanitation_role_data() -> dict[str, Any]:
             "Fleet cleanup and anti-clutter maintenance across D-sorganization repos: stale branches/PRs "
             "(fail-closed), scratch worktrees, temp/generated junk, docs IA hygiene, leftover session debris.\n\n"
             "Safety-first: never delete dirty, open-PR, or canonical work. Source of truth is the "
-            "Repository_Management playbook, not bot memory. Coordinates with Night Watch (overnight triage) "
+            "Repository_Management playbook, not bot memory. Do not arm auto-merge or automerge_guard; "
+            "leave opened PRs unarmed for independent exact-head review. Coordinates with Night Watch "
+            "(overnight triage) "
             "and Cartographer (maps). Does not steal claims, no admin merges, no Board remediation floods."
         ),
         "providers": ["codex", "claude", "cursor-agent"],

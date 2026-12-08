@@ -51,7 +51,10 @@ def build_run_plan(
         raise ValueError(f"role '{req.role}' is scoped to {', '.join(role.repos)}")
     if not (req.issue or req.pr or req.prompt.strip()):
         raise ValueError("one of issue, pr or prompt is required")
-    lifecycle = resolve_pr_lifecycle(req.pr_lifecycle, req.pr_restrictions)
+    restrictions = set(req.pr_restrictions)
+    if role.name == "sanitation":
+        restrictions.add("no_arm")
+    lifecycle = resolve_pr_lifecycle(req.pr_lifecycle, restrictions)
     branch = f"staff/{role.name}-{req.issue or req.pr or 'task'}-{uuid.uuid4().hex[:6]}"
     lease = bool(role.permissions.get("lease", True)) and bool(req.issue) and bool(req.repo)
     paragraph = consolidation.prompt_paragraph(req.consolidation) if req.consolidation else ""
