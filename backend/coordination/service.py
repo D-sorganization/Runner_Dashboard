@@ -23,6 +23,7 @@ from coordination import board, claims, claims_check_cache, claims_read, hub_ses
 from coordination import jobs as jobs_mod
 from coordination.auth import Caller, ImpersonationError, MissingAgentError
 from coordination.fleet_efficiency import enrich_hub_session, validate_lane_brief
+from coordination.lease_expiry import is_expired
 from coordination.models import (
     AckBody,
     ClaimBody,
@@ -74,33 +75,22 @@ def _stamp(payload: dict[str, Any]) -> dict[str, Any]:
     return {**payload, "generated_at": now_iso()}
 
 
-def _parse_expires(value: str) -> datetime | None:
-    text = (value or "").strip()
-    if not text:
-        return None
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
-    try:
-        parsed = datetime.fromisoformat(text)
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return parsed
-    except ValueError:
-        return None
-
-
 def _live_staff_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop staff runs whose own ``expires`` is in the past.
 
     Only an explicit run ``expires`` counts: the ``started_at + TTL`` fallback that
     ``staff_run_as_session`` synthesizes must not hide a run that is still active
-    after more than the TTL.
+    after more than the TTL. A malformed deadline stays visible rather than becoming
+    an invisible immortal run (#4598).
     """
-    now = datetime.now(UTC)
+    now = datetime.now(UTC).timestamp()
     out: list[dict[str, Any]] = []
     for run in runs:
-        exp = _parse_expires(str(run.get("expires") or ""))
-        if exp is not None and exp <= now:
+        try:
+            expired = is_expired(run.get("expires"), now=now)
+        except ValueError:
+            expired = False
+        if expired:
             continue
         out.append(run)
     return out
@@ -262,6 +252,7 @@ def register_hub_session(body: HubSessionRegisterBody, caller: Caller) -> dict[s
             "paths": [],
             "goals": {},
             "started_at": now_iso(),
+            "epoch": body.epoch,
         }
     )
     row = hub_sessions.upsert(row)

@@ -56,6 +56,7 @@ from coordination.briefing import build_briefing
 from coordination.claims import AgingPrBlockedError, ClaimHeldError, read_local
 from coordination.fleet_efficiency import BriefValidationError, fleet_efficiency_metadata
 from coordination.jobs import JobIneligibleError, StaleFenceError
+from coordination.lease_expiry import LeaseExpiredError
 from coordination.models import (
     AGENT_PATTERN,
     BRANCH_PATTERN,
@@ -111,6 +112,10 @@ async def _write(action: Callable[[], dict[str, Any]], caller: Caller, what: str
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except (JobIneligibleError, StaleFenceError) as exc:
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
+    except LeaseExpiredError as exc:
+        # A heartbeat for a dead epoch is a conflict, not a validation error: the caller must
+        # register a fresh epoch rather than keep renewing the expired one (#4598).
+        raise HTTPException(status_code=409, detail={"error": str(exc), "expired": True}) from exc
     except service.ImpersonationError as exc:
         log.warning("coordination: %s refused for %s: %s", what, caller.label, exc)
         raise HTTPException(status_code=403, detail={"error": str(exc)}) from exc

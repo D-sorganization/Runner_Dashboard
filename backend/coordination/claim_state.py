@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from coordination.job_board_rows import JobBoardRows
+from coordination.lease_expiry import is_expired
 
 log = logging.getLogger("dashboard.coordination.claim_state")
 
@@ -99,6 +100,9 @@ class AcquireResult:
     holder_agent: str = ""
     holder_session: str = ""
     holder_expires_at: float | None = None
+    # True only for a heartbeat on a still-live reservation. A same-holder acquire after
+    # expiry starts a new epoch instead (renewed=False), so a stale lane cannot extend it.
+    renewed: bool = False
 
 
 def _default_db_path() -> Path:
@@ -228,7 +232,9 @@ class ClaimStateStore(JobBoardRows):
                         )
                         self._db.execute("COMMIT")
                         return AcquireResult(acquired=True)
-                    if holder_agent == agent and holder_session == session:
+                    holder_expires = self._row_expires_at(row, now=now)
+                    same_holder = holder_agent == agent and holder_session == session
+                    if same_holder and not is_expired(holder_expires, now=now):
                         if not is_legal_transition(ClaimState.HELD, ClaimState.HELD, same_holder=True):
                             raise AssertionError("renewal must be legal")
                         self._db.execute(
@@ -236,9 +242,8 @@ class ClaimStateStore(JobBoardRows):
                             (now, expires, repo_key, issue_num),
                         )
                         self._db.execute("COMMIT")
-                        return AcquireResult(acquired=True)
-                    holder_expires = self._row_expires_at(row, now=now)
-                    if now < holder_expires:
+                        return AcquireResult(acquired=True, renewed=True)
+                    if not is_expired(holder_expires, now=now):
                         self._db.execute("ROLLBACK")
                         return AcquireResult(
                             acquired=False,

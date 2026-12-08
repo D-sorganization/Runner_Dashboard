@@ -3583,6 +3583,18 @@
         "additionalProperties": false,
         "description": "Register or heartbeat a hub-local session (Cursor cloud lane, Barb, external agent).",
         "properties": {
+          "epoch": {
+            "anyOf": [
+              {
+                "minimum": 1.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epoch"
+          },
           "machine": {
             "maxLength": 128,
             "minLength": 1,

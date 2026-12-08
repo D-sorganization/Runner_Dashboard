@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from coordination.lease_expiry import is_stale_event
 from dashboard_config import ORG
 
 log = logging.getLogger("dashboard.coordination.claims_mirror")
@@ -244,7 +245,7 @@ class ClaimsMirrorStore:
                 "SELECT agent, session, held, version, as_of FROM claim_mirror WHERE repo = ? AND issue = ?",
                 (event.repo.casefold(), int(event.issue)),
             ).fetchone()
-            if row is not None and event.as_of < float(row["as_of"]):
+            if row is not None and is_stale_event(event.as_of, float(row["as_of"])):
                 return "stale"
             session = event.session
             version = 1
