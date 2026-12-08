@@ -76,7 +76,7 @@ def _run_gh_api(args: list[str], label: str) -> str:
         if looks_rate_limited_output(output):
             retry_after = parse_gh_cli_retry_after_seconds(output)
             record_github_rate_limit(retry_after_seconds=retry_after)
-        raise RuntimeError((output or f"{label} failed").strip()[:300])
+        raise RuntimeError((proc.stderr or proc.stdout or f"{label} failed").strip()[:300])
     return proc.stdout
 
 

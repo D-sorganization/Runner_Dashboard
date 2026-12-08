@@ -66,6 +66,7 @@ METHOD_AUTH_SCOPES: dict[str, str] = {
     "panel_list": "staff.read",
     "panel_status": "staff.read",
     "panel_digest": "staff.read",
+    "related_issues": "coordination.related.read",
 }
 
 
