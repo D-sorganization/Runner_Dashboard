@@ -32,6 +32,59 @@ def test_enrich_applies_chain_when_yaml_has_no_failover_chain() -> None:
     assert enriched["providers"] == ["codex", "claude", "cursor-agent"]
 
 
+def test_routine_roles_avoid_opus_and_exclude_subq() -> None:
+    """Routine roles may use lighter Claude models, but approved chains stay untouched."""
+    from pathlib import Path
+
+    from staff.role_provider_chains import approved_chain_for_role, failover_steps_for_providers
+
+    cfg_path = Path(__file__).resolve().parents[2] / "config" / "staff_role_provider_chains.json"
+    raw_txt = cfg_path.read_text(encoding="utf-8")
+    assert "subq" not in raw_txt.lower()
+
+    routine_haiku_roles = (
+        "fleet-watch",
+        "night-watch",
+        "sanitation",
+        "maintenance",
+        "fleet-curator",
+        "bean-counter",
+        "postman",
+        "librarian",
+        "research-scout",
+        "oss-scout",
+        "tooling-scout",
+        "ad-hoc",
+        "disciple",
+        "vision-quest",
+    )
+    for role in routine_haiku_roles:
+        chain = approved_chain_for_role(role)
+        assert chain, f"{role} must keep an approved provider chain"
+        steps = {s.provider: s.model for s in failover_steps_for_providers(chain, role)}
+        assert steps.get("claude") == "claude-haiku-5-5", f"{role} should use claude-haiku-5-5, got {steps}"
+
+    for role in ("issue-remediator", "pr-remediator", "test-hygiene", "mad-scientist", "project-steward"):
+        chain = approved_chain_for_role(role)
+        assert chain, f"{role} must keep an approved provider chain"
+        steps = {s.provider: s.model for s in failover_steps_for_providers(chain, role)}
+        assert steps.get("claude") == "claude-sonnet-5-5", f"{role} should use claude-sonnet-5-5, got {steps}"
+
+    # #4888: the reviewer chain and its Claude model are owner-approved; cost work must not touch them.
+    assert approved_chain_for_role("code-reviewer") == ("codex", "antigravity", "claude", "cursor-agent")
+    cr_steps = {
+        s.provider: s.model
+        for s in failover_steps_for_providers(approved_chain_for_role("code-reviewer"), "code-reviewer")
+    }
+    assert cr_steps.get("claude") == "claude-opus-5-5"
+
+    for board_role in ("board-secretary", "chief-architect", "fleet-critic", "product-owner"):
+        b_chain = approved_chain_for_role(board_role)
+        assert b_chain
+        b_steps = {s.provider: s.model for s in failover_steps_for_providers(b_chain, board_role)}
+        assert b_steps.get("claude") == "claude-opus-5-5"
+
+
 def test_enrich_skips_unchanged_roles() -> None:
     raw = {"name": "rd-barb", "title": "Barb", "providers": ["claude"]}
     assert enrich_role_provider_policy(raw) is raw

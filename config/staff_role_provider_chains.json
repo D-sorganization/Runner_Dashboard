@@ -13,7 +13,26 @@
     "code-reviewer": {
       "antigravity": "gemini-4-neon",
       "cursor-agent": "grok-4.7-high"
-    }
+    },
+    "issue-remediator": { "claude": "claude-sonnet-5-5" },
+    "pr-remediator": { "claude": "claude-sonnet-5-5" },
+    "test-hygiene": { "claude": "claude-sonnet-5-5" },
+    "mad-scientist": { "claude": "claude-sonnet-5-5" },
+    "project-steward": { "claude": "claude-sonnet-5-5" },
+    "fleet-watch": { "claude": "claude-haiku-5-5" },
+    "night-watch": { "claude": "claude-haiku-5-5" },
+    "sanitation": { "claude": "claude-haiku-5-5" },
+    "maintenance": { "claude": "claude-haiku-5-5" },
+    "fleet-curator": { "claude": "claude-haiku-5-5" },
+    "bean-counter": { "claude": "claude-haiku-5-5" },
+    "postman": { "claude": "claude-haiku-5-5" },
+    "librarian": { "claude": "claude-haiku-5-5" },
+    "research-scout": { "claude": "claude-haiku-5-5" },
+    "oss-scout": { "claude": "claude-haiku-5-5" },
+    "tooling-scout": { "claude": "claude-haiku-5-5" },
+    "ad-hoc": { "claude": "claude-haiku-5-5" },
+    "disciple": { "claude": "claude-haiku-5-5" },
+    "vision-quest": { "claude": "claude-haiku-5-5" }
   },
   "roles": {
     "code-reviewer": ["codex", "antigravity", "claude", "cursor-agent"],
