@@ -345,3 +345,72 @@ def test_refuses_home_and_drive_root_without_scanning(tmp_path: Path) -> None:
         result = _run(unsafe, snapshot, audit_path, apply=False)
         assert result.returncode == 2, result.stderr or result.stdout
         assert not audit_path.exists()
+
+
+@needs_shell
+def test_gone_branch_with_unique_commit_survives_apply(tmp_path: Path) -> None:
+    """Issue 4999: [gone] upstream alone must not justify branch -D.
+
+    The commit never reached any remote, so deleting the branch is the only
+    data-loss path left for branches. Ancestry is false here, so the legacy
+    path must fall back to fetch state, not to the [gone] marker.
+    """
+    root = tmp_path / "root"
+    root.mkdir()
+    repo = _init_repo(root / "demo")
+    remote = tmp_path / "origin.git"
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(remote)],
+        check=True,
+        capture_output=True,
+    )
+    _git(repo, "remote", "add", "origin", remote.as_posix())
+    _git(repo, "push", "origin", "main")
+    _git(repo, "checkout", "-b", "topic/unique")
+    (repo / "unique.txt").write_text("only copy\n", encoding="utf-8")
+    _git(repo, "add", "unique.txt")
+    _git(repo, "commit", "-m", "unique work")
+    _git(repo, "push", "-u", "origin", "topic/unique")
+    _git(repo, "checkout", "main")
+    _git(repo, "push", "origin", "--delete", "topic/unique")
+    _git(repo, "fetch", "--prune", "origin")
+
+    audit = _audit(
+        root,
+        _snapshot(tmp_path / "procs.json", []),
+        tmp_path / "audit.json",
+        apply=True,
+    )
+
+    entry = _branch(audit, "demo", "topic/unique")
+    assert entry["action"] == "skip"
+    assert entry["reason"] == "unmerged"
+    assert "topic/unique" in _branches(repo)
+
+
+@needs_shell
+def test_ignored_non_regenerable_file_survives_apply(tmp_path: Path) -> None:
+    """Issue 4999: force removal must not destroy gitignored local data."""
+    root = tmp_path / "root"
+    root.mkdir()
+    repo = _init_repo(root / "demo")
+    (repo / ".gitignore").write_text(".env\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "ignore local secrets")
+    worktree = root / "wt-ignored"
+    _add_worktree(repo, worktree, "topic/ignored")
+    secret = worktree / ".env"
+    secret.write_text("API_TOKEN=keep-me\n", encoding="utf-8")
+
+    audit = _audit(
+        root,
+        _snapshot(tmp_path / "procs.json", []),
+        tmp_path / "audit.json",
+        apply=True,
+    )
+
+    entry = _worktree(audit, worktree)
+    assert entry["action"] == "skip"
+    assert entry["reason"] == "ignored_files"
+    assert worktree.is_dir()
+    assert secret.exists()
