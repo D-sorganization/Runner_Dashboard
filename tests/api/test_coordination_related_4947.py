@@ -16,8 +16,14 @@ import pytest
 from coordination import issue_list_cache, related_issues
 from coordination_fake_rm import bot, install
 from fastapi.testclient import TestClient
+from staff.store import RunRecord
+
+from staff import store as store_mod
+from staff import tokens as tokens_mod
 
 _REMOTE = ("100.64.0.9", 51000)
+_RUN_PRINCIPAL = "staff:coder:run-xyz"
+_RUN = {"Authorization": "Bearer run-token", "X-Requested-With": "XMLHttpRequest"}
 _BOT = {"Authorization": "Bearer bot-token", "X-Requested-With": "XMLHttpRequest"}
 _VIEWER = {"Authorization": "Bearer viewer-token", "X-Requested-With": "XMLHttpRequest"}
 TOOLS = "D-sorganization/Tools"
@@ -37,6 +43,13 @@ def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
     principals = {
         "bot-token": bot("agent-codex"),
         "viewer-token": identity.Principal(id="viewer", type="human", name="viewer", roles=["viewer"]),
+        "run-token": identity.Principal(
+            id=_RUN_PRINCIPAL,
+            type="bot",
+            name="Staff run run-xyz (coder)",
+            roles=["staff-run:run-xyz"],
+            scopes=["coordination.related.read"],
+        ),
     }
     yield from install(tmp_path, monkeypatch, principals, repos="Tools")
 
@@ -155,6 +168,58 @@ def test_related_route_out_of_scope_header(client: TestClient, monkeypatch: pyte
     ).json()
 
     assert body["text"].startswith("Assigned: #4947. New path outside the original scope.")
+
+
+def _bind_run(monkeypatch: pytest.MonkeyPatch, *, repo: str) -> None:
+    """Give ``_RUN_PRINCIPAL`` an active run whose record names ``repo``."""
+    monkeypatch.setitem(tokens_mod._active_run_tokens, "run-xyz", _RUN_PRINCIPAL)
+    store_mod.get_run_store().create_run(
+        RunRecord(
+            id="run-xyz",
+            role="coder",
+            provider="claude",
+            model=None,
+            machine="test",
+            repo=repo,
+            target_kind="issue",
+            target_ref="#4947",
+            prompt="p",
+            branch="staff/coder-4947-abc",
+        )
+    )
+
+
+@pytest.mark.unit
+def test_related_route_run_token_cannot_read_another_repo(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A run bound to one repo cannot use its related scope to read another (#4947)."""
+    _bind_run(monkeypatch, repo="D-sorganization/OtherRepo")
+
+    response = client.get("/api/coordination/related?repo=Tools&issue=4947", headers=_RUN)
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["repo"] == "D-sorganization/OtherRepo"
+
+
+@pytest.mark.unit
+def test_related_route_run_token_without_record_is_denied(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A resolved run id with no persisted record fails closed (#4947)."""
+    monkeypatch.setitem(tokens_mod._active_run_tokens, "run-xyz", _RUN_PRINCIPAL)
+
+    response = client.get("/api/coordination/related?repo=Tools&issue=4947", headers=_RUN)
+
+    assert response.status_code == 403
+    assert response.json()["detail"]["error"] == "run is not bound to a repository"
+
+
+@pytest.mark.unit
+def test_related_route_run_token_may_read_its_own_repo(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    _bind_run(monkeypatch, repo=TOOLS)
+    _patch_listing(monkeypatch, [_issue(4947, "assigned task")])
+
+    response = client.get("/api/coordination/related?repo=Tools&issue=4947", headers=_RUN)
+
+    assert response.status_code == 200
+    assert response.json()["assigned"] == 4947
 
 
 @pytest.mark.unit

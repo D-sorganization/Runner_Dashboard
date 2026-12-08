@@ -83,6 +83,7 @@ from pydantic import BaseModel, Field
 from routers.repo_query import bare_repo_query as _repo
 from staff.barb_runtime import local_node_name
 from staff.claim_guard import full_repo
+from staff.store import get_run_store
 from staff.tokens import active_run_id_for_principal
 
 log = logging.getLogger("dashboard.coordination")
@@ -299,6 +300,29 @@ async def get_briefing(
     return await _bounded(run_in_threadpool(lambda: asyncio.run(build_briefing(_repo(repo), agent))))
 
 
+def _require_run_repo(caller: Principal, repo_full: str) -> None:
+    """Refuse related context for a repo other than the caller's active run (#4947).
+
+    A staff run token carries only its run id, so bind the requested repo to the
+    run record. Non-run callers (humans, fleet peers) have no binding and stay on
+    the global ``coordination.related.read`` scope, as with ``/briefing``.
+    """
+    run_id = active_run_id_for_principal(caller.id)
+    if not run_id:
+        return
+    record = get_run_store().get_run(run_id)
+    if record is None or not record.repo:
+        raise HTTPException(status_code=403, detail={"error": "run is not bound to a repository"})
+    if full_repo(record.repo) != repo_full:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "related context is scoped to the active run's repository",
+                "repo": full_repo(record.repo),
+            },
+        )
+
+
 @router.get("/related")
 async def get_related(
     repo: str = Query(pattern=REPO_PATTERN),
@@ -315,15 +339,19 @@ async def get_related(
     with neither there is no counter, so every call renders.
     """
     key = session or active_run_id_for_principal(caller.id) or os.environ.get("FLEET_SESSION", "")
-    block = await run_in_threadpool(
-        lambda: related_issues.lookup(
-            repo_full=full_repo(repo),
+    target = full_repo(repo)
+
+    def _lookup() -> related_issues.RelatedBlock:
+        _require_run_repo(caller, target)
+        return related_issues.lookup(
+            repo_full=target,
             assigned=issue,
             session=key,
             changed_paths=[item[:512] for item in (path or [])],
             out_of_scope=out_of_scope,
         )
-    )
+
+    block = await run_in_threadpool(_lookup)
     return {
         "assigned": block.assigned,
         "text": block.text,
