@@ -10,6 +10,7 @@ from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
 from coordination.board import RMScriptError
 from coordination.job_board_rows import JobLeaseRow
+from coordination.lease_expiry import is_expired
 
 log = logging.getLogger("dashboard.coordination.job_board_lease")
 
@@ -65,7 +66,7 @@ def _require_live_lease(repo: str, issue: int, *, agent: str, session: str, fenc
     row = claim_state_mod.get_store().get_job_lease(repo, issue)
     if row is None or (row.agent, row.session, row.fence) != (agent, session, fence):
         raise jobs_mod.StaleFenceError(f"session {session!r} has no matching durable lease for {repo}#{issue}")
-    if row.expires_at <= datetime.now(UTC).timestamp():
+    if is_expired(row.expires_at, now=datetime.now(UTC).timestamp()):
         raise jobs_mod.StaleFenceError(f"lease for {repo}#{issue} expired; acquire a new fence before heartbeating")
 
 
@@ -127,7 +128,7 @@ def sweep_expired_job_claims(*, now: datetime | None = None) -> dict[str, Any]:
     counts: dict[str, int] = {}
     errors: list[str] = []
     for row in store.list_job_leases():
-        if moment < row.expires_at:
+        if not is_expired(row.expires_at, now=moment):
             continue
         try:
             outcome, error = _settle_expired(store, row)

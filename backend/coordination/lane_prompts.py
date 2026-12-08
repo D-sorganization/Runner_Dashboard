@@ -13,6 +13,7 @@ from typing import Any
 
 from coordination.default_host_aliases import DEFAULT_HOST_ALIASES
 from coordination.fleet_efficiency import enrich_lane_receipt
+from coordination.lease_expiry import is_expired
 
 _DEFAULT_TTL_SEC = 3600
 # A checkout with no heartbeat for this long is expired even if ttl_sec has not elapsed (#4677).
@@ -882,7 +883,7 @@ class LanePromptStore:
                 or row["session_id"] != session_id
             ):
                 raise StaleLaneFenceError(f"Stale or invalid checkout {checkout_id!r}")
-            if float(row["expires_at"]) <= ts:
+            if is_expired(row["expires_at"], now=ts):
                 # Epoch fence: a late heartbeat must not revive a lease whose TTL
                 # already elapsed. The stale-heartbeat window is a reclaim-side
                 # concern (#4677); the renewal fence is TTL-only (#4598).
