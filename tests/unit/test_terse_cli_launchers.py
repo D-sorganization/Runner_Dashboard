@@ -13,6 +13,7 @@ ALL_LAUNCHERS = (
     "launch-grok-lane.ps1",
     "launch-codex-lane.ps1",
     "launch-agy-lane.ps1",
+    "launch-ollama-cloud-lane.ps1",
 )
 TERSE_CONTRACT = "No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT:"
 SESSION_ID_WITH_HOST_VAR = re.compile(r'^\$(?:sid|SessionId)\s*=\s*"[^"]*\$host', re.IGNORECASE | re.MULTILINE)

@@ -429,7 +429,9 @@ def _session_remote_probe() -> str:
     return match.group(1).replace("__HOURS__", "36")
 
 
-def _run_session_probe(tmp_path: Path, sessions: dict[str, list[str]]) -> dict[str, dict[str, Any]]:
+def _run_session_probe(
+    tmp_path: Path, sessions: dict[str, list[str]], provider: str = "claude"
+) -> dict[str, dict[str, Any]]:
     profile = tmp_path / "profile"
     for sid, lines in sessions.items():
         session_dir = profile / ".rd-sessions" / sid
@@ -439,7 +441,7 @@ def _run_session_probe(tmp_path: Path, sessions: dict[str, list[str]]) -> dict[s
                 {
                     "session_id": sid,
                     "status": "exited",
-                    "provider": "claude",
+                    "provider": provider,
                     "model": "deepseek-chat",
                     "pid": 0,
                 }
@@ -519,3 +521,14 @@ def test_session_inventory_preserves_agy_failure_with_exit_context(tmp_path: Pat
     row = rows["sess-5003-agy-failure"]
     assert row["last_line"] == failure, row["last_line"]
     assert row["error"] != "", "a fatal agy failure must still be reported as an error"
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_reports_ollama_cloud_provider(tmp_path: Path) -> None:
+    """#5027: the launcher's state.json provider must surface verbatim, not as a skipped lane."""
+    sid = "ollama-cloud-cli-node-a-20261208-114613-4ee6"
+    rows = _run_session_probe(tmp_path, {sid: ["waiting for next task"]}, provider="ollama-cloud")
+    row = rows[sid]
+    assert row["provider"] == "ollama-cloud"
+    assert row["error"] == "", row["error"]
