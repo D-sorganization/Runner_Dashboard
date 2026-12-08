@@ -895,9 +895,7 @@ def finalize_code_reviewer_run(
     return CodeReviewerRunOutcome(status, failure_class, retryable, error, remediation)
 
 
-def _publish_review_aborted_barrier(
-    *, repo: str, pr_number: int | None, failure_class: str, error: str
-) -> None:
+def _publish_review_aborted_barrier(*, repo: str, pr_number: int | None, failure_class: str, error: str) -> None:
     """Best effort: publish a barrier when the review never produced a verdict (#4992).
 
     A run that died on infrastructure, or finished without a usable ``STAFF_RESULT``,
@@ -909,13 +907,9 @@ def _publish_review_aborted_barrier(
     try:
         from staff.independent_exact_head_verdict import publish_review_aborted_barrier  # noqa: PLC0415
 
-        publish_review_aborted_barrier(
-            repo=repo, pr_number=pr_number, failure_class=failure_class, error=error
-        )
+        publish_review_aborted_barrier(repo=repo, pr_number=pr_number, failure_class=failure_class, error=error)
     except Exception as exc:  # noqa: BLE001 - best effort; the run's own failure is the real one
-        log.warning(
-            "Review-aborted barrier for %s#%s (%s) not published: %s", repo, pr_number, failure_class, exc
-        )
+        log.warning("Review-aborted barrier for %s#%s (%s) not published: %s", repo, pr_number, failure_class, exc)
 
 
 def maybe_finalize_code_reviewer_run(

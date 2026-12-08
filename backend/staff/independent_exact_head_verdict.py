@@ -241,9 +241,7 @@ def build_review_aborted_barrier_body(*, head_sha: str, failure_class: str, erro
     return "\n".join(lines)
 
 
-def publish_review_aborted_barrier(
-    *, repo: str, pr_number: int | None, failure_class: str, error: str = ""
-) -> bool:
+def publish_review_aborted_barrier(*, repo: str, pr_number: int | None, failure_class: str, error: str = "") -> bool:
     """Best-effort barrier publication for an aborted review; never raises (#4992).
 
     Post: ``True`` only when a barrier comment for the current head was posted *and* read
@@ -256,13 +254,9 @@ def publish_review_aborted_barrier(
         slug = _repo_slug(repo)
         full_repo = f"{ORG}/{slug}"
         head_sha = fetch_pull_head_sha(repo, int(pr_number))
-        body = build_review_aborted_barrier_body(
-            head_sha=head_sha, failure_class=failure_class, error=error
-        )
+        body = build_review_aborted_barrier_body(head_sha=head_sha, failure_class=failure_class, error=error)
         cred = mint_runner_dashboard_verdict_token(repo)
-        comment_id = post_pr_comment(
-            full_repo=full_repo, pr_number=int(pr_number), body=body, token=cred.token
-        )
+        comment_id = post_pr_comment(full_repo=full_repo, pr_number=int(pr_number), body=body, token=cred.token)
         confirm_verdict_comment_published(
             full_repo=full_repo,
             comment_id=comment_id,
