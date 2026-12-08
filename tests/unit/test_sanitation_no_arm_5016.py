@@ -83,7 +83,7 @@ def test_sanitation_dispatch_enforces_no_arm_when_restrictions_empty(monkeypatch
         ),
         roles=roles,
         adapters=adapters,
-        machine="DeskComputer",
+        machine="node-b",
         focus_loader=lambda: [],
     )
     assert plan.pr_lifecycle == FENCED_LIFECYCLE
