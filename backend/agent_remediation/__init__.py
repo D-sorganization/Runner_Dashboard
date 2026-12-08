@@ -43,9 +43,13 @@ from .policy import (
 )
 from .policy_attempts import _attempts_for_fingerprint, _attempts_for_provider
 from .provider_registry import (
+    LOCAL_OLLAMA_EMBEDDING_MODELS,
+    PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS,
     PROVIDER_REGISTRY,
+    PROVIDER_REGISTRY_SCHEMA_VERSION,
     ProviderEntry,
     by_dashboard_id,
+    private_ok_for,
 )
 from .providers import (
     PROVIDERS,
@@ -60,8 +64,12 @@ __all__ = [
     "ProviderAvailability",
     "PROVIDERS",
     "PROVIDER_REGISTRY",
+    "PROVIDER_REGISTRY_SCHEMA_VERSION",
+    "PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS",
+    "LOCAL_OLLAMA_EMBEDDING_MODELS",
     "ProviderEntry",
     "by_dashboard_id",
+    "private_ok_for",
     "probe_provider_availability",
     # policy
     "SCHEMA_VERSION",

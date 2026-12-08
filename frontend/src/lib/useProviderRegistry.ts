@@ -44,6 +44,15 @@ export interface RawProvider {
   remote?: boolean;
   /** When false the provider is registry-retired and must not appear in pickers (#1193). */
   enabled?: boolean;
+  /** Versioned-schema fields (#5036, schema 1.1.0); absent on older payloads. */
+  rpm_cap?: number | null;
+  off_peak_windows?: [number, number][];
+  min_wall_time_seconds?: number;
+  min_turns?: number;
+  logs_prompts?: boolean;
+  trains_on_prompts?: boolean;
+  private_ok?: boolean;
+  embedding_models?: string[];
 }
 
 /** Raw top-level registry response. */
@@ -79,6 +88,20 @@ export interface Provider {
   remote: boolean;
   /** Mirrors backend ``ProviderEntry.enabled`` — false for retired providers. */
   enabled: boolean;
+  /** Declared RPM cap, or null when none is declared (#5036). */
+  rpmCap: number | null;
+  /** Declared UTC off-peak [startHour, endHour) windows (#5036). */
+  offPeakWindows: [number, number][];
+  /** Wall-time floor per turn in seconds; 0 = no floor declared (#5036). */
+  minWallTimeSeconds: number;
+  /** Turn floor; 0 = no floor declared (#5036). */
+  minTurns: number;
+  /** Schema-locked privacy tags (#5036). privateOk defaults false (fail closed). */
+  logsPrompts: boolean;
+  trainsOnPrompts: boolean;
+  privateOk: boolean;
+  /** Local embedding model ids (Ollama only) (#5036). */
+  embeddingModels: string[];
 }
 
 /** Normalized registry with lookup helpers. */
@@ -119,6 +142,14 @@ function normalizeProvider(raw: RawProvider): Provider {
     editable: raw.editable ?? false,
     remote: raw.remote ?? false,
     enabled: raw.enabled ?? true,
+    rpmCap: raw.rpm_cap ?? null,
+    offPeakWindows: raw.off_peak_windows ?? [],
+    minWallTimeSeconds: raw.min_wall_time_seconds ?? 0,
+    minTurns: raw.min_turns ?? 0,
+    logsPrompts: raw.logs_prompts ?? true,
+    trainsOnPrompts: raw.trains_on_prompts ?? false,
+    privateOk: raw.private_ok ?? false,
+    embeddingModels: raw.embedding_models ?? [],
   };
 }
 

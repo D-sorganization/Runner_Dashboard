@@ -36,6 +36,7 @@ from agent_remediation import (
 )
 from agent_remediation import probe_provider_availability as probe_legacy_availability
 from agent_remediation.provider_probe import NodeAvailability, probe_provider_availability
+from agent_remediation.provider_registry import PROVIDER_REGISTRY_SCHEMA_VERSION
 from cache_utils import cache_get, cache_set
 from conductor_constants import AUTH_KINDS, CAPABILITIES, TASK_CLASSES
 from fastapi import APIRouter, Depends
@@ -48,8 +49,12 @@ router = APIRouter(prefix="/api", tags=["providers"])
 
 #: Versioned registry contract. Bump on any breaking change to the shape.
 #: #1193 added ``enabled`` per provider plus top-level ``hostname`` and
-#: ``node_availability`` — additive, so the version is unchanged.
-REGISTRY_SCHEMA_VERSION = "1.0.0"
+#: ``node_availability`` — additive, so the version was unchanged.
+#: #5036 (schema 1.1.0) added per-provider rpm_cap, off_peak_windows,
+#: min_wall_time_seconds, min_turns, logs_prompts, trains_on_prompts,
+#: private_ok, and embedding_models; the version lives in
+#: ``agent_remediation.provider_registry`` (DRY, one definition).
+REGISTRY_SCHEMA_VERSION = PROVIDER_REGISTRY_SCHEMA_VERSION
 
 #: Per-node CLI probe cache (#1193): ``shutil.which`` + env/file checks per
 #: request would be cheap but not free; the frontend polls this endpoint.
@@ -160,6 +165,14 @@ def _provider_payload(
         "editable": entry.editable,
         "remote": entry.remote,
         "enabled": entry.enabled,
+        "rpm_cap": entry.rpm_cap,
+        "off_peak_windows": [[start, end] for start, end in entry.off_peak_windows],
+        "min_wall_time_seconds": int(entry.min_wall_time_seconds),
+        "min_turns": int(entry.min_turns),
+        "logs_prompts": entry.logs_prompts,
+        "trains_on_prompts": entry.trains_on_prompts,
+        "private_ok": entry.private_ok,
+        "embedding_models": list(entry.embedding_models),
     }
 
 

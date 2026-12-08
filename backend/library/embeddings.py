@@ -10,6 +10,7 @@ from collections.abc import Callable
 from typing import Any
 
 import httpx
+from agent_remediation.provider_registry import LOCAL_OLLAMA_EMBEDDING_MODELS
 from staff.ollama_env import ollama_base_url
 
 log = logging.getLogger("dashboard.library.embeddings")
@@ -33,7 +34,9 @@ def embed_provider() -> str:
 
 
 def embed_model() -> str:
-    return os.environ.get("LIBRARY_EMBED_MODEL", "nomic-embed-text").strip()
+    # Default from the one provider registry (DRY, #5036): the first local
+    # Ollama embedding model declared on the ollama entry.
+    return os.environ.get("LIBRARY_EMBED_MODEL", LOCAL_OLLAMA_EMBEDDING_MODELS[0]).strip()
 
 
 def deterministic_embedding_for_text(text: str, *, dim: int = EMBED_DIM) -> list[float]:

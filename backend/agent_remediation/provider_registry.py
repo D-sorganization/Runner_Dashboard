@@ -62,6 +62,30 @@ class ProviderEntry:
             fleet bot). Enforced at the dispatch boundary; independent of
             ``enabled``.
         notes: Free-form operator notes.
+        rpm_cap: Declared requests-per-minute cap, or ``None`` when no cap is
+            declared (subscription-managed or local). ``>= 1`` when set (#5036).
+        off_peak_windows: Declared preferred off-peak windows as UTC
+            ``(start_hour, end_hour)`` half-open pairs, ``0 <= start < end <= 24``
+            (#5036). Empty when no window is declared; enforcement lands with
+            the provider dispatch work, this table declares the window.
+        min_wall_time_seconds: Wall-time floor — the minimum per-turn wall-clock
+            budget a scheduler must allow for this provider (``>= 0``; ``0`` =
+            no floor declared) (#5036).
+        min_turns: Turn floor — the minimum number of turns a session must run
+            before it counts as warmed for this provider (``>= 0``; ``0`` = no
+            floor declared) (#5036).
+        logs_prompts: Schema-locked privacy tag — whether the provider logs
+            prompts. Fail-closed default ``True``: a provider is only marked
+            non-logging when its row explicitly clears it (local Ollama) (#5036).
+        trains_on_prompts: Schema-locked privacy tag — whether the provider
+            trains on prompts. Fail-closed via :func:`validate_registry` (#5036).
+        private_ok: Schema-locked privacy tag — whether private-repo content
+            may be sent to this provider. Must be ``False`` whenever
+            ``logs_prompts`` or ``trains_on_prompts`` is ``True``, and is locked
+            to ``False`` for the providers in
+            :data:`PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS` (#5036).
+        embedding_models: Local embedding model ids served by this provider
+            (Ollama only; empty elsewhere) (#5036).
     """
 
     dashboard_id: str
@@ -86,6 +110,16 @@ class ProviderEntry:
     enabled: bool = True
     cloud_mutation_allowed: bool = True
     notes: str = ""
+    # Versioned-schema fields (#5036, schema 1.1.0). Privacy tags fail closed:
+    # an undeclared provider is assumed to log prompts and is never private_ok.
+    rpm_cap: int | None = None
+    off_peak_windows: tuple[tuple[int, int], ...] = field(default_factory=tuple)
+    min_wall_time_seconds: int = 0
+    min_turns: int = 0
+    logs_prompts: bool = True
+    trains_on_prompts: bool = False
+    private_ok: bool = False
+    embedding_models: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def effective_credential_id(self) -> str:
@@ -100,6 +134,29 @@ class ProviderEntry:
 # Tailscale IP) via the systemd unit. LoD: one configurable base, no nested lookups.
 OLLAMA_BASE_URL = os.environ.get("DASHBOARD_OLLAMA_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_TAGS_ENDPOINT = f"{OLLAMA_BASE_URL}/api/tags"
+
+#: Version of the provider registry schema (#5036). Bump on any breaking
+#: change to the :class:`ProviderEntry` shape or the wire payload; additive
+#: fields bump the minor. The wire contract in ``routers/providers.py``
+#: re-exports this constant (DRY — one version, one definition).
+PROVIDER_REGISTRY_SCHEMA_VERSION = "1.1.0"
+
+#: Local Ollama embedding models for private-repo embeddings (#5036). The
+#: first entry is the library default (``library.embeddings.embed_model``).
+LOCAL_OLLAMA_EMBEDDING_MODELS: tuple[str, ...] = ("nomic-embed-text", "bge-m3")
+
+#: Schema-locked privacy constants (#5036): these providers must always carry
+#: ``private_ok=False``. Flipping one to ``True`` fails ``validate_registry``
+#: at import time and the contract tests in
+#: ``tests/unit/test_provider_registry_schema_5036.py``.
+PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS: frozenset[str] = frozenset({"nvidia_nim_api", "meta_muse_contributor"})
+
+_NVIDIA_NIM_MODELS = (
+    "meta/llama-3.3-70b-instruct",
+    "meta/llama-3.1-405b-instruct",
+    "deepseek-ai/deepseek-v3.1",
+)
+_META_MUSE_MODELS = ("muse-ember-1.1",)
 
 # Curated, current CLI model lists. ``models.length > 0`` is what now marks a
 # provider as supporting model selection (replacing the old hardcoded
@@ -322,10 +379,16 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
         setup_hint="Install from ollama.com and run `ollama serve`",
         editable=False,
         experimental=True,
+        embedding_models=LOCAL_OLLAMA_EMBEDDING_MODELS,
+        logs_prompts=False,
+        trains_on_prompts=False,
+        private_ok=True,
         notes=(
             "Useful as a low-cost analyzer or triage assistant; code-edit "
             "execution should stay gated until a stronger local agent loop is "
-            "selected."
+            "selected. Local-only: prompts never leave the host, so "
+            "private_ok=True; embedding_models (nomic-embed-text, bge-m3) serve "
+            "private-repo embeddings (#5036)."
         ),
     ),
     ProviderEntry(
@@ -499,6 +562,78 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
             "allowlist (config/staff_prepaid_allowlist.json), never by plan windows."
         ),
     ),
+    # --- Gate 0 WP1 (#5036): versioned-schema providers, shipped inert -------
+    ProviderEntry(
+        dashboard_id="nvidia_nim_api",
+        conductor_id="nvidia-nim-api",
+        label="NVIDIA NIM API (free tier)",
+        execution_mode="remote_session",
+        dispatch_mode="future",
+        auth_mode="api_key",
+        resource="runner",
+        capabilities=("code_edit", "ci_fix", "test_fix", "refactor", "doc"),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        models=_NVIDIA_NIM_MODELS,
+        required_env=("NVIDIA_API_KEY",),
+        credential_id="nvidia_nim_api",
+        setup_hint="Set NVIDIA_API_KEY in the runner-dashboard env; free-tier account only",
+        editable=False,
+        remote=True,
+        enabled=False,
+        rpm_cap=40,
+        off_peak_windows=((0, 6),),
+        min_wall_time_seconds=120,
+        min_turns=2,
+        logs_prompts=True,
+        trains_on_prompts=True,
+        private_ok=False,
+        notes=(
+            "Issue #5036 (Gate 0 WP1): schema row only — ships inert (no "
+            "dispatch path yet; enabled=False, dispatch_mode='future'). The "
+            "NIM free tier logs prompts and trains on them, so private_ok is "
+            "locked to False "
+            "(PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS): public content only, "
+            "never private-repo prompts. RPM/off-peak/floor values are the "
+            "schema declarations the dispatch work must re-verify against the "
+            "account limits before enabling."
+        ),
+    ),
+    ProviderEntry(
+        dashboard_id="meta_muse_contributor",
+        conductor_id="meta-muse-contributor",
+        label="Meta Muse Contributor Mode",
+        execution_mode="remote_session",
+        dispatch_mode="future",
+        auth_mode="api_key",
+        resource="runner",
+        capabilities=("code_edit", "ci_fix", "test_fix", "refactor", "doc"),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        models=_META_MUSE_MODELS,
+        required_env=("META_MUSE_API_KEY",),
+        credential_id="meta_muse_contributor",
+        setup_hint="Contributor Mode credentials on the host; public content only",
+        editable=False,
+        remote=True,
+        enabled=False,
+        rpm_cap=40,
+        off_peak_windows=((0, 6),),
+        min_wall_time_seconds=120,
+        min_turns=2,
+        logs_prompts=True,
+        trains_on_prompts=True,
+        private_ok=False,
+        notes=(
+            "Issue #5036 (Gate 0 WP1): schema row only — ships inert (no "
+            "dispatch path yet; enabled=False, dispatch_mode='future'). "
+            "Contributor Mode logs prompts and trains on them, so private_ok "
+            "is locked to False (PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS): "
+            "public content only, never private-repo prompts. RPM/off-peak/"
+            "floor values are schema declarations for the dispatch work to "
+            "re-verify before enabling."
+        ),
+    ),
 )
 
 # Staff and older clients historically used several spellings for the same
@@ -525,6 +660,11 @@ PROVIDER_ID_COMPATIBILITY: dict[str, str] = {
     "ollama-local": "ollama",
     "claude-ollama": "ollama",
     "claude_ollama": "ollama",
+    "nvidia-nim": "nvidia_nim_api",
+    "nvidia-nim-api": "nvidia_nim_api",
+    "meta-muse": "meta_muse_contributor",
+    "meta-muse-contributor": "meta_muse_contributor",
+    "muse": "meta_muse_contributor",
 }
 
 
@@ -556,7 +696,13 @@ def validate_registry(entries: tuple[ProviderEntry, ...] = PROVIDER_REGISTRY) ->
         - ``cost_per_task >= 0`` and ``max_concurrency >= 1``,
         - every ``local_exec`` provider declares an ``availability_probe``
           (the per-node CLI probe, #1193, has nothing to check otherwise),
-        - ``enabled`` is a real bool.
+        - ``enabled`` is a real bool,
+        - schema fields are well-formed: ``rpm_cap`` is ``None`` or ``>= 1``,
+          every off-peak window is a UTC half-open pair inside ``[0, 24]``,
+          and the wall-time/turn floors are ``>= 0`` (#5036),
+        - privacy contract (#5036): ``private_ok`` is ``False`` whenever
+          ``logs_prompts`` or ``trains_on_prompts`` is ``True``, and always
+          ``False`` for :data:`PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS`.
 
     Raises:
         AssertionError: If any invariant is violated.
@@ -579,6 +725,21 @@ def validate_registry(entries: tuple[ProviderEntry, ...] = PROVIDER_REGISTRY) ->
         assert e.max_concurrency >= 1, f"{e.dashboard_id}: max_concurrency < 1"
         assert isinstance(e.enabled, bool), f"{e.dashboard_id}: enabled must be bool"
         assert isinstance(e.cloud_mutation_allowed, bool), f"{e.dashboard_id}: cloud_mutation_allowed must be bool"
+        assert e.rpm_cap is None or e.rpm_cap >= 1, f"{e.dashboard_id}: bad rpm_cap {e.rpm_cap!r}"
+        for window in e.off_peak_windows:
+            start, end = window
+            assert 0 <= start < end <= 24, f"{e.dashboard_id}: bad off_peak window {window!r}"
+        assert e.min_wall_time_seconds >= 0, f"{e.dashboard_id}: bad min_wall_time_seconds"
+        assert e.min_turns >= 0, f"{e.dashboard_id}: bad min_turns"
+        assert isinstance(e.logs_prompts, bool), f"{e.dashboard_id}: logs_prompts must be bool"
+        assert isinstance(e.trains_on_prompts, bool), f"{e.dashboard_id}: trains_on_prompts must be bool"
+        assert isinstance(e.private_ok, bool), f"{e.dashboard_id}: private_ok must be bool"
+        assert not (e.private_ok and (e.logs_prompts or e.trains_on_prompts)), (
+            f"{e.dashboard_id}: private_ok must be False when logs_prompts or trains_on_prompts is True"
+        )
+        assert e.dashboard_id not in PRIVATE_OK_LOCKED_FALSE_PROVIDER_IDS or e.private_ok is False, (
+            f"{e.dashboard_id}: private_ok is schema-locked to False"
+        )
         if e.execution_mode == "local_exec":
             assert e.availability_probe, f"{e.dashboard_id}: local_exec provider needs an availability_probe"
         for cap in e.capabilities:
@@ -612,6 +773,20 @@ def cloud_mutation_allowed(provider_id: str) -> bool:
     except KeyError:
         return True
     return by_dashboard_id()[canonical_id].cloud_mutation_allowed
+
+
+def private_ok_for(provider_id: str) -> bool:
+    """Whether ``provider_id`` may receive private-repo content (#5036).
+
+    Fails closed: unknown ids return ``False`` (never claim private content
+    is safe for an unregistered provider). Registered rows return their
+    schema-locked ``private_ok`` tag via :func:`canonical_provider_id`.
+    """
+    try:
+        canonical_id = canonical_provider_id(provider_id)
+    except KeyError:
+        return False
+    return by_dashboard_id()[canonical_id].private_ok
 
 
 def selectable_conductor_ids(
