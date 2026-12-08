@@ -85,6 +85,7 @@ REVIEWED_BARB_ROLE_SCOPES = frozenset(
         "assistant.chat",
         "assistant.execute",
         "code-requests.manage",
+        "coordination.related.read",
         "coordination.write",
         "feature-requests.manage",
         "fleet.control",

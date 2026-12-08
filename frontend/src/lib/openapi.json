@@ -16739,6 +16739,115 @@
         "tags": ["coordination"]
       }
     },
+    "/api/coordination/related": {
+      "get": {
+        "description": "Related open PR/issue context for one assigned issue (#4947).\n\nThe first lookup in a run/session renders up to five candidates; a repeat\nreturns the header alone. ``session`` wins over the caller's active run id;\nwith neither there is no counter, so every call renders.",
+        "operationId": "get_related_api_coordination_related_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "pattern": "^(?:[A-Za-z0-9-]{1,39}/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$",
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "issue",
+            "required": true,
+            "schema": {
+              "exclusiveMinimum": 0,
+              "title": "Issue",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "session",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "maxItems": 20,
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Path"
+            }
+          },
+          {
+            "in": "query",
+            "name": "out_of_scope",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Out Of Scope",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Related Api Coordination Related Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Related",
+        "tags": ["coordination"]
+      }
+    },
     "/api/coordination/sessions": {
       "get": {
         "operationId": "get_sessions_api_coordination_sessions_get",

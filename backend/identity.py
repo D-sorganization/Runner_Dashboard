@@ -532,6 +532,7 @@ FLEET_PEER_SCOPES = frozenset(
         "staff.cancel",
         "staff.chat",
         "staff.relay.write",
+        "coordination.related.read",
         "fleet.maintain",
         "fleet.read",
         "fleet.run_credential.mint",
@@ -543,7 +544,7 @@ FLEET_PEER_SCOPES = frozenset(
 LOOPBACK_SCOPES = frozenset(
     (
         "staff.read staff.chat staff.holds.write "
-        "fleet.read coordination.write priorities.write proposals.write "
+        "fleet.read coordination.write coordination.related.read priorities.write proposals.write "
         "memory.read activity.read activity.write"
     ).split()
 )
@@ -554,7 +555,7 @@ _OPERATOR_PRESET_SCOPES: tuple[str, ...] = tuple(
         "workflows.dispatch workflows.control runners.control fleet.control remediation.dispatch "
         "heavy-tests.dispatch tests.rerun github.dispatch assistant.chat assistant.execute "
         "assessments.dispatch code-requests.manage feature-requests.manage system.control "
-        "coordination.write priorities.write proposals.write "
+        "coordination.write coordination.related.read priorities.write proposals.write "
         "staff.read staff.chat staff.dispatch staff.cancel staff.holds.write staff.write staff.approve staff.admin "
         "staff.audit.read staff.github_credential staff.dispatcher.ledger.write "
         "fleet.maintain fleet.read memory.read memory.write activity.read activity.write github.app_token"
@@ -573,7 +574,8 @@ SCOPE_PRESETS = {
     "barb": list(BARB_ROLE_SCOPES),
     # Barb (Grok Bot), Claude Cowork, Codex orchestrate staff runs and cancel stale runs, but cannot write holds/admin.
     "bot": (
-        "remediation.dispatch workflows.dispatch heavy-tests.dispatch coordination.write proposals.write "
+        "remediation.dispatch workflows.dispatch heavy-tests.dispatch coordination.write "
+        "coordination.related.read proposals.write "
         "staff.read staff.chat staff.dispatch staff.cancel memory.read memory.shared.summarize"
     ).split(),
     "fleet-peer": sorted(FLEET_PEER_SCOPES),

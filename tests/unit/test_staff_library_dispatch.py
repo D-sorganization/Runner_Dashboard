@@ -4,16 +4,15 @@ import json
 import sys
 from pathlib import Path
 
-import pytest
-
 _BACKEND = Path(__file__).resolve().parents[2] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
 from staff.plan import RunPlan, RunRequest  # noqa: E402
-from staff.roles import RoleSpec  # noqa: E402
 from staff.runner_ops import new_run_record  # noqa: E402
 from staff.workspace import compose_prompt  # noqa: E402
+
+from staff.roles import RoleSpec  # noqa: E402
 
 
 def test_compose_prompt_includes_library_block() -> None:
@@ -28,6 +27,23 @@ def test_compose_prompt_includes_library_block() -> None:
         library_references=block,
     )
     assert block in prompt
+
+
+def test_compose_prompt_places_related_context_after_library_block() -> None:
+    role = RoleSpec(name="research", title="Research", permissions={"library_references": True})
+    library = "Library references (Alexandria):\n- Smith (2020), Book, p. 1 (work_id=1)"
+    related = "Assigned: #4947.\n#5000 (open PR) touches backend/app.py."
+    prompt = compose_prompt(
+        role,
+        repo="Runner_Dashboard",
+        target_ref="#4947",
+        operator_prompt="implement related awareness",
+        branch="staff/research-4947-abc",
+        library_references=library,
+        related_context=related,
+    )
+
+    assert prompt.index(library) < prompt.index(related)
 
 
 def test_new_run_record_stores_library_work_ids() -> None:

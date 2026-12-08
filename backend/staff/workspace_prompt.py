@@ -24,6 +24,7 @@ def compose_prompt(
     chat_turn: bool = False,
     dispatch_bundle: DispatchBundle | None = None,
     library_references: str = "",
+    related_context: str = "",
     lessons: tuple[str, ...] | list[str] = (),
     target_repo_path: Path | str | None = None,
     custom_standards: Any | None = None,
@@ -169,6 +170,7 @@ def compose_prompt(
     consolidation_idx: int | None = None
     focus_idx: int | None = None
     references_idx: int | None = None
+    related_idx: int | None = None
     if role.playbook:
         text = playbook_text(role.playbook)
         if text:
@@ -208,6 +210,9 @@ def compose_prompt(
     if library_references and not chat_turn:
         references_idx = len(parts)
         parts.append(library_references)
+    if related_context and not chat_turn:
+        related_idx = len(parts)
+        parts.append(related_context)
 
     if chat_turn:
         from staff.reply_contract import get_chat_contract_text
@@ -233,7 +238,7 @@ def compose_prompt(
 
         full_prompt = _joined()
         # Drop the least critical dynamic context first; keep task/operator content intact.
-        for idx in (references_idx, focus_idx, consolidation_idx, lease_idx):
+        for idx in (related_idx, references_idx, focus_idx, consolidation_idx, lease_idx):
             if estimate_tokens(full_prompt) <= prompt_token_cap:
                 break
             if idx is not None:

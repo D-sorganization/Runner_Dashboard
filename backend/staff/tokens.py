@@ -94,7 +94,7 @@ def mint_run_token(
     scope_set = (
         set(resolve_run_scopes(fleet_actions))
         | set(extra_run_scopes_for_role(role))
-        | {"staff.github_credential", "staff.relay.write"}
+        | {"staff.github_credential", "staff.relay.write", "coordination.related.read"}
     )
     if library_read is True:
         scope_set.add("library.read")

@@ -175,6 +175,7 @@ def test_mcp_tool_set_is_the_contracted_list() -> None:
         "fleet_exclusions_list",
         "fleet_exclusion_add",
         "fleet_exclusion_remove",
+        "fleet_related_issues",
     }
 
 

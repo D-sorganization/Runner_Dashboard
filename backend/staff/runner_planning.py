@@ -71,6 +71,15 @@ def build_run_plan(
         raise ValueError(str(exc)) from exc
     repo_lessons = select_repo_lessons(req.repo)
     references_block, library_work_ids = library_references_for_plan(role, req)
+    related_block = ""
+    if req.repo and req.issue:
+        from coordination import related_issues
+
+        related_block = related_issues.prompt_block(
+            f"{workspace.ORG}/{req.repo}",
+            int(req.issue),
+            reviewer=role.code_read_only or req.target_kind == "pr",
+        )
     prompt_token_cap = TOTAL_CONTEXT_TOKEN_CAP if provider == "codex" else None
     trim_report: dict[str, Any] = {}
     prompt = workspace.compose_prompt(
@@ -83,6 +92,7 @@ def build_run_plan(
         focus=focus,
         dispatch_bundle=bundle,
         library_references=references_block,
+        related_context=related_block,
         repo_lessons_result=repo_lessons,
         prompt_token_cap=prompt_token_cap,
         lifecycle_fence=lifecycle.prompt_block,

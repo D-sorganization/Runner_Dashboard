@@ -117,6 +117,41 @@ def test_transport_failures_are_not_converted_to_empty_evidence(
     gh_cli.record_github_rate_limit.assert_not_called()
 
 
+ETAG = 'W/"abc123"'
+
+
+def test_conditional_304_exit_one_is_not_modified(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``gh api -i`` exits 1 for a 304; that must read as "not modified", not a failure (#4947)."""
+    stdout = (
+        "HTTP/2.0 304 Not Modified\n"
+        f"Etag: {ETAG}\r\n"
+        'Link: <https://api.github.com/repositories/1/issues?state=open&per_page=100&page=2>; rel="next"\r\n'
+        "\r\n"
+    )
+    monkeypatch.setattr(
+        gh_cli.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 1, stdout, "gh: HTTP 304")),
+    )
+
+    etag, body = gh_cli.gh_api_json_all_etag("/repos/example/repo/issues?state=open", ETAG)
+
+    assert (etag, body) == (ETAG, None)
+    gh_cli.record_github_rate_limit.assert_not_called()
+
+
+def test_conditional_non_304_exit_still_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a 304 exit is tolerated; a real failure still raises and records the rate limit."""
+    monkeypatch.setattr(
+        gh_cli.subprocess,
+        "run",
+        Mock(return_value=subprocess.CompletedProcess([], 1, "HTTP/2.0 500 Internal Server Error\n", "boom")),
+    )
+    monkeypatch.setattr(gh_cli, "looks_rate_limited_output", lambda text: True)
+    with pytest.raises(RuntimeError):
+        gh_cli.gh_api_json_all_etag("/repos/example/repo/issues?state=open", ETAG)
+
+
 def test_paginated_lookup_delegates_with_sanitized_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     expected = [{"id": 1}, {"id": 2}]
     paginate = Mock(return_value=expected)

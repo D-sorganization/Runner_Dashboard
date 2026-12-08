@@ -21,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
@@ -174,7 +174,8 @@ class FleetClient(
                 k: ("true" if v is True else "false" if v is False else v)
                 for k, v in (params or {}).items()
                 if v is not None
-            }
+            },
+            doseq=True,
         )
         url = f"{self.base_url}{path}" + (f"?{query}" if query else "")
         data = None if body is None else json.dumps(body).encode("utf-8")
@@ -705,6 +706,44 @@ class FleetClient(
                 "reason": str(reason),
                 "activity_context": {"status": "unavailable", "available": False, "reason": str(reason)},
                 "warnings": [f"hub unreachable: {reason}"],
+            }
+
+    def related_issues(
+        self,
+        repo: str,
+        issue: int,
+        session: str | None = None,
+        path: Iterable[str] | None = None,
+        out_of_scope: bool = False,
+    ) -> Any:
+        """Open PR/issue overlap for one assigned issue; header-only on a repeat (#4947).
+
+        The hub counts lookups per run/session, so call this once at planning time,
+        before touching paths. Held items are direction-only: never edit, close or
+        reference them. An unreachable hub degrades to an empty ``text``.
+        """
+        params: dict[str, Any] = {
+            "repo": _match(PATTERNS.repo, repo, "repo"),
+            "issue": int(issue),
+            "session": self._session(session, self.agent),
+            "out_of_scope": bool(out_of_scope),
+        }
+        paths = [str(item) for item in (path or ())]
+        if paths:
+            params["path"] = paths
+        try:
+            return self.request("GET", "/api/coordination/related", params=params)
+        except FleetAPIError as exc:
+            if exc.status not in (0, 502, 503, 504):
+                raise
+            reason = exc.body.get("reason", "unreachable") if isinstance(exc.body, dict) else str(exc.body)
+            return {
+                "status": "unavailable",
+                "available": False,
+                "repo": params["repo"],
+                "issue": int(issue),
+                "text": "",
+                "reason": str(reason),
             }
 
     def fleet_efficiency(self) -> Any:
