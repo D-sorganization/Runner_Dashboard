@@ -17,6 +17,7 @@ from coordination.board_envelope import (  # noqa: F401  (re-exported: this was 
 )
 from coordination.board_route import BoardConfigUnavailable, load_board_config, unavailable_board_read
 from coordination.gh_cli import gh_api_json
+from coordination.lease_expiry import is_expired
 from staff.workspace import rm_root
 
 BOARD_COMMENT_LIMIT, BOARD_PAGE_SIZE, BOARD_MAX_PAGES = 1000, 100, 100
@@ -63,7 +64,7 @@ def _apply_event(env: dict[str, Any], author: str, ref_now: datetime, st: dict[s
         st["acks"],
         st["released"],
     )
-    unexp = kind == "presence" and datetime.fromisoformat(str(env["expires"]).replace("Z", "+00:00")) > ref_now
+    unexp = kind == "presence" and not is_expired(env["expires"], now=ref_now.timestamp())
     if sess in owners and not _may_bind(owners, released, env, owner):
         st["replay_w"].append(w := f"Rejected identity change for {sess}")
         st["rejected"].setdefault(sess, []).append(w)

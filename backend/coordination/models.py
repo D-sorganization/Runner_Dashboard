@@ -220,6 +220,7 @@ class HubSessionRegisterBody(_Body):
     repo: str | None = Field(default=None, pattern=REPO_PATTERN)
     target: str | None = Field(default=None, max_length=200)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=24.0)
+    epoch: int | None = Field(default=None, ge=1)
 
     @field_validator("repo")
     @classmethod
