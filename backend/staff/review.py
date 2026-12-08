@@ -895,6 +895,23 @@ def finalize_code_reviewer_run(
     return CodeReviewerRunOutcome(status, failure_class, retryable, error, remediation)
 
 
+def _publish_review_aborted_barrier(*, repo: str, pr_number: int | None, failure_class: str, error: str) -> None:
+    """Best effort: publish a barrier when the review never produced a verdict (#4992).
+
+    A run that died on infrastructure, or finished without a usable ``STAFF_RESULT``,
+    leaves the head unreviewed -- yet an earlier PASS at that same head would still arm
+    it. Never raises: the run has already failed and this guard must not fail it again.
+    """
+    if pr_number is None:
+        return
+    try:
+        from staff.independent_exact_head_verdict import publish_review_aborted_barrier  # noqa: PLC0415
+
+        publish_review_aborted_barrier(repo=repo, pr_number=pr_number, failure_class=failure_class, error=error)
+    except Exception as exc:  # noqa: BLE001 - best effort; the run's own failure is the real one
+        log.warning("Review-aborted barrier for %s#%s (%s) not published: %s", repo, pr_number, failure_class, exc)
+
+
 def maybe_finalize_code_reviewer_run(
     *,
     role: str,
@@ -918,6 +935,9 @@ def maybe_finalize_code_reviewer_run(
     # Bind the verdict to the PR head anyway; keep the run's failed status for operators.
     has_staff_result = "STAFF_RESULT:" in (result_line or "")
     if rc != 0 and not has_staff_result:
+        _publish_review_aborted_barrier(
+            repo=repo, pr_number=expected_pr_number, failure_class=failure_class, error=error
+        )
         return status, failure_class, retryable, error, remediation
     out = finalize_code_reviewer_run(
         status=status,
@@ -933,4 +953,11 @@ def maybe_finalize_code_reviewer_run(
     )
     if out.error_event:
         store.append_event(run_id, "error", out.error_event)
+    if out.status == "needs_input" or (out.status == "failed" and out.failure_class == "invalid_output"):
+        _publish_review_aborted_barrier(
+            repo=repo,
+            pr_number=expected_pr_number,
+            failure_class=out.failure_class or out.status,
+            error=out.error,
+        )
     return out.status, out.failure_class, out.retryable, out.error, out.remediation

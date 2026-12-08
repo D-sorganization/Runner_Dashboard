@@ -683,10 +683,15 @@ def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[
     answer the objection. Conflicting verdicts at one head are an unresolved
     review, not a passed one, and re-arming over them is what let a held PR back
     onto the merge queue (#4746, replay of UD#15983/#15986).
+
+    Only reviewer objections conflict. A ``REVIEW-ABORTED`` barrier is an infrastructure
+    fact that Signal 5 already holds, and a strictly later independent PASS retires it;
+    counting it here would re-hold a head the re-review cleared (#4992).
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         ACCEPT_VERDICT,
+        VETO_VERDICTS,
         head_sha_matches,
         normalize_model_token,
         withdrawn_reviewer_models,
@@ -699,7 +704,7 @@ def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[
     blocked = [
         row
         for row in at_head
-        if row.verdict != ACCEPT_VERDICT and normalize_model_token(row.reviewer_model) not in withdrawn
+        if row.verdict in VETO_VERDICTS and normalize_model_token(row.reviewer_model) not in withdrawn
     ]
     passed = [row for row in at_head if row.verdict == ACCEPT_VERDICT]
     if not blocked or not passed:
