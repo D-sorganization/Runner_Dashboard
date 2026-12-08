@@ -440,6 +440,19 @@ Body `{}` → runs one hub maintenance tick: drops markers whose `until` has pas
 again. Returns `{store_ok, cleared_expired, cleared_recovered, cleared_total, remaining}`. Writes an activity-log audit
 when anything was cleared. The hub also runs this on a schedule (`PROVIDER_MARKER_RESTORE_INTERVAL_S`, default 300).
 
+### `GET /api/coordination/related?repo=&issue=`
+
+Related open PR/issue context for one assigned issue (#4947). Returns open PRs and issues that
+already touch the assigned issue or the given paths. The first call per run/session renders the
+full awareness block; subsequent calls within the same run/session return only the header to
+avoid token bloat. Held items are returned as direction context only.
+
+Query parameters: `repo` (required), `issue` (required, int), `session` (optional), `path`
+(optional, repeatable, up to 20 paths), `out_of_scope` (optional bool, default false).
+
+Returns `{assigned, text, items, header_only, holds_readable}` where each item in `items` is
+`{number, title, kind, reason, path}`. Requires `coordination.related.read` scope.
+
 ## Configuration
 
 | Variable                             | Meaning                                                                       |
