@@ -28,11 +28,12 @@ def test_enrich_applies_chain_when_yaml_has_no_failover_chain() -> None:
     }
     enriched = enrich_role_provider_policy(raw)
     chain = enriched["retry"]["failover_chain"]
-    assert [s["provider"] for s in chain] == ["antigravity", "claude", "codex"]
-    assert enriched["providers"] == ["antigravity", "claude", "codex"]
+    assert [s["provider"] for s in chain] == ["codex", "claude", "cursor-agent"]
+    assert enriched["providers"] == ["codex", "claude", "cursor-agent"]
 
 
-def test_routine_roles_avoid_opus_and_codex_first_and_exclude_subq() -> None:
+def test_routine_roles_avoid_opus_and_exclude_subq() -> None:
+    """Routine roles may use lighter Claude models, but approved chains stay untouched."""
     from pathlib import Path
 
     from staff.role_provider_chains import approved_chain_for_role, failover_steps_for_providers
@@ -59,14 +60,23 @@ def test_routine_roles_avoid_opus_and_codex_first_and_exclude_subq() -> None:
     )
     for role in routine_haiku_roles:
         chain = approved_chain_for_role(role)
-        assert chain and chain[0] != "codex", f"{role} should not lead with quota-blocked codex"
+        assert chain, f"{role} must keep an approved provider chain"
         steps = {s.provider: s.model for s in failover_steps_for_providers(chain, role)}
         assert steps.get("claude") == "claude-haiku-5-5", f"{role} should use claude-haiku-5-5, got {steps}"
 
-    cr_chain = approved_chain_for_role("code-reviewer")
-    assert cr_chain and cr_chain[0] != "codex"
-    cr_steps = {s.provider: s.model for s in failover_steps_for_providers(cr_chain, "code-reviewer")}
-    assert cr_steps.get("claude") == "claude-sonnet-5-5"
+    for role in ("issue-remediator", "pr-remediator", "test-hygiene", "mad-scientist", "project-steward"):
+        chain = approved_chain_for_role(role)
+        assert chain, f"{role} must keep an approved provider chain"
+        steps = {s.provider: s.model for s in failover_steps_for_providers(chain, role)}
+        assert steps.get("claude") == "claude-sonnet-5-5", f"{role} should use claude-sonnet-5-5, got {steps}"
+
+    # #4888: the reviewer chain and its Claude model are owner-approved; cost work must not touch them.
+    assert approved_chain_for_role("code-reviewer") == ("codex", "antigravity", "claude", "cursor-agent")
+    cr_steps = {
+        s.provider: s.model
+        for s in failover_steps_for_providers(approved_chain_for_role("code-reviewer"), "code-reviewer")
+    }
+    assert cr_steps.get("claude") == "claude-opus-5-5"
 
     for board_role in ("board-secretary", "chief-architect", "fleet-critic", "product-owner"):
         b_chain = approved_chain_for_role(board_role)
