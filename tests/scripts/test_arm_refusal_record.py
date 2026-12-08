@@ -65,3 +65,76 @@ def test_author_boilerplate_is_not_recorded(tmp_path: Path) -> None:
     )
     assert wrote is False
     assert not path.exists()
+
+
+@pytest.mark.unit
+def test_the_ejection_stamp_is_stored_when_supplied(tmp_path: Path) -> None:
+    """#4994: the ledger must say when the queue ejected the head."""
+    mod = _load()
+    path = tmp_path / "arm-refusals.json"
+    wrote = mod.record_refusal(
+        path,
+        repo="D-sorganization/UpstreamDrift",
+        pr=16375,
+        head_sha="bfa8da01" + "0" * 32,  # pragma: allowlist secret
+        reason="failed_checks",
+        ejected_at="2026-12-07T09:00:00Z",
+    )
+    assert wrote is True
+    row = json.loads(path.read_text(encoding="utf-8"))["D-sorganization/UpstreamDrift#16375@bfa8da010000"]
+    assert row["ejected_at"] == "2026-12-07T09:00:00Z"
+    assert row["recorded_at"]
+
+
+@pytest.mark.unit
+def test_a_flat_refusals_list_keeps_its_shape(tmp_path: Path) -> None:
+    """The two consumers read both shapes, so a write must not flip one into the other."""
+    mod = _load()
+    path = tmp_path / "arm-refusals.json"
+    earlier = {"repo": "D-sorganization/UpstreamDrift", "pr": 1, "head_sha": "c" * 40, "reason": "kept"}
+    path.write_text(json.dumps({"refusals": [earlier]}), encoding="utf-8")
+    assert mod.record_refusal(
+        path,
+        repo="D-sorganization/UpstreamDrift",
+        pr=16375,
+        head_sha="bfa8da01" + "0" * 32,  # pragma: allowlist secret
+        reason="failed_checks",
+        ejected_at="2026-12-07T09:00:00Z",
+    )
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["refusals"][0] == earlier
+    assert payload["refusals"][-1]["pr"] == 16375
+    assert payload["refusals"][-1]["ejected_at"] == "2026-12-07T09:00:00Z"
+
+
+@pytest.mark.unit
+def test_the_ledger_write_is_atomic_and_leaves_no_temporary_file(tmp_path: Path) -> None:
+    mod = _load()
+    path = tmp_path / "arm-refusals.json"
+    mod.record_refusal(
+        path,
+        repo="D-sorganization/UpstreamDrift",
+        pr=16375,
+        head_sha="bfa8da01" + "0" * 32,  # pragma: allowlist secret
+        reason="failed_checks",
+        ejected_at="2026-12-07T09:00:00Z",
+    )
+    # The suite's isolation fixture puts ``gh-config`` in this same directory.
+    assert sorted(p.name for p in tmp_path.iterdir() if p.name.startswith("arm-refusals")) == [path.name]
+
+
+@pytest.mark.unit
+def test_an_unreadable_ledger_is_an_error_and_is_not_clobbered(tmp_path: Path) -> None:
+    """A corrupt ledger means unknown refusals: fail closed, never overwrite them."""
+    mod = _load()
+    path = tmp_path / "arm-refusals.json"
+    path.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        mod.record_refusal(
+            path,
+            repo="D-sorganization/UpstreamDrift",
+            pr=16375,
+            head_sha="bfa8da01" + "0" * 32,  # pragma: allowlist secret
+            reason="failed_checks",
+        )
+    assert path.read_text(encoding="utf-8") == "{not json"

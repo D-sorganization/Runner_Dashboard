@@ -19,10 +19,20 @@ from auto_arm_contract import append_refusal, refusal_key  # noqa: E402
 __all__ = ["record_refusal", "refusal_key"]
 
 
-def record_refusal(path: Path, *, repo: str, pr: int, head_sha: str, reason: str) -> bool:
+def record_refusal(
+    path: Path,
+    *,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    reason: str,
+    ejected_at: str | None = None,
+) -> bool:
     """Store one real refusal. Author-handoff notes are not stored.
 
-    Postcondition: an existing key is left unchanged. New keys are appended.
-    The file is not sorted.
+    Postcondition: an existing head is left unchanged. New heads are appended.
+    The file is not sorted, its existing shape is preserved, and the write is
+    atomic. ``ejected_at`` carries the queue's removal stamp for a
+    ``github-merge-queue[bot]`` ejection (#4994).
     """
-    return append_refusal(path, repo=repo, pr=pr, head_sha=head_sha, reason=reason)
+    return append_refusal(path, repo=repo, pr=pr, head_sha=head_sha, reason=reason, ejected_at=ejected_at)
