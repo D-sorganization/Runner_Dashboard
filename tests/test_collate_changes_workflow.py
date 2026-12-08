@@ -60,7 +60,7 @@ def test_runs_on_a_schedule_and_manual_dispatch_not_every_merge() -> None:
     else:
         cron = schedule["cron"]
         cron = [cron] if isinstance(cron, str) else list(cron)
-    assert len(cron) >= 1
+    assert cron == ["0 6 * * 0"]
 
 
 def test_routes_to_hosted_runner_with_a_timeout() -> None:
