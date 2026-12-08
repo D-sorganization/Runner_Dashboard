@@ -84,21 +84,21 @@ def test_from_node_reads_the_shepherd_graphql_shape() -> None:
 def test_a_hold_label_wins_over_red_checks_and_names_the_label() -> None:
     signal = snap(_node(402, labels=_labels("do-not-merge"), commits=_checks("FAILURE")), repo=REPO)
 
-    assert signal.verdict is SnapVerdict.HOLD
+    assert signal.verdict is SnapVerdict.HELD
     assert signal.reason == "label_do_not_merge"
 
 
 def test_hold_labels_are_matched_case_insensitively() -> None:
     signal = snap(_node(403, labels=_labels("Needs-Owner")), repo=REPO)
 
-    assert signal.verdict is SnapVerdict.HOLD
+    assert signal.verdict is SnapVerdict.HELD
     assert signal.reason == "label_needs_owner"
 
 
 def test_a_title_hold_is_detected_even_without_a_label() -> None:
     signal = snap(_node(404, title="HOLD: do not merge"), repo=REPO)
 
-    assert signal.verdict is SnapVerdict.HOLD
+    assert signal.verdict is SnapVerdict.HELD
     assert signal.reason == "title_hold"
 
 

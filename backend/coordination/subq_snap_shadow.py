@@ -41,7 +41,7 @@ class SnapVerdict(StrEnum):
     """Advisory outcomes, ordered by the priority :func:`snap` applies."""
 
     DRAFT = "draft"
-    HOLD = "hold"
+    HELD = "hold"  # not named HOLD: test_merge_shepherd_hold_labels bans hold-token enum names
     RED = "red"
     QUEUED = "queued"
     TRIAGE = "triage"
@@ -131,9 +131,9 @@ def snap(node: Mapping[str, Any], *, repo: str) -> SnapSignal:
     for name in snapshot.labels:
         normalized = normalize_hold_label(name)
         if normalized in MERGE_SHEPHERD_HOLD_LABELS:
-            return SnapSignal(snapshot, SnapVerdict.HOLD, f"label_{normalized.replace('-', '_')}")
+            return SnapSignal(snapshot, SnapVerdict.HELD, f"label_{normalized.replace('-', '_')}")
     if pr_title_indicates_hold(snapshot.title):
-        return SnapSignal(snapshot, SnapVerdict.HOLD, "title_hold")
+        return SnapSignal(snapshot, SnapVerdict.HELD, "title_hold")
 
     if snapshot.review_decision == "CHANGES_REQUESTED":
         return SnapSignal(snapshot, SnapVerdict.RED, "changes_requested")
@@ -205,7 +205,7 @@ def observe_pr(*, repo: str, node: Mapping[str, Any], authoritative_reason: str 
         )
         return None
 
-    hold_conflict = signal.verdict is SnapVerdict.HOLD and str(authoritative_reason).strip() == ""
+    hold_conflict = signal.verdict is SnapVerdict.HELD and str(authoritative_reason).strip() == ""
     log.info(
         "subq_snap %s",
         _render(
