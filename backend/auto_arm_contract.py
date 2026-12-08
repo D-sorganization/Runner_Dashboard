@@ -55,6 +55,8 @@ OWNER_HOLD_PHRASES: tuple[str, ...] = (
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
 _SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUDIT_MARKER = "<!-- auto-arm-audit #4919 -->"
+_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 
 class AutoArmContractError(ValueError):
@@ -344,9 +346,15 @@ def _enabled_before(enabled_at: str | None, approved_at: str | None) -> bool:
         return False
 
 
+def _strip_markdown_code(body: str) -> str:
+    """Remove fenced code blocks and paired inline code spans; leave unclosed spans intact."""
+    without_fences = _FENCED_CODE_RE.sub(" ", body)
+    return _INLINE_CODE_RE.sub(" ", without_fences)
+
+
 def body_hold_phrase(body: str) -> str | None:
-    """Return the first :data:`OWNER_HOLD_PHRASES` substring of ``body``, else ``None``."""
-    lowered = body.casefold()
+    """Return the first :data:`OWNER_HOLD_PHRASES` substring outside markdown code, else ``None``."""
+    lowered = _strip_markdown_code(body).casefold()
     for phrase in OWNER_HOLD_PHRASES:
         if phrase in lowered:
             return phrase

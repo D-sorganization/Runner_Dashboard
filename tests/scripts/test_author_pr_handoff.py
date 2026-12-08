@@ -48,3 +48,24 @@ def test_real_owner_phrases_still_hold() -> None:
     assert mod.owner_hold_phrase("Leave unarmed.") == "leave unarmed"
     assert mod.owner_hold_phrase("Intentionally unarmed pending Dieter.") == "intentionally unarmed"
     assert mod.owner_hold_phrase("needs-owner sign-off") == "needs-owner"
+
+
+@pytest.mark.unit
+def test_backticked_and_fenced_mentions_are_not_owner_holds() -> None:
+    mod = _load()
+    samples = [
+        "Enforce written holds (`HOLD:`, `DO-NOT-MERGE:`, `NEEDS-OWNER:`, `Blocked:`, etc.) in PR bodies.",
+        "Document `needs-owner`, `do-not-arm`, and `do not merge` tokens.",
+        "```markdown\nNEEDS-OWNER: example hold directive\ndeliberately unarmed\n```",
+        "~~~\nneeds-owner\n~~~",
+    ]
+    for sample in samples:
+        assert mod.owner_hold_phrase(sample) is None, sample
+
+
+@pytest.mark.unit
+def test_unclosed_backtick_and_prose_directives_fail_closed() -> None:
+    mod = _load()
+    assert mod.owner_hold_phrase("`unclosed backtick needs-owner") == "needs-owner"
+    assert mod.owner_hold_phrase("NEEDS-OWNER: requires owner sign-off") == "needs-owner"
+    assert mod.owner_hold_phrase("Please do-not-arm until Dieter checks.") == "do-not-arm"
