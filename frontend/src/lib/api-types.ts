@@ -11634,6 +11634,8 @@ export interface components {
          * @description Register or heartbeat a hub-local session (Cursor cloud lane, Barb, external agent).
          */
         HubSessionRegisterBody: {
+            /** Epoch */
+            epoch?: number | null;
             /** Machine */
             machine: string;
             /** Provider */
