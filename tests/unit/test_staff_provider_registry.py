@@ -27,6 +27,7 @@ def test_staff_ids_resolve_to_canonical_registry_entries() -> None:
         "claude-ollama": "ollama",
         "grok": "grok_cli",
         "qwen": "qwen_cli",
+        "subq": "subq_api",
     }
     assert all(canonical_provider_id(provider_id) in registry_ids for provider_id in ADAPTERS)
     for provider_id, adapter in ADAPTERS.items():

@@ -38,7 +38,8 @@ log = logging.getLogger("dashboard.staff.quota")
 
 STATE_FILE = "staff_quota.json"
 # How each provider is paid for. "subscription" plans have usage windows;
-# "local" models cost nothing; anything else is "unknown".
+# "local" models cost nothing; "prepaid" balances are gated by the fixed-budget
+# allowlist (staff.prepaid_allowlist); anything else is "unknown".
 BILLING: dict[str, str] = {
     "claude": "subscription",
     "codex": "subscription",
@@ -53,6 +54,9 @@ BILLING: dict[str, str] = {
     "qwen-cli": "subscription",
     "ollama": "local",
     "claude-ollama": "local",
+    "subq": "prepaid",
+    "subq_api": "prepaid",
+    "subq-api": "prepaid",
 }
 # Provider → the plan account whose windows gate it, for providers whose quota is
 # readable. ``ollama`` runs Codex with ``--oss`` on local models, not the ChatGPT

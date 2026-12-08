@@ -51,6 +51,7 @@ from staff.qwen_provider import (
 )
 from staff.run_events import LESSON_EVIDENCE_ASSISTANT_ANSWER
 from staff.staff_result import apply_output_schema
+from staff.subq_provider import SUBQ_DEFAULT_MODEL, subq_available, subq_environment
 
 from staff import ollama_env
 
@@ -593,6 +594,21 @@ ADAPTERS: dict[ProviderId, ProviderAdapter] = {
         notes=(
             "QwenCloud Token Plan subscription via OpenAI-compatible endpoint; never `--yolo`/`-y` "
             "(#1586). Token Plan key is injected only into the child env as OPENAI_API_KEY."
+        ),
+    ),
+    "subq": ProviderAdapter(
+        provider_id="subq",
+        label="SubQ (prepaid OpenAI-compatible API)",
+        executable="codex",
+        argv=(*_UNATTENDED_CODEX, "--model", "{model}", "{prompt}"),
+        default_model=SUBQ_DEFAULT_MODEL,
+        json_lines=True,
+        installed_override=subq_available,
+        env_builder=subq_environment,
+        notes=(
+            "Prepaid SubQ balance reached through the Codex CLI's OpenAI-compatible transport "
+            "(SUBQ_BASE_URL/SUBQ_API_KEY -> OPENAI_BASE_URL/OPENAI_API_KEY). Not in any "
+            "subscription failover chain; spend is gated by config/staff_prepaid_allowlist.json (#4991)."
         ),
     ),
     "ollama": ProviderAdapter(

@@ -30,7 +30,7 @@ log = logging.getLogger(__name__)
 STATIC_ROSTER: tuple[str, ...] = (
     "user", "orchestrator", "maxwell-daemon", "claude", "codex", "antigravity", "conductor", "night-watch",
     "cartographer", "sanitation", "pr-remediator", "issue-remediator", "jules", "grok-pm", "local",
-    "gemini", "cursor-agent", "grok", "qwen", "deepseek-api", "anthropic-api",
+    "gemini", "cursor-agent", "grok", "qwen", "deepseek-api", "anthropic-api", "subq",
 )  # fmt: skip
 FALLBACK_SECONDS = 300.0
 CHECK_INTERVAL = 60.0

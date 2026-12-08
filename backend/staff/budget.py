@@ -25,7 +25,7 @@ import provider_switch
 from staff.schedule import DEFAULT_TZ
 from staff.store import RunStore
 
-from staff import quota
+from staff import prepaid_allowlist, quota
 from staff.roles import RoleSpec
 
 log = logging.getLogger("dashboard.staff.budget")
@@ -35,6 +35,9 @@ ALERT_DEBOUNCE = timedelta(hours=6)
 
 AlertSink = Callable[[str, str, float], None]  # (role, message, fraction)
 QuotaCheck = Callable[[str, float], tuple[bool, str]]  # (provider, ceiling) -> (ok, reason)
+PrepaidCheck = Callable[[str, float], tuple[bool, str]]  # (provider, spent_usd) -> (ok, reason)
+
+_PREPAID_BILLING = "prepaid"
 
 
 def _log_alert(role: str, message: str, fraction: float) -> None:
@@ -61,6 +64,7 @@ class BudgetGuard:
         tz: str = DEFAULT_TZ,
         role_budgets: dict[str, float] | None = None,
         quota_check: QuotaCheck | None = None,
+        prepaid_check: PrepaidCheck | None = None,
     ) -> None:
         self._store = store
         self._sink = alert_sink
@@ -69,6 +73,7 @@ class BudgetGuard:
         self._last_alert: dict[tuple[str, float], datetime] = {}
         self._role_budgets: dict[str, float] = dict(role_budgets or {})
         self._quota_check: QuotaCheck = quota_check or (lambda provider, ceiling: quota.headroom(provider, ceiling))
+        self._prepaid_check: PrepaidCheck = prepaid_check or prepaid_allowlist.check
 
     def set_role_budget(self, role: str, budget_usd: float) -> None:
         """Register or override a role's daily USD budget cap."""
@@ -78,19 +83,31 @@ class BudgetGuard:
         now = self._clock()
         return float(self._store.spend_by_role_since(day_start_iso(now, self._tz)).get(role, 0.0))
 
+    def _spent_by_provider_today(self) -> dict[str, float]:
+        return self._store.spend_since(day_start_iso(self._clock(), self._tz))
+
     def can_run(self, role: RoleSpec) -> tuple[bool, str]:
         """(ok, reason). Also emits threshold alerts as a side effect.
 
         Post: ok needs the USD cap (none when ``usd_per_day <= 0``) and at least one
-        of the role's providers under its plan-window ceiling; a quota refusal
-        starts with ``quota:``.
+        of the role's providers under its plan-window ceiling; prepaid providers are
+        checked against their fixed-budget allowlist instead (#4991), and a quota
+        refusal starts with ``quota:``.
         """
         ok, reason = self._usd_ok(role)
         if not ok:
             return ok, reason
         ceiling = quota.ceiling_percent(role.budget_max_window_percent)
         enabled = [p for p in role.providers if not provider_switch.is_disabled(p)]
-        checks = [self._quota_check(provider, ceiling) for provider in enabled]
+        spent = self._spent_by_provider_today() if any(
+            quota.billing(p) == _PREPAID_BILLING for p in enabled
+        ) else {}
+        checks = [
+            self._prepaid_check(provider, spent.get(provider, 0.0))
+            if quota.billing(provider) == _PREPAID_BILLING
+            else self._quota_check(provider, ceiling)
+            for provider in enabled
+        ]
         if checks and not any(fits for fits, _ in checks):
             return False, "quota: " + "; ".join(why for _, why in checks)
         return True, reason
@@ -99,15 +116,20 @@ class BudgetGuard:
         """(ok, reason) for a manual dispatch to the already-chosen ``provider`` (#1588).
 
         Pre: ``provider`` is the planned provider. Post: checks the role's USD cap
-        (no alerts) and that provider's plan windows only.
+        (no alerts) and that provider's plan windows only — or, for a prepaid
+        provider, its fixed-budget allowlist (#4991).
         """
         reason = "no role budget"
         if role is not None:
             ok, reason = self._usd_ok(role, alerts=False)
             if not ok:
                 return ok, reason
-        ceiling = quota.ceiling_percent(role.budget_max_window_percent if role else None)
-        fits, why = self._quota_check(provider, ceiling)
+        if quota.billing(provider) == _PREPAID_BILLING:
+            spent = self._spent_by_provider_today().get(provider, 0.0)
+            fits, why = self._prepaid_check(provider, spent)
+        else:
+            ceiling = quota.ceiling_percent(role.budget_max_window_percent if role else None)
+            fits, why = self._quota_check(provider, ceiling)
         return (True, reason) if fits else (False, f"quota: {why}")
 
     def _usd_ok(self, role: RoleSpec, *, alerts: bool = True) -> tuple[bool, str]:
