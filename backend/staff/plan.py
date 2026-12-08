@@ -46,6 +46,8 @@ class RunRequest:
     pr_restrictions: tuple[str, ...] = ()
     # Existing branch the worktree starts from instead of origin/main (RD-1 CI fixes, #1881).
     head_ref: str = ""
+    # PR head SHA bound at dispatch time for exact-head review barriers (#5021).
+    head_sha: str = ""
     task_type: str = ""
     standards_extra: str = ""
     # When set, must exist in the skills registry (#2157); omit to use role/repo matching + fallback.
@@ -102,6 +104,7 @@ class RunPlan:
     # so the fence is re-derived (not just stored text) and still fails closed (#4156).
     pr_restrictions: tuple[str, ...] = ()
     head_ref: str = ""
+    head_sha: str = ""
     model_tier: str = ""
     skill_pin: str = ""
     # Planning-time dispatch bundle and library block; required when ``_execute`` recomposes the prompt (#4266 A-03).

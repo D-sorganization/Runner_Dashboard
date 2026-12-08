@@ -147,6 +147,7 @@ def build_run_plan(
         pr_lifecycle=lifecycle.pr_lifecycle,
         pr_restrictions=lifecycle.restrictions,
         head_ref=req.head_ref,
+        head_sha=req.head_sha,
         skill_pin=bundle.skill_pin,
         dispatch_bundle=bundle,
         library_references=references_block,

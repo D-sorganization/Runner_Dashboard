@@ -75,6 +75,8 @@ class DispatchCommand:
     skip_premise_check: bool = False
     # Fix an existing PR: the worktree starts from this branch instead of origin/main (#1881).
     head_ref: str = ""
+    # PR head SHA bound at dispatch time for exact-head review barriers (#5021).
+    head_sha: str = ""
     # Skill-matching hint for unattended dispatch (#2157); empty means infer from role/repo.
     task_type: str = ""
     standards_extra: str = ""
@@ -408,6 +410,7 @@ async def dispatch_staff_run(
             pr_lifecycle=cmd.pr_lifecycle,
             pr_restrictions=cmd.pr_restrictions,
             head_ref=cmd.head_ref,
+            head_sha=cmd.head_sha,
             task_type=cmd.task_type,
             standards_extra=cmd.standards_extra,
             requested_skill=cmd.requested_skill,

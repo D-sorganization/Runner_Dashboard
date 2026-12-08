@@ -241,46 +241,42 @@ def build_review_aborted_barrier_body(*, head_sha: str, failure_class: str, erro
     return "\n".join(lines)
 
 
-def publish_review_aborted_barrier(*, repo: str, pr_number: int | None, failure_class: str, error: str = "") -> bool:
-    """Best-effort barrier publication for an aborted review; never raises (#4992).
+def publish_review_aborted_barrier(
+    *, repo: str, pr_number: int, head_sha: str, failure_class: str, error: str = ""
+) -> None:
+    """Publish a review-aborted barrier comment for the given head.
 
-    Post: ``True`` only when a barrier comment for the current head was posted *and* read
-    back. Any failure is logged and returns ``False``: the run already failed, and this
-    guard must never turn that into a second, louder failure.
+    Pre: ``pr_number`` is a positive integer; ``head_sha`` is the SHA bound at
+    dispatch time (not fetched live, to avoid a race with a later push).
+    Post: returns ``None`` on success; raises ``VerdictPostError`` on any post or
+    readback failure so callers can propagate the failure (#4992 / #5021).
     """
-    if pr_number is None:
-        return False
-    try:
-        slug = _repo_slug(repo)
-        full_repo = f"{ORG}/{slug}"
-        head_sha = fetch_pull_head_sha(repo, int(pr_number))
-        body = build_review_aborted_barrier_body(head_sha=head_sha, failure_class=failure_class, error=error)
-        cred = mint_runner_dashboard_verdict_token(repo)
-        comment_id = post_pr_comment(full_repo=full_repo, pr_number=int(pr_number), body=body, token=cred.token)
-        confirm_verdict_comment_published(
-            full_repo=full_repo,
-            comment_id=comment_id,
-            verdict="REVIEW-ABORTED",
-            head_sha=head_sha,
-            token=cred.token,
-        )
-    except Exception as exc:  # noqa: BLE001 - a barrier is best effort and must not fail the run
-        log.warning(
-            "Review-aborted barrier for %s#%s (%s) not published: %s",
-            repo,
-            pr_number,
-            failure_class,
-            exc,
-        )
-        return False
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int):
+        raise TypeError(f"pr_number must be int, got {type(pr_number).__name__!r}")
+    if pr_number <= 0:
+        raise ValueError(f"pr_number must be positive, got {pr_number!r}")
+    sha = str(head_sha or "").strip().lower()
+    if not sha:
+        raise ValueError("head_sha must be a non-empty SHA string")
+    slug = _repo_slug(repo)
+    full_repo = f"{ORG}/{slug}"
+    body = build_review_aborted_barrier_body(head_sha=sha, failure_class=failure_class, error=error)
+    cred = mint_runner_dashboard_verdict_token(repo)
+    comment_id = post_pr_comment(full_repo=full_repo, pr_number=pr_number, body=body, token=cred.token)
+    confirm_verdict_comment_published(
+        full_repo=full_repo,
+        comment_id=comment_id,
+        verdict="REVIEW-ABORTED",
+        head_sha=sha,
+        token=cred.token,
+    )
     log.info(
         "Published review-aborted barrier for %s#%s at %s (%s)",
         full_repo,
         pr_number,
-        head_sha[:7],
+        sha[:7],
         failure_class,
     )
-    return True
 
 
 def _github_headers(token: str) -> dict[str, str]:

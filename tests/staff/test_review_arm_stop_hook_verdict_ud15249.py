@@ -276,11 +276,13 @@ def test_maybe_finalize_ordinary_failure_without_staff_result_publishes_only_the
             repo=REPO,
             reviewer_model="gpt-test",
             expected_pr_number=_PR,
+            head_sha=HEAD,
         )
     approve.assert_not_called()
     publish.assert_not_called()
     barrier.assert_called_once()
     assert barrier.call_args.kwargs["failure_class"] == "provider_error"
     assert barrier.call_args.kwargs["pr_number"] == _PR
+    assert barrier.call_args.kwargs["head_sha"] == HEAD
     assert status == "failed"
     assert failure_class == "provider_error"
