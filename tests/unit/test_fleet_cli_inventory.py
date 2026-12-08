@@ -79,7 +79,7 @@ elif mode == "partial" and host == fail_host:
     sys.exit(255)
 print('FCLI_JSON:{"claude": true, "codex": true, "gemini": false, "agy": true, '
       '"cursor-agent": false, "grok": false, "qwen": true, "cline": false, '
-      '"ollama": false, "jules": false}')
+      '"ollama": false, "jules": false, "muse": false}')
 """
 
 
@@ -250,6 +250,7 @@ def test_probe_sends_hardened_argv_and_refreshes_snapshot(tmp_path: Path) -> Non
         "cline",
         "ollama",
         "jules",
+        "muse",
     }
 
     record = json.loads((tmp_path / "ssh-record.json").read_text(encoding="utf-8"))
