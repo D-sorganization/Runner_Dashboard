@@ -323,9 +323,7 @@ def bot_queue_ejections(
     """
     rows = [
         row
-        for row in (
-            _queue_removal_row(event) for event in timeline_events if isinstance(event, Mapping)
-        )
+        for row in (_queue_removal_row(event) for event in timeline_events if isinstance(event, Mapping))
         if row["event"] == "removed_from_merge_queue"
         and row["actor"] == _MERGE_QUEUE_BOT
         and row["createdAt"]
