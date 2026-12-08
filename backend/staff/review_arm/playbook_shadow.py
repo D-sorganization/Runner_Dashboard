@@ -8,7 +8,7 @@ reads the answer; it exists to accumulate agreement evidence for the #4887/#4897
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 
@@ -42,6 +42,62 @@ class ShadowComparison:
     def as_dict(self) -> dict[str, object]:
         """Flatten for the decision journal; values keep their frozen types."""
         return asdict(self)
+
+
+@dataclass(frozen=True)
+class ShadowSummary:
+    """Agreement evidence accumulated from the arm decision journal (#4888).
+
+    Pre: every field is a non-negative count.
+    Post: ``compared == agree + disagree``; ``disagreement_rate`` is ``None``
+    until at least one comparison exists, so an empty journal never reads 0%.
+    """
+
+    agree: int
+    disagree: int
+    unavailable: int
+
+    @property
+    def compared(self) -> int:
+        return self.agree + self.disagree
+
+    @property
+    def disagreement_rate(self) -> float | None:
+        return None if self.compared == 0 else self.disagree / self.compared
+
+    def as_dict(self) -> dict[str, object]:
+        """Flatten for the read-only status surface."""
+        return {
+            "agree": self.agree,
+            "disagree": self.disagree,
+            "unavailable": self.unavailable,
+            "compared": self.compared,
+            "disagreement_rate": self.disagreement_rate,
+        }
+
+
+def summarize_shadow(entries: Iterable[Mapping[str, object]]) -> ShadowSummary:
+    """Count shadow journal entries over a fixed journal window.
+
+    Pre: ``entries`` are decision-journal mappings.
+    Post: pure and order-independent. Entries for other events are ignored, as are
+    shadow entries whose ``agrees`` is not a boolean, so a malformed note cannot
+    inflate the evidence. Unavailable notes raise ``unavailable`` but never the
+    denominator.
+    """
+    agree = disagree = unavailable = 0
+    for entry in entries:
+        if entry.get("event") != "shadow":
+            continue
+        if entry.get("status") == "unavailable":
+            unavailable += 1
+            continue
+        agrees = entry.get("agrees")
+        if agrees is True:
+            agree += 1
+        elif agrees is False:
+            disagree += 1
+    return ShadowSummary(agree, disagree, unavailable)
 
 
 def evaluate_shadow(
