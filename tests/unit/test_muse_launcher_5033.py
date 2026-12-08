@@ -17,11 +17,7 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from agent_remediation.provider_registry import (
-    PROVIDER_REGISTRY,
-    by_dashboard_id,
-    canonical_provider_id,
-)
+from agent_remediation.provider_registry import canonical_provider_id
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 LAUNCHER = REPO_ROOT / "scripts" / "launchers" / "launch-muse-lane.ps1"
@@ -145,14 +141,20 @@ def test_cli_inventory_default_set_includes_muse() -> None:
 
 
 def test_provider_registry_registers_muse_cli_for_the_dashboard() -> None:
-    entry = by_dashboard_id()["muse_cli"]
+    # Resolve registry state through the live module namespace: sibling suites
+    # (tests/api/test_providers_registry.py) reload agent_remediation.provider_registry,
+    # rebinding PROVIDER_REGISTRY and the ProviderEntry class, so a value-imported
+    # tuple from a pre-reload epoch never compares equal to a live entry.
+    from agent_remediation import provider_registry  # noqa: PLC0415
+
+    entry = provider_registry.by_dashboard_id()["muse_cli"]
     assert entry.conductor_id == "muse-cli"
     assert entry.availability_probe == ("muse",)
     assert _MUSE_MODELS <= set(entry.models), f"registry models missing verified ids: {entry.models!r}"
     assert "muse login" in entry.setup_hint, "setup hint must document the auth prerequisite"
     assert canonical_provider_id("muse") == "muse_cli"
     assert canonical_provider_id("muse-cli") == "muse_cli"
-    assert entry in PROVIDER_REGISTRY
+    assert entry in provider_registry.PROVIDER_REGISTRY
 
 
 @pytest.mark.skipif(POWERSHELL is None, reason="PowerShell not available on this host")
