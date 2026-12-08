@@ -2242,6 +2242,30 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/related": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Related
+         * @description Related open PR/issue context for one assigned issue (#4947).
+         *
+         *     The first lookup in a run/session renders up to five candidates; a repeat
+         *     returns the header alone. ``session`` wins over the caller's active run id;
+         *     with neither there is no counter, so every call renders.
+         */
+        get: operations["get_related_api_coordination_related_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/sessions": {
         parameters: {
             query?: never;
@@ -18904,6 +18928,43 @@ export interface operations {
             path: {
                 provider: string;
             };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_related_api_coordination_related_get: {
+        parameters: {
+            query: {
+                repo: string;
+                issue: number;
+                session?: string | null;
+                path?: string[] | null;
+                out_of_scope?: boolean;
+            };
+            header?: never;
+            path?: never;
             cookie?: never;
         };
         requestBody?: never;

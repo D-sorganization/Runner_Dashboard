@@ -21,6 +21,7 @@ Routes (all under ``/api/coordination``):
   POST /jobs/heartbeat      Renew a job-board claim TTL (#2785).
   GET  /jobs/releases       Recent job-board claim releases (activity projection; slice toward #2785).
   GET  /briefing            Priorities, holds, sessions, staff runs, claim protocol and fleet rules.
+  GET  /related             Open PR/issue overlap for one assigned issue; header-only on a repeat (#4947).
   GET  /postman/reports     Newest postman dry-run reports (what it would deliver; nothing is sent).
   POST /lane-prompts/force-release  Operator/admin release of a live checkout without its fence (#4677).
 
@@ -40,11 +41,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable
-from typing import Any
+from typing import Annotated, Any
 
-from coordination import claim_telemetry, claims_shadow, postman_runner, pr_duplicates, service
+from coordination import claim_telemetry, claims_shadow, postman_runner, pr_duplicates, related_issues, service
 from coordination import job_releases as job_releases_mod
 from coordination import jobs as jobs_mod
 from coordination import lane_prompts as lane_prompts_mod
@@ -76,15 +78,18 @@ from coordination.models import (
 )
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from identity import require_coordination_reader
+from identity import Principal, require_coordination_reader, require_scope
 from pydantic import BaseModel, Field
 from routers.repo_query import bare_repo_query as _repo
 from staff.barb_runtime import local_node_name
+from staff.claim_guard import full_repo
+from staff.tokens import active_run_id_for_principal
 
 log = logging.getLogger("dashboard.coordination")
 router = APIRouter(prefix="/api/coordination", tags=["coordination"])
 WRITER = Depends(require_coordination_writer)  # one write-auth dependency for every POST
 OPERATOR = Depends(require_priorities_writer)  # force-release: operator/admin only (#4677)
+RELATED_READER = Depends(require_scope("coordination.related.read"))  # #4947 related-issue context
 COORDINATION_TIMEOUT = 4.0
 
 
@@ -292,6 +297,43 @@ async def get_briefing(
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     return await _bounded(run_in_threadpool(lambda: asyncio.run(build_briefing(_repo(repo), agent))))
+
+
+@router.get("/related")
+async def get_related(
+    repo: str = Query(pattern=REPO_PATTERN),
+    issue: int = Query(gt=0),
+    session: str | None = Query(default=None, pattern=SESSION_PATTERN),
+    path: Annotated[list[str] | None, Query(max_length=20)] = None,
+    out_of_scope: bool = Query(default=False),
+    caller: Principal = RELATED_READER,
+) -> dict[str, Any]:
+    """Related open PR/issue context for one assigned issue (#4947).
+
+    The first lookup in a run/session renders up to five candidates; a repeat
+    returns the header alone. ``session`` wins over the caller's active run id;
+    with neither there is no counter, so every call renders.
+    """
+    key = session or active_run_id_for_principal(caller.id) or os.environ.get("FLEET_SESSION", "")
+    block = await run_in_threadpool(
+        lambda: related_issues.lookup(
+            repo_full=full_repo(repo),
+            assigned=issue,
+            session=key,
+            changed_paths=[item[:512] for item in (path or [])],
+            out_of_scope=out_of_scope,
+        )
+    )
+    return {
+        "assigned": block.assigned,
+        "text": block.text,
+        "items": [
+            {"number": item.number, "title": item.title, "kind": item.kind, "reason": item.reason, "path": item.path}
+            for item in block.items
+        ],
+        "header_only": block.header_only,
+        "holds_readable": block.holds_readable,
+    }
 
 
 @router.get("/postman/reports")

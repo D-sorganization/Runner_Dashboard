@@ -27,12 +27,22 @@ DEFAULT_TTL_SECONDS = 60.0
 DEFAULT_BUDGET_SECONDS = 2.5
 DEFAULT_MAX_STALE_SECONDS = 900.0
 
+RELATED_TTL_SECONDS = 60.0
+RELATED_BUDGET_SECONDS = 0.5
+RELATED_MAX_STALE_SECONDS = 180.0
+
 _cache = _single_flight.SingleFlightCache(name="job-board-issues", max_workers=2)
+_related_cache = _single_flight.SingleFlightCache(name="coordination-related-issues", max_workers=2)
 
 
 def reset() -> None:
     """Drop cached listings and in-flight loads, as a process restart would (tests)."""
     _cache.reset()
+
+
+def reset_related() -> None:
+    """Drop the related-issue listing and its in-flight loads (tests)."""
+    _related_cache.reset()
 
 
 def read(
@@ -62,6 +72,31 @@ def read(
     return [], False
 
 
+def read_related(
+    repo_full: str,
+    loader: Callable[[], list[dict[str, Any]]],
+    *,
+    budget_seconds: float | None = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Return ``(issues, complete)`` for the related-issue block (#4947).
+
+    This listing is advisory prompt context, so it gets a tighter budget and stale
+    window than the job board: a coding agent must not wait on a cold GitHub fetch
+    to start work. A budget miss returns ``([], False)`` and the caller omits the
+    block. Concurrent lookups for one repo share a single upstream load.
+    """
+    result = _related_cache.read(
+        _cache_key(repo_full),
+        loader,
+        ttl_seconds=_related_ttl_seconds(),
+        budget_seconds=_related_budget(budget_seconds),
+        max_stale_seconds=_related_max_stale_seconds(),
+    )
+    if result.status in (_single_flight.FRESH, _single_flight.STALE):
+        return list(result.value), result.fresh
+    return [], False
+
+
 def _budget(budget_seconds: float | None) -> float:
     configured = _budget_seconds()
     if budget_seconds is None:
@@ -83,3 +118,22 @@ def _budget_seconds() -> float:
 
 def _max_stale_seconds() -> float:
     return float(os.environ.get("JOB_BOARD_ISSUE_LIST_MAX_STALE_SECONDS", DEFAULT_MAX_STALE_SECONDS))
+
+
+def _related_budget(budget_seconds: float | None) -> float:
+    configured = _related_budget_seconds()
+    if budget_seconds is None:
+        return configured
+    return min(configured, max(0.0, float(budget_seconds)))
+
+
+def _related_ttl_seconds() -> float:
+    return float(os.environ.get("COORDINATION_RELATED_TTL_SECONDS", RELATED_TTL_SECONDS))
+
+
+def _related_budget_seconds() -> float:
+    return float(os.environ.get("COORDINATION_RELATED_BUDGET_SECONDS", RELATED_BUDGET_SECONDS))
+
+
+def _related_max_stale_seconds() -> float:
+    return float(os.environ.get("COORDINATION_RELATED_MAX_STALE_SECONDS", RELATED_MAX_STALE_SECONDS))

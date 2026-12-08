@@ -209,6 +209,26 @@ COMMANDS: tuple[Command, ...] = (
         tool="fleet_briefing",
     ),
     Command(
+        "related-issues",
+        "related_issues",
+        "Open PRs and issues that already touch your assigned issue or paths; held items are DIRECTION ONLY. "
+        "The first call per run/session renders the block; repeats return the header alone.",
+        {
+            "repo": REPO,
+            "issue": ISSUE,
+            "session": SESSION,
+            "path": {
+                "type": "array",
+                "items": {"type": "string", "minLength": 1, "maxLength": 512},
+                "maxItems": 20,
+            },
+            "out_of_scope": {"type": "boolean"},
+        },
+        required=("repo", "issue"),
+        tool="fleet_related_issues",
+        untrusted=True,
+    ),
+    Command(
         "activity-context",
         "activity_context",
         "Read token-capped shared running activity context (needs scope activity.read).",
