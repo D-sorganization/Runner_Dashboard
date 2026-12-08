@@ -473,6 +473,32 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
             "See docs/agents/qwen-cli.md."
         ),
     ),
+    ProviderEntry(
+        dashboard_id="subq_api",
+        conductor_id="subq-api",
+        label="SubQ (OpenAI-compatible prepaid)",
+        execution_mode="local_exec",
+        dispatch_mode="future",
+        auth_mode="api_key",
+        resource="runner",
+        capabilities=("code_edit", "ci_fix", "test_fix", "refactor", "doc"),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        availability_probe=("codex",),
+        required_env=("SUBQ_API_KEY", "SUBQ_BASE_URL"),
+        credential_id="subq_api",
+        setup_hint=(
+            "Set SUBQ_API_KEY and SUBQ_BASE_URL in /etc/runner-dashboard/subq.env; "
+            "traffic runs through the Codex CLI's OpenAI-compatible transport"
+        ),
+        editable=False,
+        enabled=True,
+        notes=(
+            "Issue #4991: SubQ is a prepaid fixed-budget provider reached through the Codex "
+            "CLI's OPENAI_BASE_URL/OPENAI_API_KEY transport. It is gated by the prepaid "
+            "allowlist (config/staff_prepaid_allowlist.json), never by plan windows."
+        ),
+    ),
 )
 
 # Staff and older clients historically used several spellings for the same
@@ -494,6 +520,8 @@ PROVIDER_ID_COMPATIBILITY: dict[str, str] = {
     "grok-cli": "grok_cli",
     "qwen": "qwen_cli",
     "qwen-code": "qwen_cli",
+    "subq": "subq_api",
+    "subq-api": "subq_api",
     "ollama-local": "ollama",
     "claude-ollama": "ollama",
     "claude_ollama": "ollama",

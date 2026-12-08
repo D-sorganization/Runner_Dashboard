@@ -264,6 +264,27 @@
       ],
       "lease_agent": "qwen"
     },
+    "subq": {
+      "executable": "codex",
+      "argv_template": [
+        "exec",
+        "--sandbox",
+        "workspace-write",
+        "--add-dir",
+        "{gitdir}",
+        "-c",
+        "sandbox_workspace_write.network_access=true",
+        "--skip-git-repo-check",
+        "--json",
+        "--model",
+        "{model}",
+        "{prompt}"
+      ],
+      "prompt_via_stdin": false,
+      "env_keys": [],
+      "chat_read_only_argv": [],
+      "lease_agent": "subq"
+    },
     "ollama": {
       "executable": "codex",
       "argv_template": [

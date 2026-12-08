@@ -1,0 +1,9 @@
+{
+  "schema_version": "staff-prepaid-allowlist.v1",
+  "providers": {
+    "subq": {
+      "usd_per_day": 5.0,
+      "usd_per_run": 0.25
+    }
+  }
+}
