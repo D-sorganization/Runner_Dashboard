@@ -73,6 +73,36 @@ function Read-TailFast([string]$path, [int]$maxBytes = 8192) {
     } catch { return "" }
 }
 
+# #5003: benign startup noise must never be reported as last_line/error.
+# agy writes healthy status output to stderr, which PowerShell wraps in a
+# NativeCommandError block (agy.exe : ..., At line:..., + CategoryInfo...,
+# + FullyQualifiedErrorId : NativeCommandError); Claude Code SDK probes emit
+# [claude-code:unrecognized_model]. None of that is a lane failure.
+$BenignLogPatterns = @(
+    '^\[claude-code:unrecognized_model\]',
+    '^At line:\d+\s+char:\d+\s*$',
+    '^\+\s*(CategoryInfo|FullyQualifiedErrorId)\b',
+    '^\+\s*[A-Za-z0-9_.\\/-]+(\.exe)?\s*:'
+)
+# `(?<!\d )` keeps ordinary counters ("0 failed") out of the fatal set.
+$FailureContextPattern = 'ActionRequiredError|IDENTITY_PREFLIGHT_FAILED|rate_limit_error|"status"\s*:\s*"(rejected|rate_limited)"|usage limit|(?<!\d )\b(?:fatal|failed)\b|exit(?:ed)?\s+(?:code|status)[=:\s]+[1-9]'
+
+function Test-BenignLogLine([string]$Line, [bool]$InNativeCommandErrorBlock) {
+    $t = $Line.Trim()
+    if ($t -eq '') { return $true }
+    foreach ($p in $BenignLogPatterns) {
+        if ($t -match $p) { return $true }
+    }
+    # Remaining continuation rows of the PowerShell error wrapper ("+ agy ...").
+    if ($InNativeCommandErrorBlock -and $t -match '^\+\s') { return $true }
+    # An agy stderr wrapper is benign unless it carries failure text; a real
+    # non-startup failure keeps its message and exit/error context (#5003).
+    if ($t -match '^agy(\.exe)?\s*:') {
+        return -not ($t -match $FailureContextPattern)
+    }
+    return $false
+}
+
 $rows = New-Object System.Collections.Generic.List[object]
 $skips = New-Object System.Collections.Generic.List[string]
 if (Test-Path $root) {
@@ -163,10 +193,15 @@ if (Test-Path $root) {
             $logAgeMin = [Math]::Round(((Get-Date) - $fi.LastWriteTime).TotalMinutes, 1)
             $joined = Read-TailFast $lf 8192
             if ($joined) {
-                $tail = @($joined -split "`r?`n" | Select-Object -Last 12)
-                $nonEmpty = @($tail | Where-Object { $_.Trim() -ne "" })
-                if ($nonEmpty.Count -gt 0) { $lastLine = $nonEmpty[-1].Trim() }
-                if ($joined -match 'ActionRequiredError|IDENTITY_PREFLIGHT_FAILED|rate_limit_error|"status"\s*:\s*"(rejected|rate_limited)"|usage limit') { $errHint = $Matches[0] }
+                # Look past a whole startup-noise block; 12 lines could be all wrapper.
+                $tail = @($joined -split "`r?`n" | Select-Object -Last 40)
+                $inNceBlock = (($tail -join "`n") -match 'NativeCommandError')
+                $meaningful = @($tail | Where-Object { -not (Test-BenignLogLine -Line $_ -InNativeCommandErrorBlock $inNceBlock) })
+                if ($meaningful.Count -gt 0) { $lastLine = $meaningful[-1].Trim() }
+                # Match error hints only against meaningful lines so the benign
+                # NativeCommandError wrapper cannot raise a false alarm (#5003).
+                $meaningfulText = $meaningful -join "`n"
+                if ($meaningfulText -match $FailureContextPattern) { $errHint = $Matches[0] }
             }
         }
         $focus = ""
