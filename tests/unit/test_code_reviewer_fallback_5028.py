@@ -136,3 +136,40 @@ def test_failover_skips_paused_cooldown_and_quota_exhausted_providers(monkeypatc
         role,
     )
     assert pick3.provider == "antigravity"
+
+
+def test_disabled_explicit_read_only_provider_skips_pr_author_provider(monkeypatch: pytest.MonkeyPatch) -> None:
+    import provider_switch as provider_switch_mod
+
+    from staff import failover_dispatch, review
+
+    role = _code_reviewer_role()
+    adapters = {
+        "antigravity": _adapter("antigravity"),
+        "claude": _adapter("claude"),
+        "codex": _adapter("codex"),
+        "cursor-agent": _adapter("cursor-agent"),
+    }
+    monkeypatch.setattr(failover_dispatch, "_provider_auth_blocks", lambda p, m: False)
+    monkeypatch.setattr(failover_dispatch, "provider_in_cooldown", lambda p: False)
+    monkeypatch.setattr(failover_dispatch.quota_mod, "ceiling_percent", lambda v: None)
+    monkeypatch.setattr(failover_dispatch.quota_mod, "headroom", lambda p, c: (True, ""))
+    monkeypatch.setattr(provider_switch_mod, "is_disabled", lambda p: p == "antigravity")
+    monkeypatch.setattr(review, "detect_author_provider", lambda **kwargs: "claude")
+
+    pick = resolve_provider_and_model(
+        adapters,
+        "hub",
+        RunRequest(
+            role="code-reviewer",
+            provider="antigravity",
+            pr=5029,
+            repo="Runner_Dashboard",
+            head_ref="claude/some-branch",
+            prompt="review",
+        ),
+        role,
+    )
+    assert pick.provider == "codex"
+    assert pick.requested_provider == "antigravity"
+    assert pick.substitution_reason == "code_read_only"

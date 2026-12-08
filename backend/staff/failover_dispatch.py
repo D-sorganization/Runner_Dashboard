@@ -450,7 +450,9 @@ def resolve_provider_and_model(
         if provider_switch_mod.is_disabled(provider):
             if req.strict_provider or not role.code_read_only:
                 raise ValueError(f"provider '{provider}' is {provider_switch_mod.DISABLED_DETAIL}")
-            provider, model, tier, _skipped = select_provider_from_chain(
+            from staff.read_only_failover import read_only_substitution_skips
+
+            picked_provider, model, tier, _skipped = select_provider_from_chain(
                 adapters,
                 role,
                 req=req,
@@ -458,8 +460,16 @@ def resolve_provider_and_model(
                 ceiling=ceiling,
                 quota_headroom=_headroom,
                 machine=machine,
+                skip_providers=read_only_substitution_skips(req),
             )
-            return ProviderPick(provider, model, tier, _skipped)
+            return ProviderPick(
+                picked_provider,
+                model,
+                tier,
+                _skipped,
+                requested_provider=provider,
+                substitution_reason="code_read_only",
+            )
         if not getattr(adapters[provider], "unattended", True):
             raise ValueError(
                 f"provider '{provider}' is chat-only: it cannot run unattended without bypassing permissions"
