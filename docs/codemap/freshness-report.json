@@ -1,16 +1,16 @@
 {
-  "commit_sha": "29291a394a539e1b4c3d8e3b32366901b23ce940",
-  "generated_at": "2026-11-06T01:37:56Z",
+  "commit_sha": "82e4455acdc4171ee14df6869c8cc7b236e62fa4",
+  "generated_at": "2026-12-08T21:09:40Z",
   "refresh_command": "python scripts/codemap_refresh.py",
   "report_path": "docs/codemap/freshness-report.json",
   "repository": "Runner_Dashboard",
   "sections": {
     "architecture": {
-      "doc_commit": "eb24d718dbba08b8443dbdcf7c196f900518318e",
+      "doc_commit": "b2716c3135344a7600d89395d7384edcb3b1b894",
       "doc_paths": [
         "docs/architecture/"
       ],
-      "source_commit": "85dc08209ba7022c490c2a7720076432da83e165",
+      "source_commit": "512fda33fdba75a2b38afdd7c3820c3cc0166fbb",
       "source_paths": [
         "backend/server.py",
         "backend/routers/",
@@ -18,22 +18,22 @@
       ]
     },
     "codemap-index": {
-      "doc_commit": "29291a394a539e1b4c3d8e3b32366901b23ce940",
+      "doc_commit": "82e4455acdc4171ee14df6869c8cc7b236e62fa4",
       "doc_paths": [
         "docs/codemap.md",
         "docs/codemap/freshness-report.json"
       ],
-      "source_commit": "29291a394a539e1b4c3d8e3b32366901b23ce940",
+      "source_commit": "82e4455acdc4171ee14df6869c8cc7b236e62fa4",
       "source_paths": [
         "docs/codemap/"
       ]
     },
     "repo-map": {
-      "doc_commit": "29291a394a539e1b4c3d8e3b32366901b23ce940",
+      "doc_commit": "82e4455acdc4171ee14df6869c8cc7b236e62fa4",
       "doc_paths": [
         "docs/codemap/repo-map.md"
       ],
-      "source_commit": "29291a394a539e1b4c3d8e3b32366901b23ce940",
+      "source_commit": "82e4455acdc4171ee14df6869c8cc7b236e62fa4",
       "source_paths": [
         "backend/",
         "frontend/",
