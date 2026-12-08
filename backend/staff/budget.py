@@ -99,9 +99,7 @@ class BudgetGuard:
             return ok, reason
         ceiling = quota.ceiling_percent(role.budget_max_window_percent)
         enabled = [p for p in role.providers if not provider_switch.is_disabled(p)]
-        spent = self._spent_by_provider_today() if any(
-            quota.billing(p) == _PREPAID_BILLING for p in enabled
-        ) else {}
+        spent = self._spent_by_provider_today() if any(quota.billing(p) == _PREPAID_BILLING for p in enabled) else {}
         checks = [
             self._prepaid_check(provider, spent.get(provider, 0.0))
             if quota.billing(provider) == _PREPAID_BILLING

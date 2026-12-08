@@ -111,8 +111,7 @@ def check(provider: str, spent: float, *, path: Path | str | None = None) -> tup
     spent_usd = float(spent)
     if spent_usd >= allowance.usd_per_day:
         return False, (
-            f"{provider}: prepaid daily budget ${allowance.usd_per_day:.2f} "
-            f"reached (spent ${spent_usd:.2f})"
+            f"{provider}: prepaid daily budget ${allowance.usd_per_day:.2f} reached (spent ${spent_usd:.2f})"
         )
     if allowance.usd_per_run > 0 and spent_usd + allowance.usd_per_run > allowance.usd_per_day:
         return False, (
