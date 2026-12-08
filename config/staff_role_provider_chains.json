@@ -4,8 +4,8 @@
   "provider_models": {
     "codex": "gpt-6.1-sol",
     "claude": "claude-opus-5-5",
-    "cursor-agent": "composer-2.5",
-    "antigravity": "gemini-3.8-flash-high",
+    "cursor-agent": "grok-4.7-high",
+    "antigravity": "gemini-4-hydrogen",
     "qwen": "qwen3.8-flash",
     "deepseek-api": "deepseek-v4-pro"
   },
@@ -14,28 +14,66 @@
       "antigravity": "gemini-4-neon",
       "cursor-agent": "grok-4.7-high"
     },
-    "issue-remediator": { "claude": "claude-sonnet-5-5" },
-    "pr-remediator": { "claude": "claude-sonnet-5-5" },
-    "test-hygiene": { "claude": "claude-sonnet-5-5" },
-    "mad-scientist": { "claude": "claude-sonnet-5-5" },
-    "project-steward": { "claude": "claude-sonnet-5-5" },
-    "fleet-watch": { "claude": "claude-haiku-5-5" },
-    "night-watch": { "claude": "claude-haiku-5-5" },
-    "sanitation": { "claude": "claude-haiku-5-5" },
-    "maintenance": { "claude": "claude-haiku-5-5" },
-    "fleet-curator": { "claude": "claude-haiku-5-5" },
-    "bean-counter": { "claude": "claude-haiku-5-5" },
-    "postman": { "claude": "claude-haiku-5-5" },
-    "librarian": { "claude": "claude-haiku-5-5" },
-    "research-scout": { "claude": "claude-haiku-5-5" },
-    "oss-scout": { "claude": "claude-haiku-5-5" },
-    "tooling-scout": { "claude": "claude-haiku-5-5" },
-    "ad-hoc": { "claude": "claude-haiku-5-5" },
-    "disciple": { "claude": "claude-haiku-5-5" },
-    "vision-quest": { "claude": "claude-haiku-5-5" }
+    "issue-remediator": {
+      "claude": "claude-sonnet-5-5"
+    },
+    "pr-remediator": {
+      "claude": "claude-sonnet-5-5"
+    },
+    "test-hygiene": {
+      "claude": "claude-sonnet-5-5"
+    },
+    "mad-scientist": {
+      "claude": "claude-sonnet-5-5"
+    },
+    "project-steward": {
+      "claude": "claude-sonnet-5-5"
+    },
+    "fleet-watch": {
+      "claude": "claude-haiku-5-5"
+    },
+    "night-watch": {
+      "claude": "claude-haiku-5-5"
+    },
+    "sanitation": {
+      "claude": "claude-haiku-5-5"
+    },
+    "maintenance": {
+      "claude": "claude-haiku-5-5"
+    },
+    "fleet-curator": {
+      "claude": "claude-haiku-5-5"
+    },
+    "bean-counter": {
+      "claude": "claude-haiku-5-5"
+    },
+    "postman": {
+      "claude": "claude-haiku-5-5"
+    },
+    "librarian": {
+      "claude": "claude-haiku-5-5"
+    },
+    "research-scout": {
+      "claude": "claude-haiku-5-5"
+    },
+    "oss-scout": {
+      "claude": "claude-haiku-5-5"
+    },
+    "tooling-scout": {
+      "claude": "claude-haiku-5-5"
+    },
+    "ad-hoc": {
+      "claude": "claude-haiku-5-5"
+    },
+    "disciple": {
+      "claude": "claude-haiku-5-5"
+    },
+    "vision-quest": {
+      "claude": "claude-haiku-5-5"
+    }
   },
   "roles": {
-    "code-reviewer": ["codex", "antigravity", "claude", "cursor-agent"],
+    "code-reviewer": ["antigravity", "claude", "codex", "cursor-agent"],
     "issue-remediator": ["claude", "codex", "cursor-agent"],
     "ad-hoc": ["claude", "codex", "cursor-agent"],
     "mad-scientist": [
@@ -79,10 +117,5 @@
     "expert-panel",
     "rd-barb"
   ],
-  "antigravity_restricted_repo_bases": [
-    "Gasification_Model",
-    "Repository_Management",
-    "Tools_Private",
-    "work_private"
-  ]
+  "antigravity_restricted_repo_bases": []
 }

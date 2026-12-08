@@ -24,9 +24,16 @@ _RM_LEGACY_ROLE = {"name": "code-reviewer", "title": "CR", "providers": ["codex"
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff import role_provider_chains as rpc
+
     reset_role_provider_chains_cache()
     monkeypatch.setattr(review, "detect_author_provider", lambda **_: "codex")
     monkeypatch.setattr(review, "_fail_fast_unhealthy_providers", lambda c: (c, []))
+    monkeypatch.setattr(
+        rpc,
+        "antigravity_restricted_repo_bases",
+        lambda: frozenset({"Gasification_Model", "SBIR_Phase2", "sbir-notes"}),
+    )
 
 
 def _roster() -> dict[str, object]:

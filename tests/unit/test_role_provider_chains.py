@@ -71,7 +71,7 @@ def test_routine_roles_avoid_opus_and_exclude_subq() -> None:
         assert steps.get("claude") == "claude-sonnet-5-5", f"{role} should use claude-sonnet-5-5, got {steps}"
 
     # #4888: the reviewer chain and its Claude model are owner-approved; cost work must not touch them.
-    assert approved_chain_for_role("code-reviewer") == ("codex", "antigravity", "claude", "cursor-agent")
+    assert approved_chain_for_role("code-reviewer") == ("antigravity", "claude", "codex", "cursor-agent")
     cr_steps = {
         s.provider: s.model
         for s in failover_steps_for_providers(approved_chain_for_role("code-reviewer"), "code-reviewer")
@@ -97,10 +97,19 @@ def test_enrich_skips_fake_provider_fixtures() -> None:
     assert enrich_role_provider_policy(bare) is bare
 
 
-def test_antigravity_denied_on_restricted_repos() -> None:
-    assert is_antigravity_restricted_repo("Gasification_Model")
-    assert is_antigravity_restricted_repo("org/SBIR_Foo")
+def test_antigravity_unrestricted_by_default_and_honors_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff import role_provider_chains as rpc
+
+    assert not is_antigravity_restricted_repo("Gasification_Model")
+    assert not is_antigravity_restricted_repo("Tools_Private")
+    assert not is_antigravity_restricted_repo("Repository_Management")
+    assert not is_antigravity_restricted_repo("work_private")
+    assert not is_antigravity_restricted_repo("org/SBIR_Foo")
     assert not is_antigravity_restricted_repo("Runner_Dashboard")
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"CustomRestricted"}))
+    assert is_antigravity_restricted_repo("org/CustomRestricted")
+    assert not is_antigravity_restricted_repo("Gasification_Model")
 
 
 def test_fleet_watch_chain_includes_antigravity_fallback() -> None:
@@ -129,13 +138,17 @@ def test_fleet_watch_resolves_antigravity_on_unrestricted_repo() -> None:
     assert "antigravity" in [s.provider for s in resolved]
 
 
-def test_fleet_watch_drops_antigravity_on_restricted_repo() -> None:
-    """The #5004 fallback must still respect the antigravity repo restriction."""
+def test_fleet_watch_keeps_antigravity_on_private_repo() -> None:
+    """#5028: private-repo restrictions are cleared so antigravity remains eligible."""
     resolved = resolve_failover_chain(_legacy_fleet_watch_spec(), repo="Repository_Management")
-    assert "antigravity" not in [s.provider for s in resolved]
+    assert "antigravity" in [s.provider for s in resolved]
 
 
-def test_resolve_chain_drops_antigravity_for_gasification() -> None:
+def test_resolve_chain_keeps_antigravity_for_gasification_and_drops_when_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from staff import role_provider_chains as rpc
+
     role = parse_role(
         {
             "name": "research-scout",
@@ -145,14 +158,18 @@ def test_resolve_chain_drops_antigravity_for_gasification() -> None:
                 "failover_chain": [
                     {"provider": "codex", "model": "gpt-6.1-sol"},
                     {"provider": "claude", "model": "claude-opus-5-5"},
-                    {"provider": "antigravity", "model": "gemini-3.8-flash-high"},
+                    {"provider": "antigravity", "model": "gemini-4-hydrogen"},
                 ]
             },
         },
         "research-scout.yml",
     )
     chain = resolve_failover_chain(role, repo="Gasification_Model")
-    assert [s.provider for s in chain] == ["codex", "claude"]
+    assert [s.provider for s in chain] == ["codex", "claude", "antigravity"]
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"Gasification_Model"}))
+    filtered = resolve_failover_chain(role, repo="Gasification_Model")
+    assert [s.provider for s in filtered] == ["codex", "claude"]
 
 
 @pytest.mark.parametrize(

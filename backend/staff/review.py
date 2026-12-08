@@ -20,7 +20,7 @@ DEFAULT_REVIEW_FOCUS = "code review"
 # Primary reviewers Codex (gpt-6.1-sol), Gemini 4 Neon (antigravity), Claude Opus 5.5; Grok 4.7
 # through cursor-agent is backup-only, so it stays last (#4888). Mirrors the code-reviewer chain
 # in config/staff_role_provider_chains.json, which carries the per-role models.
-DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("codex", "antigravity", "claude", "cursor-agent")
+DEFAULT_REVIEWER_PROVIDERS: tuple[str, ...] = ("antigravity", "claude", "codex", "cursor-agent")
 # Defect-only review policy carried in every dispatched review prompt (#4888, th_eec9aa9e4b40).
 DEFECT_ONLY_REVIEW_POLICY = (
     "Defect-only review: report bugs, not preferences. "

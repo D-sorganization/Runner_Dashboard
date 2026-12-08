@@ -20,6 +20,13 @@ pytestmark = pytest.mark.unit
 RESTRICTED_REPO = "Gasification_Model"
 
 
+@pytest.fixture(autouse=True)
+def _configure_restricted_repo(monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff import role_provider_chains as rpc
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({RESTRICTED_REPO}))
+
+
 def test_claude_author_fallback_is_flagged_same_provider() -> None:
     """The only candidate is restricted, so the Claude fallback must not read as independent."""
     sel = select_reviewer_provider("claude", ["antigravity"], repo=RESTRICTED_REPO)
