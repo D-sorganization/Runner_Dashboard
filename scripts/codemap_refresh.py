@@ -112,7 +112,9 @@ def _is_ancestor(repo_root: Path, older: str, newer: str) -> bool:
     return result.returncode == 0
 
 
-def stale_sections(repo_root: Path, *, section_overrides: Mapping[str, Mapping[str, object]] | None = None) -> list[str]:
+def stale_sections(
+    repo_root: Path, *, section_overrides: Mapping[str, Mapping[str, object]] | None = None
+) -> list[str]:
     overrides = section_overrides or {}
     stale: list[str] = []
     for spec in SECTIONS:
