@@ -155,14 +155,41 @@ def _branch(audit: dict[str, object], repo: str, name: str) -> dict[str, object]
     return hits[0]
 
 
-def test_pruner_does_not_force_removal() -> None:
-    """Apply must not force-delete a worktree or a branch."""
+def test_pruner_force_removal_is_gated_on_delete_force() -> None:
+    """Force deletion is reserved for sanctioned ``delete_force`` decisions (#4995).
+
+    The pruner may pass ``--force`` to ``worktree remove`` and ``-D`` to
+    ``git branch``, but only when the decision action is ``delete_force``
+    (produced for ``pr_merged`` or ``tracking_gone``). The safe ``-d`` form
+    stays the default for ordinary merged branches, and the protected tokens
+    still short-circuit removal before any decision is applied.
+    """
     text = SCRIPT.read_text(encoding="utf-8")
     lowered = text.lower()
     assert "worktree" in lowered
-    assert "--force" not in lowered
-    assert "branch -d" in lowered or "'branch', '-d'" in text or '"branch", "-d"' in text
-    assert "-d" in lowered
+
+    # Force is derived from the decision action, never passed unconditionally.
+    assert '$force = $decision.action -eq "delete_force"' in lowered
+
+    # Every force form must sit on a line guarded by that flag.
+    force_lines = [line for line in text.splitlines() if "--force" in line]
+    assert force_lines, "expected a --force worktree removal path for delete_force"
+    assert all("$force" in line for line in force_lines), force_lines
+
+    branch_flag_lines = [line for line in text.splitlines() if '"-D"' in line]
+    assert branch_flag_lines, "expected a -D branch deletion path for delete_force"
+    assert all("$force" in line for line in branch_flag_lines), branch_flag_lines
+
+    # The safe non-forced forms remain available for ordinary pruning.
+    assert '"-d"' in text
+    assert '"-D"' in text
+
+    # Only the two sanctioned reasons escalate to delete_force.
+    assert '$action = "delete_force"' in text
+    assert '$reason = "pr_merged"' in text
+    assert '$reason = "tracking_gone"' in text
+    assert '$decision.action -eq "delete"' in lowered
+
     for token in PROTECTED_TOKENS:
         assert token in text
 
