@@ -131,7 +131,11 @@ def pick_launch_step(
     auth_skipped: list[dict[str, str]] | None = None,
 ) -> FailoverStep | None:
     """First chain step that can run on this node (optionally skipping cooling providers)."""
+    import provider_switch as provider_switch_mod  # noqa: PLC0415
+
     for step in chain:
+        if provider_switch_mod.is_disabled(step.provider):
+            continue
         if skip_cooling and provider_in_cooldown(step.provider):
             continue
         if _provider_auth_blocks(step.provider, machine):
@@ -444,7 +448,18 @@ def resolve_provider_and_model(
             allowed = ", ".join(role.providers)
             raise ValueError(f"provider '{provider}' is not allowed for role '{role.name}' (allowed: {allowed})")
         if provider_switch_mod.is_disabled(provider):
-            raise ValueError(f"provider '{provider}' is {provider_switch_mod.DISABLED_DETAIL}")
+            if req.strict_provider or not role.code_read_only:
+                raise ValueError(f"provider '{provider}' is {provider_switch_mod.DISABLED_DETAIL}")
+            provider, model, tier, _skipped = select_provider_from_chain(
+                adapters,
+                role,
+                req=req,
+                requested_provider=provider,
+                ceiling=ceiling,
+                quota_headroom=_headroom,
+                machine=machine,
+            )
+            return ProviderPick(provider, model, tier, _skipped)
         if not getattr(adapters[provider], "unattended", True):
             raise ValueError(
                 f"provider '{provider}' is chat-only: it cannot run unattended without bypassing permissions"
@@ -553,10 +568,13 @@ def select_provider_from_chain(
         raise ValueError(f"no provider available in failover chain for role '{role.name}'")
     provider = step.provider
     if not quota_headroom(provider, ceiling):
+        import provider_switch as provider_switch_mod  # noqa: PLC0415
+
         for alt in chain:
             if alt.provider != provider and quota_headroom(alt.provider, ceiling):
                 if (
-                    not provider_in_cooldown(alt.provider)
+                    not provider_switch_mod.is_disabled(alt.provider)
+                    and not provider_in_cooldown(alt.provider)
                     and not _provider_auth_blocks(alt.provider, machine)
                     and _usable_provider(adapters, role, alt.provider)
                 ):

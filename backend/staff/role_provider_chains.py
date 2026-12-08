@@ -112,9 +112,7 @@ def is_antigravity_restricted_repo(repo: str) -> bool:
     base = (repo or "").strip().rsplit("/", 1)[-1]
     if not base:
         return False
-    if base in antigravity_restricted_repo_bases():
-        return True
-    return "sbir" in base.lower()
+    return base in antigravity_restricted_repo_bases()
 
 
 def filter_chain_for_repo(chain: tuple[FailoverStep, ...], repo: str) -> tuple[FailoverStep, ...]:
@@ -159,6 +157,9 @@ def _yaml_awaits_policy_enrichment(data: dict[str, Any], role_name: str) -> bool
     if provs == _LEGACY_RM_PROVIDER_TRIPLE:
         return True
     if provs == _LEGACY_ANTIGRAVITY_TRIPLE:
+        return True
+    approved = approved_chain_for_role(role_name)
+    if approved and provs == frozenset(approved):
         return True
     if role_name == "librarian" and provs == frozenset({"claude"}):
         return True

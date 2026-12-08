@@ -110,7 +110,10 @@ def test_chain_exhaustion_lists_skipped_providers() -> None:
     assert "cursor-agent:" in msg and "claude:" in msg
 
 
-def test_private_repo_skips_antigravity_for_restriction() -> None:
+def test_private_repo_skips_antigravity_for_restriction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff import role_provider_chains as rpc
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"Tools_Private"}))
     role = RoleSpec(
         name="code-reviewer",
         title="Reviewer",
