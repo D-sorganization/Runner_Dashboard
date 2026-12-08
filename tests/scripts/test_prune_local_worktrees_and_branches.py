@@ -345,3 +345,103 @@ def test_unreadable_fixture_item_is_kept(tmp_path: Path) -> None:
     }
     assert rows[("Tools", "lane/readable")]["action"] == "delete"
 
+
+@pytest.mark.unit
+def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
+    """Bug 4995-1: squash-merged branches must be deleted on -Apply.
+
+    git merge --squash does not create a merge-base ancestry, so
+    git branch -d refuses to delete the branch. The script must detect
+    squash-merged (or gone-upstream, no unpushed commits) branches and
+    force-delete them with git branch -D.
+    """
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = _make_bare_repo(tmp_path / "SquashRepo")
+
+    # Create feature branch with one commit, dated 20 days ago so age > 14 threshold.
+    # _git() has no env param, so use subprocess.run directly for the commit.
+    old_date = "2026-11-17T00:00:00+00:00"
+    env_old = {**os.environ, "GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date}
+    _git(repo, "checkout", "-b", "feature/squash-me")
+    (repo / "feature.txt").write_text("feature work")
+    _git(repo, "add", "feature.txt")
+    subprocess.run(
+        ["git", "commit", "-m", "feature work"],
+        cwd=repo, check=True, capture_output=True, env=env_old,
+    )
+
+    # Squash-merge into main — creates no ancestry so git branch -d refuses
+    _git(repo, "checkout", "main")
+    _git(repo, "merge", "--squash", "feature/squash-me")
+    _git(repo, "commit", "-m", "squash feature/squash-me")
+
+    # Set up a separate bare remote so deleting there does not remove the local branch.
+    # Using the working repo as its own origin would cause `push --delete` to also
+    # remove the local ref (since origin IS refs/heads), leaving for-each-ref blind.
+    remote = tmp_path / "SquashRepo.git"
+    remote.mkdir()
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(remote)],
+        check=True, capture_output=True,
+    )
+    _git(repo, "remote", "add", "origin", remote.as_posix())
+    _git(repo, "push", "origin", "main")
+    # -u sets the upstream tracking ref on feature/squash-me → origin/feature/squash-me
+    _git(repo, "push", "-u", "origin", "feature/squash-me")
+    # Delete from the bare remote only — local branch survives with [gone] upstream
+    _git(repo, "push", "origin", "--delete", "feature/squash-me")
+    # Prune stale remote-tracking refs so git branch -vv shows [gone]
+    _git(repo, "fetch", "--prune", "origin")
+
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert audit.exists()
+
+    rows = _decisions(audit)
+    assert ("SquashRepo", "feature/squash-me") in rows, f"branch not in audit: {list(rows.keys())}"
+    row = rows[("SquashRepo", "feature/squash-me")]
+    assert row["action"] == "pruned", f"squash-merged branch was not deleted: {row}"
+
+    # Branch must actually be gone from the repo
+    remaining = subprocess.run(
+        ["git", "branch", "--list", "feature/squash-me"],
+        cwd=repo, capture_output=True, text=True,
+    )
+    assert remaining.stdout.strip() == "", "branch still exists after apply"
+
+
+@pytest.mark.unit
+def test_stale_worktree_force_removed_on_apply(tmp_path: Path) -> None:
+    """Bug 4995-2: stale, clean worktrees must be force-removed on -Apply.
+
+    The worktree is clean, non-live and unprotected, so the script must
+    remove it with `git worktree remove --force`. A worktree carrying
+    untracked files is dirty per issue 4995 and is covered by the
+    dirty-worktree skip test instead.
+    """
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = _make_bare_repo(tmp_path / "StaleWtRepo")
+
+    stale_wt = tmp_path / "stale-wt"
+    _git(repo, "worktree", "add", str(stale_wt), "-b", "topic/stale")
+
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert audit.exists()
+
+    rows = _decisions(audit)
+    assert ("StaleWtRepo", "topic/stale") in rows, f"worktree not in audit: {list(rows.keys())}"
+    row = rows[("StaleWtRepo", "topic/stale")]
+    assert row["action"] == "pruned", f"stale worktree was not removed: {row}"
+    assert not stale_wt.exists(), "worktree directory still exists after apply"
+

@@ -156,13 +156,15 @@ def _branch(audit: dict[str, object], repo: str, name: str) -> dict[str, object]
 
 
 def test_pruner_does_not_force_removal() -> None:
-    """Apply must not force-delete a worktree or a branch."""
+    """Issue 4995: forced removal/deletion is required, but only behind safety guards."""
     text = SCRIPT.read_text(encoding="utf-8")
     lowered = text.lower()
     assert "worktree" in lowered
-    assert "--force" not in lowered
-    assert "branch -d" in lowered or "'branch', '-d'" in text or '"branch", "-d"' in text
-    assert "-d" in lowered
+    assert "'remove', '--force'" in text or '"remove", "--force"' in text
+    assert "'branch', '-D'" in text or '"branch", "-D"' in text
+    # Clean means plain `git status --porcelain`; untracked files are work too.
+    assert "--untracked-files" not in lowered
+    assert "pid" in lowered
     for token in PROTECTED_TOKENS:
         assert token in text
 
@@ -205,10 +207,14 @@ def test_dirty_worktree_survives_apply(tmp_path: Path) -> None:
     root.mkdir()
     repo = _init_repo(root / "demo")
     dirty = root / "wt-dirty"
+    untracked = root / "wt-untracked"
     clean = root / "wt-clean"
     _add_worktree(repo, dirty, "topic/dirty")
+    _add_worktree(repo, untracked, "topic/untracked")
     _add_worktree(repo, clean, "topic/clean")
-    (dirty / "note.txt").write_text("wip\n", encoding="utf-8")
+    (dirty / "README.md").write_text("wip\n", encoding="utf-8")
+    # Issue 4995: untracked files are work and must block a forced removal.
+    (untracked / "note.txt").write_text("leftover\n", encoding="utf-8")
     audit = _audit(
         root,
         _snapshot(tmp_path / "procs.json", []),
@@ -222,6 +228,11 @@ def test_dirty_worktree_survives_apply(tmp_path: Path) -> None:
     assert skipped["pid"] is None
     assert dirty.is_dir()
     assert "topic/dirty" in _branches(repo)
+    untracked_entry = _worktree(audit, untracked)
+    assert untracked_entry["action"] == "skip"
+    assert untracked_entry["reason"] == "dirty"
+    assert untracked.is_dir()
+    assert "topic/untracked" in _branches(repo)
     assert _worktree(audit, clean)["action"] == "pruned"
     assert not clean.exists()
 

@@ -288,6 +288,8 @@ function Get-BranchNames {
 
 function Test-DirtyWorktree {
     param([string]$Worktree)
+    # Issue 4995: clean means `git status --porcelain` is empty. Untracked
+    # files are work in progress and must block any forced removal.
     $status = Invoke-Git $Worktree @('status', '--porcelain')
     if ($status.Code -ne 0) { return $true }
     return -not [string]::IsNullOrWhiteSpace($status.Text)
@@ -301,7 +303,10 @@ function Test-MergedBranch {
     )
     if ([string]::IsNullOrWhiteSpace($DefaultBranch)) { return $false }
     $merged = Invoke-Git $Repo @('merge-base', '--is-ancestor', $Branch, $DefaultBranch)
-    return $merged.Code -eq 0
+    if ($merged.Code -eq 0) { return $true }
+    # Squash-merged branches have no ancestry; detect via [gone] upstream tracking ref
+    $vv = Invoke-Git $Repo @('branch', '-vv', $Branch)
+    return $vv.Text -match '\[.+:\s*gone\]'
 }
 
 function Read-ProcessSnapshot {
@@ -547,6 +552,10 @@ function Invoke-FixtureOrRepoRootPrune {
             $age = 0
             if ($stamp) { $age = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays }
             $merged = (Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", $branch, "main")).Code -eq 0
+            if (-not $merged) {
+                $vv = (Get-GitOutput -RepoPath $Root -GitArgs @("branch", "-vv", $branch)).Text
+                if ($vv -match '\[.+:\s*gone\]') { $merged = $true }
+            }
             $built += [pscustomobject]@{
                 repo       = $repo
                 name       = $branch
@@ -565,11 +574,11 @@ function Invoke-FixtureOrRepoRootPrune {
         param($Decision, [string]$Root)
         if ($Decision.kind -eq "worktree") {
             if ([string]::IsNullOrWhiteSpace([string]$Decision.path)) { return "worktree path missing for $($Decision.name)" }
-            $removed = Invoke-Git -Repo $Root -GitArgs @("worktree", "remove", "--", [string]$Decision.path)
+            $removed = Invoke-Git -Repo $Root -GitArgs @("worktree", "remove", "--force", "--", [string]$Decision.path)
             if ($removed.Code -ne 0) { return "worktree remove failed for $($Decision.name)" }
             return $null
         }
-        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", "-d", "--", [string]$Decision.name)
+        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", "-D", "--", [string]$Decision.name)
         if ($deleted.Code -ne 0) { return "branch delete failed for $($Decision.name)" }
         return $null
     }
@@ -610,6 +619,7 @@ function Invoke-FixtureOrRepoRootPrune {
                     }
                 }
             }
+            $decision["action"] = "pruned"
             $removed += [ordered]@{ repo = $decision.repo; name = $decision.name; kind = $decision.kind }
         }
     }
@@ -766,7 +776,7 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
     } else {
         foreach ($entry in $classified) {
             if ($entry.Action -ne 'pending') { continue }
-            $removed = Invoke-Git $entry.RepoPath @('worktree', 'remove', '--', $entry.Path)
+            $removed = Invoke-Git $entry.RepoPath @('worktree', 'remove', '--force', '--', $entry.Path)
             if ($removed.Code -eq 0) {
                 $entry.Action = 'pruned'
                 $entry.Reason = 'eligible'
@@ -783,7 +793,7 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
                 $entry.Reason = 'checked_out'
                 continue
             }
-            $deleted = Invoke-Git $entry.RepoPath @('branch', '-d', '--', $entry.Name)
+            $deleted = Invoke-Git $entry.RepoPath @('branch', '-D', '--', $entry.Name)
             if ($deleted.Code -eq 0) {
                 $entry.Action = 'pruned'
                 $entry.Reason = 'eligible'
