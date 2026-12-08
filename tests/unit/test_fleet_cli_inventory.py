@@ -34,6 +34,7 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 SCRIPT_PATH = REPO_ROOT / "scripts" / "fleet-cli-inventory.ps1"
+SESSION_SCRIPT_PATH = REPO_ROOT / "scripts" / "fleet-cli-session-inventory.ps1"
 REGISTRY_PATH = REPO_ROOT / "backend" / "agent_remediation" / "provider_registry.py"
 
 # cmd.exe refuses command lines longer than 8,191 characters; the whole point
@@ -395,3 +396,126 @@ def test_probe_start_survives_windows_powershell_51() -> None:
     assert "STARTED" in got.stdout
     assert "ARGS:" in got.stdout
     assert ('"b c"' in got.stdout) or ("b~c" in got.stdout), f"argv fallback mangled quoting: {got.stdout!r}"
+
+
+# --- #5003: benign agy / Claude Code SDK startup noise must not surface --------
+#
+# The session scan that extracts last_line/error lives in the remote-probe
+# here-string of fleet-cli-session-inventory.ps1 (it was split out of
+# fleet-cli-inventory.ps1 in #4968). These tests extract that shipped payload
+# and execute it against a throwaway USERPROFILE so the real selection logic is
+# exercised without ssh or network.
+
+BENIGN_AGY_BLOCK = [
+    "starting agy worker",
+    "Status: ready",
+    "agy.exe : Status: running",
+    "At line:1 char:1",
+    "+ agy --interactive",
+    "+ CategoryInfo : NotSpecified: (Status: running:String) [], RemoteException",
+    "+ FullyQualifiedErrorId : NativeCommandError",
+]
+SDK_MODEL_WARNING = '[claude-code:unrecognized_model] {"model":"deepseek-chat","query_source":"sdk"}'
+
+
+def _session_remote_probe() -> str:
+    text = SESSION_SCRIPT_PATH.read_text(encoding="utf-8")
+    match = re.search(
+        r"\$remoteProbe\s*=\s*@'\r?\n(.*?)\r?\n'@\.Replace\('__HOURS__'",
+        text,
+        re.DOTALL,
+    )
+    assert match, "fleet-cli-session-inventory.ps1 must expose the remote probe here-string"
+    return match.group(1).replace("__HOURS__", "36")
+
+
+def _run_session_probe(tmp_path: Path, sessions: dict[str, list[str]]) -> dict[str, dict[str, Any]]:
+    profile = tmp_path / "profile"
+    for sid, lines in sessions.items():
+        session_dir = profile / ".rd-sessions" / sid
+        session_dir.mkdir(parents=True, exist_ok=True)
+        (session_dir / "state.json").write_text(
+            json.dumps(
+                {
+                    "session_id": sid,
+                    "status": "exited",
+                    "provider": "claude",
+                    "model": "deepseek-chat",
+                    "pid": 0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (session_dir / "session.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    probe = _session_remote_probe()
+    done = _pwsh_run("-Command", f"$env:USERPROFILE = '{profile.as_posix()}'; " + probe)
+    assert done.returncode == 0, done.stderr
+    lines = [line for line in done.stdout.splitlines() if line.strip().startswith("{")]
+    assert lines, f"remote probe must print a JSON envelope, got: {done.stdout!r}"
+    payload = json.loads(lines[-1])
+    rows = payload["rows"]
+    if isinstance(rows, dict):
+        rows = [rows]
+    return {row["session_id"]: row for row in rows}
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_ignores_native_command_error_startup_noise(tmp_path: Path) -> None:
+    rows = _run_session_probe(tmp_path, {"sess-5003-agy-noise": BENIGN_AGY_BLOCK})
+    row = rows["sess-5003-agy-noise"]
+    assert row["last_line"] == "Status: ready", row["last_line"]
+    assert row["error"] == "", row["error"]
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_ignores_deepseek_sdk_unrecognized_model_warning(tmp_path: Path) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {"sess-5003-deepseek-warning": ["waiting for next task", SDK_MODEL_WARNING]},
+    )
+    row = rows["sess-5003-deepseek-warning"]
+    assert row["last_line"] == "waiting for next task", row["last_line"]
+    assert row["error"] == "", row["error"]
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_benign_only_log_reports_empty_last_line_and_error(tmp_path: Path) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {"sess-5003-benign-only": [SDK_MODEL_WARNING, *BENIGN_AGY_BLOCK[2:]]},
+    )
+    row = rows["sess-5003-benign-only"]
+    assert row["last_line"] == "", row["last_line"]
+    assert row["error"] == "", row["error"]
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_preserves_real_fatal_error_through_sdk_noise(tmp_path: Path) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {
+            "sess-5003-fatal": [
+                "working",
+                "ActionRequiredError: tool approval required",
+                SDK_MODEL_WARNING,
+            ]
+        },
+    )
+    row = rows["sess-5003-fatal"]
+    assert row["error"] == "ActionRequiredError", row["error"]
+    assert row["last_line"].startswith("ActionRequiredError"), row["last_line"]
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_preserves_agy_failure_with_exit_context(tmp_path: Path) -> None:
+    failure = "agy.exe : fatal: startup failed (exit code 1)"
+    rows = _run_session_probe(tmp_path, {"sess-5003-agy-failure": ["working", failure]})
+    row = rows["sess-5003-agy-failure"]
+    assert row["last_line"] == failure, row["last_line"]
+    assert row["error"] != "", "a fatal agy failure must still be reported as an error"
