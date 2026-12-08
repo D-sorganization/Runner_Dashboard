@@ -60,6 +60,29 @@ if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -Scope Global -Er
 
 $ProtectedTokens = @('pr-10507', 'pr-10633')
 
+# Mirrors backend/worktree_ignored_policy.py: only known build debris may be
+# destroyed with a worktree. Unknown ignored paths block the removal.
+$RegenerableIgnoredPrefixes = @(
+    '__pycache__/',
+    'node_modules/',
+    '.venv/',
+    '.pytest_cache/',
+    '.ruff_cache/',
+    '.mypy_cache/',
+    'dist/',
+    'build/',
+    'target/',
+    '.staff/',
+    '.gemini/',
+    '.gaai/',
+    '.tox/',
+    '.eggs/',
+    '.egg-info/',
+    'htmlcov/',
+    '.coverage',
+    '.cache/'
+)
+
 function ConvertTo-JsonString {
     param([AllowNull()][string]$Value)
     if ($null -eq $Value) { return 'null' }
@@ -174,6 +197,89 @@ function Invoke-Git {
     return [pscustomobject]@{ Code = $code; Text = $text }
 }
 
+function Test-RegenerableIgnoredPath {
+    param([AllowNull()][string]$RelativePath)
+    # Contract: unknown paths fail closed. Mirrors
+    # backend/worktree_ignored_policy.is_regenerable_ignored_path.
+    if ([string]::IsNullOrWhiteSpace($RelativePath)) { return $false }
+    $norm = ($RelativePath -replace '\\', '/').Trim()
+    while ($norm.StartsWith('./')) { $norm = $norm.Substring(2) }
+    $norm = $norm.TrimStart('/')
+    if (-not $norm) { return $false }
+    if (($norm -split '/') -contains '..') { return $false }
+    foreach ($prefix in $RegenerableIgnoredPrefixes) {
+        $bare = $prefix.TrimEnd('/')
+        if ($prefix.EndsWith('/')) {
+            if ($norm -eq $bare -or $norm.StartsWith($prefix, [System.StringComparison]::Ordinal)) { return $true }
+        }
+        elseif ($norm -eq $bare -or $norm.StartsWith($bare + '/', [System.StringComparison]::Ordinal)) {
+            return $true
+        }
+        elseif ($bare.StartsWith('.') -and ('/' + $norm + '/').Contains('/' + $bare + '/')) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-WorktreeLocalDataReason {
+    param([string]$Worktree)
+    # Issue 4999: `git status --porcelain` does not list ignored files, yet
+    # `worktree remove --force` deletes them. Any ignored path outside the
+    # regenerable allowlist is data, so the worktree stays.
+    $status = Invoke-Git $Worktree @('status', '--porcelain', '--ignored')
+    if ($status.Code -ne 0) { return 'git_error' }
+    $dirty = $false
+    $ignored = $false
+    foreach ($line in @(($status.Text -replace "`r", '') -split "`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        if ($line.StartsWith('!! ')) {
+            $rel = $line.Substring(3).Trim()
+            if ($rel -and -not (Test-RegenerableIgnoredPath $rel)) { $ignored = $true }
+        }
+        else {
+            $dirty = $true
+        }
+    }
+    if ($dirty) { return 'dirty' }
+    if ($ignored) { return 'ignored_files' }
+    return ''
+}
+
+function Get-BranchMergeState {
+    param(
+        [string]$Repo,
+        [string]$Branch,
+        [string]$DefaultBranch
+    )
+    $state = [pscustomobject]@{ Merged = $false; Gone = $false; Unique = $false }
+    if ([string]::IsNullOrWhiteSpace($DefaultBranch)) { return $state }
+    $ancestor = Invoke-Git $Repo @('merge-base', '--is-ancestor', $Branch, $DefaultBranch)
+    if ($ancestor.Code -eq 0) {
+        $state.Merged = $true
+        return $state
+    }
+    # Issue 4999: [gone] means the remote ref disappeared, not that the work
+    # landed. Squash merges leave no ancestry either, so compare patch ids
+    # with `git cherry`: '-' means already upstream, '+' means unique work.
+    $track = Invoke-Git $Repo @('for-each-ref', '--format=%(upstream:track)', "refs/heads/$Branch")
+    if ($track.Code -ne 0 -or $track.Text -notmatch '\[gone\]') { return $state }
+    $state.Gone = $true
+    $cherry = Invoke-Git $Repo @('cherry', $DefaultBranch, $Branch)
+    if ($cherry.Code -ne 0) {
+        $state.Unique = $true
+        return $state
+    }
+    foreach ($line in @(($cherry.Text -replace "`r", '') -split "`n")) {
+        if ($line.TrimStart().StartsWith('+')) {
+            $state.Unique = $true
+            break
+        }
+    }
+    $state.Merged = -not $state.Unique
+    return $state
+}
+
 function Test-PrimaryCheckout {
     param([string]$Path)
     $gitPath = Join-Path $Path '.git'
@@ -286,27 +392,13 @@ function Get-BranchNames {
     return ,$names
 }
 
-function Test-DirtyWorktree {
-    param([string]$Worktree)
-    # Issue 4995: clean means `git status --porcelain` is empty. Untracked
-    # files are work in progress and must block any forced removal.
-    $status = Invoke-Git $Worktree @('status', '--porcelain')
-    if ($status.Code -ne 0) { return $true }
-    return -not [string]::IsNullOrWhiteSpace($status.Text)
-}
-
 function Test-MergedBranch {
     param(
         [string]$Repo,
         [string]$Branch,
         [string]$DefaultBranch
     )
-    if ([string]::IsNullOrWhiteSpace($DefaultBranch)) { return $false }
-    $merged = Invoke-Git $Repo @('merge-base', '--is-ancestor', $Branch, $DefaultBranch)
-    if ($merged.Code -eq 0) { return $true }
-    # Squash-merged branches have no ancestry; detect via [gone] upstream tracking ref
-    $vv = Invoke-Git $Repo @('branch', '-vv', $Branch)
-    return $vv.Text -match '\[.+:\s*gone\]'
+    return (Get-BranchMergeState -Repo $Repo -Branch $Branch -DefaultBranch $DefaultBranch).Merged
 }
 
 function Read-ProcessSnapshot {
@@ -450,6 +542,10 @@ function Invoke-FixtureOrRepoRootPrune {
         if ($Item.PSObject.Properties.Name -contains "age_days") { $age = [int]$Item.age_days }
         $unreadable = $false
         if ($Item.PSObject.Properties.Name -contains "unreadable") { $unreadable = [bool]$Item.unreadable }
+        $ignored = $false
+        if ($Item.PSObject.Properties.Name -contains "ignored") { $ignored = [bool]$Item.ignored }
+        $unpushed = $false
+        if ($Item.PSObject.Properties.Name -contains "unpushed") { $unpushed = [bool]$Item.unpushed }
         $kind = "branch"
         if ($Item.PSObject.Properties.Name -contains "kind") { $kind = [string]$Item.kind }
         $reason = "young"
@@ -466,8 +562,16 @@ function Invoke-FixtureOrRepoRootPrune {
         elseif ($dirty) {
             $reason = "dirty"
         }
+        elseif ($ignored) {
+            $reason = "ignored_files"
+        }
         elseif ($pidAlive) {
             $reason = "active_pid"
+        }
+        elseif ($unpushed) {
+            # Issue 4999: a [gone] upstream with commits that never landed
+            # must not be deleted, even by the stale branch rule below.
+            $reason = "unpushed_commits"
         }
         elseif ($merged) {
             $action = "delete"
@@ -510,13 +614,15 @@ function Invoke-FixtureOrRepoRootPrune {
         }
         $items = @()
         $checkedOut = @{}
+        $defaultBranch = Get-DefaultBranch $Root
+        if ([string]::IsNullOrWhiteSpace($defaultBranch)) { $defaultBranch = "main" }
         $porcelain = (Get-GitOutput -RepoPath $Root -GitArgs @("worktree", "list", "--porcelain")).Text
         $current = @{}
         foreach ($line in ($porcelain -split "`n")) {
             $trimmed = $line.Trim()
             if ($trimmed.StartsWith("worktree ")) {
                 if ($current.Contains("path")) { $items += [pscustomobject]$current }
-                $current = @{ repo = $repo; kind = "worktree"; path = $trimmed.Substring(9).Trim(); dirty = $false; pid_alive = $false; merged = $false; age_days = 0; name = ""; unreadable = $false }
+                $current = @{ repo = $repo; kind = "worktree"; path = $trimmed.Substring(9).Trim(); dirty = $false; ignored = $false; pid_alive = $false; merged = $false; age_days = 0; name = ""; unreadable = $false }
             }
             elseif ($trimmed.StartsWith("branch refs/heads/")) {
                 $current["name"] = $trimmed.Substring(18).Trim()
@@ -529,18 +635,27 @@ function Invoke-FixtureOrRepoRootPrune {
             $checkedOut[[string]$item.name] = $true
             # A worktree that cannot answer for itself stays on disk: an empty
             # git status from a failed probe must never read as "clean".
-            $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain")
+            $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain", "--ignored")
             if ($status.Code -ne 0) {
                 $item.unreadable = $true
             } else {
-                $item.dirty = -not [string]::IsNullOrWhiteSpace($status.Text)
+                foreach ($statusLine in @(($status.Text -replace "`r", '') -split "`n")) {
+                    if ([string]::IsNullOrWhiteSpace($statusLine)) { continue }
+                    if ($statusLine.StartsWith("!! ")) {
+                        $ignoredPath = $statusLine.Substring(3).Trim()
+                        if ($ignoredPath -and -not (Test-RegenerableIgnoredPath $ignoredPath)) { $item.ignored = $true }
+                    }
+                    else {
+                        $item.dirty = $true
+                    }
+                }
             }
             $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path) -Processes $Processes
             $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", [string]$item.name)).Text
             if ($stamp) {
                 $item.age_days = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays
             }
-            $ancestor = Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", [string]$item.name, "main")
+            $ancestor = Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", [string]$item.name, $defaultBranch)
             $item.merged = ($ancestor.Code -eq 0)
             $built += $item
         }
@@ -551,18 +666,15 @@ function Invoke-FixtureOrRepoRootPrune {
             $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", $branch)).Text
             $age = 0
             if ($stamp) { $age = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays }
-            $merged = (Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", $branch, "main")).Code -eq 0
-            if (-not $merged) {
-                $vv = (Get-GitOutput -RepoPath $Root -GitArgs @("branch", "-vv", $branch)).Text
-                if ($vv -match '\[.+:\s*gone\]') { $merged = $true }
-            }
+            $state = Get-BranchMergeState -Repo $Root -Branch $branch -DefaultBranch $defaultBranch
             $built += [pscustomobject]@{
                 repo       = $repo
                 name       = $branch
                 kind       = "branch"
                 dirty      = $false
                 pid_alive  = $false
-                merged     = $merged
+                merged     = $state.Merged
+                unpushed   = ($state.Gone -and $state.Unique)
                 age_days   = $age
                 unreadable = $false
             }
@@ -722,14 +834,19 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
         } elseif (Test-PrimaryCheckout $row.Path) {
             $action = 'skip'
             $reason = 'primary'
-        } elseif (Test-DirtyWorktree $row.Path) {
-            $action = 'skip'
-            $reason = 'dirty'
         } else {
-            $processId = Find-LivePid $row.Path $processes
-            if ($null -ne $processId) {
+            # Issue 4999: ignored files are invisible to plain --porcelain but
+            # would be destroyed by --force, so they share this guard.
+            $dataReason = Get-WorktreeLocalDataReason $row.Path
+            if ($dataReason) {
                 $action = 'skip'
-                $reason = 'live_pid'
+                $reason = $dataReason
+            } else {
+                $processId = Find-LivePid $row.Path $processes
+                if ($null -ne $processId) {
+                    $action = 'skip'
+                    $reason = 'live_pid'
+                }
             }
         }
         $classified.Add((New-AuditEntry 'worktree' $repoName $row.Path $leaf $row.Branch $action $reason $processId $repo))

@@ -165,15 +165,45 @@ def _git(cwd: Path, *args: str) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
 
 
-def _make_bare_repo(path: Path) -> Path:
+def _make_bare_repo(path: Path, *, gitignore: str = "", commit_date: str | None = None) -> Path:
     """Create a minimal bare-ish git repo with one commit on main."""
     path.mkdir(parents=True, exist_ok=True)
     _git(path, "init", "-b", "main")
     _git(path, "config", "user.email", "test@example.com")
     _git(path, "config", "user.name", "Test")
     (path / "README.md").write_text("init")
-    _git(path, "add", "README.md")
-    _git(path, "commit", "-m", "init")
+    if gitignore:
+        (path / ".gitignore").write_text(gitignore)
+    _git(path, "add", "-A")
+    if commit_date is None:
+        _git(path, "commit", "-m", "init")
+    else:
+        subprocess.run(
+            ["git", "commit", "-m", "init"],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            env={**os.environ, "GIT_AUTHOR_DATE": commit_date, "GIT_COMMITTER_DATE": commit_date},
+        )
+    return path
+
+
+def _detach_upstream(repo: Path, remote: Path, branch: str) -> None:
+    """Push a branch, then delete it from the remote so it shows [gone]."""
+    _git(repo, "remote", "add", "origin", remote.as_posix())
+    _git(repo, "push", "origin", "main")
+    _git(repo, "push", "-u", "origin", branch)
+    _git(repo, "push", "origin", "--delete", branch)
+    _git(repo, "fetch", "--prune", "origin")
+
+
+def _bare_remote(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["git", "init", "--bare", "-b", "main", str(path)],
+        check=True,
+        capture_output=True,
+    )
     return path
 
 
@@ -444,4 +474,148 @@ def test_stale_worktree_force_removed_on_apply(tmp_path: Path) -> None:
     row = rows[("StaleWtRepo", "topic/stale")]
     assert row["action"] == "pruned", f"stale worktree was not removed: {row}"
     assert not stale_wt.exists(), "worktree directory still exists after apply"
+
+
+@pytest.mark.unit
+def test_gone_branch_with_unpushed_commit_survives_apply(tmp_path: Path) -> None:
+    """Bug 4999-1: a [gone] upstream does not prove the work landed.
+
+    The branch carries a commit that never reached main or any remote, so
+    deleting it on -Apply would destroy the only copy. It is also older than
+    the stale threshold, so the age rule must not delete it either.
+    """
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = _make_bare_repo(tmp_path / "GoneRepo")
+    old_date = "2026-11-01T00:00:00+00:00"
+    _git(repo, "checkout", "-b", "feature/unique")
+    (repo / "unique.txt").write_text("work that exists only here")
+    _git(repo, "add", "unique.txt")
+    subprocess.run(
+        ["git", "commit", "-m", "unique work"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env={**os.environ, "GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date},
+    )
+    _detach_upstream(repo, _bare_remote(tmp_path / "GoneRepo.git"), "feature/unique")
+    # The branch is only interesting once it is not the primary checkout.
+    _git(repo, "checkout", "main")
+
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert audit.exists()
+
+    rows = _decisions(audit)
+    assert ("GoneRepo", "feature/unique") in rows, f"branch not in audit: {list(rows.keys())}"
+    row = rows[("GoneRepo", "feature/unique")]
+    assert row["action"] == "keep", f"branch holding unique work was deleted: {row}"
+    assert row["reason"] == "unpushed_commits"
+
+    remaining = subprocess.run(
+        ["git", "branch", "--list", "feature/unique"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+    )
+    assert remaining.stdout.strip() != "", "branch holding unique work no longer exists"
+
+
+@pytest.mark.unit
+def test_non_regenerable_ignored_file_blocks_worktree_removal(tmp_path: Path) -> None:
+    """Bug 4999-2: force-removing a worktree destroys ignored files.
+
+    ``git status --porcelain`` reports clean for ignored paths, so a local
+    ``.env`` was lost with the directory. Unknown ignored paths must block
+    removal (fail closed), matching backend/worktree_ignored_policy.py.
+    """
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = _make_bare_repo(
+        tmp_path / "IgnoredRepo",
+        gitignore=".env\n",
+        commit_date="2026-11-01T00:00:00+00:00",
+    )
+    worktree = tmp_path / "ignored-wt"
+    _git(repo, "worktree", "add", str(worktree), "-b", "topic/ignored")
+    secret = worktree / ".env"
+    secret.write_text("API_TOKEN=keep-me\n")
+
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert audit.exists()
+
+    rows = _decisions(audit)
+    assert ("IgnoredRepo", "topic/ignored") in rows, f"worktree not in audit: {list(rows.keys())}"
+    row = rows[("IgnoredRepo", "topic/ignored")]
+    assert row["action"] == "keep", f"worktree with ignored data was removed: {row}"
+    assert row["reason"] == "ignored_files"
+    assert worktree.is_dir(), "worktree directory holding ignored data was deleted"
+    assert secret.exists(), "ignored file was destroyed with the worktree"
+
+
+@pytest.mark.unit
+def test_regenerable_ignored_debris_does_not_block_removal(tmp_path: Path) -> None:
+    """Allowlisted build debris is disposable; the sweep must still prune it."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    if shutil.which("git") is None:
+        pytest.skip("git is not installed")
+
+    repo = _make_bare_repo(
+        tmp_path / "DebrisRepo",
+        gitignore="node_modules/\n",
+        commit_date="2026-11-01T00:00:00+00:00",
+    )
+    worktree = tmp_path / "debris-wt"
+    _git(repo, "worktree", "add", str(worktree), "-b", "topic/debris")
+    (worktree / "node_modules").mkdir()
+    (worktree / "node_modules" / "left-pad.js").write_text("module.exports = 1;\n")
+
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert audit.exists()
+
+    rows = _decisions(audit)
+    row = rows[("DebrisRepo", "topic/debris")]
+    assert row["action"] == "pruned", f"regenerable debris blocked the prune: {row}"
+    assert not worktree.exists(), "worktree with only regenerable debris still exists"
+
+
+@pytest.mark.unit
+def test_fixture_ignored_and_unpushed_items_are_kept(tmp_path: Path) -> None:
+    """The new safety reasons are decision logic, so fixtures must honour them."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {"repo": "Tools", "name": "lane/ignored", "kind": "worktree",
+                 "path": "C:/wt/ignored", "dirty": False, "ignored": True,
+                 "pid_alive": False, "merged": False, "age_days": 30},
+                {"repo": "Tools", "name": "gone/unique", "kind": "branch",
+                 "dirty": False, "pid_alive": False, "merged": False,
+                 "unpushed": True, "age_days": 30},
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = _decisions(audit)
+    assert rows[("Tools", "lane/ignored")]["action"] == "keep"
+    assert rows[("Tools", "lane/ignored")]["reason"] == "ignored_files"
+    assert rows[("Tools", "gone/unique")]["action"] == "keep"
+    assert rows[("Tools", "gone/unique")]["reason"] == "unpushed_commits"
 
