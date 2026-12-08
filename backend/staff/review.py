@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from staff.independent_exact_head_verdict import publish_review_aborted_barrier  # noqa: PLC0415
 from staff.verification import GhCliPrProbe
 
 log = logging.getLogger("dashboard.staff.review")
@@ -897,21 +898,33 @@ def finalize_code_reviewer_run(
     return CodeReviewerRunOutcome(status, failure_class, retryable, error, remediation)
 
 
-def _publish_review_aborted_barrier(*, repo: str, pr_number: int | None, failure_class: str, error: str) -> None:
-    """Best effort: publish a barrier when the review never produced a verdict (#4992).
+def _publish_review_aborted_barrier(
+    *, repo: str, pr_number: int | None, head_sha: str | None, failure_class: str, error: str
+) -> CodeReviewerRunOutcome | None:
+    """Fail-closed: publish a barrier when the review never produced a verdict (#4992 / #5021).
 
-    A run that died on infrastructure, or finished without a usable ``STAFF_RESULT``,
-    leaves the head unreviewed -- yet an earlier PASS at that same head would still arm
-    it. Never raises: the run has already failed and this guard must not fail it again.
+    Pre: when ``pr_number`` and ``head_sha`` are both non-None, calls the inner barrier.
+    Post: returns ``None`` on success or when the barrier is skipped; returns a failed
+    ``CodeReviewerRunOutcome`` if the barrier itself cannot be posted (so callers can
+    propagate the failure rather than silently losing it).
     """
-    if pr_number is None:
-        return
-    try:
-        from staff.independent_exact_head_verdict import publish_review_aborted_barrier  # noqa: PLC0415
+    if pr_number is None or head_sha is None:
+        return None
+    from staff.independent_exact_head_verdict import VerdictPostError  # noqa: PLC0415
 
-        publish_review_aborted_barrier(repo=repo, pr_number=pr_number, failure_class=failure_class, error=error)
-    except Exception as exc:  # noqa: BLE001 - best effort; the run's own failure is the real one
-        log.warning("Review-aborted barrier for %s#%s (%s) not published: %s", repo, pr_number, failure_class, exc)
+    try:
+        publish_review_aborted_barrier(
+            repo=repo, pr_number=pr_number, head_sha=head_sha, failure_class=failure_class, error=error
+        )
+    except VerdictPostError as exc:
+        return CodeReviewerRunOutcome(
+            status="failed",
+            failure_class=failure_class,
+            retryable=False,
+            error=str(exc),
+            remediation="Abort barrier failed to post to GitHub.",
+        )
+    return None
 
 
 def maybe_finalize_code_reviewer_run(
@@ -930,6 +943,7 @@ def maybe_finalize_code_reviewer_run(
     repo: str,
     reviewer_model: str,
     expected_pr_number: int | None,
+    head_sha: str | None = None,
 ) -> tuple[str, str, bool, str, str]:
     if role != "code-reviewer":
         return status, failure_class, retryable, error, remediation
@@ -937,9 +951,17 @@ def maybe_finalize_code_reviewer_run(
     # Bind the verdict to the PR head anyway; keep the run's failed status for operators.
     has_staff_result = "STAFF_RESULT:" in (result_line or "")
     if rc != 0 and not has_staff_result:
-        _publish_review_aborted_barrier(
-            repo=repo, pr_number=expected_pr_number, failure_class=failure_class, error=error
+        barrier_outcome = _publish_review_aborted_barrier(
+            repo=repo, pr_number=expected_pr_number, head_sha=head_sha, failure_class=failure_class, error=error
         )
+        if barrier_outcome is not None:
+            return (
+                barrier_outcome.status,
+                barrier_outcome.failure_class,
+                barrier_outcome.retryable,
+                barrier_outcome.error,
+                barrier_outcome.remediation,
+            )
         return status, failure_class, retryable, error, remediation
     out = finalize_code_reviewer_run(
         status=status,
@@ -956,10 +978,19 @@ def maybe_finalize_code_reviewer_run(
     if out.error_event:
         store.append_event(run_id, "error", out.error_event)
     if out.status == "needs_input" or (out.status == "failed" and out.failure_class == "invalid_output"):
-        _publish_review_aborted_barrier(
+        barrier_outcome = _publish_review_aborted_barrier(
             repo=repo,
             pr_number=expected_pr_number,
+            head_sha=head_sha,
             failure_class=out.failure_class or out.status,
             error=out.error,
         )
+        if barrier_outcome is not None:
+            return (
+                barrier_outcome.status,
+                barrier_outcome.failure_class,
+                barrier_outcome.retryable,
+                barrier_outcome.error,
+                barrier_outcome.remediation,
+            )
     return out.status, out.failure_class, out.retryable, out.error, out.remediation

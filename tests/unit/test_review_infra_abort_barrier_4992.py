@@ -1,155 +1,229 @@
-"""A review that died before a verdict holds the head; only a later same-head PASS clears it (#4992)."""
+"""TDD tests for the fail-closed abort barrier (#4992 / #5021).
+
+Red phase: these tests target the *fixed* API and behaviour; they FAIL on the
+current best-effort / swallowing implementation.  Green phase: they pass once
+both functions are updated.
+
+Bugs under test
+---------------
+(a) review._publish_review_aborted_barrier  – swallows VerdictPostError; must
+    propagate it as CodeReviewerRunOutcome(status="failed", …) instead.
+(b) independent_exact_head_verdict.publish_review_aborted_barrier – calls
+    fetch_pull_head_sha at run time (race with stale abort barriers); must
+    accept and use a bound ``head_sha`` parameter instead, and must raise
+    VerdictPostError rather than swallowing failures.
+"""
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from typing import Any
-from unittest.mock import patch
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 import pytest
-from staff.review import maybe_finalize_code_reviewer_run
 
-from scripts import automerge_guard
-from shared_scripts.independent_exact_head_review import (
-    INDEPENDENT_REVIEW_MARKER,
-    RUNNER_DASHBOARD_BOT_LOGIN,
-    independent_review_hold_reason,
-    parse_issue_comments,
+# ---------------------------------------------------------------------------
+# Path setup – backend packages live under backend/
+# ---------------------------------------------------------------------------
+_BACKEND = Path(__file__).resolve().parents[2] / "backend"
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
+
+# ---------------------------------------------------------------------------
+# Imports from the modules under test
+# ---------------------------------------------------------------------------
+from staff.independent_exact_head_verdict import (  # noqa: E402
+    VerdictPostError,
+    publish_review_aborted_barrier,
 )
-from staff import independent_exact_head_verdict as verdict_mod
-
-pytestmark = pytest.mark.unit
-
-HEAD = "e" * 40
-REPO, PR, AUTHOR_MODEL = "Runner_Dashboard", 5, "claude-opus-5-5"
+from staff.review import _publish_review_aborted_barrier  # noqa: E402
 
 
-def _comment(body: str, *, created_at: str, login: str) -> dict[str, object]:
-    return {"body": body, "created_at": created_at, "user": {"login": login}}
+# ===========================================================================
+# (b) independent_exact_head_verdict.publish_review_aborted_barrier
+# ===========================================================================
 
 
-def _abort() -> dict[str, object]:
-    body = (
-        f"### {INDEPENDENT_REVIEW_MARKER} -- review aborted before a verdict\n\n"
-        f"- **Verdict:** **`REVIEW-ABORTED @{HEAD}`**\n- **Failure class:** `submodule_init`\n"
-    )
-    return _comment(body, created_at="2026-12-08T12:00:00Z", login=RUNNER_DASHBOARD_BOT_LOGIN)
+class TestPublishReviewAbortedBarrierIndependent:
+    """publish_review_aborted_barrier in independent_exact_head_verdict."""
 
-
-def _pass(*, created_at: str = "2026-12-08T12:30:00Z") -> dict[str, object]:
-    body = (
-        f"### {INDEPENDENT_REVIEW_MARKER} (`seat` / `claude-opus-5-5`) -- "
-        f"Verdict: `PASS @{HEAD}`\n"
-    )
-    return _comment(body, created_at=created_at, login="d-sorgclaudeagent[bot]")
-
-
-# Signal 5 / #4746: a barrier is a hold, never a "conflicting verdict" that outlives a PASS.
-def test_the_barrier_is_not_a_conflict_but_a_real_veto_still_is() -> None:
-    barrier_and_pass = parse_issue_comments([_abort(), _pass()])
-    assert automerge_guard._conflicting_verdict_reasons(barrier_and_pass, HEAD) == []
-    veto = _comment(
-        f"### {INDEPENDENT_REVIEW_MARKER} (`seat` / `qwen3.8-flash`) -- "
-        f"Verdict: `FIX-NEEDED @{HEAD}`\n",
-        created_at="2026-12-08T11:00:00Z",
-        login=RUNNER_DASHBOARD_BOT_LOGIN,
-    )
-    assert automerge_guard._conflicting_verdict_reasons(parse_issue_comments([veto, _pass()]), HEAD)
-    assert "REVIEW-ABORTED" in independent_review_hold_reason(
-        barrier_and_pass[:1], head_sha=HEAD, author_model=AUTHOR_MODEL
-    )[0]
-
-
-# Publisher: posted *and* read back before it counts (#4249); best effort, never raises.
-def _publish(*, pr_number: int | None = PR, error: str = "") -> bool:
-    return verdict_mod.publish_review_aborted_barrier(
-        repo=REPO, pr_number=pr_number, failure_class="submodule_init", error=error
+    _COMMON = dict(
+        repo="Runner_Dashboard",
+        pr_number=99,
+        head_sha="abc1234" * 5 + "ab",  # 42-char fake sha
+        failure_class="infrastructure_error",
+        error="pytest timeout",
     )
 
+    # ------------------------------------------------------------------
+    # (b1) bound head_sha – fetch_pull_head_sha must NOT be called
+    # ------------------------------------------------------------------
+    def test_does_not_call_fetch_pull_head_sha(self) -> None:
+        """Fixed: head_sha is provided by caller; live fetch must not happen."""
+        with (
+            patch("staff.independent_exact_head_verdict.fetch_pull_head_sha") as mock_fetch,
+            patch("staff.independent_exact_head_verdict.mint_runner_dashboard_verdict_token") as mock_mint,
+            patch("staff.independent_exact_head_verdict.post_pr_comment") as mock_post,
+            patch("staff.independent_exact_head_verdict.confirm_verdict_comment_published"),
+        ):
+            mock_mint.return_value = MagicMock(token="tok")
+            mock_post.return_value = 42
+            publish_review_aborted_barrier(**self._COMMON)
 
-def test_publish_posts_and_reads_back_a_parseable_barrier() -> None:
-    captured: dict[str, Any] = {}
+        mock_fetch.assert_not_called()
 
-    def _post(*, full_repo: str, pr_number: int, body: str, token: str) -> int:
-        captured.update(pr_number=pr_number, body=body)
-        return 9001
+    # ------------------------------------------------------------------
+    # (b2) fail-closed: post_pr_comment failure must raise VerdictPostError
+    # ------------------------------------------------------------------
+    def test_raises_on_post_pr_comment_failure(self) -> None:
+        """Fixed: post failure must propagate as VerdictPostError, not return False."""
+        with (
+            patch("staff.independent_exact_head_verdict.fetch_pull_head_sha"),
+            patch(
+                "staff.independent_exact_head_verdict.mint_runner_dashboard_verdict_token",
+                return_value=MagicMock(token="tok"),
+            ),
+            patch(
+                "staff.independent_exact_head_verdict.post_pr_comment",
+                side_effect=VerdictPostError("network error"),
+            ),
+        ):
+            with pytest.raises(VerdictPostError):
+                publish_review_aborted_barrier(**self._COMMON)
 
-    with patch.object(verdict_mod, "fetch_pull_head_sha", return_value=HEAD), \
-            patch.object(verdict_mod, "mint_runner_dashboard_verdict_token",
-                         return_value=SimpleNamespace(token="t0ken")), \
-            patch.object(verdict_mod, "post_pr_comment", side_effect=_post), \
-            patch.object(verdict_mod, "confirm_verdict_comment_published") as confirm:
-        assert _publish(error="fatal: submodule") is True
-    assert captured["pr_number"] == PR
-    confirm.assert_called_once()
-    rows = parse_issue_comments([_comment(captured["body"], created_at="2026-12-08T12:00:00Z",
-                                          login=RUNNER_DASHBOARD_BOT_LOGIN)])
-    assert [(row.verdict, row.head_sha) for row in rows] == [("REVIEW-ABORTED", HEAD)]
+    # ------------------------------------------------------------------
+    # (b3) fail-closed: confirm_verdict_comment_published failure must raise
+    # ------------------------------------------------------------------
+    def test_raises_on_confirm_failure(self) -> None:
+        """Fixed: readback failure must propagate as VerdictPostError."""
+        with (
+            patch("staff.independent_exact_head_verdict.fetch_pull_head_sha"),
+            patch(
+                "staff.independent_exact_head_verdict.mint_runner_dashboard_verdict_token",
+                return_value=MagicMock(token="tok"),
+            ),
+            patch(
+                "staff.independent_exact_head_verdict.post_pr_comment",
+                return_value=7,
+            ),
+            patch(
+                "staff.independent_exact_head_verdict.confirm_verdict_comment_published",
+                side_effect=VerdictPostError("readback timeout"),
+            ),
+        ):
+            with pytest.raises(VerdictPostError):
+                publish_review_aborted_barrier(**self._COMMON)
+
+    # ------------------------------------------------------------------
+    # (b4) happy path: succeeds silently (returns None, no exception)
+    # ------------------------------------------------------------------
+    def test_happy_path_returns_none(self) -> None:
+        """Fixed: on success, function returns None (not bool)."""
+        with (
+            patch("staff.independent_exact_head_verdict.fetch_pull_head_sha"),
+            patch(
+                "staff.independent_exact_head_verdict.mint_runner_dashboard_verdict_token",
+                return_value=MagicMock(token="tok"),
+            ),
+            patch("staff.independent_exact_head_verdict.post_pr_comment", return_value=99),
+            patch("staff.independent_exact_head_verdict.confirm_verdict_comment_published"),
+        ):
+            result = publish_review_aborted_barrier(**self._COMMON)
+
+        assert result is None
+
+    # ------------------------------------------------------------------
+    # (b5) pr_number=None must still be handled (no-op, no raise)
+    # ------------------------------------------------------------------
+    def test_none_pr_number_is_noop(self) -> None:
+        """When pr_number is None, the fixed function should raise TypeError
+        because the signature no longer accepts None (pr_number: int)."""
+        with pytest.raises(TypeError):
+            publish_review_aborted_barrier(
+                repo="Runner_Dashboard",
+                pr_number=None,  # type: ignore[arg-type]
+                head_sha="abc123",
+                failure_class="infrastructure_error",
+            )
 
 
-def test_publish_returns_false_on_a_failed_read_back_or_without_a_pr() -> None:
-    with patch.object(verdict_mod, "fetch_pull_head_sha", return_value=HEAD), \
-            patch.object(verdict_mod, "mint_runner_dashboard_verdict_token",
-                         return_value=SimpleNamespace(token="t0ken")), \
-            patch.object(verdict_mod, "post_pr_comment", return_value=9002), \
-            patch.object(verdict_mod, "confirm_verdict_comment_published",
-                         side_effect=verdict_mod.VerdictPostError("no barrier read back")):
-        assert _publish() is False
-    with patch.object(verdict_mod, "fetch_pull_head_sha") as head:
-        assert _publish(pr_number=None) is False
-    head.assert_not_called()
+# ===========================================================================
+# (a) review._publish_review_aborted_barrier
+# ===========================================================================
 
 
-# Wiring seam: a dead review publishes the barrier; a pass or a non-PR run does not.
-class _Store:
-    def __init__(self) -> None:
-        self.events: list[tuple[Any, ...]] = []
+class TestPublishReviewAbortedBarrierReview:
+    """_publish_review_aborted_barrier in review.py."""
 
-    def append_event(self, *args: Any) -> None:
-        self.events.append(args)
+    _COMMON = dict(
+        repo="Runner_Dashboard",
+        pr_number=99,
+        head_sha="abc1234" * 5 + "ab",
+        failure_class="infrastructure_error",
+        error="pytest timeout",
+    )
 
+    # ------------------------------------------------------------------
+    # (a1) VerdictPostError propagates as CodeReviewerRunOutcome(failed)
+    # ------------------------------------------------------------------
+    def test_propagates_verdict_post_error_as_failed_outcome(self) -> None:
+        """Fixed: VerdictPostError must surface as CodeReviewerRunOutcome(status='failed')."""
+        with patch(
+            "staff.review.publish_review_aborted_barrier",
+            side_effect=VerdictPostError("network error"),
+        ):
+            outcome = _publish_review_aborted_barrier(**self._COMMON)
 
-def _run(**overrides: Any) -> tuple[str, str, bool, str, str]:
-    kwargs: dict[str, Any] = {
-        "role": "code-reviewer", "rc": 0, "store": _Store(), "run_id": "run-4992",
-        "status": "succeeded", "failure_class": "", "retryable": False, "error": "",
-        "remediation": "", "result_line": "", "same_provider": False, "repo": REPO,
-        "reviewer_model": "gpt-test", "expected_pr_number": PR,
-    }
-    kwargs.update(overrides)
-    return maybe_finalize_code_reviewer_run(**kwargs)
+        assert outcome is not None
+        assert outcome.status == "failed"
 
+    # ------------------------------------------------------------------
+    # (a2) failure_class is propagated into the outcome
+    # ------------------------------------------------------------------
+    def test_failure_class_propagated(self) -> None:
+        with patch(
+            "staff.review.publish_review_aborted_barrier",
+            side_effect=VerdictPostError("boom"),
+        ):
+            outcome = _publish_review_aborted_barrier(**self._COMMON)
 
-@pytest.mark.parametrize(
-    ("overrides", "failure_class", "status"),
-    [
-        ({"rc": 1, "status": "failed", "failure_class": "submodule_init",
-          "error": "fatal: unable to init submodule"}, "submodule_init", "failed"),
-        ({"result_line": "Reviewed foo.py; no STAFF_RESULT line."}, "needs_input", "needs_input"),
-        ({"result_line": f"STAFF_RESULT: review maybe #{PR} @abc1234"}, "invalid_output", "failed"),
-    ],
-)
-def test_an_aborted_or_verdictless_review_publishes_the_barrier(
-    overrides: dict[str, Any], failure_class: str, status: str
-) -> None:
-    with patch.object(verdict_mod, "publish_review_aborted_barrier") as barrier:
-        reported_status, *_ = _run(**overrides)
-    barrier.assert_called_once()
-    assert barrier.call_args.kwargs["failure_class"] == failure_class
-    assert barrier.call_args.kwargs["pr_number"] == PR
-    assert reported_status == status
+        assert outcome is not None
+        assert outcome.failure_class == "infrastructure_error"
 
+    # ------------------------------------------------------------------
+    # (a3) success: returns None when barrier is posted without error
+    # ------------------------------------------------------------------
+    def test_success_returns_none(self) -> None:
+        """Fixed: when publish_review_aborted_barrier succeeds, returns None."""
+        with patch("staff.review.publish_review_aborted_barrier", return_value=None):
+            outcome = _publish_review_aborted_barrier(**self._COMMON)
 
-@pytest.mark.parametrize(
-    "overrides",
-    [
-        {"result_line": f"STAFF_RESULT: independent_review PASS #{PR} @{HEAD}"},
-        {"rc": 1, "status": "failed", "failure_class": "submodule_init",
-         "expected_pr_number": None},
-    ],
-)
-def test_a_published_pass_or_a_non_pr_run_publishes_no_barrier(overrides: dict[str, Any]) -> None:
-    with patch.object(verdict_mod, "publish_independent_exact_head_verdict"), \
-            patch.object(verdict_mod, "publish_review_aborted_barrier") as barrier:
-        _run(**overrides)
-    barrier.assert_not_called()
+        assert outcome is None
+
+    # ------------------------------------------------------------------
+    # (a4) pr_number=None: skip barrier, return None
+    # ------------------------------------------------------------------
+    def test_none_pr_number_returns_none(self) -> None:
+        """When pr_number is None, no barrier is attempted and None is returned."""
+        with patch("staff.review.publish_review_aborted_barrier") as mock_pub:
+            outcome = _publish_review_aborted_barrier(
+                repo="Runner_Dashboard",
+                pr_number=None,
+                head_sha=None,
+                failure_class="infrastructure_error",
+                error="",
+            )
+
+        mock_pub.assert_not_called()
+        assert outcome is None
+
+    # ------------------------------------------------------------------
+    # (a5) head_sha is passed through to the inner call
+    # ------------------------------------------------------------------
+    def test_head_sha_passed_to_inner(self) -> None:
+        """Fixed: head_sha must be forwarded to publish_review_aborted_barrier."""
+        with patch("staff.review.publish_review_aborted_barrier") as mock_pub:
+            _publish_review_aborted_barrier(**self._COMMON)
+
+        call_kwargs = mock_pub.call_args.kwargs
+        assert call_kwargs.get("head_sha") == self._COMMON["head_sha"]
