@@ -287,6 +287,92 @@ def same_head_ejection_stop(
     return "ejection_cap_unchanged_head"
 
 
+_MERGE_QUEUE_BOT = "github-merge-queue"
+
+
+def _queue_removal_row(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize one GraphQL or REST queue-removal row to the guard shape (#5012).
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node (``actor`` is an object)
+    or a REST timeline row (``actor`` is a login string).
+    Post: ``event`` is literally ``removed_from_merge_queue`` and ``actor`` is a
+    casefolded bare login, so both surfaces compare equal. Missing fields stay empty
+    and are rejected downstream rather than counted as an ejection.
+    """
+    actor = event.get("actor")
+    login = actor.get("login") if isinstance(actor, Mapping) else actor
+    return {
+        "createdAt": str(event.get("createdAt") or ""),
+        "event": "removed_from_merge_queue",
+        "reason": str(event.get("reason") or ""),
+        "actor": str(login or "").strip().casefold().removesuffix("[bot]").strip(),
+    }
+
+
+def bot_queue_ejections(
+    timeline_events: Sequence[Mapping[str, Any]],
+    *,
+    head_committed_at: str = "",
+) -> tuple[dict[str, Any], ...]:
+    """Merge-queue-bot removals of the unchanged head, oldest first (#5012).
+
+    Pre: ``timeline_events`` are removal rows from either API surface.
+    Post: manual dequeues, :data:`NOT_A_BOUNCE` reasons and ejections at or before
+    ``head_committed_at`` are excluded, mirroring :func:`same_head_ejection_stop`.
+    A human dequeue is not returned even though it removed the same head.
+    """
+    rows = [
+        row
+        for row in (
+            _queue_removal_row(event) for event in timeline_events if isinstance(event, Mapping)
+        )
+        if row["event"] == "removed_from_merge_queue"
+        and row["actor"] == _MERGE_QUEUE_BOT
+        and row["createdAt"]
+        and row["reason"].casefold() not in NOT_A_BOUNCE
+        and row["reason"].casefold() not in _MANUAL_DEQUEUE_REASONS
+        and _on_current_head(row["createdAt"], head_committed_at)
+    ]
+    return tuple(sorted(rows, key=lambda row: row["createdAt"]))
+
+
+def latest_bot_ejection(
+    timeline_events: Sequence[Mapping[str, Any]],
+    *,
+    head_committed_at: str = "",
+) -> Mapping[str, Any] | None:
+    """The newest counted bot ejection of this head, or ``None`` (#5012)."""
+    rows = bot_queue_ejections(timeline_events, head_committed_at=head_committed_at)
+    return rows[-1] if rows else None
+
+
+def same_head_bot_ejection_stop(
+    timeline_events: Sequence[Mapping[str, Any]],
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    head_committed_at: str = "",
+) -> str:
+    """Return ``ejection_cap_unchanged_head`` after ONE bot ejection of this head (#5012).
+
+    Pre: ``timeline_events`` are GraphQL ``RemovedFromMergeQueueEvent`` nodes or
+    REST removal rows; ``comments`` carry the PR's retry history.
+    Post: only a ``github-merge-queue`` ejection of the current head counts, and a
+    single one exhausts the budget: re-arming into the queue that just rejected the
+    unchanged head is the loop this rule exists to break. Owner retry authorisation
+    and new-push clearing are inherited unchanged from
+    :func:`same_head_ejection_stop`.
+    """
+    rows = bot_queue_ejections(timeline_events, head_committed_at=head_committed_at)
+    if not rows:
+        return ""
+    return same_head_ejection_stop(
+        rows,
+        comments,
+        head_committed_at=head_committed_at,
+        ejections_cap=1,
+    )
+
+
 def _comment_triples_from_mappings(
     comments: Sequence[Mapping[str, Any]] | None,
 ) -> tuple[tuple[str, str, str], ...]:

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -30,6 +32,8 @@ class FakeGitHub:
         labels_truncated: bool = False,
         arm_result_head: str = HEAD,
         arm_error: bool = False,
+        ejections: tuple[dict[str, Any], ...] = (),
+        head_committed_at: str = "2026-11-14T21:35:50Z",
     ) -> None:
         self.pr = {
             "id": "PR_node",
@@ -41,6 +45,8 @@ class FakeGitHub:
             "body": body,
             "labels": {"pageInfo": {"hasNextPage": labels_truncated}, "nodes": [{"name": n} for n in labels]},
             "autoMergeRequest": {"enabledAt": "x"} if armed else None,
+            "commits": {"nodes": [{"commit": {"oid": head, "committedDate": head_committed_at}}]},
+            "timelineItems": {"nodes": [dict(event) for event in ejections]},
         }
         self.removed = removed
         self.arm_result_head = arm_result_head
@@ -291,3 +297,57 @@ def test_file_paths_skips_rows_without_a_filename() -> None:
 
     armer = GitHubArmer(graphql=lambda _q, _v: {}, rest_get=rest_get)
     assert armer.file_paths("Tools", 7) == ("b.py",)
+
+
+# --- #5012: a same-head merge-queue eviction must not be re-armed ---
+
+STOP = "ejection_cap_unchanged_head"
+LATER = "2026-11-15T01:12:40Z"
+
+
+def _removal(at: str = LATER, *, reason: str = "failed_checks", login: str = "github-merge-queue") -> dict[str, Any]:
+    return {"createdAt": at, "reason": reason, "actor": {"login": login}}
+
+
+def test_arm_refuses_a_same_head_queue_bot_ejection() -> None:
+    gh = FakeGitHub(ejections=(_removal(),))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
+    assert out.armed is False
+    assert STOP in out.detail
+    assert gh.mutations == []
+
+
+def test_arm_does_not_confuse_a_human_dequeue_with_a_bot_ejection() -> None:
+    gh = FakeGitHub(ejections=(_removal(reason="manual", login="dieterolson"),))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
+    assert out.armed is True
+    assert len(gh.mutations) == 1
+
+
+def test_arm_refuses_a_head_recorded_in_the_shared_ledger(tmp_path: Path, monkeypatch) -> None:
+    ledger = tmp_path / "arm-refusals.json"
+    ledger.write_text(
+        json.dumps({"refusals": [{"repo": "Tools", "pr": 7, "head_sha": HEAD, "reason": "failed_checks"}]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AUTO_ARM_REFUSALS_PATH", str(ledger))
+
+    gh = FakeGitHub()
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
+    assert out.armed is False
+    assert STOP in out.detail
+    assert gh.mutations == []
+
+
+def test_arm_records_a_detected_ejection_for_other_armers(tmp_path: Path, monkeypatch) -> None:
+    ledger = tmp_path / "arm-refusals.json"
+    # The guard starts a missing ledger in its keyed shape; seed the list shape so
+    # this test pins the row contents rather than the guard's storage convention.
+    ledger.write_text(json.dumps({"refusals": []}), encoding="utf-8")
+    monkeypatch.setenv("AUTO_ARM_REFUSALS_PATH", str(ledger))
+
+    gh = FakeGitHub(ejections=(_removal(),))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
+    assert out.armed is False
+    rows = json.loads(ledger.read_text(encoding="utf-8"))["refusals"]
+    assert [(row["repo"], row["pr"], row["head_sha"]) for row in rows] == [("Tools", 7, HEAD)]
