@@ -338,7 +338,7 @@ async def get_related(
     returns the header alone. ``session`` wins over the caller's active run id;
     with neither there is no counter, so every call renders.
     """
-    key = session or active_run_id_for_principal(caller.id) or os.environ.get("FLEET_SESSION", "")
+    key = session or active_run_id_for_principal(caller.id) or os.environ.get("FLEET_SESSION") or ""
     target = full_repo(repo)
 
     def _lookup() -> related_issues.RelatedBlock:
