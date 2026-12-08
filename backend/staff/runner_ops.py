@@ -386,6 +386,7 @@ def new_run_record(plan: RunPlan, req: RunRequest, machine: str, max_attempts: i
         skipped_lesson_ids=json.dumps(dict(getattr(plan, "skipped_lesson_ids", {}) or {})),
         lessons_tokens=int(getattr(plan, "lessons_tokens", 0) or 0),
         execution_mode=getattr(req, "execution_mode", "local") or "local",
+        head_sha=getattr(plan, "head_sha", "") or getattr(req, "head_sha", "") or "",
     )
 
 
@@ -421,6 +422,7 @@ def apply_code_reviewer_post_classification(
         repo=plan.repo or rec.repo,
         reviewer_model=str(plan.model or plan.provider or ""),
         expected_pr_number=_target_pr_number(rec),
+        head_sha=(getattr(plan, "head_sha", "") or getattr(rec, "head_sha", "") or "").strip() or None,
     )
 
 

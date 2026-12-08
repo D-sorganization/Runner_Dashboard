@@ -92,6 +92,7 @@ class RunRecord:
     verification: str = ""
     verification_detail: str = ""
     pr_number: int | None = None
+    head_sha: str = ""
     artifact: str = ""  # pr_open | pr_merged | deployed (#1808)
     origin_node: str = ""
     provider_chain: str = ""  # JSON list of {provider, model, outcome} attempts (#2047)

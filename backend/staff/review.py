@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from staff.independent_exact_head_verdict import publish_review_aborted_barrier  # noqa: PLC0415
 from staff.verification import GhCliPrProbe
 
 log = logging.getLogger("dashboard.staff.review")
@@ -495,6 +494,10 @@ def prepare_review_params(
         if sel.same_provider:
             prompt = f"{prompt} {SAME_PROVIDER_TAG}"
 
+    if pr and repo and not clean_params.get("head_sha"):
+        resolved_sha = _resolve_pr_head_sha(repo, int(pr), gh_probe)
+        if resolved_sha:
+            clean_params["head_sha"] = resolved_sha
     clean_params["prompt"] = prompt
     return clean_params
 
@@ -682,7 +685,7 @@ def auto_review_if_eligible(
 
         reviewer = params["role"]  # code-reviewer, or its fleet-critic fallback
         probe = gh_probe if gh_probe is not None else GhCliCommitProbe()
-        head_sha = _resolve_pr_head_sha(repo, int(pr_number), probe)
+        head_sha = str(params.get("head_sha") or "").strip() or _resolve_pr_head_sha(repo, int(pr_number), probe)
         with _review_claim(store):
             if _already_reviewed(store, repo, int(pr_number), role=reviewer, head_sha=head_sha):
                 log.info(
@@ -700,6 +703,7 @@ def auto_review_if_eligible(
                     model=params.get("model"),
                     repo=repo,
                     pr=int(pr_number),
+                    head_sha=head_sha or "",
                     prompt=params["prompt"],
                     requested_by=AUTO_REVIEW_REQUESTER,
                     thread_id=getattr(rec, "thread_id", "") or "",
@@ -720,6 +724,9 @@ class CodeReviewerRunOutcome:
     error: str
     remediation: str
     error_event: str = ""
+
+    def as_tuple(self) -> tuple[str, str, bool, str, str]:
+        return (self.status, self.failure_class, self.retryable, self.error, self.remediation)
 
 
 def _post_bound_independent_exact_head_verdict(
@@ -903,23 +910,32 @@ def _publish_review_aborted_barrier(
 ) -> CodeReviewerRunOutcome | None:
     """Fail-closed: publish a barrier when the review never produced a verdict (#4992 / #5021).
 
-    Pre: when ``pr_number`` and ``head_sha`` are both non-None, calls the inner barrier.
-    Post: returns ``None`` on success or when the barrier is skipped; returns a failed
-    ``CodeReviewerRunOutcome`` if the barrier itself cannot be posted (so callers can
-    propagate the failure rather than silently losing it).
+    Pre: ``pr_number`` is ``None`` for non-PR runs, or a positive PR number.
+    Post: returns ``None`` only when ``pr_number is None`` or the barrier was posted and read back;
+    returns a failed ``CodeReviewerRunOutcome`` if ``head_sha`` is missing or the barrier itself
+    cannot be posted (fail-closed, never silently skipped).
     """
-    if pr_number is None or head_sha is None:
+    if pr_number is None:
         return None
-    from staff.independent_exact_head_verdict import VerdictPostError  # noqa: PLC0415
+    sha = str(head_sha or "").strip()
+    if not sha:
+        return CodeReviewerRunOutcome(
+            status="failed",
+            failure_class=failure_class or "infrastructure_error",
+            retryable=False,
+            error="Abort barrier cannot be published without a bound head_sha.",
+            remediation="Re-dispatch review with bound head_sha.",
+        )
+    from staff.independent_exact_head_verdict import VerdictPostError, publish_review_aborted_barrier  # noqa: PLC0415
 
     try:
         publish_review_aborted_barrier(
-            repo=repo, pr_number=pr_number, head_sha=head_sha, failure_class=failure_class, error=error
+            repo=repo, pr_number=pr_number, head_sha=sha, failure_class=failure_class, error=error
         )
     except VerdictPostError as exc:
         return CodeReviewerRunOutcome(
             status="failed",
-            failure_class=failure_class,
+            failure_class=failure_class or "infrastructure_error",
             retryable=False,
             error=str(exc),
             remediation="Abort barrier failed to post to GitHub.",
@@ -955,13 +971,7 @@ def maybe_finalize_code_reviewer_run(
             repo=repo, pr_number=expected_pr_number, head_sha=head_sha, failure_class=failure_class, error=error
         )
         if barrier_outcome is not None:
-            return (
-                barrier_outcome.status,
-                barrier_outcome.failure_class,
-                barrier_outcome.retryable,
-                barrier_outcome.error,
-                barrier_outcome.remediation,
-            )
+            return barrier_outcome.as_tuple()
         return status, failure_class, retryable, error, remediation
     out = finalize_code_reviewer_run(
         status=status,
@@ -986,11 +996,5 @@ def maybe_finalize_code_reviewer_run(
             error=out.error,
         )
         if barrier_outcome is not None:
-            return (
-                barrier_outcome.status,
-                barrier_outcome.failure_class,
-                barrier_outcome.retryable,
-                barrier_outcome.error,
-                barrier_outcome.remediation,
-            )
+            return barrier_outcome.as_tuple()
     return out.status, out.failure_class, out.retryable, out.error, out.remediation

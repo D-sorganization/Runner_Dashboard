@@ -251,25 +251,30 @@ def publish_review_aborted_barrier(
     Post: returns ``None`` on success; raises ``VerdictPostError`` on any post or
     readback failure so callers can propagate the failure (#4992 / #5021).
     """
-    if not isinstance(pr_number, int):
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int):
         raise TypeError(f"pr_number must be int, got {type(pr_number).__name__!r}")
+    if pr_number <= 0:
+        raise ValueError(f"pr_number must be positive, got {pr_number!r}")
+    sha = str(head_sha or "").strip().lower()
+    if not sha:
+        raise ValueError("head_sha must be a non-empty SHA string")
     slug = _repo_slug(repo)
     full_repo = f"{ORG}/{slug}"
-    body = build_review_aborted_barrier_body(head_sha=head_sha, failure_class=failure_class, error=error)
+    body = build_review_aborted_barrier_body(head_sha=sha, failure_class=failure_class, error=error)
     cred = mint_runner_dashboard_verdict_token(repo)
     comment_id = post_pr_comment(full_repo=full_repo, pr_number=pr_number, body=body, token=cred.token)
     confirm_verdict_comment_published(
         full_repo=full_repo,
         comment_id=comment_id,
         verdict="REVIEW-ABORTED",
-        head_sha=head_sha,
+        head_sha=sha,
         token=cred.token,
     )
     log.info(
         "Published review-aborted barrier for %s#%s at %s (%s)",
         full_repo,
         pr_number,
-        head_sha[:7],
+        sha[:7],
         failure_class,
     )
 

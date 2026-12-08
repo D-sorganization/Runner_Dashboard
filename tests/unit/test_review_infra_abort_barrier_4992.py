@@ -38,7 +38,6 @@ from staff.independent_exact_head_verdict import (  # noqa: E402
 )
 from staff.review import _publish_review_aborted_barrier  # noqa: E402
 
-
 # ===========================================================================
 # (b) independent_exact_head_verdict.publish_review_aborted_barrier
 # ===========================================================================
@@ -169,7 +168,7 @@ class TestPublishReviewAbortedBarrierReview:
     def test_propagates_verdict_post_error_as_failed_outcome(self) -> None:
         """Fixed: VerdictPostError must surface as CodeReviewerRunOutcome(status='failed')."""
         with patch(
-            "staff.review.publish_review_aborted_barrier",
+            "staff.independent_exact_head_verdict.publish_review_aborted_barrier",
             side_effect=VerdictPostError("network error"),
         ):
             outcome = _publish_review_aborted_barrier(**self._COMMON)
@@ -182,7 +181,7 @@ class TestPublishReviewAbortedBarrierReview:
     # ------------------------------------------------------------------
     def test_failure_class_propagated(self) -> None:
         with patch(
-            "staff.review.publish_review_aborted_barrier",
+            "staff.independent_exact_head_verdict.publish_review_aborted_barrier",
             side_effect=VerdictPostError("boom"),
         ):
             outcome = _publish_review_aborted_barrier(**self._COMMON)
@@ -195,7 +194,7 @@ class TestPublishReviewAbortedBarrierReview:
     # ------------------------------------------------------------------
     def test_success_returns_none(self) -> None:
         """Fixed: when publish_review_aborted_barrier succeeds, returns None."""
-        with patch("staff.review.publish_review_aborted_barrier", return_value=None):
+        with patch("staff.independent_exact_head_verdict.publish_review_aborted_barrier", return_value=None):
             outcome = _publish_review_aborted_barrier(**self._COMMON)
 
         assert outcome is None
@@ -205,7 +204,7 @@ class TestPublishReviewAbortedBarrierReview:
     # ------------------------------------------------------------------
     def test_none_pr_number_returns_none(self) -> None:
         """When pr_number is None, no barrier is attempted and None is returned."""
-        with patch("staff.review.publish_review_aborted_barrier") as mock_pub:
+        with patch("staff.independent_exact_head_verdict.publish_review_aborted_barrier") as mock_pub:
             outcome = _publish_review_aborted_barrier(
                 repo="Runner_Dashboard",
                 pr_number=None,
@@ -222,8 +221,80 @@ class TestPublishReviewAbortedBarrierReview:
     # ------------------------------------------------------------------
     def test_head_sha_passed_to_inner(self) -> None:
         """Fixed: head_sha must be forwarded to publish_review_aborted_barrier."""
-        with patch("staff.review.publish_review_aborted_barrier") as mock_pub:
+        with patch("staff.independent_exact_head_verdict.publish_review_aborted_barrier") as mock_pub:
             _publish_review_aborted_barrier(**self._COMMON)
 
         call_kwargs = mock_pub.call_args.kwargs
         assert call_kwargs.get("head_sha") == self._COMMON["head_sha"]
+
+    # ------------------------------------------------------------------
+    # (a6) missing head_sha with pr_number set must fail closed
+    # ------------------------------------------------------------------
+    @pytest.mark.parametrize("bad_sha", [None, "", "   "])
+    def test_missing_head_sha_with_pr_fails_closed(self, bad_sha: str | None) -> None:
+        """Fail closed when pr_number is known but bound head_sha is absent."""
+        with patch("staff.independent_exact_head_verdict.publish_review_aborted_barrier") as mock_pub:
+            outcome = _publish_review_aborted_barrier(
+                repo="Runner_Dashboard",
+                pr_number=99,
+                head_sha=bad_sha,
+                failure_class="submodule_init",
+                error="aborted",
+            )
+
+        mock_pub.assert_not_called()
+        assert outcome is not None
+        assert outcome.status == "failed"
+        assert outcome.retryable is False
+        assert outcome.failure_class == "submodule_init"
+
+
+class TestBoundHeadShaDispatchWiring:
+    """Dispatch and post-classification wiring for bound head_sha (#5021)."""
+
+    def test_runner_ops_forwards_bound_head_sha_to_finalizer(self) -> None:
+        from types import SimpleNamespace
+
+        from staff import runner_ops
+
+        rec = SimpleNamespace(
+            id="run-1",
+            role="code-reviewer",
+            repo="Runner_Dashboard",
+            prompt="Review PR #99",
+            target_kind="pr",
+            target_ref="PR #99",
+            pr_number=99,
+            head_sha="b" * 40,
+        )
+        plan = SimpleNamespace(repo="Runner_Dashboard", model="gpt-5", provider="codex", head_sha="a" * 40)
+        with patch(
+            "staff.review.maybe_finalize_code_reviewer_run",
+            return_value=("failed", "provider_error", False, "", ""),
+        ) as fin:
+            runner_ops.apply_code_reviewer_post_classification(
+                MagicMock(),
+                rec,  # type: ignore[arg-type]
+                plan,  # type: ignore[arg-type]
+                1,
+                "failed",
+                "provider_error",
+                True,
+                "err",
+                "rem",
+                "",
+                Path("/tmp/t.log"),
+            )
+        assert fin.call_args.kwargs["head_sha"] == "a" * 40
+
+    def test_prepare_review_params_binds_head_sha_from_probe(self) -> None:
+        from staff.review import prepare_review_params
+
+        probe = MagicMock()
+        probe.pr_author_trailers.return_value = []
+        probe.get_pull_head_sha.return_value = "c" * 40
+        params = prepare_review_params(
+            {"repo": "Runner_Dashboard", "pr": 99, "provider": "codex"},
+            gh_probe=probe,
+        )
+        assert params["head_sha"] == "c" * 40

@@ -93,4 +93,5 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("remote_session_url", "TEXT NOT NULL DEFAULT ''"),
     ("dispatched_by", "TEXT NOT NULL DEFAULT ''"),
     ("dispatch_origin", "TEXT NOT NULL DEFAULT 'other'"),
+    ("head_sha", "TEXT NOT NULL DEFAULT ''"),
 )
