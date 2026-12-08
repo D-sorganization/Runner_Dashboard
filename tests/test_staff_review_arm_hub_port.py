@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 from staff.review_arm.armer import GitHubArmer
 from staff.review_arm.hub_port import CHECKS_QUERY, RDHubPort, required_checks_green, review_prompt
-from staff.review_arm.ledger import Ledger
-from staff.review_arm.policy import Candidate
+from staff.review_arm.ledger import Ledger, Verdict
+from staff.review_arm.policy import Candidate, Decision
 from staff.review_arm.processor import VerdictProcessor
 from staff.review_arm.service import ReviewArmService
 from staff.review_arm.settings import Settings
@@ -240,3 +240,48 @@ def test_context_expires_ledger_approval_past_pass_ttl(port: tuple[RDHubPort, Fa
     _age_verdicts(hub, 73)
     stale = hub._context(Candidate("Tools", 7, HEAD))
     assert (stale.approved, stale.approval_expired) == (False, True)
+
+
+# --- #4888: observation-only playbook shadow ---
+
+
+def test_shadow_compare_reports_playbook_agreement_on_a_normal_arm(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    hub, _fake = port
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "codex", "run-1", "sol", summary="ok a.py:1"))
+    c = Candidate("Tools", 7, HEAD, checks_green=True)
+    out = hub.shadow_compare(c, Decision("arm", "approved"))
+    assert out is not None
+    assert (out.tier, out.playbook_action, out.playbook_reason, out.agrees) == (
+        "normal",
+        "merge",
+        "normal_one_pass",
+        True,
+    )
+    assert out.as_dict()["policy_action"] == "arm"
+
+
+def test_shadow_compare_flags_a_high_tier_head_the_policy_would_arm(
+    port: tuple[RDHubPort, FakeGitHub],
+) -> None:
+    hub, _fake = port
+    hub.ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "codex", "run-1", "sol", summary="ok a.py:1"))
+    hub.armer.file_paths = lambda _repo, _pr: ("backend/auth/tokens.py",)  # type: ignore[method-assign]
+    out = hub.shadow_compare(Candidate("Tools", 7, HEAD, checks_green=True), Decision("arm", "approved"))
+    assert out is not None
+    assert (out.tier, "security" in out.classes, out.playbook_action, out.playbook_needed, out.agrees) == (
+        "high",
+        True,
+        "review",
+        1,
+        False,
+    )
+
+
+def test_shadow_compare_returns_none_when_evidence_cannot_be_read(port: tuple[RDHubPort, FakeGitHub]) -> None:
+    hub, _fake = port
+
+    def boom(_repo: str, _pr: int) -> Any:
+        raise OSError("GitHub unavailable")
+
+    hub.armer.live = boom  # type: ignore[method-assign]
+    assert hub.shadow_compare(Candidate("Tools", 7, HEAD, checks_green=True), Decision("arm", "approved")) is None

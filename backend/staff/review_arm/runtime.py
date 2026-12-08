@@ -118,6 +118,7 @@ def build_service(settings: Settings, loop: asyncio.AbstractEventLoop | None, *,
         stall_minutes=settings.stall_minutes,
         alert=stall_alert,
         host=settings.host,
+        shadow=port.shadow_compare,
     )
 
 

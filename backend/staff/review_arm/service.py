@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from staff.review_arm.intake import Backoff
+from staff.review_arm.playbook_shadow import ShadowComparison
 from staff.review_arm.policy import HELD_PRS, Candidate, Decision, decide
 from staff.review_arm.processor import VerdictProcessor
 
@@ -46,6 +47,8 @@ class HubPort(Protocol):
 
 
 Alert = Callable[[str, str], None]
+#: Observation-only playbook comparison; ``None`` means the evidence was unavailable.
+Shadow = Callable[[Candidate, Decision], ShadowComparison | None]
 
 
 def _iso(ts: datetime | None) -> str:
@@ -72,6 +75,7 @@ class ReviewArmService:
         stall_minutes: int = 60,
         alert: Alert | None = None,
         host: str = "",
+        shadow: Shadow | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if max_dispatch < 0 or stall_minutes < 1:
@@ -85,6 +89,7 @@ class ReviewArmService:
         self._max_dispatch = max_dispatch
         self._stall = timedelta(minutes=stall_minutes)
         self._alert = alert
+        self._shadow = shadow
         self._clock = clock
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -263,6 +268,7 @@ class ReviewArmService:
                 escalations.append({"repo": c.repo, "pr": c.pr, "head_sha": c.head_sha, "reason": decision.reason})
             if decision.action == "review":
                 budget["dispatch"] -= 1
+            self._record_shadow(c, decision, counts)
             if self.dry_run:
                 if decision.action in {"review", "arm"}:
                     self._note("dispatch" if decision.action == "review" else "arm")
@@ -284,6 +290,40 @@ class ReviewArmService:
             if decision is not None and decision.action == "review":
                 budget["deferred"] += 1
             log.exception("review-arm refused %s#%s", c.repo, c.pr)
+
+    def _record_shadow(self, c: Candidate, decision: Decision, counts: Counter[str]) -> None:
+        """Journal the playbook's view of an arm decision; never changes the decision.
+
+        Observation only (#4888 slice 3): the playbook stays ``enabled: false``, and the
+        comparison accrues agreement evidence for the RD#4887/#4897 gate. Only ``arm``
+        outcomes are compared — they are the gate result the playbook can ratify or
+        refuse, and bounding to them keeps the extra reads rare. Any failure, including
+        ``Backoff``, is counted and never raised, so the arm path is untouched.
+        """
+        if self._shadow is None or decision.action != "arm":
+            return
+        try:
+            comparison = self._shadow(c, decision)
+        except Exception:  # noqa: BLE001 — observation must never break the arm path
+            counts["shadow_error"] += 1
+            log.exception("review-arm: playbook shadow failed on %s#%s", c.repo, c.pr)
+            return
+        if comparison is None:
+            counts["shadow_unavailable"] += 1
+            self._note("shadow", repo=c.repo, pr=c.pr, head=c.head_sha[:8], status="unavailable")
+            return
+        counts["shadow_agree" if comparison.agrees else "shadow_disagree"] += 1
+        self._note(
+            "shadow",
+            repo=c.repo,
+            pr=c.pr,
+            head=c.head_sha[:8],
+            tier=comparison.tier,
+            classes=list(comparison.classes),
+            playbook=f"{comparison.playbook_action}:{comparison.playbook_reason}",
+            policy=f"{comparison.policy_action}:{comparison.policy_reason}",
+            agrees=comparison.agrees,
+        )
 
     def _record_outcome(self, c: Candidate, decision: Decision) -> None:
         escalated = decision.action == "escalate"

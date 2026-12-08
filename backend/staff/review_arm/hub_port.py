@@ -19,6 +19,7 @@ from staff.review_arm.armer import ArmOutcome, GitHubArmer
 from staff.review_arm.github_source import PR_PAGE_QUERY, GitHubSource, graphql_error_suffix
 from staff.review_arm.intake import Backoff, Intake
 from staff.review_arm.ledger import Ledger
+from staff.review_arm.playbook_shadow import ShadowComparison, default_playbook, evaluate_shadow
 from staff.review_arm.policy import Candidate, Decision, LiveHead
 from staff.review_arm.settings import Settings
 from staff.review_arm.verdicts import RunOutcome, extract_outcome
@@ -166,6 +167,31 @@ class RDHubPort:
 
     def holds(self) -> frozenset[tuple[str, int]]:
         return self._settings.held_prs | self.ledger.holds()
+
+    def shadow_compare(self, candidate: Candidate, decision: Decision) -> ShadowComparison | None:
+        """Playbook view of this head beside ``decision``; ``None`` if evidence is unavailable.
+
+        Observation only (#4888 slice 3): the caller journals the comparison and keeps
+        ``decision`` unchanged. Reads live labels (risk classes can be label-driven) and
+        the bounded changed-file walk; any read failure returns ``None`` so the journal
+        records "unavailable" instead of a fabricated verdict. ``fixed_after_review`` is
+        not claimed: on an ``arm`` decision the ledger already carries an exact-head
+        approve, so the playbook's post-fix shortcut cannot change the requirement.
+        """
+        try:
+            return evaluate_shadow(
+                default_playbook(),
+                repo=candidate.repo,
+                labels=self.armer.live(candidate.repo, candidate.pr).labels,
+                file_paths=self.armer.file_paths(candidate.repo, candidate.pr),
+                approved_providers=self.ledger.approved_providers(candidate.repo, candidate.pr, candidate.head_sha),
+                fixed_after_review=False,
+                checks_green=candidate.checks_green,
+                policy=decision,
+            )
+        except Exception:  # noqa: BLE001 — observation must never break a decision
+            log.exception("review-arm: playbook shadow unavailable on %s#%s", candidate.repo, candidate.pr)
+            return None
 
     # ── HubPort (intake side) ──
     def repos(self) -> tuple[str, ...]:

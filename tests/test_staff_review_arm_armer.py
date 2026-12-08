@@ -254,3 +254,40 @@ def test_arm_succeeds_with_exact_head_review_pass() -> None:
     out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is True
     assert len(gh.mutations) == 1
+
+
+# --- #4888: changed-file paths for the observation-only playbook shadow ---
+
+
+def test_file_paths_reads_every_page_and_keeps_file_rows() -> None:
+    gh = FakeGitHub(removed=("docs/old.md",))
+    assert _armer(gh).file_paths("Tools", 7) == ("docs/old.md", "a.py")
+    assert gh.rest_calls == ["/repos/D-sorganization/Tools/pulls/7/files?per_page=100&page=1"]
+
+
+def test_file_paths_fails_closed_when_a_page_is_not_a_list() -> None:
+    def rest_get(_path: str) -> Any:
+        return {"message": "Not Found"}
+
+    armer = GitHubArmer(graphql=lambda _q, _v: {}, rest_get=rest_get)
+    assert armer.file_paths("Tools", 7) is None
+
+
+def test_file_paths_fails_closed_when_paging_never_ends() -> None:
+    pages: list[str] = []
+
+    def rest_get(path: str) -> Any:
+        pages.append(path)
+        return [{"filename": f"f{i}.py"} for i in range(100)]
+
+    armer = GitHubArmer(graphql=lambda _q, _v: {}, rest_get=rest_get)
+    assert armer.file_paths("Tools", 7) is None
+    assert len(pages) == 30  # bounded walk; truncation is unknown, not "all"
+
+
+def test_file_paths_skips_rows_without_a_filename() -> None:
+    def rest_get(_path: str) -> Any:
+        return [{"filename": "", "status": "modified"}, {"status": "modified"}, {"filename": "b.py"}]
+
+    armer = GitHubArmer(graphql=lambda _q, _v: {}, rest_get=rest_get)
+    assert armer.file_paths("Tools", 7) == ("b.py",)
