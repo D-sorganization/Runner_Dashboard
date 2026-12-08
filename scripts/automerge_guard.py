@@ -38,6 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -1343,6 +1344,31 @@ _REQUEUE_TIMELINE_JQ = (
     '| "\\(.created_at)\\t\\(.event)\\t\\(.reason // "")\\t\\(.actor.login // "")"'
 )
 
+#: Public spelling of the rich queue-timeline read for sibling CLIs.
+QUEUE_TIMELINE_JQ = _REQUEUE_TIMELINE_JQ
+
+#: The #4994 stop: a single bot ejection of this head exhausts the budget.
+QUEUE_EJECTION_STOP = "ejection_cap_unchanged_head"
+
+#: Where the arm-refusals ledger lives; unset means "no persisted memory".
+AUTO_ARM_REFUSALS_ENV = "AUTO_ARM_REFUSALS_PATH"
+
+#: Login family of GitHub's merge-queue App (``github-merge-queue[bot]``).
+_MERGE_QUEUE_BOT = "github-merge-queue"
+
+#: Removal reasons that are not the queue rejecting the head. Mirrors the
+#: canonical shepherd sets; the imported evaluator is authoritative when the
+#: backend package is present, these only keep a vendored copy honest.
+_NOT_A_BOT_EJECTION = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
+_MANUAL_REMOVAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
+_RETRY_AUTHORIZERS = frozenset({"dieterolson", "d-sorggeneralagent"})
+_RETRY_PHRASES = (
+    "authorized retry",
+    "re-queue authorized",
+    "requeue authorized",
+    "transient failure verified",
+)
+
 
 def _merge_shepherd_symbol(name: str) -> Any | None:
     """Load one evaluator symbol from ``backend/coordination`` when present.
@@ -1407,6 +1433,355 @@ def _login_family(login: str) -> str:
     return str(login).strip().casefold().removesuffix("[bot]")
 
 
+def _is_queue_bot(actor: str) -> bool:
+    """True when ``actor`` is GitHub's merge-queue App in any API shape."""
+    return _login_family(actor) == _MERGE_QUEUE_BOT
+
+
+def _on_unchanged_head(created_at: str, head_committed_at: str) -> bool:
+    """True unless ``created_at`` is demonstrably older than this head's arrival.
+
+    Missing stamps count as current, matching the canonical shepherd rule: a
+    failed read must not spend an ejection the timeline actually recorded.
+    """
+    if head_committed_at and created_at and created_at <= head_committed_at:
+        return False
+    return True
+
+
+def _bot_ejections_of_head(
+    events: Sequence[Mapping[str, Any]], *, head_committed_at: str
+) -> list[Mapping[str, Any]]:
+    """The merge-queue bot's counted removals of the current head, oldest first.
+
+    Pre: ``events`` are parsed queue timeline rows (``createdAt``, ``event``,
+    ``reason``, ``actor``).
+    Post: only ``removed_from_merge_queue`` rows attributed to
+    ``github-merge-queue[bot]`` with a real, non-manual, non-neutral reason and
+    a stamp newer than this head's arrival. Everything else — adds, human
+    dequeues, ``merged``/``queue_cleared``, blank reasons — is not the queue
+    rejecting this head and never spends the #4994 budget.
+    """
+    counted: list[Mapping[str, Any]] = []
+    for event in events or ():
+        if not isinstance(event, Mapping):
+            continue
+        if str(event.get("event") or "") != "removed_from_merge_queue":
+            continue
+        if not _is_queue_bot(str(event.get("actor") or "")):
+            continue
+        reason = str(event.get("reason") or "").casefold()
+        if not reason or reason in _NOT_A_BOT_EJECTION or reason in _MANUAL_REMOVAL_REASONS:
+            continue
+        created_at = str(event.get("createdAt") or "")
+        if not created_at or not _on_unchanged_head(created_at, head_committed_at):
+            continue
+        counted.append(event)
+    return counted
+
+
+def _local_ejection_stop(
+    ejections: Sequence[Mapping[str, Any]], comments: Sequence[Mapping[str, Any]]
+) -> str:
+    """Cap-1 fallback for a vendored copy without ``backend/coordination``.
+
+    Pre: ``ejections`` already passed :func:`_bot_ejections_of_head`.
+    Post: :data:`QUEUE_EJECTION_STOP` unless an owner retry comment postdates the
+    newest ejection, exactly as the canonical evaluator decides it.
+    """
+    latest = max(str(event.get("createdAt") or "") for event in ejections)
+    for comment in comments or ():
+        if not isinstance(comment, Mapping):
+            continue
+        created_at = str(comment.get("createdAt") or comment.get("created_at") or "")
+        body = str(comment.get("body") or "").casefold()
+        author = str(_obj(comment.get("author")).get("login") or "")
+        if not author:
+            author = str(_obj(comment.get("user")).get("login") or "")
+        if _login_family(author) not in _RETRY_AUTHORIZERS:
+            continue
+        if not any(phrase in body for phrase in _RETRY_PHRASES):
+            continue
+        if created_at > latest:
+            return ""
+    return QUEUE_EJECTION_STOP
+
+
+def queue_ejection_stop(
+    timeline_events: Sequence[Mapping[str, Any]],
+    comments: Sequence[Mapping[str, Any]] = (),
+    *,
+    head_committed_at: str = "",
+) -> str:
+    """The #4994 stop: one bot ejection of this unchanged head blocks the requeue.
+
+    Pre: ``timeline_events`` are queue timeline rows carrying ``createdAt``,
+    ``event``, ``reason`` and ``actor`` (the rich timeline read); ``comments``
+    are the PR's comment rows; ``head_committed_at`` is the GitHub-side arrival
+    of the current head, empty when unknown (fail closed).
+    Post: :data:`QUEUE_EJECTION_STOP` when at least one counted
+    ``github-merge-queue[bot]`` removal of this head exists and no owner retry
+    authorization postdates it; ``""`` otherwise. Human dequeues, adds, merged
+    or ``queue_cleared`` removals and events from an older head never count.
+    """
+    ejections = _bot_ejections_of_head(timeline_events, head_committed_at=head_committed_at)
+    if not ejections:
+        return ""
+    evaluate = _ejection_stop_evaluator()
+    if evaluate is None:
+        return _local_ejection_stop(ejections, comments)
+    try:
+        return evaluate(ejections, comments, head_committed_at=head_committed_at, ejections_cap=1) or ""
+    except (TypeError, ValueError, KeyError):
+        return ""
+
+
+def _refusals_path(path: Path | str | None = None) -> Path | None:
+    """The ledger to read or write, or ``None`` when the environment has none."""
+    if path is not None:
+        return Path(path)
+    configured = os.environ.get(AUTO_ARM_REFUSALS_ENV, "").strip()
+    return Path(configured) if configured else None
+
+
+def _atomic_write_json(path: Path, payload: Any) -> bool:
+    """Replace ``path`` with ``payload`` atomically; never leave a temp file.
+
+    Post: True only after ``os.replace`` published a fully flushed file. Any
+    failure removes the temp file and returns False, leaving the old ledger as
+    it was — a half-written refusal ledger reads as "not recorded", which would
+    let the same head back into the queue.
+    """
+    tmp_name = ""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - closed below
+            "w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        )
+        tmp_name = handle.name
+        with handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+        return True
+    except (OSError, TypeError, ValueError):
+        if tmp_name:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+        return False
+
+
+def _ledger_row_matches(row: Any, repo: str, pr: int, head_sha: str) -> bool:
+    """True when one ledger row is the same ``repo#pr@head`` refusal."""
+    if not isinstance(row, Mapping):
+        return False
+    try:
+        row_pr = int(row.get("pr") or 0)
+    except (TypeError, ValueError):
+        return False
+    return (
+        str(row.get("repo") or "").casefold() == repo.casefold()
+        and row_pr == int(pr)
+        and str(row.get("head_sha") or "").casefold()[:12] == head_sha.casefold()[:12]
+    )
+
+
+def record_queue_ejection(
+    repo: str,
+    pr: int,
+    *,
+    head_sha: str,
+    ejected_at: str,
+    reason: str,
+    path: Path | str | None = None,
+) -> bool:
+    """Persist one observed queue ejection to the arm-refusals ledger (#4994).
+
+    Pre: ``head_sha`` is the head the queue rejected and ``ejected_at`` the
+    timeline stamp of that removal; ``path`` overrides
+    ``AUTO_ARM_REFUSALS_PATH``.
+    Post: True when a new row carrying ``repo``, ``pr``, ``head_sha``,
+    ``reason``, ``ejected_at`` and ``recorded_at`` was atomically written. Both
+    ledger shapes are honoured — a keyed ``repo#pr@sha12`` object and a
+    ``{"refusals": [...]}`` list. A missing ledger starts a keyed one; an
+    existing key or equivalent row leaves the file byte-for-byte untouched and
+    returns False; an unconfigured path writes nothing and returns False.
+    """
+    ledger = _refusals_path(path)
+    if ledger is None or not head_sha:
+        return False
+    row = {
+        "repo": repo,
+        "pr": int(pr),
+        "head_sha": head_sha,
+        "reason": str(reason),
+        "ejected_at": str(ejected_at),
+        "recorded_at": datetime.now(UTC).isoformat(),
+    }
+    data: Any = {}
+    if ledger.exists():
+        try:
+            data = json.loads(ledger.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False
+    if isinstance(data, list):
+        if any(_ledger_row_matches(item, repo, pr, head_sha) for item in data):
+            return False
+        data.append(row)
+        return _atomic_write_json(ledger, data)
+    if not isinstance(data, dict):
+        return False
+    refusals = data.get("refusals")
+    if isinstance(refusals, list):
+        if any(_ledger_row_matches(item, repo, pr, head_sha) for item in refusals):
+            return False
+        refusals.append(row)
+        return _atomic_write_json(ledger, data)
+    if f"{repo}#{int(pr)}@{head_sha[:12]}" in data:
+        return False
+    if any(_ledger_row_matches(item, repo, pr, head_sha) for item in data.values()):
+        return False
+    data[f"{repo}#{int(pr)}@{head_sha[:12]}"] = row
+    return _atomic_write_json(ledger, data)
+
+
+def ledger_refusal_reason(
+    repo: str, pr: int, head_sha: str, *, path: Path | str | None = None
+) -> str:
+    """The stop recorded in the ledger for exactly this head, else ``""``.
+
+    Pre: ``head_sha`` is the PR's current head.
+    Post: :data:`QUEUE_EJECTION_STOP` when either ledger shape already records a
+    refusal for ``repo#pr`` at this head; ``""`` for a missing, unreadable or
+    corrupt ledger, or for any other head. Callers that cannot read the live
+    timeline (``safe_arm_pr.py``) rely on this to block an ejected unchanged
+    head; a new head pushes past it because the SHA no longer matches.
+    """
+    ledger = _refusals_path(path)
+    if ledger is None or not head_sha:
+        return ""
+    try:
+        data = json.loads(ledger.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, dict):
+        refusals = data.get("refusals")
+        rows = refusals if isinstance(refusals, list) else list(data.values())
+    elif isinstance(data, list):
+        rows = data
+    else:
+        return ""
+    if any(_ledger_row_matches(row, repo, pr, head_sha) for row in rows):
+        return QUEUE_EJECTION_STOP
+    return ""
+
+
+def parse_queue_timeline(lines: Sequence[str]) -> list[dict[str, str]]:
+    """Parsed rich timeline rows (``createdAt``/``event``/``reason``/``actor``)."""
+    events: list[dict[str, str]] = []
+    for line in lines:
+        cols = line.split("\t")
+        if len(cols) < 2 or cols[1] not in _QUEUE_TIMELINE_EVENTS:
+            continue
+        events.append(
+            {
+                "createdAt": cols[0],
+                "event": cols[1],
+                "reason": cols[2] if len(cols) > 2 else "",
+                "actor": cols[3] if len(cols) > 3 else "",
+            }
+        )
+    return events
+
+
+def _comment_rows(comments: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """REST comment payloads as the ``createdAt``/``body``/``author`` rows the stop reads."""
+    return [
+        {
+            "createdAt": str(comment.get("created_at") or ""),
+            "body": str(comment.get("body") or ""),
+            "author": {"login": str(_obj(comment.get("user")).get("login") or "")},
+        }
+        for comment in comments
+    ]
+
+
+def queue_ejection_refusal(
+    repo: str,
+    pr: int,
+    *,
+    head_sha: str = "",
+    runner: CommandRunner | None = None,
+    record: bool = True,
+    events: Sequence[Mapping[str, Any]] | None = None,
+    comments: Sequence[Mapping[str, Any]] | None = None,
+    head_committed_at: str | None = None,
+    path: Path | str | None = None,
+) -> str:
+    """Block a requeue of a head the merge queue already ejected, and record it.
+
+    Pre: ``head_sha`` may be empty, in which case the current head is read;
+    ``events``/``comments``/``head_committed_at`` let a caller that already read
+    them avoid duplicate API calls.
+    Post: ``""`` when this head is requeueable; :data:`QUEUE_EJECTION_STOP`
+    when the ledger already records it or the live timeline shows a counted
+    bot ejection. Every observed ejection is persisted before returning (unless
+    ``record`` is False), so later callers see it in the ledger even if their
+    own timeline read fails. Read failures return ``""`` so a transient API
+    error never invents a hold.
+    """
+    run = runner or _default_runner
+    sha = head_sha or _current_head_sha(repo, pr, run)
+    if not sha:
+        return ""
+    if ledger_refusal_reason(repo, pr, sha, path=path):
+        return QUEUE_EJECTION_STOP
+    try:
+        if events is None:
+            lines = _gh_lines(
+                run,
+                [
+                    "api",
+                    f"repos/{repo}/issues/{pr}/timeline?per_page=100",
+                    "--paginate",
+                    "--jq",
+                    _REQUEUE_TIMELINE_JQ,
+                ],
+            )
+            events = parse_queue_timeline(lines)
+        if comments is None:
+            comments = _comment_rows(_issue_comments(run, repo, pr))
+        if head_committed_at is None:
+            head_committed_at = _head_arrival(run, repo, pr, sha)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        return ""
+    arrived = head_committed_at or ""
+    stop = queue_ejection_stop(events, comments, head_committed_at=arrived)
+    if not stop:
+        return ""
+    if record:
+        ejections = _bot_ejections_of_head(events, head_committed_at=arrived)
+        latest = max(ejections, key=lambda event: str(event.get("createdAt") or ""))
+        record_queue_ejection(
+            repo,
+            pr,
+            head_sha=sha,
+            ejected_at=str(latest.get("createdAt") or ""),
+            reason=str(latest.get("reason") or ""),
+            path=path,
+        )
+    return stop
+
+
 def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_author_login: str) -> bool:
     """Whether the PASS author's own login answers every manual dequeue that names an actor.
 
@@ -1458,15 +1833,20 @@ def requeue_suppression_reason(
     veto no other reviewer's approval answers (#4778).
     Post: a non-empty return is one of the canonical evaluator's reasons
     (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
-    ``manual_dequeue_without_authorization``) or the #4976 same-head ejection
-    stop (``ejection_cap_unchanged_head``), all anchored to this head. When
-    the evidence, the head-arrival time, or the evaluator module cannot be
-    read, ``""`` is returned: this gate never blocks an arm its callers made
-    before #4784, and never invents a hold from a failed read.
+    ``manual_dequeue_without_authorization``) or the #4976/#4994 same-head
+    ejection stop (``ejection_cap_unchanged_head``), all anchored to this head.
+    A head the ledger already records is refused before any live read, so the
+    callers that only share the ledger block it even when ``gh`` is failing.
+    When the evidence cannot be read and the ledger is silent, ``""`` is
+    returned: this gate never blocks an arm its callers made before #4784, and
+    never invents a hold from a failed read. When both the #4678 evaluator and
+    the ejection stop fire, the more specific #4678 reason is reported while
+    the ejection is still recorded.
     """
-    evaluate = _requeue_evidence_evaluator()
-    if evaluate is None or not head_sha:
+    if not head_sha:
         return ""
+    if ledger_refusal_reason(repo, pr, head_sha):
+        return QUEUE_EJECTION_STOP
     run = runner or _default_runner
     try:
         lines = _gh_lines(
@@ -1483,41 +1863,40 @@ def requeue_suppression_reason(
         comments = _issue_comments(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
         return ""
-    events: list[dict[str, str]] = []
-    for line in lines:
-        cols = line.split("\t")
-        if len(cols) < 2 or cols[1] not in _QUEUE_TIMELINE_EVENTS:
-            continue
-        events.append(
-            {
-                "createdAt": cols[0],
-                "reason": cols[2] if len(cols) > 2 else "",
-                "actor": cols[3] if len(cols) > 3 else "",
-            }
-        )
-    comment_rows = [
-        {
-            "createdAt": str(comment.get("created_at") or ""),
-            "body": str(comment.get("body") or ""),
-            "author": {"login": str(_obj(comment.get("user")).get("login") or "")},
-        }
-        for comment in comments
-    ]
-    stamp = _superseding_pass_at(superseding_pass_at)
-    if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
-        stamp = ""
-    try:
-        suppressed, reason = evaluate(
-            events,
-            comment_rows,
+    events = parse_queue_timeline(lines)
+    comment_rows = _comment_rows(comments)
+    bot_stop = queue_ejection_stop(events, comment_rows, head_committed_at=arrived)
+    if bot_stop:
+        # Record even when the #4678 gate below is the reason we report: the
+        # next caller may not be able to read the live timeline at all.
+        ejections = _bot_ejections_of_head(events, head_committed_at=arrived)
+        latest = max(ejections, key=lambda event: str(event.get("createdAt") or ""))
+        record_queue_ejection(
+            repo,
+            pr,
             head_sha=head_sha,
-            head_committed_at=arrived,
-            superseding_pass_at=stamp,
+            ejected_at=str(latest.get("createdAt") or ""),
+            reason=str(latest.get("reason") or ""),
         )
-    except (TypeError, ValueError, KeyError):
-        return ""
-    if suppressed:
-        return reason
+    evaluate = _requeue_evidence_evaluator()
+    if evaluate is not None:
+        stamp = _superseding_pass_at(superseding_pass_at)
+        if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
+            stamp = ""
+        try:
+            suppressed, reason = evaluate(
+                events,
+                comment_rows,
+                head_sha=head_sha,
+                head_committed_at=arrived,
+                superseding_pass_at=stamp,
+            )
+        except (TypeError, ValueError, KeyError):
+            return ""
+        if suppressed:
+            return reason
+    if bot_stop:
+        return bot_stop
     stop = _ejection_stop_evaluator()
     if stop is None:
         return ""

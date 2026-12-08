@@ -7,7 +7,9 @@ No GitHub writes and no arming. The only mutation path is
 from __future__ import annotations
 
 import json
+import os
 import re
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -200,10 +202,7 @@ def load_refusal_keys(path: Path) -> set[tuple[str, int, str]]:
     """
     if not path.exists():
         return set()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise AutoArmContractError(f"arm-refusals unreadable: {exc}") from exc
+    data = _read_ledger(path)
     rows: Any
     if isinstance(data, dict):
         rows = data["refusals"] if "refusals" in data else list(data.values())
@@ -231,31 +230,97 @@ def refusal_key(repo: str, pr: int, head_sha: str) -> str:
     return f"{repo}#{pr}@{head_sha[:12]}"
 
 
-def append_refusal(path: Path, *, repo: str, pr: int, head_sha: str, reason: str) -> bool:
+def _read_ledger(path: Path) -> Any:
+    """Parse ``arm-refusals.json``, raising ``AutoArmContractError`` when unreadable."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise AutoArmContractError(f"arm-refusals unreadable: {exc}") from exc
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    """Replace ``path`` with ``data`` atomically, never leaving a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
+    )
+    temp = Path(handle.name)
+    try:
+        with handle:
+            json.dump(data, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def _same_refusal(row: Mapping[str, Any], repo: str, pr: int, head_sha: str) -> bool:
+    """True when a flat-list row names the same ``owner/name#pr@sha`` head."""
+    try:
+        row_pr = int(row.get("pr") or 0)
+    except (TypeError, ValueError):
+        return False
+    row_repo = str(row.get("repo") or "")
+    row_sha = str(row.get("head_sha") or row.get("head") or "")
+    return row_repo.casefold() == repo.casefold() and row_pr == pr and row_sha.casefold() == head_sha.casefold()
+
+
+def append_refusal(
+    path: Path,
+    *,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    reason: str,
+    ejected_at: str | None = None,
+) -> bool:
     """Append one real refusal to ``arm-refusals.json`` and report whether it wrote.
 
     Pre: a reason starting with ``author handoff:`` is author boilerplate, not a
-    refusal, and is never stored.
-    Post: an existing key is left unchanged, new keys are appended, and the file
-    is never sorted. A refusal that is not written never creates the file.
+    refusal, and is never stored. ``ejected_at`` is the queue's own removal stamp
+    when the refusal came from a ``github-merge-queue[bot]`` ejection (#4994).
+    Post: an existing head is left unchanged, new heads are appended, and the
+    file is never sorted. Whichever shape the ledger already has — keyed rows or
+    a flat ``{"refusals": [...]}`` list — is preserved. The write is atomic, and
+    an unreadable ledger raises rather than clobbering refusals this run cannot
+    see. A refusal that is not written never creates the file.
     """
     if reason.strip().casefold().startswith("author handoff:"):
         return False
-    data: dict[str, Any] = {}
+    data: Any = {}
     if path.exists():
-        data = json.loads(path.read_text(encoding="utf-8"))
-    key = refusal_key(repo, pr, head_sha)
-    if key in data:
-        return False
-    data[key] = {
+        data = _read_ledger(path)
+    row: dict[str, Any] = {
         "repo": repo,
         "pr": pr,
         "head_sha": head_sha,
         "reason": reason,
         "recorded_at": datetime.now(UTC).isoformat(),
     }
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    if ejected_at:
+        row["ejected_at"] = ejected_at
+    if isinstance(data, list):
+        if any(isinstance(item, Mapping) and _same_refusal(item, repo, pr, head_sha) for item in data):
+            return False
+        data.append(row)
+    elif isinstance(data, dict):
+        flat = data.get("refusals")
+        if flat is not None:
+            if not isinstance(flat, list):
+                raise AutoArmContractError("arm-refusals refusals must be a list")
+            if any(isinstance(item, Mapping) and _same_refusal(item, repo, pr, head_sha) for item in flat):
+                return False
+            flat.append(row)
+        else:
+            if refusal_key(repo, pr, head_sha) in data:
+                return False
+            data[refusal_key(repo, pr, head_sha)] = row
+    else:
+        raise AutoArmContractError("arm-refusals must be a JSON object or list")
+    _write_json_atomic(path, data)
     return True
 
 

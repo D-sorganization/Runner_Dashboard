@@ -7,8 +7,11 @@ then sits green, ``mergeable_state == clean`` and armed until someone re-arms
 it. This scans one repository and enqueues each such PR through
 ``automerge_guard.enqueue_stalled_pr``, so every reviewer hold still applies.
 
-Network budget per run: one REST list of open PRs, then two REST reads and at
-most one GraphQL ``enqueuePullRequest`` per stalled PR, capped by ``--limit``.
+Network budget per run: one REST list of open PRs, then per PR a state/head
+read, a rich queue-timeline read, the guard's head-arrival and comment reads
+(needed to honour an owner retry), and at most one GraphQL
+``enqueuePullRequest`` for the ``--limit`` enqueued PRs. The #4994 ledger is
+consulted locally before any of those, so a recorded ejection costs no calls.
 Vendor this file next to ``automerge_guard.py``; it imports it by path.
 """
 
@@ -42,10 +45,7 @@ Enqueue = Callable[[str, int], tuple[bool, str]]
 DEFAULT_LIMIT = 10
 _REPO_SLUG = re.compile(r"^[\w.-]+/[\w.-]+$")
 _OPEN_ARMED_JQ = ".[] | select(.draft | not) | select(.auto_merge != null) | .number"
-_QUEUE_EVENTS_JQ = (
-    '.[] | select(.event == "added_to_merge_queue" '
-    'or .event == "removed_from_merge_queue") | .event'
-)
+_STATE_AND_HEAD_JQ = ".mergeable_state, .head.sha"
 
 
 @dataclass(frozen=True)
@@ -80,27 +80,44 @@ def open_armed_prs(repo: str, run: CommandRunner) -> list[int]:
     A PR already in the merge queue reads ``auto_merge: null``, so it never
     appears here; :func:`is_stalled` checks the timeline as well regardless.
     """
-    lines = _gh_lines(
-        run, [f"repos/{repo}/pulls?state=open&per_page=100", "--jq", _OPEN_ARMED_JQ]
-    )
+    lines = _gh_lines(run, [f"repos/{repo}/pulls?state=open&per_page=100", "--jq", _OPEN_ARMED_JQ])
     return [int(line) for line in lines]
 
 
-def is_stalled(repo: str, pr: int, run: CommandRunner) -> bool:
-    """True when ``pr`` is clean and its latest merge-queue event is not an add."""
-    state = _gh_lines(run, [f"repos/{repo}/pulls/{pr}", "--jq", ".mergeable_state"])
-    if state != ["clean"]:
+def is_stalled(repo: str, pr: int, run: CommandRunner, *, record: bool = True) -> bool:
+    """True when ``pr`` is clean, not queued, and not ejected at this head.
+
+    Pre: ``run`` replays ``gh``; ``record`` allows persisting an observed
+    ejection to the arm-refusals ledger (False on a dry run).
+    Post: False unless the PR is ``clean``, its latest queue event is not an
+    add, and :func:`automerge_guard.queue_ejection_refusal` finds neither a
+    recorded nor a live ``github-merge-queue[bot]`` ejection of this exact
+    head (#4994). A new head pushes past both, because the SHA changes.
+    """
+    lines = _gh_lines(run, [f"repos/{repo}/pulls/{pr}", "--jq", _STATE_AND_HEAD_JQ])
+    if len(lines) != 2:
         return False
-    events = _gh_lines(
-        run,
-        [
-            f"repos/{repo}/issues/{pr}/timeline?per_page=100",
-            "--paginate",
-            "--jq",
-            _QUEUE_EVENTS_JQ,
-        ],
+    state, head_sha = lines
+    if state != "clean" or not head_sha:
+        return False
+    rows = automerge_guard.parse_queue_timeline(
+        _gh_lines(
+            run,
+            [
+                f"repos/{repo}/issues/{pr}/timeline?per_page=100",
+                "--paginate",
+                "--jq",
+                automerge_guard.QUEUE_TIMELINE_JQ,
+            ],
+        )
     )
-    return not events or events[-1] != "added_to_merge_queue"
+    if rows and rows[-1]["event"] == "added_to_merge_queue":
+        return False
+    stop = automerge_guard.queue_ejection_refusal(repo, pr, head_sha=head_sha, runner=run, events=rows, record=record)
+    if stop:
+        logger.info("%s#%s not re-queued: %s at %s", repo, pr, stop, head_sha[:12])
+        return False
+    return not rows or rows[-1]["event"] != "added_to_merge_queue"
 
 
 #: GitHub's reply when the PR was queued between our scan and our call.
@@ -137,7 +154,7 @@ def requeue_stalled(
     stalled: list[int] = []
     for pr in open_armed_prs(repo, run):
         try:
-            if is_stalled(repo, pr, run):
+            if is_stalled(repo, pr, run, record=not dry_run):
                 stalled.append(pr)
         except RuntimeError as exc:
             logger.warning("Could not read %s#%s: %s", repo, pr, exc)
