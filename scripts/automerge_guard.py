@@ -628,12 +628,11 @@ def _independent_review_state(
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
-        author_model_from_commit_messages,
-        author_model_from_labels,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
         parse_github_reviews,
         parse_issue_comments,
+        resolve_author_model,
     )
 
     try:
@@ -651,7 +650,11 @@ def _independent_review_state(
         # verdict reads keep their pre-existing (prefix-only) semantics.
         commit_shas = []
     known_shas = [pull.head_sha, *commit_shas] if commit_shas else []
-    author_model = author_model_from_labels(pull.labels) or author_model_from_commit_messages(messages)
+    author_model = resolve_author_model(
+        labels=pull.labels,
+        commit_messages=messages,
+        author_login=pull.author_login,
+    )
     reviews = [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(review_rows)]
     reasons = independent_review_hold_reason(
         reviews,

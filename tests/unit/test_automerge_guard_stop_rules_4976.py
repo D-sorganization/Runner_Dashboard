@@ -91,7 +91,7 @@ class FakeGh4976:
             "draft": False,
             "labels": [{"name": name} for name in labels],
             "body": "",
-            "user": {"login": "d-sorgqwenagent[bot]"},
+            "user": {"login": "octocat"},
             "head": {"sha": HEAD_SHA, "ref": "feat/x", "repo": {"full_name": repo}},
             "base": {"ref": "main", "repo": {"full_name": repo}},
             "node_id": "PR_node7",

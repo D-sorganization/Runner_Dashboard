@@ -85,7 +85,7 @@ class FakeQueueGh:
             "draft": False,
             "labels": [],
             "body": "",
-            "user": {"login": "d-sorgqwenagent[bot]"},
+            "user": {"login": "octocat"},
             "head": {"sha": head_sha, "ref": "feat/x", "repo": {"full_name": RD_REPO}},
             "base": {"ref": base, "repo": {"full_name": RD_REPO}},
             "node_id": "PR_node7",

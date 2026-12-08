@@ -1230,6 +1230,45 @@ def test_malformed_head_with_active_independent_gate_fails_closed() -> None:
     assert "head SHA" in verdict.describe()
 
 
+def test_bot_author_login_activates_independent_gate_without_labels_or_trailers() -> None:
+    fake = CleanGh(
+        queue=False,
+        author_login="d-sorgclaudeagent[bot]",
+        commit_messages=["fix: something without trailers"],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+    assert "no independent exact-head verdict" in verdict.describe()
+
+
+def test_bot_author_login_accepts_independent_pass_and_rejects_same_model() -> None:
+    fake_pass = CleanGh(
+        queue=False,
+        author_login="d-sorgclaudeagent[bot]",
+        issue_comments=[_independent_pass_comment()],
+    )
+    assert automerge_guard.evaluate_hold("o/r", 7, runner=fake_pass).held is False
+
+    same_model_comment = {
+        "body": f"### Independent Exact-Head Acceptance Review (`seat` / `claude`) — Verdict: `PASS @{HEAD_SHA}`",
+        "created_at": "2026-11-10T08:00:00Z",
+        "user": {"login": "d-sorg-runner-dashboard[bot]"},
+    }
+    fake_same = CleanGh(
+        queue=False,
+        author_login="d-sorgclaudeagent[bot]",
+        issue_comments=[same_model_comment],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake_same)
+    assert verdict.held is True
+    assert "no independent exact-head verdict" in verdict.describe()
+
+
+def test_non_fleet_bot_login_does_not_activate_independent_gate() -> None:
+    fake = CleanGh(queue=False, author_login="dependabot[bot]")
+    assert automerge_guard.evaluate_hold("o/r", 7, runner=fake).held is False
+
+
 def test_no_guard_function_exceeds_the_consumer_function_budget() -> None:
     import ast
 
