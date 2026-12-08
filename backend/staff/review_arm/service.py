@@ -23,7 +23,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from staff.review_arm.intake import Backoff
-from staff.review_arm.playbook_shadow import ShadowComparison
+from staff.review_arm.playbook_shadow import ShadowComparison, summarize_shadow
 from staff.review_arm.policy import HELD_PRS, Candidate, Decision, decide
 from staff.review_arm.processor import VerdictProcessor
 
@@ -122,6 +122,9 @@ class ReviewArmService:
                 "last_complete_scan": {repo: _iso(ts) for repo, ts in sorted(self._last_complete_scan.items())},
                 "escalation_ratio": self._window_stats(now)[0],
                 "counts": dict(self._counts),
+                # Observation only (#4888): agreement evidence over the bounded
+                # decision journal; the playbook stays enabled: false.
+                "shadow_evidence": summarize_shadow(self._recent).as_dict(),
                 "escalations": [dict(e) for e in self._escalations],
                 "recent_decisions": [dict(d) for d in self._recent],
             }
