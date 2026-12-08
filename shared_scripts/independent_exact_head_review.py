@@ -107,6 +107,10 @@ _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
 _AGENT_LABEL = re.compile(r"^agent:(.+)$", re.IGNORECASE)
 _MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _AGENT_ID_TRAILER = re.compile(r"^Agent-Id:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_FLEET_AGENT_BOT_LOGIN = re.compile(r"^d-sorg-?(?P<agent>[a-z0-9-]+?)-?agent\[bot\]$", re.IGNORECASE)
+_KNOWN_BOT_AUTHOR_MODELS: dict[str, str] = {
+    "codex-scheduled-tasks[bot]": "codex",
+}
 
 
 @dataclass(frozen=True)
@@ -202,6 +206,47 @@ def author_model_from_commit_messages(messages: Sequence[str]) -> str:
             if match:
                 return match.group(1).strip()
     return ""
+
+
+def author_model_from_login(login: str) -> str:
+    """Infer an author model/agent token from a fleet PR bot login, or ``""``.
+
+    Precondition: ``login`` is a ``str``.
+    Postcondition: returns a normalized lowercase model/agent token for recognized
+    fleet coding-agent bot logins (e.g. ``d-sorgclaudeagent[bot]`` -> ``"claude"``),
+    or ``""`` for humans and non-fleet bots (e.g. ``dependabot[bot]``).
+    """
+    if not isinstance(login, str):
+        raise TypeError("login must be a str")
+    normalized = normalize_model_token(login)
+    if not normalized:
+        return ""
+    if normalized in _KNOWN_BOT_AUTHOR_MODELS:
+        return _KNOWN_BOT_AUTHOR_MODELS[normalized]
+    match = _FLEET_AGENT_BOT_LOGIN.match(normalized)
+    if match:
+        return match.group("agent").strip("-")
+    return ""
+
+
+def resolve_author_model(
+    *,
+    labels: Sequence[str] = (),
+    commit_messages: Sequence[str] = (),
+    author_login: str = "",
+) -> str:
+    """Resolve the PR author model with precedence: labels > commit trailers > bot login.
+
+    Precondition: ``labels`` and ``commit_messages`` are sequences of strings and
+    ``author_login`` is a ``str``.
+    Postcondition: returns the resolved author model string, or ``""`` when none
+    of the sources identify a model or fleet bot.
+    """
+    return (
+        author_model_from_labels(labels)
+        or author_model_from_commit_messages(commit_messages)
+        or author_model_from_login(author_login)
+    )
 
 
 def comment_author_login(item: Mapping[str, Any]) -> str:

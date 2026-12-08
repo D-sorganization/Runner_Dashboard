@@ -10,6 +10,7 @@ from shared_scripts.independent_exact_head_review import (
     INDEPENDENT_REVIEW_MARKER,
     RUNNER_DASHBOARD_BOT_LOGIN,
     IndependentHeadReview,
+    author_model_from_login,
     head_sha_matches,
     independent_review_gate_active,
     independent_review_hold_reason,
@@ -17,6 +18,7 @@ from shared_scripts.independent_exact_head_review import (
     models_are_independent,
     parse_independent_review_comment,
     parse_issue_comments,
+    resolve_author_model,
     unresolved_veto_at_head,
     withdrawn_reviewer_models,
 )
@@ -154,6 +156,57 @@ def test_guard_accepts_runner_dashboard_bot_author() -> None:
     reviews = parse_issue_comments([row])
     assert len(reviews) == 1
     assert independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR) == []
+
+
+def test_author_model_from_login_infers_fleet_bots_and_ignores_others() -> None:
+    assert author_model_from_login("d-sorgclaudeagent[bot]") == "claude"
+    assert author_model_from_login(" D-SorgCodexAgent[bot] ") == "codex"
+    assert author_model_from_login("d-sorggeminiagent[bot]") == "gemini"
+    assert author_model_from_login("d-sorgcursoragent[bot]") == "cursor"
+    assert author_model_from_login("d-sorgagyagent[bot]") == "agy"
+    assert author_model_from_login("d-sorggeneralagent[bot]") == "general"
+    assert author_model_from_login("d-sorg-runner-dashboard[bot]") == ""
+    assert author_model_from_login("d-sorg-jules[bot]") == ""
+    assert author_model_from_login("codex-scheduled-tasks[bot]") == "codex"
+    assert author_model_from_login("dependabot[bot]") == ""
+    assert author_model_from_login("github-actions[bot]") == ""
+    assert author_model_from_login("dieterolson") == ""
+    assert author_model_from_login("") == ""
+
+
+def test_author_model_from_login_rejects_non_str() -> None:
+    import pytest
+
+    with pytest.raises(TypeError):
+        author_model_from_login(None)  # type: ignore[arg-type]
+
+
+def test_resolve_author_model_precedence_labels_then_commits_then_login() -> None:
+    assert (
+        resolve_author_model(
+            labels=["agent-model:claude-opus-4-6"],
+            commit_messages=["feat: x\n\nModel: gpt-5.3-codex"],
+            author_login="d-sorggeminiagent[bot]",
+        )
+        == "claude-opus-4-6"
+    )
+    assert (
+        resolve_author_model(
+            labels=["bug"],
+            commit_messages=["feat: x\n\nModel: gpt-5.3-codex"],
+            author_login="d-sorgclaudeagent[bot]",
+        )
+        == "gpt-5.3-codex"
+    )
+    assert (
+        resolve_author_model(
+            labels=["bug"],
+            commit_messages=["feat: plain commit"],
+            author_login="d-sorgclaudeagent[bot]",
+        )
+        == "claude"
+    )
+    assert resolve_author_model(labels=[], commit_messages=[], author_login="dieterolson") == ""
 
 
 def test_fix_needed_citing_unknown_sha_holds_despite_later_pass() -> None:
