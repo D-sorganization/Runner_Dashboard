@@ -24,6 +24,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from fcntl_compat import fcntl
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_STEP_TIMEOUT_S = 90.0
@@ -138,8 +140,7 @@ def _acquire_lock(lock_path: Path) -> int:
             os.lseek(fd, 0, os.SEEK_SET)
             win_lock.locking(fd, win_lock.LK_NBLCK, 1)
         else:
-            import fcntl
-
+            # ``fcntl_compat.fcntl`` is the POSIX module; this branch only runs off Windows.
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         return fd
     except BaseException:
@@ -159,8 +160,6 @@ def _release_lock(fd: int | None) -> None:
             os.lseek(fd, 0, os.SEEK_SET)
             win_lock.locking(fd, win_lock.LK_UNLCK, 1)
         else:
-            import fcntl
-
             fcntl.flock(fd, fcntl.LOCK_UN)
     except OSError:
         pass
