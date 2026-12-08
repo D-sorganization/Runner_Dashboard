@@ -212,7 +212,9 @@ def select_reviewer_provider(
         # that include antigravity. ``chain`` is already repo-filtered by resolve_failover_chain.
         providers = [p for p in providers if p != "antigravity"]
     if not providers:
-        return ReviewSelection(provider="claude", model=None, same_provider=False)
+        # Fall back to Claude but keep flowing through the tail so a Claude author is
+        # still detected as same-provider and downgraded to the alternate model (#4888).
+        providers = ["claude"]
 
     if not author_provider:
         head = chain[0] if role_spec is not None and chain else None
