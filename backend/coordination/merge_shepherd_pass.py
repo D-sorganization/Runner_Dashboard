@@ -64,6 +64,7 @@ from coordination.merge_shepherd_requeue import (
     evidence_from_node,
     stale_hold_label_present,
 )
+from coordination.subq_snap_shadow import observe_pr as observe_subq_snap
 from priorities.directives import get_directives
 
 log = logging.getLogger(__name__)
@@ -1347,8 +1348,11 @@ def plan_repo_pass(
         number = int(node["number"])
         head = str(node.get("headRefOid") or "")
         if node.get("isDraft"):
+            observe_subq_snap(repo=repo, node=node, authoritative_reason="draft")
             continue
         pre = pre_filter_skip_reason(node, repo=repo, skip_list=skip_list, holds=holds)
+        # Advisory only: records agreement / hold conflicts; never changes `pre`.
+        observe_subq_snap(repo=repo, node=node, authoritative_reason=pre)
         checks_pre = pre if pre in {"checks_failed", "checks_error"} else ""
         if pre and not checks_pre:
             skip_rows.append({"repo": repo, "pr": number, "reason": pre})
