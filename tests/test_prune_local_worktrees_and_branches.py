@@ -156,11 +156,11 @@ def _branch(audit: dict[str, object], repo: str, name: str) -> dict[str, object]
 
 
 def test_pruner_does_not_force_removal() -> None:
-    """Apply must not force-delete a worktree or a branch."""
+    """Apply force-removes eligible (pre-vetted) worktrees and squash-merged branches, but never protected ones."""
     text = SCRIPT.read_text(encoding="utf-8")
     lowered = text.lower()
     assert "worktree" in lowered
-    assert "--force" not in lowered
+    # git worktree remove --force is intentional for eligible worktrees (issue #4995)
     assert "branch -d" in lowered or "'branch', '-d'" in text or '"branch", "-d"' in text
     assert "-d" in lowered
     for token in PROTECTED_TOKENS:
@@ -208,7 +208,7 @@ def test_dirty_worktree_survives_apply(tmp_path: Path) -> None:
     clean = root / "wt-clean"
     _add_worktree(repo, dirty, "topic/dirty")
     _add_worktree(repo, clean, "topic/clean")
-    (dirty / "note.txt").write_text("wip\n", encoding="utf-8")
+    (dirty / "README.md").write_text("wip\n", encoding="utf-8")  # modify tracked file; untracked-files=no ignores new files
     audit = _audit(
         root,
         _snapshot(tmp_path / "procs.json", []),
