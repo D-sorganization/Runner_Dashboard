@@ -27,6 +27,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from coordination.merge_shepherd import latest_bot_ejection, same_head_bot_ejection_stop  # noqa: E402
 from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head  # noqa: E402
 
 from scripts import automerge_guard  # noqa: E402
@@ -44,6 +45,12 @@ PR_QUERY = """query($owner: String!, $name: String!, $number: Int!) {
       id number headRefOid state isDraft title body
       labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
       autoMergeRequest { enabledAt }
+      commits(last: 1) { nodes { commit { oid committedDate } } }
+      timelineItems(last: 20, itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT]) {
+        nodes {
+          ... on RemovedFromMergeQueueEvent { createdAt reason actor { login } }
+        }
+      }
     }
   }
 }"""
@@ -128,6 +135,36 @@ class GitHubArmer:
         if rows is None:
             return None
         return [str(r.get("filename")) for r in rows if r.get("status") == "removed"]
+
+    def _queue_ejection_refusal(self, repo: str, pr: int, head: str, node: Mapping[str, Any]) -> str:
+        """Why this unchanged head may not re-enter the queue that ejected it, or ``""``.
+
+        Pre: ``node`` was read by :data:`PR_QUERY`, so it carries ``commits`` and the
+        removal ``timelineItems``. A ``github-merge-queue`` ejection of this head is
+        normally the queue's own verdict on the head, and re-arming repeats it (#5012).
+        Post: a detected bot ejection of the unchanged head is recorded in the shared
+        ``arm-refusals.json`` ledger when one is configured, so every armer and the
+        shepherd agree even when one of them cannot read the live timeline. A ledger
+        row for exactly this head blocks the arm as well. No comments are fetched
+        here, so an owner retry authorisation recorded there is not consulted — this
+        path fails closed, and the retry is left to the shepherd pass.
+        """
+        commits = (node.get("commits") or {}).get("nodes") or []
+        last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
+        head_at = str((last.get("commit") or {}).get("committedDate") or "")
+        events = (node.get("timelineItems") or {}).get("nodes") or []
+        ejection = latest_bot_ejection(events, head_committed_at=head_at)
+        if ejection is not None:
+            automerge_guard.record_queue_ejection(
+                repo,
+                pr,
+                head_sha=head,
+                ejected_at=str(ejection["createdAt"]),
+                reason=str(ejection["reason"]),
+            )
+        return same_head_bot_ejection_stop(
+            events, (), head_committed_at=head_at
+        ) or automerge_guard.ledger_refusal_reason(repo, pr, head)
 
     def _standing_veto(self, repo: str, pr: int, head: str) -> str:
         """Why this head may not be armed over a reviewer's objection, or ``""``.
@@ -217,6 +254,9 @@ class GitHubArmer:
         veto = self._standing_veto(repo, pr, head)
         if veto:
             return ArmOutcome(False, veto)
+        ejection_stop = self._queue_ejection_refusal(repo, pr, head, node)
+        if ejection_stop:
+            return ArmOutcome(False, ejection_stop)
         removed = self._removed_files(repo, pr)
         lowered = {label.strip().lower() for label in labels or ()}
         if removed is None:

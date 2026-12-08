@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -29,7 +30,9 @@ from coordination.merge_shepherd import (
     evaluate_pr_shepherd_eligibility,
     get_auto_merge_flag,
     has_deterministic_failure_or_unauthorized_requeue,
+    latest_bot_ejection,
     rank_candidates_for_shepherding,
+    same_head_bot_ejection_stop,
 )
 from coordination.merge_shepherd_admission import (
     eligibility_event,
@@ -66,6 +69,14 @@ from coordination.merge_shepherd_requeue import (
 )
 from coordination.subq_snap_shadow import observe_pr as observe_subq_snap
 from priorities.directives import get_directives
+
+# Production and the tests import this module with only backend/ on sys.path; the
+# repo-root scripts package needs this explicit shim (staff_pr_hygiene.py precedent).
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from scripts import automerge_guard  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -214,6 +225,7 @@ _OPEN_PR_NODE_SELECTION = """        number
             ... on RemovedFromMergeQueueEvent {
               createdAt
               reason
+              actor { login }
               beforeCommit { oid }
             }
           }
@@ -1394,6 +1406,25 @@ def plan_repo_pass(
         if gate.action != ShepherdAction.AUTO_ARM:
             if gate.action == ShepherdAction.SKIP:
                 skip_rows.append(_skip_row_from_gate(repo, number, gate))
+            continue
+        timeline_events = (node.get("timelineItems") or {}).get("nodes") or []
+        ejection = latest_bot_ejection(timeline_events, head_committed_at=cand.head_committed_at)
+        if ejection is not None:
+            automerge_guard.record_queue_ejection(
+                repo,
+                number,
+                head_sha=head,
+                ejected_at=str(ejection["createdAt"]),
+                reason=str(ejection["reason"]),
+            )
+        stop = same_head_bot_ejection_stop(
+            timeline_events, node_comments, head_committed_at=cand.head_committed_at
+        ) or automerge_guard.ledger_refusal_reason(repo, number, head)
+        if stop:
+            decision_event["eligible"] = False
+            decision_event["action"] = "skip"
+            decision_event["reason"] = stop
+            skip_rows.append({"repo": repo, "pr": number, "reason": stop})
             continue
         eligibility_by_pr[number] = "reviewed"
         candidates.append(cand)
