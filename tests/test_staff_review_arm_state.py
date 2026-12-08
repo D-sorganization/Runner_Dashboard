@@ -275,3 +275,27 @@ def test_ledger_review_passes_track_effective_approve_at_head(tmp_path: Path) ->
     assert ledger.review_passes("Tools", 7, head) == ()
     ledger.override("Tools", 7, head, operator="dieter", reason="cleared")
     assert ledger.review_passes("Tools", 7, head) == ()  # an override never supplies an approval
+
+
+# --- #4888: distinct standing providers for the playbook shadow ---
+
+
+def test_approved_providers_lists_distinct_families_at_the_exact_head(ledger: Ledger) -> None:
+    ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "codex", "run-1", "sol", summary="ok a.py:1"))
+    ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "claude", "run-2", "opus", summary="ok a.py:2"))
+    ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "codex", "run-3", "sol", summary="ok a.py:3"))
+    assert ledger.approved_providers("Tools", 7, HEAD) == ("codex", "claude")
+    assert ledger.approved_providers("Tools", 7, NEW) == ()
+
+
+def test_approved_providers_treats_a_changes_without_blocking_as_an_approve(ledger: Ledger) -> None:
+    ledger.ingest(Verdict("Tools", 7, HEAD, "changes", "claude", "run-1", "opus", summary="ok a.py:1"))
+    assert ledger.approved_providers("Tools", 7, HEAD) == ("claude",)
+
+
+def test_approved_providers_is_empty_after_a_sticky_block_or_override(ledger: Ledger) -> None:
+    ledger.ingest(Verdict("Tools", 7, HEAD, "approve", "codex", "run-1", "sol", summary="ok a.py:1"))
+    ledger.mark_blocked("Tools", 7, HEAD, why="objection")
+    assert ledger.approved_providers("Tools", 7, HEAD) == ()
+    ledger.override("Tools", 7, HEAD, operator="dieter", reason="cleared")
+    assert ledger.approved_providers("Tools", 7, HEAD) == ()

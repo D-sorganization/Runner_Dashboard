@@ -9,7 +9,8 @@ from unittest.mock import Mock
 
 from staff.review_arm.armer import ArmOutcome
 from staff.review_arm.ledger import Ledger
-from staff.review_arm.policy import Candidate, LiveHead
+from staff.review_arm.playbook_shadow import ShadowComparison
+from staff.review_arm.policy import Candidate, Decision, LiveHead
 from staff.review_arm.processor import VerdictProcessor
 from staff.review_arm.service import ReviewArmService
 from staff.review_arm.verdicts import RunOutcome
@@ -299,3 +300,75 @@ def test_settings_reject_out_of_range_knobs() -> None:
     for env in ({"RD_REVIEW_ARM_STALL_MINUTES": "0"}, {"RD_REVIEW_ARM_MAX_DISPATCH": "-1"}):
         with pytest.raises(ValueError):
             Settings.from_env(env, machine="hub-a")
+
+
+# --- #4888: observation-only playbook shadow beside the arm decision ---
+
+
+def _comparison(*, agrees: bool) -> ShadowComparison:
+    return ShadowComparison(
+        tier="normal",
+        classes=(),
+        playbook_action="merge" if agrees else "review",
+        playbook_reason="normal_one_pass" if agrees else "normal_needs_review",
+        playbook_needed=0 if agrees else 1,
+        policy_action="arm",
+        policy_reason="approved",
+        agrees=agrees,
+    )
+
+
+def test_shadow_is_consulted_only_for_arm_decisions() -> None:
+    port = Mock()
+    port.candidates.return_value = [candidate(), candidate(43, approved=True)]
+    seen: list[tuple[int, str]] = []
+
+    def shadow(c: Candidate, decision: Decision) -> ShadowComparison | None:
+        seen.append((c.pr, decision.action))
+        return None
+
+    service = ReviewArmService(port, enabled=True, dry_run=True, shadow=shadow)
+    service.cycle()
+    assert seen == [(43, "arm")]
+    assert service.status()["counts"]["shadow_unavailable"] == 1
+
+
+def test_shadow_agreement_is_counted_and_journalled() -> None:
+    port = Mock()
+    port.candidates.return_value = [candidate(43, approved=True)]
+    service = ReviewArmService(port, enabled=True, dry_run=True, shadow=lambda _c, _d: _comparison(agrees=True))
+    service.cycle()
+    counts = service.status()["counts"]
+    assert counts["shadow_agree"] == 1
+    assert "shadow_disagree" not in counts
+    note = next(d for d in service.status()["recent_decisions"] if d["event"] == "shadow")
+    assert (note["tier"], note["agrees"], note["playbook"], note["policy"]) == (
+        "normal",
+        True,
+        "merge:normal_one_pass",
+        "arm:approved",
+    )
+
+
+def test_shadow_disagreement_never_changes_the_arm_decision() -> None:
+    port = Mock()
+    port.candidates.return_value = [candidate(43, approved=True)]
+    port.refresh.side_effect = lambda c: c
+    service = ReviewArmService(port, enabled=True, dry_run=False, shadow=lambda _c, _d: _comparison(agrees=False))
+    service.cycle()
+    assert service.status()["counts"]["shadow_disagree"] == 1
+    assert port.arm.call_count == 1
+
+
+def test_shadow_failure_is_counted_and_the_arm_still_happens() -> None:
+    port = Mock()
+    port.candidates.return_value = [candidate(43, approved=True)]
+    port.refresh.side_effect = lambda c: c
+
+    def shadow(_c: Candidate, _d: Decision) -> ShadowComparison | None:
+        raise RuntimeError("ledger read failed")
+
+    service = ReviewArmService(port, enabled=True, dry_run=False, shadow=shadow)
+    service.cycle()
+    assert service.status()["counts"]["shadow_error"] == 1
+    assert port.arm.call_count == 1

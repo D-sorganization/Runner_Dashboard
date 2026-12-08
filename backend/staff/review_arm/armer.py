@@ -100,16 +100,34 @@ class GitHubArmer:
             title=str(node.get("title") or ""),
         )
 
-    def _removed_files(self, repo: str, pr: int) -> list[str] | None:
-        removed: list[str] = []
+    def _files(self, repo: str, pr: int) -> list[Mapping[str, Any]] | None:
+        """Every changed-file row, or ``None`` if the list is unreadable or truncated."""
+        rows_out: list[Mapping[str, Any]] = []
         for page in range(1, MAX_FILE_PAGES + 1):
             rows = self._rest_get(f"/repos/{self._owner}/{repo}/pulls/{pr}/files?per_page=100&page={page}")
             if not isinstance(rows, list):
                 return None
-            removed += [str(r.get("filename")) for r in rows if r.get("status") == "removed"]
+            rows_out += [r for r in rows if isinstance(r, Mapping)]
             if len(rows) < 100:
-                return removed
+                return rows_out
         return None
+
+    def file_paths(self, repo: str, pr: int) -> tuple[str, ...] | None:
+        """Changed file paths at the current head, or ``None`` when unavailable.
+
+        Observation only (playbook shadow): a partial or unreadable list stays
+        ``None`` so the caller fails closed instead of judging a truncated diff.
+        """
+        rows = self._files(repo, pr)
+        if rows is None:
+            return None
+        return tuple(str(r["filename"]) for r in rows if r.get("filename"))
+
+    def _removed_files(self, repo: str, pr: int) -> list[str] | None:
+        rows = self._files(repo, pr)
+        if rows is None:
+            return None
+        return [str(r.get("filename")) for r in rows if r.get("status") == "removed"]
 
     def _standing_veto(self, repo: str, pr: int, head: str) -> str:
         """Why this head may not be armed over a reviewer's objection, or ``""``.

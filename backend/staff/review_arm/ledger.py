@@ -142,6 +142,28 @@ class Ledger:
         model = str(data.get("model") or "")
         return (HeadReviewPass(pr=pr, head_sha=head, verdict="approve", recorded_at=row[1], reviewer_model=model),)
 
+    def approved_providers(self, repo: str, pr: int, head: str) -> tuple[str, ...]:
+        """Distinct providers with a standing approve at exactly ``head``.
+
+        Observation only (playbook shadow): the playbook counts provider *families*,
+        so callers get one entry per provider that approved this head. Post: empty
+        unless :meth:`state` reads ``head`` approved and unblocked, so a sticky block
+        or a same-head override is never reported as standing approval.
+        """
+        blocked, approved = self.state(repo, pr, head)
+        if blocked or not approved:
+            return ()
+        providers: list[str] = []
+        for kind, row_head, data in self._rows(repo, pr):
+            if kind != "verdict" or row_head != head:
+                continue
+            if data.get("blocking", 0) > 0 or data.get("effective") != "approve":
+                continue
+            provider = str(data.get("provider") or "")
+            if provider and provider not in providers:
+                providers.append(provider)
+        return tuple(providers)
+
     def approval_state(self, repo: str, pr: int, head: str, *, now: datetime | None = None) -> tuple[bool, bool, bool]:
         """(blocked, approved, approval_expired) at ``head``, with the armer's PASS TTL applied.
 
