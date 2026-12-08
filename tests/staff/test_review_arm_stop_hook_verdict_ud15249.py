@@ -249,13 +249,15 @@ def test_processor_ordinary_failed_or_partial_run_cannot_arm(ledger: Ledger, out
     assert ledger.pending_dispatches() == []
 
 
-def test_maybe_finalize_ordinary_failure_without_staff_result_publishes_nothing() -> None:
+def test_maybe_finalize_ordinary_failure_without_staff_result_publishes_only_the_abort_barrier() -> None:
+    """An aborted review must hold the head, not silently leave the stale PASS standing (#4992)."""
+
     class Store:
         def append_event(self, *_a: Any) -> None:
             raise AssertionError("no verdict event may be recorded without STAFF_RESULT")
 
     with (
-        patch("staff.independent_exact_head_verdict.fetch_pull_head_sha", return_value=HEAD) as head,
+        patch("staff.independent_exact_head_verdict.publish_review_aborted_barrier") as barrier,
         patch("staff.staff_github_pr_review.ensure_runner_dashboard_formal_approve") as approve,
         patch("staff.independent_exact_head_verdict.publish_independent_exact_head_verdict") as publish,
     ):
@@ -277,6 +279,8 @@ def test_maybe_finalize_ordinary_failure_without_staff_result_publishes_nothing(
         )
     approve.assert_not_called()
     publish.assert_not_called()
-    head.assert_not_called()
+    barrier.assert_called_once()
+    assert barrier.call_args.kwargs["failure_class"] == "provider_error"
+    assert barrier.call_args.kwargs["pr_number"] == _PR
     assert status == "failed"
     assert failure_class == "provider_error"

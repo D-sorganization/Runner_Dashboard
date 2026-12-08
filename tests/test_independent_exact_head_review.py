@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from itertools import permutations
 
+import pytest
+
 from shared_scripts.independent_exact_head_review import (
     INDEPENDENT_REVIEW_MARKER,
     RUNNER_DASHBOARD_BOT_LOGIN,
@@ -374,3 +376,132 @@ def test_quoted_marker_does_not_split_model_from_verdict_and_head() -> None:
     parsed = parse_independent_review_comment(f"relay prose\n\n{quoted}\n\n{appended}")
     assert parsed is not None
     assert (parsed.reviewer_model, parsed.verdict, parsed.head_sha) == (_REVIEWER, "PASS", _HEAD)
+
+
+def _abort_comment(
+    sha: str,
+    *,
+    created_at: str = "2026-11-10T07:45:00Z",
+    login: str = RUNNER_DASHBOARD_BOT_LOGIN,
+    failure_class: str = "submodule_init",
+) -> dict[str, str | dict[str, str]]:
+    """A code-reviewer run that could not review because infrastructure failed."""
+    body = (
+        f"### {INDEPENDENT_REVIEW_MARKER} — review aborted before a verdict\n\n"
+        f"- **Verdict:** **`REVIEW-ABORTED @{sha}`**\n"
+        f"- **Failure class:** `{failure_class}`\n"
+    )
+    return {"body": body, "created_at": created_at, "user": {"login": login}}
+
+
+def _barrier_hold(reviews: list[IndependentHeadReview], **context: str) -> list[str]:
+    return independent_review_hold_reason(reviews, head_sha=_HEAD, **context)
+
+
+def test_review_aborted_barrier_parses_as_its_own_verdict() -> None:
+    """It binds at its own head, holds there, and never becomes a standing veto."""
+    reviews = parse_issue_comments([_abort_comment(_HEAD)])
+    assert [(row.verdict, row.head_sha) for row in reviews] == [("REVIEW-ABORTED", _HEAD)]
+    assert _barrier_hold(reviews, author_model=_AUTHOR)
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD, author_model=_AUTHOR) is None
+
+
+@pytest.mark.parametrize("author_model", ["", _AUTHOR])
+def test_review_aborted_barrier_holds_whatever_is_known_about_the_author(author_model: str) -> None:
+    reasons = _barrier_hold(parse_issue_comments([_abort_comment(_HEAD)]), author_model=author_model)
+    assert reasons and "REVIEW-ABORTED" in reasons[0]
+
+
+@pytest.mark.parametrize(
+    "comments",
+    [
+        # The fail-open (#4992): a stale PASS recorded before an infra abort armed the PR.
+        [("PASS", "2026-11-10T07:00:00Z"), ("ABORT", "2026-11-10T07:45:00Z")],
+        # A later abort re-imposes a barrier an earlier PASS had cleared.
+        [
+            ("ABORT", "2026-11-10T07:45:00Z"),
+            ("PASS", "2026-11-10T08:30:00Z"),
+            ("ABORT", "2026-11-10T09:15:00Z"),
+        ],
+    ],
+)
+def test_a_barrier_holds_over_a_stale_or_already_cleared_pass(comments: list[tuple[str, str]]) -> None:
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_HEAD, created_at=stamp)
+            if kind == "ABORT"
+            else _independent_comment("PASS", _HEAD, created_at=stamp)
+            for kind, stamp in comments
+        ]
+    )
+    reasons = _barrier_hold(reviews, author_model=_AUTHOR)
+    assert reasons and "REVIEW-ABORTED" in reasons[0]
+
+
+def test_an_unparseable_abort_timestamp_fails_closed() -> None:
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_HEAD, created_at=""),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:30:00Z"),
+        ]
+    )
+    assert _barrier_hold(reviews, author_model=_AUTHOR)
+
+
+def test_a_pass_at_the_same_instant_does_not_clear_the_barrier() -> None:
+    stamp = "2026-11-10T07:45:00Z"
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_HEAD, created_at=stamp),
+            _independent_comment("PASS", _HEAD, created_at=stamp),
+        ]
+    )
+    assert _barrier_hold(reviews, author_model=_AUTHOR)
+
+
+def test_an_abort_at_another_head_does_not_hold_the_current_head() -> None:
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_OLD_HEAD),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:30:00Z"),
+        ]
+    )
+    assert _barrier_hold(reviews, author_model=_AUTHOR) == []
+
+
+@pytest.mark.parametrize(
+    ("author_model", "author_login", "login", "reviewer"),
+    [
+        (_AUTHOR, "", RUNNER_DASHBOARD_BOT_LOGIN, _REVIEWER),
+        ("", "d-sorgcodexagent[bot]", "d-sorgclaudeagent[bot]", "claude-opus-4-5"),
+    ],
+)
+def test_a_strictly_later_independent_pass_clears_the_barrier(
+    author_model: str, author_login: str, login: str, reviewer: str
+) -> None:
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_HEAD, created_at="2026-11-10T07:45:00Z"),
+            _independent_comment(
+                "PASS", _HEAD, created_at="2026-11-10T08:30:00Z", login=login, reviewer=reviewer
+            ),
+        ]
+    )
+    assert _barrier_hold(reviews, author_model=author_model, author_login=author_login) == []
+
+
+def test_same_provider_lane_pass_does_not_clear_the_barrier() -> None:
+    reviews = parse_issue_comments(
+        [
+            _abort_comment(_HEAD, created_at="2026-11-10T07:45:00Z"),
+            _independent_comment(
+                "PASS",
+                _HEAD,
+                created_at="2026-11-10T08:30:00Z",
+                login="d-sorgcodexagent[bot]",
+                reviewer="gpt-6.1-sol",
+            ),
+        ]
+    )
+    reasons = _barrier_hold(reviews, author_model="", author_login="d-sorgcodexagent[bot]")
+    assert reasons and "REVIEW-ABORTED" in reasons[0]

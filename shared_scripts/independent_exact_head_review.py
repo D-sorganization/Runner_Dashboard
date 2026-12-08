@@ -57,9 +57,13 @@ ACCEPT_VERDICT = "PASS"
 VETO_VERDICTS = frozenset({"FIX-NEEDED", "BLOCKED"})
 #: A rejecting reviewer's own retraction; it retires their veto and approves nothing.
 WITHDRAWN_VERDICT = "WITHDRAWN"
+#: An infrastructure abort: the required review never ran, so the head stays unreviewed (#4992).
+#: Deliberately *not* a veto: a barrier is a fact about the run, not a reviewer objection, and a
+#: strictly later independent PASS at the same head is a genuine re-review that clears it.
+REVIEW_ABORTED_VERDICT = "REVIEW-ABORTED"
 
 _VERDICT_AT_SHA = re.compile(
-    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    r"(?P<verdict>REVIEW-ABORTED|FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
     re.IGNORECASE,
 )
 #: Structured backend verdict line, mirroring ``staff.review.parse_review_verdict``.
@@ -870,6 +874,73 @@ def _unbound_fix_needed_reasons(
     return reasons
 
 
+def _pass_clears_review_abort_barrier(
+    row: IndependentHeadReview,
+    *,
+    author_model: str,
+    author_login: str,
+) -> bool:
+    """Whether ``row`` is an independent re-review able to clear an abort barrier (#4992).
+
+    Mirrors :func:`latest_independent_verdict_record_at_head`; with no author model only a
+    fleet App PASS other than the author's own binds (#4954).
+    """
+    if author_model:
+        return verdict_is_independent(row, author_model) and not reviewer_is_same_provider_lane(
+            row.reviewer_login, author_model
+        )
+    return non_author_pass_for_unknown_author(row, author_login)
+
+
+def _format_review_abort_reason(head_sha: str, row: IndependentHeadReview) -> str:
+    base = (
+        f"independent exact-head review is {REVIEW_ABORTED_VERDICT} at {head_sha}: "
+        "the required review did not run, so the head is unreviewed"
+    )
+    ref = row.source_id or row.html_url
+    return f"{base} (source {ref})" if ref else base
+
+
+def _review_abort_barrier_reason(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str,
+) -> str | None:
+    """Hold reason for an abort at ``head_sha``, or ``None`` once re-reviewed.
+
+    Fail closed on a missing timestamp. Clearing needs a PASS at the same head *strictly*
+    later than the newest abort, so the #4992 fail-open (a stale approval surviving a
+    failed re-review) never releases the head.
+    """
+    aborts = [
+        row
+        for row in reviews
+        if row.verdict == REVIEW_ABORTED_VERDICT and head_sha_matches(row.head_sha, head_sha)
+    ]
+    if not aborts:
+        return None
+    newest_abort = max(aborts, key=lambda row: row.created_at or "")
+    abort_stamp = _parse_stamp(newest_abort.created_at)
+    if abort_stamp is None or any(_parse_stamp(row.created_at) is None for row in aborts):
+        return _format_review_abort_reason(head_sha, newest_abort)
+    later_passes = [
+        row
+        for row in reviews
+        if row.verdict == ACCEPT_VERDICT
+        and head_sha_matches(row.head_sha, head_sha)
+        and _pass_clears_review_abort_barrier(
+            row, author_model=author_model, author_login=author_login
+        )
+        and (stamp := _parse_stamp(row.created_at)) is not None
+        and stamp > abort_stamp
+    ]
+    if later_passes:
+        return None
+    return _format_review_abort_reason(head_sha, newest_abort)
+
+
 def independent_review_hold_reason(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -896,6 +967,12 @@ def independent_review_hold_reason(
     if not head_sha:
         return ["PR head SHA is unknown; independent exact-head review cannot be verified"]
     unbound = _unbound_fix_needed_reasons(reviews, head_sha=head_sha, author_model=author_model, known_shas=known_shas)
+    # An abort at this head outranks any earlier PASS (#4992): the head was never re-reviewed.
+    barrier = _review_abort_barrier_reason(
+        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+    )
+    if barrier:
+        return [barrier] + unbound
     if not author_model:
         veto = unresolved_veto_at_head(reviews, head_sha=head_sha)
         if veto is not None:

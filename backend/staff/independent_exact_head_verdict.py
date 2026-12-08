@@ -214,6 +214,81 @@ def build_independent_verdict_comment_body(
     )
 
 
+def build_review_aborted_barrier_body(*, head_sha: str, failure_class: str, error: str = "") -> str:
+    """Body of the barrier comment for a review that died before a verdict (#4992).
+
+    The shared parser binds ``REVIEW-ABORTED @head_sha``, so it reads as a barrier, not an approval.
+    """
+    sha = head_sha.strip().lower()
+    klass = failure_class.strip() or "unknown"
+    lines = [
+        f"### {INDEPENDENT_REVIEW_MARKER} — review aborted before a verdict",
+        "",
+        f"- **Verdict:** **`REVIEW-ABORTED @{sha}`**",
+        f"- **Failure class:** `{klass}`",
+    ]
+    detail = " ".join(str(error or "").split())[:400]
+    if detail:
+        lines.append(f"- **Error:** `{detail}`")
+    lines.extend(
+        [
+            "",
+            "The required review did not run, so this head stays unreviewed even if a verdict "
+            "was recorded here earlier. A strictly later independent verdict at this head clears "
+            "the barrier; a push moves the head and needs a fresh review.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def publish_review_aborted_barrier(
+    *, repo: str, pr_number: int | None, failure_class: str, error: str = ""
+) -> bool:
+    """Best-effort barrier publication for an aborted review; never raises (#4992).
+
+    Post: ``True`` only when a barrier comment for the current head was posted *and* read
+    back. Any failure is logged and returns ``False``: the run already failed, and this
+    guard must never turn that into a second, louder failure.
+    """
+    if pr_number is None:
+        return False
+    try:
+        slug = _repo_slug(repo)
+        full_repo = f"{ORG}/{slug}"
+        head_sha = fetch_pull_head_sha(repo, int(pr_number))
+        body = build_review_aborted_barrier_body(
+            head_sha=head_sha, failure_class=failure_class, error=error
+        )
+        cred = mint_runner_dashboard_verdict_token(repo)
+        comment_id = post_pr_comment(
+            full_repo=full_repo, pr_number=int(pr_number), body=body, token=cred.token
+        )
+        confirm_verdict_comment_published(
+            full_repo=full_repo,
+            comment_id=comment_id,
+            verdict="REVIEW-ABORTED",
+            head_sha=head_sha,
+            token=cred.token,
+        )
+    except Exception as exc:  # noqa: BLE001 - a barrier is best effort and must not fail the run
+        log.warning(
+            "Review-aborted barrier for %s#%s (%s) not published: %s",
+            repo,
+            pr_number,
+            failure_class,
+            exc,
+        )
+        return False
+    log.info(
+        "Published review-aborted barrier for %s#%s at %s (%s)",
+        full_repo,
+        pr_number,
+        head_sha[:7],
+        failure_class,
+    )
+    return True
+
+
 def _github_headers(token: str) -> dict[str, str]:
     return {
         "Authorization": f"Bearer {token}",
