@@ -103,6 +103,38 @@ def test_antigravity_denied_on_restricted_repos() -> None:
     assert not is_antigravity_restricted_repo("Runner_Dashboard")
 
 
+def test_fleet_watch_chain_includes_antigravity_fallback() -> None:
+    """#5004: codex quota + claude OAuth exhaustion left fleet-watch with no usable provider."""
+    from staff.role_provider_chains import approved_chain_for_role
+
+    chain = approved_chain_for_role("fleet-watch")
+    assert chain is not None
+    assert "antigravity" in chain, f"fleet-watch must reach antigravity, got {chain}"
+    assert chain[0] == "codex", "fleet-watch keeps codex primary (#4689)"
+
+
+def _legacy_fleet_watch_spec() -> object:
+    """Repository_Management-style YAML: legacy triple, no explicit failover_chain."""
+    return parse_role(
+        enrich_role_provider_policy(
+            {"name": "fleet-watch", "title": "Fleet Watch", "providers": ["codex", "claude", "cursor-agent"]}
+        ),
+        "fleet-watch.yml",
+    )
+
+
+def test_fleet_watch_resolves_antigravity_on_unrestricted_repo() -> None:
+    """Non-restricted repo (``Tools``) must keep antigravity in the resolved chain."""
+    resolved = resolve_failover_chain(_legacy_fleet_watch_spec(), repo="Tools")
+    assert "antigravity" in [s.provider for s in resolved]
+
+
+def test_fleet_watch_drops_antigravity_on_restricted_repo() -> None:
+    """The #5004 fallback must still respect the antigravity repo restriction."""
+    resolved = resolve_failover_chain(_legacy_fleet_watch_spec(), repo="Repository_Management")
+    assert "antigravity" not in [s.provider for s in resolved]
+
+
 def test_resolve_chain_drops_antigravity_for_gasification() -> None:
     role = parse_role(
         {
