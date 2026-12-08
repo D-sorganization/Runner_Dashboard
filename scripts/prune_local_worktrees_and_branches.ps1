@@ -447,6 +447,14 @@ function Invoke-FixtureOrRepoRootPrune {
         if ($Item.PSObject.Properties.Name -contains "unreadable") { $unreadable = [bool]$Item.unreadable }
         $kind = "branch"
         if ($Item.PSObject.Properties.Name -contains "kind") { $kind = [string]$Item.kind }
+        $prMerged = $false
+        if ($Item.PSObject.Properties.Name -contains "pr_merged") { $prMerged = [bool]$Item.pr_merged }
+        $trackingGone = $false
+        if ($Item.PSObject.Properties.Name -contains "tracking_gone") { $trackingGone = [bool]$Item.tracking_gone }
+        $hasUnpushed = $false
+        if ($Item.PSObject.Properties.Name -contains "has_unpushed") { $hasUnpushed = [bool]$Item.has_unpushed }
+        $checkedOutInWorktree = $false
+        if ($Item.PSObject.Properties.Name -contains "checked_out_in_worktree") { $checkedOutInWorktree = [bool]$Item.checked_out_in_worktree }
         $reason = "young"
         $action = "keep"
         if ($repo -eq "Brick") { # pragma: allowlist private-topology
@@ -463,6 +471,20 @@ function Invoke-FixtureOrRepoRootPrune {
         }
         elseif ($pidAlive) {
             $reason = "active_pid"
+        }
+        elseif ($checkedOutInWorktree) {
+            $reason = "checked_out"
+        }
+        elseif ($trackingGone -and $hasUnpushed) {
+            $reason = "unpushed_work"
+        }
+        elseif ($prMerged) {
+            $action = "delete_force"
+            $reason = "pr_merged"
+        }
+        elseif ($trackingGone -and -not $hasUnpushed) {
+            $action = "delete_force"
+            $reason = "tracking_gone"
         }
         elseif ($merged) {
             $action = "delete"
@@ -563,13 +585,16 @@ function Invoke-FixtureOrRepoRootPrune {
 
     function Invoke-LocalPruneRemoval {
         param($Decision, [string]$Root)
+        $force = $Decision.action -eq "delete_force"
         if ($Decision.kind -eq "worktree") {
             if ([string]::IsNullOrWhiteSpace([string]$Decision.path)) { return "worktree path missing for $($Decision.name)" }
-            $removed = Invoke-Git -Repo $Root -GitArgs @("worktree", "remove", "--", [string]$Decision.path)
+            $wtArgs = if ($force) { @("worktree", "remove", "--force", "--", [string]$Decision.path) } else { @("worktree", "remove", "--", [string]$Decision.path) }
+            $removed = Invoke-Git -Repo $Root -GitArgs $wtArgs
             if ($removed.Code -ne 0) { return "worktree remove failed for $($Decision.name)" }
             return $null
         }
-        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", "-d", "--", [string]$Decision.name)
+        $branchFlag = if ($force) { "-D" } else { "-d" }
+        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", $branchFlag, "--", [string]$Decision.name)
         if ($deleted.Code -ne 0) { return "branch delete failed for $($Decision.name)" }
         return $null
     }
@@ -595,7 +620,7 @@ function Invoke-FixtureOrRepoRootPrune {
     foreach ($item in $items) {
         $decision = Get-LocalPruneDecision -Item $item
         $decisions += $decision
-        if ($Apply -and $decision.action -eq "delete") {
+        if ($Apply -and ($decision.action -eq "delete" -or $decision.action -eq "delete_force")) {
             if (-not $FixturePath) {
                 $root = @($RepoRoot) | Where-Object { (Split-Path -Leaf $_) -eq $decision.repo } | Select-Object -First 1
                 if ($root) {

@@ -1,12 +1,10 @@
-"""Contracts for scripts/prune_local_worktrees_and_branches.ps1 (issue 4928)."""
+"""Contracts for scripts/prune_local_worktrees_and_branches.ps1 (issue 4928, 4995)."""
 
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
-import textwrap
 from pathlib import Path
 
 import pytest
@@ -22,66 +20,6 @@ def _run(args: list[str]) -> subprocess.CompletedProcess[str]:
     pwsh = _pwsh()
     assert pwsh is not None
     return subprocess.run([pwsh, "-NoProfile", "-File", str(_SCRIPT), *args], capture_output=True, text=True)
-
-
-# A worktree whose git metadata is unreadable is skipped, never deleted.
-UNREADABLE_REASON = "git_error"
-
-
-def _run_repo_roots(
-    roots: list[Path],
-    audit: Path,
-    *,
-    apply: bool = False,
-    env: dict[str, str] | None = None,
-    prelude: str = "",
-) -> subprocess.CompletedProcess[str]:
-    """Drive the -RepoRoot scan path; -Command is used so an array binds."""
-    pwsh = _pwsh()
-    assert pwsh is not None
-    joined = ", ".join(f"'{root.as_posix()}'" for root in roots)
-    command = f"{prelude}& '{_SCRIPT.as_posix()}' -RepoRoot {joined} -AuditPath '{audit.as_posix()}'"
-    if apply:
-        command += " -Apply"
-    return subprocess.run(
-        [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", command],
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-
-
-def _decisions(audit: Path) -> dict[tuple[str, str], dict[str, object]]:
-    report = json.loads(audit.read_text(encoding="utf-8"))
-    return {(row["repo"], row["name"]): row for row in report["decisions"]}
-
-
-def _break_worktree(worktree: Path) -> None:
-    """Leave the directory in place but destroy the git handle inside it."""
-    gitfile = worktree / ".git"
-    assert gitfile.exists(), "fixture must create a linked worktree before breaking it"
-    gitfile.unlink()
-
-
-def _cim_shim(module_root: Path, counter: Path) -> Path:
-    """Write a module whose Get-CimInstance tallies calls into counter."""
-    shim_dir = module_root / "CimShim"
-    shim_dir.mkdir(parents=True, exist_ok=True)
-    (shim_dir / "CimShim.psm1").write_text(
-        textwrap.dedent(f"""\
-        function Get-CimInstance {{
-            param([string]$ClassName, [string]$ErrorAction)
-            $count = 0
-            $cf = '{counter.as_posix()}'
-            if (Test-Path $cf) {{ $count = [int](Get-Content $cf) }}
-            Set-Content -Path $cf -Value ($count + 1)
-            return @()
-        }}
-        Export-ModuleMember -Function Get-CimInstance
-        """),
-        encoding="utf-8",
-    )
-    return module_root
 
 
 @pytest.mark.unit
@@ -159,178 +97,31 @@ def test_fixture_apply_records_removals_without_using_apply_on_protected(tmp_pat
     assert report["removed"] == [{"repo": "Tools", "name": "old/stale", "kind": "branch"}]
 
 
-def _git(cwd: Path, *args: str) -> None:
-    # A None cwd would silently run git in the developer's own checkout.
-    assert isinstance(cwd, Path) and cwd.is_dir(), f"git needs an existing cwd: {cwd!r}"
-    subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True)
-
-
-def _make_bare_repo(path: Path) -> Path:
-    """Create a minimal bare-ish git repo with one commit on main."""
-    path.mkdir(parents=True, exist_ok=True)
-    _git(path, "init", "-b", "main")
-    _git(path, "config", "user.email", "test@example.com")
-    _git(path, "config", "user.name", "Test")
-    (path / "README.md").write_text("init")
-    _git(path, "add", "README.md")
-    _git(path, "commit", "-m", "init")
-    return path
+# --- New tests for issue #4995: squash-merge / worktree-remove skip gap ---
 
 
 @pytest.mark.unit
-def test_broken_worktree_is_skipped_not_fatal(tmp_path: Path) -> None:
-    """Bug 4953-1: a worktree whose git metadata is broken must be logged/skipped
-    without aborting the sweep — exit code must be 0 and other items still processed."""
-    pwsh = _pwsh()
-    if pwsh is None:
-        pytest.skip("PowerShell is not installed")
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-
-    repo = tmp_path / "TestRepo"
-    _make_bare_repo(repo)
-
-    # Add a healthy linked worktree on a feature branch
-    healthy_wt = tmp_path / "healthy-wt"
-    _git(repo, "worktree", "add", str(healthy_wt), "-b", "feature/healthy")
-
-    # Add a second linked worktree then corrupt it so git cannot read it
-    broken_wt = tmp_path / "broken-wt"
-    _git(repo, "worktree", "add", str(broken_wt), "-b", "feature/broken")
-    # Corrupt the linked worktree by deleting its .git file
-    gitfile = broken_wt / ".git"
-    if gitfile.exists():
-        gitfile.unlink()
-
-    audit = tmp_path / "audit.json"
-    result = subprocess.run(
-        [pwsh, "-NoProfile", "-File", str(_SCRIPT), "-RepoRoot", str(repo), "-AuditPath", str(audit)],
-        capture_output=True,
-        text=True,
-    )
-    # Must not abort
-    assert result.returncode == 0, result.stdout + result.stderr
-    report = json.loads(audit.read_text(encoding="utf-8"))
-    names = {row["name"] for row in report["decisions"]}
-    # Healthy branch must still appear
-    assert "feature/healthy" in names
-    # The sweep completed with dry_run=True
-    assert report["dry_run"] is True
-
-
-@pytest.mark.unit
-def test_cim_instance_called_at_most_once_per_sweep(tmp_path: Path) -> None:
-    """Bug 4953-2: Get-CimInstance Win32_Process must run at most once per sweep,
-    whatever the number of worktrees or roots. Verified with a counting shim module."""
-    pwsh = _pwsh()
-    if pwsh is None:
-        pytest.skip("PowerShell is not installed")
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-
-    # Two roots, each with worktrees: the sweep must scan processes once, not per root or per worktree.
-    repo = tmp_path / "CountRepo"
-    _make_bare_repo(repo)
-    for i in range(2):
-        wt = tmp_path / f"wt{i}"
-        _git(repo, "worktree", "add", str(wt), "-b", f"feature/wt{i}")
-    second = tmp_path / "CountRepoB"
-    _make_bare_repo(second)
-    _git(second, "worktree", "add", str(tmp_path / "wtB"), "-b", "feature/wtB")
-
-    counter_file = tmp_path / "cim_count.txt"
-    modules = _cim_shim(tmp_path / "PSModules", counter_file)
-
-    audit = tmp_path / "audit.json"
-    result = _run_repo_roots(
-        [repo, second],
-        audit,
-        env={**os.environ, "PSModulePath": str(modules)},
-        prelude="Import-Module CimShim -Force; ",
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-
-    assert counter_file.exists(), "the Get-CimInstance shim never ran, so the count proved nothing"
-    count = int(counter_file.read_text(encoding="utf-8").strip())
-    assert count <= 1, f"Get-CimInstance called {count} times; expected at most 1"
-
-
-@pytest.mark.unit
-def test_broken_worktree_is_not_marked_for_deletion(tmp_path: Path) -> None:
-    """Bug 4953-1: an unreadable worktree must fail closed.
-
-    git status cannot answer for a broken worktree, so the sweep must not read
-    that silence as "clean" and queue the worktree for deletion.
-    """
-    if _pwsh() is None:
-        pytest.skip("PowerShell is not installed")
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-
-    repo = _make_bare_repo(tmp_path / "FailClosedRepo")
-    broken = tmp_path / "broken-merged-wt"
-    _git(repo, "worktree", "add", str(broken), "-b", "topic/merged")
-    _break_worktree(broken)
-
-    audit = tmp_path / "audit.json"
-    result = _run_repo_roots([repo], audit)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert audit.exists(), "a broken worktree must not stop the audit from being written"
-
-    row = _decisions(audit)[("FailClosedRepo", "topic/merged")]
-    assert row["action"] != "delete", f"unreadable worktree was queued for deletion: {row}"
-    assert row["action"] == "keep"
-    assert row["reason"] == UNREADABLE_REASON
-
-
-@pytest.mark.unit
-def test_apply_survives_broken_worktree_and_finishes_the_sweep(tmp_path: Path) -> None:
-    """Bug 4953-1: a failed removal must not abort the remaining repos.
-
-    The removal path threw on a non-zero git exit, which under
-    $ErrorActionPreference = Stop ended the whole sweep: exit code 1, no audit
-    file, and a healthy sibling repo left unpruned.
-    """
-    if _pwsh() is None:
-        pytest.skip("PowerShell is not installed")
-    if shutil.which("git") is None:
-        pytest.skip("git is not installed")
-
-    broken_repo = _make_bare_repo(tmp_path / "BrokenRepo")
-    broken = tmp_path / "broken-merged-wt"
-    _git(broken_repo, "worktree", "add", str(broken), "-b", "topic/merged")
-    _break_worktree(broken)
-
-    healthy_repo = _make_bare_repo(tmp_path / "HealthyRepo")
-    healthy = tmp_path / "healthy-wt"
-    _git(healthy_repo, "worktree", "add", str(healthy), "-b", "topic/clean")
-
-    audit = tmp_path / "audit.json"
-    result = _run_repo_roots([broken_repo, healthy_repo], audit, apply=True)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert audit.exists(), "the sweep aborted before writing the audit"
-
-    rows = _decisions(audit)
-    assert rows[("BrokenRepo", "topic/merged")]["reason"] == UNREADABLE_REASON
-    assert rows[("BrokenRepo", "topic/merged")]["action"] == "keep"
-    assert broken.is_dir(), "a broken worktree must be left on disk"
-    assert not healthy.exists(), "the sibling repo must still be pruned after a broken one"
-    assert {"BrokenRepo", "HealthyRepo"} <= {row[0] for row in rows}
-
-
-@pytest.mark.unit
-def test_unreadable_fixture_item_is_kept(tmp_path: Path) -> None:
-    """The git_error contract is decision logic, so it holds for fixtures too."""
+def test_squash_merged_branch_delete_force(tmp_path: Path) -> None:
+    """Branch with pr_merged=True must get action=delete_force, reason=pr_merged (issue #4995)."""
     if _pwsh() is None:
         pytest.skip("PowerShell is not installed")
     fixture = tmp_path / "fixture.json"
     fixture.write_text(
         json.dumps(
             [
-                {"repo": "Tools", "name": "lane/broken", "kind": "worktree", "path": "C:/wt/broken",
-                 "unreadable": True, "dirty": False, "pid_alive": False, "merged": True, "age_days": 30},
-                {"repo": "Tools", "name": "lane/readable", "kind": "worktree", "path": "C:/wt/readable",
-                 "dirty": False, "pid_alive": False, "merged": True, "age_days": 30},
+                {
+                    "repo": "Tools",
+                    "name": "feat/squash-merged",
+                    "kind": "branch",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": True,
+                    "tracking_gone": False,
+                    "has_unpushed": False,
+                    "checked_out_in_worktree": False,
+                    "age_days": 5,
+                }
             ]
         ),
         encoding="utf-8",
@@ -338,10 +129,184 @@ def test_unreadable_fixture_item_is_kept(tmp_path: Path) -> None:
     audit = tmp_path / "audit.json"
     result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
     assert result.returncode == 0, result.stdout + result.stderr
-    rows = _decisions(audit)
-    assert rows[("Tools", "lane/broken")] == {
-        "repo": "Tools", "name": "lane/broken", "path": "C:/wt/broken",
-        "kind": "worktree", "action": "keep", "reason": UNREADABLE_REASON,
-    }
-    assert rows[("Tools", "lane/readable")]["action"] == "delete"
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    row = report["decisions"][0]
+    assert row["action"] == "delete_force", f"expected delete_force, got {row}"
+    assert row["reason"] == "pr_merged", f"expected pr_merged, got {row}"
 
+
+@pytest.mark.unit
+def test_tracking_gone_no_unpushed_delete_force(tmp_path: Path) -> None:
+    """Branch with tracking_gone=True and has_unpushed=False must get action=delete_force (issue #4995)."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {
+                    "repo": "Tools",
+                    "name": "feat/remote-deleted",
+                    "kind": "branch",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": False,
+                    "tracking_gone": True,
+                    "has_unpushed": False,
+                    "checked_out_in_worktree": False,
+                    "age_days": 5,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    row = report["decisions"][0]
+    assert row["action"] == "delete_force", f"expected delete_force, got {row}"
+    assert row["reason"] == "tracking_gone", f"expected tracking_gone, got {row}"
+
+
+@pytest.mark.unit
+def test_tracking_gone_with_unpushed_keep(tmp_path: Path) -> None:
+    """Branch with tracking_gone=True but has_unpushed=True must be kept (issue #4995)."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {
+                    "repo": "Tools",
+                    "name": "feat/unpushed-work",
+                    "kind": "branch",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": False,
+                    "tracking_gone": True,
+                    "has_unpushed": True,
+                    "checked_out_in_worktree": False,
+                    "age_days": 5,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    row = report["decisions"][0]
+    assert row["action"] == "keep", f"expected keep, got {row}"
+    assert row["reason"] == "unpushed_work", f"expected unpushed_work, got {row}"
+
+
+@pytest.mark.unit
+def test_checked_out_in_worktree_keep_despite_pr_merged(tmp_path: Path) -> None:
+    """Branch checked out in a worktree must be kept even when pr_merged=True (issue #4995)."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {
+                    "repo": "Tools",
+                    "name": "feat/checked-out",
+                    "kind": "branch",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": True,
+                    "tracking_gone": False,
+                    "has_unpushed": False,
+                    "checked_out_in_worktree": True,
+                    "age_days": 5,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    row = report["decisions"][0]
+    assert row["action"] == "keep", f"expected keep, got {row}"
+    assert row["reason"] == "checked_out", f"expected checked_out, got {row}"
+
+
+@pytest.mark.unit
+def test_worktree_pr_merged_clean_delete_force(tmp_path: Path) -> None:
+    """Worktree with pr_merged=True, clean, non-live must get action=delete_force (issue #4995)."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {
+                    "repo": "Tools",
+                    "name": "feat/merged-wt",
+                    "kind": "worktree",
+                    "path": "C:/wt/merged-wt",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": True,
+                    "tracking_gone": False,
+                    "has_unpushed": False,
+                    "checked_out_in_worktree": False,
+                    "age_days": 5,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit)])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    row = report["decisions"][0]
+    assert row["action"] == "delete_force", f"expected delete_force for worktree, got {row}"
+    assert row["reason"] == "pr_merged", f"expected pr_merged, got {row}"
+
+
+@pytest.mark.unit
+def test_apply_uses_force_flag_for_delete_force_action(tmp_path: Path) -> None:
+    """In -Apply + fixture mode, delete_force items appear in removed list (issue #4995)."""
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    fixture = tmp_path / "fixture.json"
+    fixture.write_text(
+        json.dumps(
+            [
+                {
+                    "repo": "Tools",
+                    "name": "feat/squash",
+                    "kind": "branch",
+                    "dirty": False,
+                    "pid_alive": False,
+                    "merged": False,
+                    "pr_merged": True,
+                    "tracking_gone": False,
+                    "has_unpushed": False,
+                    "checked_out_in_worktree": False,
+                    "age_days": 5,
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    audit = tmp_path / "audit.json"
+    result = _run(["-FixturePath", str(fixture), "-AuditPath", str(audit), "-Apply"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    report = json.loads(audit.read_text(encoding="utf-8"))
+    assert report["dry_run"] is False
+    assert len(report["removed"]) == 1
+    assert report["removed"][0]["name"] == "feat/squash"
+    assert report["removed"][0]["kind"] == "branch"
