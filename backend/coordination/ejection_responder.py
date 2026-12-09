@@ -43,7 +43,7 @@ _ACTIONS = {
     "workflow_run": frozenset({"completed"}),
     "reconcile": frozenset({"destroyed", "failed_checks", "completed", "failure"}),
 }
-_FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
+FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
 _HEAD = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _IDENTITY = (
     "resource not accessible by integration",
@@ -267,7 +267,7 @@ def validate_event(event: FailureEvent) -> None:
 def _is_failure(event: FailureEvent) -> bool:
     if event.source == "merge_group" and event.action in {"destroyed", "failed_checks"}:
         return True
-    return event.conclusion in _FAILURE_CONCLUSIONS
+    return event.conclusion in FAILURE_CONCLUSIONS
 
 
 def _ignored(event: FailureEvent) -> bool:
