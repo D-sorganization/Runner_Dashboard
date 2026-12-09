@@ -1975,9 +1975,10 @@ def arm_auto_merge(
     is also refused while the canonical evaluator reports the unchanged head
     suppressed — an unauthorized manual dequeue, a head-anchored
     deterministic-failure note, an owner unarmed direction, or a head that has
-    already spent its bounce budget on two queue ejections. Every guard-based arm/re-queue caller
-    (``--arm``, staff_pr_hygiene rearm, merge shepherd, ``enqueue_stalled_pr``)
-    inherits that gate here; unreadable evidence stands the gate down. A fresh
+    already spent its bounce budget on two queue ejections. Every guard-based arm
+    caller (``--arm``, staff_pr_hygiene rearm, merge shepherd) inherits that gate
+    here, and ``enqueue_stalled_pr`` enforces the same suppression directly;
+    unreadable evidence stands the gate down. A fresh
     independent PASS the verdict certifies at the head supersedes a stale manual
     dequeue (#4831); since #4972 it only answers a dequeue that names the PASS
     author's own App account, so a named reviewer's dequeue of an unchanged head
@@ -2107,9 +2108,10 @@ def enqueue_stalled_pr(
     Preconditions: the caller has seen auto-merge armed and the PR clean.
     Postconditions: nothing is enqueued unless :func:`evaluate_hold` returned
     not-held AND the base branch has a merge queue AND the #4678 requeue
-    suppression gate is silent on this unchanged head (#4784); a base without a
-    queue is left alone (never merged directly); at most one GraphQL call is
-    made.
+    suppression gate is silent on this unchanged head (#4784) AND, on the
+    protected fleet mains, an independent exact-head PASS is recorded (#5064,
+    matching :func:`arm_auto_merge`'s #4976 rule); a base without a queue is
+    left alone (never merged directly); at most one GraphQL call is made.
     """
     run = runner or _default_runner
     verdict = disarm_if_held(repo, pr, runner=run)
@@ -2122,6 +2124,10 @@ def enqueue_stalled_pr(
     if suppressed:
         logger.warning("Refusing to enqueue %s#%s: %s", repo, pr, suppressed)
         return ArmResult(False, verdict, suppressed)
+    refusal = pass_gate_block_reason(repo, verdict)
+    if refusal:
+        logger.warning("Refusing to enqueue %s#%s: %s", repo, pr, refusal)
+        return ArmResult(False, verdict, refusal)
     return _enqueue_clean_pr(repo, pr, strategy, verdict, run)
 
 
