@@ -15174,6 +15174,66 @@
         "tags": ["ejection-responder"]
       }
     },
+    "/api/coordination/ejection/webhook": {
+      "post": {
+        "description": "Accept one signed raw GitHub delivery.\n\nPre: ``request`` carries the exact bytes GitHub signed.\nPost: 503 without ``GITHUB_WEBHOOK_SECRET``, 401 on a bad signature, 400 on\ninvalid JSON and 422 on a non-object body or a malformed delivery identity.\nA delivery that is not an ejection trigger is 202 ``accepted=False``; an\naccepted one is ingested idempotently by the responder.",
+        "operationId": "ejection_webhook_api_coordination_ejection_webhook_post",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Hub-Signature-256",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "X-Hub-Signature-256"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-GitHub-Event",
+            "required": false,
+            "schema": {
+              "default": "",
+              "title": "X-Github-Event",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Ejection Webhook Api Coordination Ejection Webhook Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Ejection Webhook",
+        "tags": ["ejection-responder"]
+      }
+    },
     "/api/coordination/fleet-efficiency": {
       "get": {
         "description": "Read-only fleet efficiency knobs: wake coalescing, brief cap, planned reset (#4562).",
