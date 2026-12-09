@@ -9,9 +9,11 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
-    [string]$Effort = "medium"
+    [string]$Effort = "medium",
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
@@ -26,6 +28,15 @@ $claudeExe = (Get-Command 'claude.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $claudeExe) {
     $cand = Join-Path $env:USERPROFILE 'AppData\Roaming\npm\claude.cmd'
     if (Test-Path $cand) { $claudeExe = $cand } else { throw "claude.cmd not found" }
+}
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'claude-api' -FleetGhDir $FleetGh `
+        -RedactScript $RedactScript -CliCommandName 'claude.cmd' `
+        -CliFallbackPath (Join-Path $env:USERPROFILE 'AppData\Roaming\npm\claude.cmd') `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -59,7 +70,7 @@ $runnerLines = @(
     "`$env:RD_SESSION_ID = '$sid'",
     "`$env:PATH = '$FleetGh;$env:USERPROFILE\AppData\Roaming\npm;$env:USERPROFILE\.local\bin;' + `$env:PATH",
     "`$apiKey = (wsl -e bash -c `"grep '^RD_ANTHROPIC_API_KEY=' /home/dieterolson/.config/runner-dashboard/rd-anthropic.env | cut -d= -f2-`" 2>`$null | Out-String).Trim()",
-    "if (-not `$apiKey) { Set-Content -LiteralPath '$logFile' -Value ('ANTHROPIC_API_KEY_MISSING at ' + (Get-Date -Format o)); exit 5 }",
+    "if (-not `$apiKey) { Set-Content -LiteralPath '$logFile' -Value ('ANTHROPIC_API_KEY_MISSING at ' + (Get-Date -Format o)); exit $LANE_EXIT_CREDENTIAL_MISSING }",
     "`$env:ANTHROPIC_API_KEY = `$apiKey",
     "`$env:FLEET_GH_APP = 'claude'",
     "`$env:FLEET_AGENT = 'claude-api'",
@@ -69,7 +80,7 @@ $runnerLines = @(
     "`$env:GIT_COMMITTER_EMAIL = '289268093+d-sorgclaudeagent[bot]@users.noreply.github.com'",
     ". '$RedactScript'",
     "`$idOut = (& cmd.exe /c 'gh api user 2>&1' | Out-String)",
-    "if (`$idOut -match '`"login`"' -or `$idOut -notmatch '403|Resource not accessible by integration') { Set-Content -LiteralPath '$logFile' -Value ('IDENTITY_PREFLIGHT_FAILED at ' + (Get-Date -Format o)); exit 3 }",
+    "if (`$idOut -match '`"login`"' -or `$idOut -notmatch '403|Resource not accessible by integration') { Set-Content -LiteralPath '$logFile' -Value ('IDENTITY_PREFLIGHT_FAILED at ' + (Get-Date -Format o)); exit $LANE_EXIT_IDENTITY_PREFLIGHT_FAILED }",
     "Set-Content -LiteralPath '$logFile' -Value ('IDENTITY_PREFLIGHT_OK gh api user -> 403 (fleet App) | billing=RD_ANTHROPIC_API_KEY | model=$Model')",
     "Get-Content -LiteralPath '$promptFile' -Raw | & '$claudeExe' -p --model '$Model' --effort '$Effort' --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' --dangerously-skip-permissions 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXIT code=' + `$LASTEXITCODE + ' at ' + (Get-Date -Format o))"

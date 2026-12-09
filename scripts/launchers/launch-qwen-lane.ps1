@@ -11,9 +11,11 @@ param(
     [string]$ApprovalMode = "auto",
     [string]$WorkDir = "C:\Users\diete\Documents\GitHub\UpstreamDrift",
     [ValidateSet("tdd-implement", "exact-head-review", "pr-fix-rebase", "visual-qc-gate")]
-    [string]$Role = "tdd-implement"
+    [string]$Role = "tdd-implement",
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
 
 $HostName = $env:COMPUTERNAME.ToLower()
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
@@ -28,6 +30,15 @@ $qwenExe = (Get-Command 'qwen.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $qwenExe) {
     $cand = Join-Path $env:APPDATA 'npm\qwen.cmd'
     if (Test-Path $cand) { $qwenExe = $cand } else { throw "qwen.cmd not found" }
+}
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'qwen' -FleetGhDir $FleetGh `
+        -RedactScript $RedactScript -CliCommandName 'qwen.cmd' `
+        -CliFallbackPath (Join-Path $env:APPDATA 'npm\qwen.cmd') `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -83,7 +94,7 @@ $runnerLines = @(
     "if (-not `$qKey) { `$qKey = [Environment]::GetEnvironmentVariable('QWENCLOUD_TOKEN_PLAN_API_KEY','User') }",
     "if (-not `$qKey) { `$qKey = [Environment]::GetEnvironmentVariable('QWENCLOUD_TOKEN_PLAN_API_KEY','Machine') }",
     "if (-not `$qKey) { `$vf = Join-Path `$env:APPDATA 'OpenBot\agent-api-keys\.vault\agent-481d806a-1243-48f4-bb24-0294defa59d3\QWENCLOUD_TOKEN_PLAN_API_KEY'; if (Test-Path -LiteralPath `$vf) { `$qKey = (Get-Content -LiteralPath `$vf -Raw).Trim() } }",
-    "if (-not `$qKey) { Set-Content -LiteralPath '$logFile' -Value ('QWENCLOUD_TOKEN_PLAN_API_KEY_MISSING at ' + (Get-Date -Format o)); exit 5 }",
+    "if (-not `$qKey) { Set-Content -LiteralPath '$logFile' -Value ('QWENCLOUD_TOKEN_PLAN_API_KEY_MISSING at ' + (Get-Date -Format o)); exit $LANE_EXIT_CREDENTIAL_MISSING }",
     "`$env:OPENAI_BASE_URL = 'https://token-plan.maas.qwencloudapi.com/compatible-mode/v1'",
     "`$env:OPENAI_API_KEY = `$qKey",
     "`$env:FLEET_GH_APP = 'codex'",

@@ -8,9 +8,11 @@ param(
     [string]$Model = "",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
     [string]$PrintTimeout = "20m",
-    [int]$MaxConcurrent = 0
+    [int]$MaxConcurrent = 0,
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
@@ -54,7 +56,7 @@ foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "agy-cli-$HostT
 }
 if ($MaxConcurrent -gt 0 -and $activeAgy -ge $MaxConcurrent) {
     Write-Output "CAP_REACHED active_agy=$activeAgy max=$MaxConcurrent lane=$Lane (skipping launch)"
-    exit 2
+    exit $LANE_EXIT_CAP_REACHED
 }
 
 function Convert-ToWslPath([string]$WinPath) {
@@ -89,6 +91,13 @@ $wslBashFile = Convert-ToWslPath $BashFile
 $modelFlag = ""
 if ($Model -and $Model.Trim() -ne "") {
     $modelFlag = " --model '$Model'"
+}
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'agy' -CliCommandName 'wsl.exe' `
+        -WorkDir $WorkDir -Model $Model -AllowEmptyModel -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $bashBody = @"

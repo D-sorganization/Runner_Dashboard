@@ -9,9 +9,11 @@ param(
     [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
     [string]$Effort = "medium",
-    [int]$MaxConcurrent = 0
+    [int]$MaxConcurrent = 0,
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
@@ -63,6 +65,15 @@ $claudeExe = (Get-Command 'claude.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $claudeExe) {
     $cand = Join-Path $env:APPDATA 'npm\claude.cmd'
     if (Test-Path $cand) { $claudeExe = $cand } else { throw "claude.cmd not found" }
+}
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'claude-sub' -FleetGhDir $FleetGh `
+        -RedactScript $RedactScript -CliCommandName 'claude.cmd' `
+        -CliFallbackPath (Join-Path $env:APPDATA 'npm\claude.cmd') `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
