@@ -8,7 +8,7 @@ tracks the lane natively (#5027).
 param(
     [Parameter(Mandatory = $true)][string]$Lane,
     [Parameter(Mandatory = $true)][string]$Focus,
-    [string]$Model = "kimi-k2.7-code",
+    [string]$Model = "mimo-v2.6-flash",
     [ValidateSet("plan", "default", "auto-edit", "auto", "yolo")]
     [string]$ApprovalMode = "auto",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
@@ -16,6 +16,44 @@ param(
     [int]$MaxSessionTurns = 90
 )
 $ErrorActionPreference = 'Stop'
+
+# Cost guardrail: block expensive Ollama Cloud models (Dec 8 17:44 PT directive)
+if ($Model -in @('kimi-k2.7-code', 'mimo-v2.6-pro')) {
+    throw "BLOCKED: Expensive Ollama Cloud model '$Model' is disabled; use mimo-v2.6-flash, glm-5.3-flash, or deepseek-v4.1-flash."
+}
+
+# Fleet cap guardrail: max 2 active Ollama Cloud lanes across the fleet
+$activeOllama = @{}
+$invSnapshot = if ($env:FLEET_CLI_INVENTORY_SNAPSHOT) { $env:FLEET_CLI_INVENTORY_SNAPSHOT } else { Join-Path $env:USERPROFILE 'OpenBot\Shared\fleet-cli-inventory-last.json' }
+if (Test-Path -LiteralPath $invSnapshot) {
+    try {
+        $snap = Get-Content -LiteralPath $invSnapshot -Raw | ConvertFrom-Json
+        foreach ($row in @($snap.active)) {
+            if ($row.provider -eq 'ollama-cloud' -and $row.session_id) {
+                $activeOllama[[string]$row.session_id] = $true
+            }
+        }
+    } catch {}
+}
+$localRoot = Join-Path $env:USERPROFILE '.rd-sessions'
+if (Test-Path -LiteralPath $localRoot) {
+    Get-ChildItem -LiteralPath $localRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $sf = Join-Path $_.FullName 'state.json'
+        if (Test-Path -LiteralPath $sf) {
+            try {
+                $st = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+                if ($st.provider -eq 'ollama-cloud' -and $st.status -eq 'running' -and $st.pid) {
+                    if (Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue) {
+                        $activeOllama[[string]$st.session_id] = $true
+                    }
+                }
+            } catch {}
+        }
+    }
+}
+if ($activeOllama.Count -ge 2) {
+    throw "CAP_REACHED: Ollama Cloud fleet cap (2 active lanes max) reached ($($activeOllama.Count) active)."
+}
 
 $HostName = $env:COMPUTERNAME.ToLower()
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'

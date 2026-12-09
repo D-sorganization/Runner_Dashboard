@@ -21,6 +21,47 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+# Cost & privacy guardrails: strictly enforce muse-ember (never muse-wonder or contributor)
+if ($Model -match 'contributor') {
+    throw "BLOCKED: Muse Contributor Mode ($Model) is forbidden on fleet/private repos."
+}
+if ($Model -match 'wonder' -or $Model -notmatch '^muse-ember') {
+    throw "BLOCKED: Muse Code lanes must strictly use muse-ember (got '$Model'; muse-wonder is disabled per Dec 8 17:44 PT directive)."
+}
+
+# Fleet cap guardrail: max 1 active Muse Code lane across the fleet
+$activeMuse = @{}
+$invSnapshot = if ($env:FLEET_CLI_INVENTORY_SNAPSHOT) { $env:FLEET_CLI_INVENTORY_SNAPSHOT } else { Join-Path $env:USERPROFILE 'OpenBot\Shared\fleet-cli-inventory-last.json' }
+if (Test-Path -LiteralPath $invSnapshot) {
+    try {
+        $snap = Get-Content -LiteralPath $invSnapshot -Raw | ConvertFrom-Json
+        foreach ($row in @($snap.active)) {
+            if ($row.provider -eq 'muse' -and $row.session_id) {
+                $activeMuse[[string]$row.session_id] = $true
+            }
+        }
+    } catch {}
+}
+$localRoot = Join-Path $env:USERPROFILE '.rd-sessions'
+if (Test-Path -LiteralPath $localRoot) {
+    Get-ChildItem -LiteralPath $localRoot -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+        $sf = Join-Path $_.FullName 'state.json'
+        if (Test-Path -LiteralPath $sf) {
+            try {
+                $st = Get-Content -LiteralPath $sf -Raw | ConvertFrom-Json
+                if ($st.provider -eq 'muse' -and $st.status -eq 'running' -and $st.pid) {
+                    if (Get-Process -Id ([int]$st.pid) -ErrorAction SilentlyContinue) {
+                        $activeMuse[[string]$st.session_id] = $true
+                    }
+                }
+            } catch {}
+        }
+    }
+}
+if ($activeMuse.Count -ge 1) {
+    throw "CAP_REACHED: Muse Code fleet cap (1 active lane max) reached ($($activeMuse.Count) active)."
+}
+
 $HostName = $env:COMPUTERNAME.ToLower()
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
