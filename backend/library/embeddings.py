@@ -1,13 +1,23 @@
-"""Passage embeddings via Ollama or deterministic test vectors (#2165 slice 7)."""
+"""Passage embeddings via Ollama or deterministic test vectors (#2165 slice 7).
+
+Local-only contract (#5042): the embedder is the one place passage text is
+sent to a model, so it refuses to leave the host. Two configuration paths
+would silently route text off-box — a non-private ``/api/embed`` base URL and
+a ``:cloud`` model tag (the local daemon proxies those to Ollama's cloud).
+:func:`require_private_embedder` and :func:`require_local_embed_model` reject
+both before any HTTP request is made.
+"""
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import math
 import os
 import re
 from collections.abc import Callable
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from staff.ollama_env import ollama_base_url
@@ -16,6 +26,9 @@ log = logging.getLogger("dashboard.library.embeddings")
 
 EMBED_DIM = int(os.environ.get("LIBRARY_EMBED_DIM", "8"))
 _WORD = re.compile(r"\w+", re.UNICODE)
+# Tailscale hands nodes 100.64.0.0/10 addresses; ``ipaddress`` counts them as
+# shared, not private, so accept them explicitly (fleet nodes embed over these).
+_SHARED_ADDRESS_SPACE = ipaddress.ip_network("100.64.0.0/10")
 _TEST_LEX: dict[str, int] = {
     "golf": 0,
     "hip": 1,
@@ -26,6 +39,47 @@ _TEST_LEX: dict[str, int] = {
     "rehab": 6,
     "flexor": 7,
 }
+
+
+class PrivateEmbeddingViolation(RuntimeError):
+    """The configured embedder would send passage text off the host."""
+
+
+def require_private_embedder(base_url: str) -> str:
+    """Return ``base_url`` without a trailing slash, or refuse a non-private host.
+
+    Accepts loopback, RFC 1918, link-local, unique-local and Tailscale
+    addresses. A hostname is refused even when it looks internal: only a
+    literal IP or ``localhost`` can be proven local without a DNS lookup.
+    """
+    normalized = base_url.strip().rstrip("/")
+    parts = urlsplit(normalized)
+    if parts.scheme not in ("http", "https"):
+        raise PrivateEmbeddingViolation(f"embedding endpoint must be http(s): {base_url!r}")
+    host = (parts.hostname or "").lower()
+    if host == "localhost":
+        return normalized
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError as exc:
+        raise PrivateEmbeddingViolation(
+            f"embedding endpoint host {host!r} is not a literal private address; refusing to send passages off-host"
+        ) from exc
+    if address.is_unspecified or address.is_multicast:
+        raise PrivateEmbeddingViolation(f"embedding endpoint {host!r} is not a usable unicast host")
+    if address.is_loopback or address.is_private or address.is_link_local:
+        return normalized
+    if address.version == 4 and address in _SHARED_ADDRESS_SPACE:
+        return normalized
+    raise PrivateEmbeddingViolation(f"embedding endpoint {host!r} is not a private address")
+
+
+def require_local_embed_model(model: str) -> str:
+    """Return the model name, refusing Ollama's ``:cloud`` proxy tags."""
+    name = model.strip()
+    if not name or name.endswith(":cloud") or name.endswith(":cloud-fast"):
+        raise PrivateEmbeddingViolation(f"embedding model {model!r} runs remotely; a local model is required")
+    return name
 
 
 def embed_provider() -> str:
@@ -51,8 +105,10 @@ def deterministic_embedding_for_text(text: str, *, dim: int = EMBED_DIM) -> list
 def embed_texts_ollama(texts: list[str], *, model: str | None = None, base_url: str | None = None) -> list[list[float]]:
     if not texts:
         return []
-    url = f"{(base_url or ollama_base_url()).rstrip('/')}/api/embed"
-    payload: dict[str, Any] = {"model": model or embed_model(), "input": texts}
+    endpoint = require_private_embedder(base_url or ollama_base_url())
+    model_name = require_local_embed_model(model or embed_model())
+    url = f"{endpoint}/api/embed"
+    payload: dict[str, Any] = {"model": model_name, "input": texts}
     try:
         resp = httpx.post(url, json=payload, timeout=120.0)
         resp.raise_for_status()
