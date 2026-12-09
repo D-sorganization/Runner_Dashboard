@@ -236,7 +236,12 @@ def try_chain_failover(
         tier=active_tier,
     )
 
-    chain = resolve_failover_chain(role, requested_provider=None, repo=str(getattr(plan, "repo", "") or ""))
+    chain = resolve_failover_chain(
+        role,
+        requested_provider=None,
+        repo=str(getattr(plan, "repo", "") or ""),
+        cost_aware=getattr(latest, "requested_by", "") == "scheduler",
+    )
     tried_slots = tried_slots_for_root(runner.store, root_id)
     next_step: FailoverStep | None = None
     next_tier = active_tier
@@ -541,7 +546,11 @@ def select_provider_from_chain(
     if req is not None:
         repo = str(getattr(req, "repo", "") or "")
     chain = resolve_failover_chain(
-        role, requested_provider=requested_provider, repo=repo, skip_providers=skip_providers
+        role,
+        requested_provider=requested_provider,
+        repo=repo,
+        skip_providers=skip_providers,
+        cost_aware=(req is not None and getattr(req, "requested_by", "") == "scheduler"),
     )
     step = pick_launch_step(chain, adapters, role, skip_cooling=True, machine=machine, auth_skipped=auth_skipped)
     if step is None:

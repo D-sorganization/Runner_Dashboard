@@ -10,9 +10,11 @@ import json
 import logging
 import math
 from dataclasses import dataclass
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from staff.adapter_policies import READ_ONLY_RUN_PROVIDERS
 
@@ -150,14 +152,26 @@ def resolve_failover_chain(
     requested_provider: str | None = None,
     repo: str = "",
     skip_providers: frozenset[str] | None = None,
+    cost_aware: bool = False,
+    now: datetime | None = None,
 ) -> tuple[FailoverStep, ...]:
     """Ordered failover steps for ``role``, filtered to allowed providers.
 
     When ``requested_provider`` is set, the chain starts at that provider (if allowed)
     and continues through later steps; earlier defaults are skipped.
+
+    When ``cost_aware`` is True and no provider is explicitly requested, the chain
+    is reordered during off-peak hours so Ollama Cloud, DeepSeek and Qwen are tried
+    first (#5041).
     """
 
     def _done(steps: tuple[FailoverStep, ...]) -> tuple[FailoverStep, ...]:
+        if cost_aware and requested_provider is None:
+            from staff.off_peak_cost import promote_off_peak_providers  # noqa: PLC0415
+            from staff.schedule import DEFAULT_TZ  # noqa: PLC0415
+
+            local_now = now or datetime.now(tz=ZoneInfo(DEFAULT_TZ))
+            steps = promote_off_peak_providers(steps, local_now)
         return _apply_chain_policy(steps, repo=repo, skip_providers=skip_providers)
 
     raw_providers: tuple[str, ...] = tuple(role.providers)
