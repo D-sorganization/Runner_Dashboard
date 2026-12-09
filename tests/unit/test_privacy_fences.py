@@ -74,12 +74,12 @@ def test_visibility_unknown_fails_closed(payload) -> None:
 @pytest.mark.parametrize(
     ("text", "kind"),
     [
-        ("key AKIAIOSFODNN7EXAMPLE in log", "aws_access_key"),
+        ("key AKIAIOSFODNN7EXAMPLE in log", "aws_access_key"),  # pragma: allowlist secret
         ("ghp_" + "a" * 36, "github_token"),
         ("github_pat_11ABCDEFG0aBcDeFgHiJkL", "github_token"),
         ("sk-" + "b" * 32, "api_key"),
-        ("-----BEGIN RSA PRIVATE KEY-----\nabc", "private_key"),
-        ('api_key = "supersecretvalue"', "credential_assignment"),
+        ("-----BEGIN RSA PRIVATE KEY-----\nabc", "private_key"),  # pragma: allowlist secret
+        ('api_key = "supersecretvalue"', "credential_assignment"),  # pragma: allowlist secret
         ("contact jane.doe@example.com now", "email"),
         ("ssn 078-05-1120 on file", "us_ssn"),
         ("card 4111 1111 1111 1111 charged", "credit_card"),
@@ -94,7 +94,7 @@ def test_scan_detects_secrets_and_pii(text, kind) -> None:
 
 
 def test_scan_finding_does_not_echo_secret_value() -> None:
-    secret = "AKIAIOSFODNN7EXAMPLE"
+    secret = "AKIAIOSFODNN7EXAMPLE"  # pragma: allowlist secret
     findings = pf.scan_text(f"leaked {secret} here")
     assert findings
     assert secret not in repr(findings)
@@ -125,7 +125,7 @@ def test_effective_level_taints_up_never_down() -> None:
     assert (
         pf.effective_content_level(visibility=pf.RepoVisibility.PUBLIC, base_level=Level.SENSITIVE) is Level.SENSITIVE
     )
-    secret = pf.scan_text("AKIAIOSFODNN7EXAMPLE")
+    secret = pf.scan_text("AKIAIOSFODNN7EXAMPLE")  # pragma: allowlist secret
     assert pf.effective_content_level(visibility=pf.RepoVisibility.PUBLIC, findings=secret) is Level.SENSITIVE
     pii = pf.scan_text("mail jane@example.com")
     assert pf.effective_content_level(visibility=pf.RepoVisibility.PUBLIC, findings=pii) is Level.INTERNAL
@@ -136,7 +136,9 @@ def test_taint_envelope_upgrades_and_preserves_hops() -> None:
 
     env = stamp_envelope(Level.PUBLIC)
     tainted = pf.taint_envelope_for_content(
-        env, visibility=pf.RepoVisibility.PRIVATE, findings=pf.scan_text("AKIAIOSFODNN7EXAMPLE")
+        env,
+        visibility=pf.RepoVisibility.PRIVATE,
+        findings=pf.scan_text("AKIAIOSFODNN7EXAMPLE"),  # pragma: allowlist secret
     )
     assert tainted.level is Level.SENSITIVE
     assert tainted.epoch > env.epoch
@@ -192,11 +194,11 @@ def test_unknown_provider_denied_even_for_public_content() -> None:
 
 
 def test_assert_raises_with_reason_code_and_no_secret_echo() -> None:
-    findings = pf.scan_text("AKIAIOSFODNN7EXAMPLE")
+    findings = pf.scan_text("AKIAIOSFODNN7EXAMPLE")  # pragma: allowlist secret
     with pytest.raises(pf.PrivacyFenceError) as excinfo:
         pf.assert_provider_may_receive(_LOGGING, visibility=pf.RepoVisibility.PUBLIC, findings=findings)
     assert excinfo.value.reason_code == "sensitive_content_not_private_ok"
-    assert "AKIAIOSFODNN7EXAMPLE" not in str(excinfo.value)
+    assert "AKIAIOSFODNN7EXAMPLE" not in str(excinfo.value)  # pragma: allowlist secret
 
 
 # --- planner integration ----------------------------------------------------
@@ -279,14 +281,14 @@ def test_planner_blocks_secret_in_log_excerpt() -> None:
     from agent_remediation import plan_dispatch
 
     decision = plan_dispatch(
-        _ctx(log_excerpt="leaked AKIAIOSFODNN7EXAMPLE"),
+        _ctx(log_excerpt="leaked AKIAIOSFODNN7EXAMPLE"),  # pragma: allowlist secret
         policy=_policy(),
         availability=_availability("codex_cli"),
         attempts=[],
         privacy_context=pf.PrivacyContext(visibility=pf.RepoVisibility.PUBLIC),
     )
     assert decision.accepted is False
-    assert "AKIAIOSFODNN7EXAMPLE" not in decision.reason
+    assert "AKIAIOSFODNN7EXAMPLE" not in decision.reason  # pragma: allowlist secret
 
 
 def test_planner_override_provider_is_not_silently_substituted() -> None:
