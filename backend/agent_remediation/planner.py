@@ -11,6 +11,15 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
+from privacy_fences import (
+    PrivacyContext,
+    PrivacyFenceError,
+    ScanFinding,
+    effective_content_level,
+    evaluate_provider_access,
+    findings_for_texts,
+)
+
 from .policy import (
     PROMPT_UNTRUSTED_SYSTEM_INSTRUCTION,
     AttemptRecord,
@@ -20,7 +29,13 @@ from .policy import (
     classify_workflow_type,
 )
 from .policy_attempts import _attempts_for_fingerprint, _attempts_for_provider
+from .provider_registry import PROVIDER_REGISTRY
 from .providers import PROVIDERS, ProviderAvailability
+
+# Canonical registry entries by id, for the privacy fence (#5038): the fence
+# reads privacy declarations off the registry row (the legacy AgentProvider
+# projection does not carry them), failing closed when a row declares none.
+_REGISTRY_BY_ID = {entry.dashboard_id: entry for entry in PROVIDER_REGISTRY}
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +182,32 @@ def plan_dispatch(
     attempts: list[AttemptRecord],
     provider_override: str | None = None,
     dispatch_origin: str = "manual",
+    privacy_context: PrivacyContext | None = None,
 ) -> DispatchDecision:
+    # Privacy fence (WP3, #5038): when the caller supplies visibility, the
+    # failure content is scanned and tainted up front; only providers the
+    # fence allows for that taint may be selected. An explicit override that
+    # the fence denies is rejected, never silently substituted.
+    fence_findings: tuple[ScanFinding, ...] = ()
+    if privacy_context is not None:
+        try:
+            fence_findings = findings_for_texts(context.failure_reason, context.log_excerpt)
+            effective_content_level(
+                visibility=privacy_context.visibility,
+                base_level=privacy_context.base_level,
+                findings=fence_findings,
+            )
+        except PrivacyFenceError:
+            return DispatchDecision(
+                accepted=False,
+                reason="Privacy fence blocked dispatch: invalid privacy context (fail closed).",
+                fingerprint=build_failure_fingerprint(context),
+                attempt_count=0,
+                remaining_attempts=0,
+                workflow_type="unknown",
+                workflow_label="Unclassified",
+                dispatch_mode="manual",
+            )
     fingerprint = build_failure_fingerprint(context)
     workflow_rule = classify_workflow_type(context, policy)
     recent_attempts = _attempts_for_fingerprint(
@@ -250,6 +290,7 @@ def plan_dispatch(
 
     selected_provider: str | None = None
     exhausted_providers: list[str] = []
+    fence_denied: list[str] = []
     for provider_id in candidate_ids:
         if not provider_id:
             continue
@@ -262,6 +303,16 @@ def plan_dispatch(
         if not provider.enabled:
             # Registry-disabled (retired) provider: a stale saved policy must not resurrect it (#1193).
             continue
+        if privacy_context is not None:
+            fence = evaluate_provider_access(
+                _REGISTRY_BY_ID.get(provider_id),
+                visibility=privacy_context.visibility,
+                base_level=privacy_context.base_level,
+                findings=fence_findings,
+            )
+            if not fence.allowed:
+                fence_denied.append(f"{provider.label} ({fence.reason_code})")
+                continue
 
         provider_attempts = _attempts_for_provider(
             fingerprint, provider_id, attempts, window_hours=policy.attempt_window_hours
@@ -292,6 +343,21 @@ def plan_dispatch(
             suggested_workflow=".github/workflows/Agent-CI-Remediation.yml",
             attempt_count=provider_attempt_count,
             remaining_attempts=max(0, policy.max_same_failure_attempts - provider_attempt_count),
+            workflow_type=workflow_rule.workflow_type,
+            workflow_label=workflow_rule.label,
+            dispatch_mode=workflow_rule.dispatch_mode,
+        )
+
+    if fence_denied:
+        return DispatchDecision(
+            accepted=False,
+            reason=(
+                "Privacy fence blocked dispatch (fail closed): no candidate provider may receive "
+                f"this content: {', '.join(fence_denied)}."
+            ),
+            fingerprint=fingerprint,
+            attempt_count=attempt_count,
+            remaining_attempts=remaining_attempts,
             workflow_type=workflow_rule.workflow_type,
             workflow_label=workflow_rule.label,
             dispatch_mode=workflow_rule.dispatch_mode,
