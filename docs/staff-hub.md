@@ -287,6 +287,33 @@ Both run columns are additive (`PRAGMA`-guarded `ALTER TABLE`, like
 | `GIT_CONFIG_GLOBAL`                 | unset                                                                           | Isolated git config for staff clones and pushes (see Node setup)                                                                                                                                                                                       |
 | `STAFF_ALLOW_OPERATOR_TOKEN`        | unset                                                                           | Set to `1` only to let staff runs fall back to the dashboard's operator `GH_TOKEN` when App minting fails (#2038)                                                                                                                                      |
 
+### NVIDIA NIM client (#5042)
+
+`staff/nvidia_nim_client.py` posts OpenAI-shaped chat completions to NVIDIA NIM. The route is
+double-gated: `STAFF_NVIDIA_NIM_ENABLED` must be `true` **and** `NVIDIA_NIM_API_KEY` must be set,
+otherwise `nim_configured()` is `False` and calls fail closed.
+
+The free tier allows 40 RPM per key and the whole node shares one key, so every call first takes
+a slot from `staff/cross_process_rate_limit.py` — a JSON timestamp file updated under an OS file
+lock (`flock` / `msvcrt.locking`), not an in-process bucket. The cap is **20 RPM** and
+`NVIDIA_NIM_RPM_LIMIT` may only lower it; larger values are clamped. A denied slot raises
+`NimRateLimited` before any HTTP request, and a corrupt state file or unobtainable lock raises
+`RateLimitUnavailable` (fail closed, never unmetered traffic).
+
+| Variable                   | Default                               | Meaning                                                |
+| -------------------------- | ------------------------------------- | ------------------------------------------------------ |
+| `STAFF_NVIDIA_NIM_ENABLED` | unset (disabled)                      | `true` opts this host into the NIM route               |
+| `NVIDIA_NIM_API_KEY`       | unset                                 | `nvapi-…` key; required in addition to the enable flag |
+| `NVIDIA_NIM_BASE_URL`      | `https://integrate.api.nvidia.com/v1` | OpenAI-compatible base, no trailing `/v1` duplication  |
+| `NVIDIA_NIM_MODEL`         | `meta/llama-3.3-70b-instruct`         | Default model for `chat_completion` / `complete_text`  |
+| `NVIDIA_NIM_RPM_LIMIT`     | `20`                                  | Requests/minute; values above 20 are clamped to 20     |
+| `NVIDIA_NIM_RATE_STATE`    | `<config dir>/nvidia_nim_rate.json`   | Shared cross-process budget file (one per node)        |
+
+The library embedder (`library/embeddings.py`) is local-only: `embed_texts_ollama` refuses a
+non-private `/api/embed` base URL (loopback, RFC 1918, link-local, Tailscale `100.64.0.0/10`, or
+`localhost`) and refuses `:cloud` model tags, because the local daemon proxies those to Ollama's
+cloud. Both refusals raise `PrivateEmbeddingViolation` before the HTTP request is made.
+
 ### GitHub credentials per run (#2038, #2051)
 
 Staff runs no longer inherit the operator's personal `GH_TOKEN`. Before each subprocess
