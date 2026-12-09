@@ -29,7 +29,6 @@ def _isolated_fleet_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    delay = HttpTimeout.FLEET_NODE_PROBE_READ_S + 5.0
     started: list[float] = []
 
     class _Slow:
@@ -42,7 +41,8 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
         async def get(self, *_a: object, **kwargs: object) -> object:
             started.append(time.monotonic())
             timeout = kwargs.get("timeout")
-            read_s = float(getattr(timeout, "read", HttpTimeout.FLEET_NODE_PROBE_READ_S) or HttpTimeout.FLEET_NODE_PROBE_READ_S)
+            default_read = HttpTimeout.FLEET_NODE_PROBE_READ_S
+            read_s = float(getattr(timeout, "read", default_read) or default_read)
             await asyncio.sleep(read_s + 0.15)
             raise httpx.ReadTimeout("simulated slow peer")
 
