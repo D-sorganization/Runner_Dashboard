@@ -203,6 +203,37 @@ def test_non_lane_qwen_branches_are_not_inferred(branch: str) -> None:
     assert infer_author_provider_from_branch(branch) is None
 
 
+@pytest.mark.parametrize(
+    ("role", "expected"),
+    [
+        ("pm-affinedrift", ("claude", "codex", "cursor-agent", "antigravity")),
+        ("pm-gasification", ("claude", "codex", "cursor-agent", "antigravity")),
+        ("pr-remediator", ("codex", "cursor-agent", "claude", "antigravity")),
+    ],
+)
+def test_antigravity_is_last_resort_fallback_for_remediation_roles(role: str, expected: tuple[str, ...]) -> None:
+    """#5066: quota-exhausted codex/claude lanes must reach antigravity last."""
+    from staff.role_provider_chains import approved_chain_for_role
+
+    chain = approved_chain_for_role(role)
+    assert chain == expected, f"{role} chain changed: {chain}"
+    assert chain[-1] == "antigravity", "antigravity must be a fallback, never promoted"
+
+
+def test_pr_remediator_enrichment_resolves_antigravity_with_gemini_model() -> None:
+    """#5066: RM-style legacy triple YAML picks up the new fallback on enrichment."""
+    spec = parse_role(
+        enrich_role_provider_policy(
+            {"name": "pr-remediator", "title": "PR Remediator", "providers": ["codex", "cursor-agent", "claude"]}
+        ),
+        "pr-remediator.yml",
+    )
+    assert spec.valid, spec.errors
+    resolved = resolve_failover_chain(spec, requested_provider="codex", repo="Runner_Dashboard")
+    assert [s.provider for s in resolved] == ["codex", "cursor-agent", "claude", "antigravity"]
+    assert resolved[-1].model == "gemini-4-hydrogen"
+
+
 def test_all_policy_roles_parse_cleanly() -> None:
     from staff.role_provider_chains import approved_chain_for_role
 

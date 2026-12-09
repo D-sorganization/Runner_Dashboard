@@ -66,10 +66,13 @@ def test_repo_routing_enrichment_overrides_stale_rm_sidekick_repo() -> None:
 
 
 def test_provider_chains_unchanged_for_offloaded_roles() -> None:
-    """#4582: policy file is not edited — only placement/repo routing references."""
+    """#4582: policy file is not edited — only placement/repo routing references.
+
+    #5066 later appends antigravity as pr-remediator's last-resort fallback.
+    """
     data = json.loads(_PROVIDER_CHAINS_SNAPSHOT)
     assert data["roles"]["night-watch"] == ["codex", "claude", "cursor-agent"]
-    assert data["roles"]["pr-remediator"] == ["codex", "cursor-agent", "claude"]
+    assert data["roles"]["pr-remediator"] == ["codex", "cursor-agent", "claude", "antigravity"]
     assert data["roles"]["fleet-critic"] == ["claude", "codex", "cursor-agent"]
     assert data["roles"]["pm-sidekick"] == ["claude", "codex", "cursor-agent"]
 
