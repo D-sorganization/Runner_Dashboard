@@ -44,6 +44,7 @@ PM_AFFINEDRIFT_FAILOVER_CHAIN: tuple[FailoverStep, ...] = (
     FailoverStep("claude", "claude-opus-5-5"),
     FailoverStep("codex", "gpt-6.1-sol"),
     FailoverStep("cursor-agent", None),
+    FailoverStep("antigravity", "gemini-3.8-flash-high"),
 )
 
 
@@ -63,7 +64,7 @@ def pm_affinedrift_role_data() -> dict[str, Any]:
             "never dispatches, opens PRs, or merges. Schedule: 0 9 * * 1-5 (ad_digest, weekday priority "
             "digest) in America/Los_Angeles. Message Barb via persona_notify with open AD blockers."
         ),
-        "providers": ["claude", "codex", "cursor-agent"],
+        "providers": ["claude", "codex", "cursor-agent", "antigravity"],
         "model": "claude-opus-5-5",
         "schedule": "0 9 * * 1-5",
         "window": None,
