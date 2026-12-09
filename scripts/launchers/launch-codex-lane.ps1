@@ -7,9 +7,19 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "gpt-6.1-sol",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [int]$MaxConcurrent = 0
+    [int]$MaxConcurrent = 0,
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'codex' -CliCommandName 'codex.cmd' `
+        -CliFallbackPath 'C:\Users\diete\AppData\Roaming\npm\codex.cmd' `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
@@ -53,7 +63,7 @@ foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "codex-cli-$Hos
 }
 if ($MaxConcurrent -gt 0 -and $activeCodex -ge $MaxConcurrent) {
     Write-Output "CAP_REACHED active_codex=$activeCodex max=$MaxConcurrent lane=$Lane (skipping launch)"
-    exit 2
+    exit $LANE_EXIT_CAP_REACHED
 }
 
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
@@ -80,6 +90,8 @@ Set-Location '$WorkDir'
 `$promptText | & 'C:\Users\diete\AppData\Roaming\npm\codex.cmd' exec --dangerously-bypass-approvals-and-sandbox -m '$Model' -C '$WorkDir' --skip-git-repo-check - 2>&1 | Out-File -LiteralPath '$LogFile' -Append -Encoding utf8
 `$ec = `$LASTEXITCODE
 Add-Content -Path '$LogFile' -Value ("RD_SESSION_EXIT code=`$ec at " + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
+. '$(Join-Path $PSScriptRoot 'lane-exit-codes.ps1')'
+Write-LaneArtifactCheckpoint -SessionDir '$SessDir' -SessionId '$SessionId' -Provider 'codex' -Model '$Model' -ExitCode `$ec -LogFile '$LogFile' | Out-Null
 try {
     `$st = Get-Content -Path '$StateFile' -Raw | ConvertFrom-Json
     `$st.status = 'exited'

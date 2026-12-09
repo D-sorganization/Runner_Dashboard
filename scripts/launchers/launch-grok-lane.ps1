@@ -7,16 +7,26 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "grok-4.7-high",
     [string]$WorkDir = "C:\Users\diete\Repositories",
-    [int]$MaxConcurrent = 0
+    [int]$MaxConcurrent = 0,
+    [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\lane-exit-codes.ps1"
+
+$AgentExe = "C:\Users\diete\AppData\Local\cursor-agent\agent.cmd"
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'grok' -CliCommandName 'agent.cmd' `
+        -CliFallbackPath $AgentExe -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
 
 $bannedModels = @('composer-2.5', 'gpt-5.6-sol-high', 'gpt-5.3-codex-high', 'claude-opus-5-thinking-high', 'claude-sonnet-5-thinking-high')
 if ($bannedModels -contains $Model) {
     throw "Refusing banned/out-of-plan Cursor model: $Model (use grok-4.7-high)"
 }
 
-$AgentExe = "C:\Users\diete\AppData\Local\cursor-agent\agent.cmd"
 if (-not (Test-Path -LiteralPath $AgentExe)) {
     throw "Cursor CLI not found at $AgentExe"
 }
@@ -63,7 +73,7 @@ foreach ($d in Get-ChildItem -Path $StateRoot -Directory -Filter "cursor-cli-$Ho
 }
 if ($MaxConcurrent -gt 0 -and $activeGrok -ge $MaxConcurrent) {
     Write-Output "CAP_REACHED active_grok=$activeGrok max=$MaxConcurrent lane=$Lane (skipping launch)"
-    exit 2
+    exit $LANE_EXIT_CAP_REACHED
 }
 
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
