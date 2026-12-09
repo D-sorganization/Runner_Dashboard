@@ -23,6 +23,25 @@ def _assert_owner_only(path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_discover_windows_homes_skips_permission_denied_root(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5067: a denied /mnt/c/Users probe is skipped instead of crashing the self-heal sync.
+
+    pathlib re-raises PermissionError from ``is_dir()`` on Python <= 3.12 (what the WSL
+    nodes run); 3.13 swallows it, so this patch restores the older behavior.
+    """
+
+    def _denied(self: Path, *args: object, **kwargs: object) -> bool:
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(Path, "is_dir", _denied)
+    with caplog.at_level("WARNING"):
+        assert sync_mod.discover_windows_homes(tmp_path) == []
+    assert any("cannot list" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.unit
 def test_sync_all_credentials_mirrors_newest_between_windows_and_wsl(tmp_path: Path) -> None:
     wsl_home = tmp_path / "wsl_home"
     win_home = tmp_path / "win_home"
