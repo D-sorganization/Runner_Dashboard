@@ -331,6 +331,40 @@ def is_same_provider_review(prompt: str) -> bool:
     return SAME_PROVIDER_TAG in (prompt or "")
 
 
+def provider_family_members(provider: str) -> frozenset[str]:
+    """Every provider id sharing ``provider``'s vendor family, including itself."""
+    family = PROVIDER_FAMILY.get(provider, provider)
+    return frozenset({provider, *(pid for pid, fam in PROVIDER_FAMILY.items() if fam == family)})
+
+
+def provider_matches_author_family(provider: str, author_provider: str | None) -> bool:
+    """Whether ``provider`` is the author's provider or shares its vendor family."""
+    if not author_provider:
+        return False
+    return PROVIDER_FAMILY.get(provider, provider) == PROVIDER_FAMILY.get(author_provider, author_provider)
+
+
+def same_provider_at_completion(
+    *,
+    provider: str,
+    repo: str,
+    pr_number: int | None,
+    branch: str = "",
+    prompt: str = "",
+) -> bool:
+    """Recompute the same-provider flag from the attempt that actually completed.
+
+    A mid-run failover can land on or off the PR author's family after
+    ``SAME_PROVIDER_TAG`` was baked into the prompt at selection, so the completing
+    attempt's provider is authoritative (#5051). Without author evidence the
+    selection-time tag remains the only signal.
+    """
+    author = detect_author_provider(repo=repo, pr_number=int(pr_number or 0), branch=branch)
+    if not author:
+        return is_same_provider_review(prompt)
+    return provider_matches_author_family(provider, author)
+
+
 def parse_review_verdict(text: str, *, same_provider: bool = False) -> ReviewVerdict:
     """Parse a review verdict from STAFF_RESULT line.
 

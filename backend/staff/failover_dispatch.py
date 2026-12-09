@@ -211,6 +211,8 @@ def try_chain_failover(
     retries_exhausted: bool,
 ) -> bool:
     """Schedule the next provider in the fleet failover chain when appropriate."""
+    import provider_switch as provider_switch_mod  # noqa: PLC0415
+    from staff.read_only_failover import author_family_skips_for_target  # noqa: PLC0415
     from staff.retry import _claim, _provenance, _schedule, attempt_run_id  # noqa: PLC0415
     from staff.store import RunRecord  # noqa: PLC0415
 
@@ -236,10 +238,21 @@ def try_chain_failover(
         tier=active_tier,
     )
 
+    # A cross-provider (code-read-only) role must not fail over onto the PR author's family (#5051).
+    author_skips = (
+        author_family_skips_for_target(
+            repo=str(getattr(plan, "repo", "") or ""),
+            pr_number=getattr(latest, "pr_number", None),
+            branch=str(getattr(plan, "head_ref", "") or getattr(latest, "branch", "") or ""),
+        )
+        if role.code_read_only
+        else None
+    )
     chain = resolve_failover_chain(
         role,
         requested_provider=None,
         repo=str(getattr(plan, "repo", "") or ""),
+        skip_providers=author_skips,
         cost_aware=getattr(latest, "requested_by", "") == "scheduler",
     )
     tried_slots = tried_slots_for_root(runner.store, root_id)
@@ -250,6 +263,8 @@ def try_chain_failover(
         for step in chain:
             key = slot_key(step.provider, next_tier)
             if key in tried_slots:
+                continue
+            if provider_switch_mod.is_disabled(step.provider):
                 continue
             if provider_in_cooldown(step.provider):
                 continue
@@ -484,6 +499,8 @@ def resolve_provider_and_model(
             or provider_in_cooldown(provider)
             or not _provider_installed(adapters, provider)
         ):
+            from staff.read_only_failover import read_only_substitution_skips  # noqa: PLC0415
+
             provider, model, tier, _skipped = select_provider_from_chain(
                 adapters,
                 role,
@@ -492,6 +509,7 @@ def resolve_provider_and_model(
                 ceiling=ceiling,
                 quota_headroom=_headroom,
                 machine=machine,
+                skip_providers=read_only_substitution_skips(req) if role.code_read_only else None,
             )
             return ProviderPick(provider, model, tier, _skipped)
     else:
@@ -539,6 +557,7 @@ def select_provider_from_chain(
     skip_providers: frozenset[str] | None = None,
 ) -> tuple[str, str | None, str, list[dict[str, str]]]:
     """Resolve provider + model + tier for launch using failover chain and cooldown skip."""
+    import provider_switch as provider_switch_mod  # noqa: PLC0415
     from staff.failover_model import resolve_launch_model, role_base_tier
 
     auth_skipped: list[dict[str, str]] = []
@@ -557,6 +576,8 @@ def select_provider_from_chain(
         step = pick_launch_step(chain, adapters, role, skip_cooling=False, machine=machine, auth_skipped=auth_skipped)
     if step is None:
         for candidate in chain:
+            if provider_switch_mod.is_disabled(candidate.provider):
+                continue
             if _provider_auth_blocks(candidate.provider, machine):
                 auth_skipped.append({"provider": candidate.provider, "outcome": "auth_expired"})
                 continue
@@ -565,24 +586,24 @@ def select_provider_from_chain(
                 break
     if step is None:
         for candidate in chain:
+            if provider_switch_mod.is_disabled(candidate.provider):
+                continue
             if not _provider_auth_blocks(candidate.provider, machine) and _usable_provider(
                 adapters, role, candidate.provider
             ):
                 step = candidate
                 break
-        if step is None and chain:
-            import provider_switch as provider_switch_mod  # noqa: PLC0415
-
-            for candidate in chain:
-                if provider_switch_mod.is_disabled(candidate.provider):
-                    continue
-                if not _provider_auth_blocks(candidate.provider, machine) and _usable_provider(
-                    adapters, role, candidate.provider
-                ):
-                    step = candidate
-                    break
-        elif step is None and role.providers:
-            step = FailoverStep(role.providers[0], role.model)
+        if step is None and not chain and role.providers:
+            fallback = next(
+                (
+                    pid
+                    for pid in role.providers
+                    if not provider_switch_mod.is_disabled(pid) and not (skip_providers and pid in skip_providers)
+                ),
+                None,
+            )
+            if fallback is not None:
+                step = FailoverStep(fallback, role.model)
     if step is None:
         raise ValueError(f"no provider available in failover chain for role '{role.name}'")
     provider = step.provider
