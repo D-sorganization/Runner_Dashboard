@@ -72,9 +72,9 @@ if (-not (Test-Path (Join-Path $FleetGh 'gh.cmd'))) { throw "Fleet gh wrapper mi
 if (-not (Test-Path $RedactScript)) { throw "Redactor missing at $RedactScript" }
 
 $museCandidates = @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\muse\muse.cmd'),
     (Join-Path $env:LOCALAPPDATA 'Programs\muse\muse.exe'),
     (Join-Path $env:USERPROFILE '.local\bin\muse.exe'),
+    (Join-Path $env:LOCALAPPDATA 'Programs\muse\muse.cmd'),
     (Join-Path $env:USERPROFILE '.local\bin\muse.cmd')
 )
 $museExe = $museCandidates | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
