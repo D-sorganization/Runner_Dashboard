@@ -142,11 +142,13 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
         FailoverStep("claude", "claude-opus-5-5"),
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("cursor-agent", None),
+        FailoverStep("antigravity", "gemini-3.8-flash-high"),
     ),
     "pm-gasification": (
         FailoverStep("claude", "claude-opus-5-5"),
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("cursor-agent", None),
+        FailoverStep("antigravity", "gemini-3.8-flash-high"),
     ),
     "pm-sidekick": (
         FailoverStep("claude", "claude-opus-5-5"),

@@ -122,6 +122,16 @@ def test_fleet_watch_chain_includes_antigravity_fallback() -> None:
     assert chain[0] == "codex", "fleet-watch keeps codex primary (#4689)"
 
 
+@pytest.mark.parametrize("role", ["pm-affinedrift", "pm-gasification"])
+def test_pm_persona_chains_include_antigravity_fallback(role: str) -> None:
+    """#5066: claude/codex/cursor-agent quota exhaustion must still leave antigravity."""
+    from staff.role_provider_chains import approved_chain_for_role
+
+    chain = approved_chain_for_role(role)
+    assert chain is not None
+    assert chain == ("claude", "codex", "cursor-agent", "antigravity"), f"{role} fallback order, got {chain}"
+
+
 def _legacy_fleet_watch_spec() -> object:
     """Repository_Management-style YAML: legacy triple, no explicit failover_chain."""
     return parse_role(

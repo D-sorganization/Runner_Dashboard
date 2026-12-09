@@ -10,13 +10,13 @@ from zoneinfo import ZoneInfo
 import pytest
 import staff.pm_affinedrift_persona as pg
 from staff.barb_continuity import BarbContinuityStore
-from staff.provider_failover_config import FailoverStep, resolve_failover_chain
+from staff.provider_failover_config import FailoverStep, resolve_failover_chain, validate_failover_chain_data
 from staff.role_capsule import RoleCapsuleStore
 from staff.role_health import RoleHealthStore
-from staff.roles import clear_roles_cache, load_roles
 from staff.validator import validate_role_data
 
 from scripts import rd_barb_provider as rp
+from staff.roles import clear_roles_cache, load_roles
 
 pytestmark = pytest.mark.unit
 LA = ZoneInfo("America/Los_Angeles")
@@ -54,6 +54,26 @@ def test_pm_affinedrift_resolved_chain_puts_opus_5_5_first_and_override_emits_on
     )
     assert rc == 0 and len(sent) == 1
     assert sent[0]["sender_role"] == "pm-affinedrift" and "codex" in sent[0]["summary"]
+
+
+def test_pm_affinedrift_antigravity_is_ordered_last_resort_fallback(tmp_path: Path) -> None:
+    """#5066: quota exhaustion of claude/codex/cursor-agent must still leave antigravity."""
+    antigravity = FailoverStep("antigravity", "gemini-3.8-flash-high")
+    assert [s.provider for s in pg.PM_AFFINEDRIFT_FAILOVER_CHAIN] == [
+        "claude",
+        "codex",
+        "cursor-agent",
+        "antigravity",
+    ]
+    assert pg.PM_AFFINEDRIFT_FAILOVER_CHAIN[-1] == antigravity
+    pg.write_pm_affinedrift_role_yaml(tmp_path)
+    raw = pg.load_pm_affinedrift_role_spec(tmp_path, raw=True)
+    assert raw["providers"] == ["claude", "codex", "cursor-agent", "antigravity"]
+    assert validate_failover_chain_data(raw) == []
+    spec = pg.load_pm_affinedrift_role_spec(tmp_path)
+    exhausted = frozenset({"claude", "codex", "cursor-agent"})
+    assert resolve_failover_chain(spec, skip_providers=exhausted) == (antigravity,)
+    assert rp.chain({}, role="pm-affinedrift")[-1] == antigravity
 
 
 def test_pm_affinedrift_capsule_schema_validation_and_persistence(tmp_path: Path) -> None:
