@@ -66,10 +66,36 @@ _AUTHORIZED_RETRY_LOGINS = frozenset(
 _RETRY_AUTHORIZED = re.compile(r"\b(?:retry|requeue) authorized\b", re.IGNORECASE)
 # An owner or Barb instruction to leave the PR unarmed. A new head does not lift it.
 # A status sentence that merely mentions "unarmed" is not that instruction.
+# A first-person handoff disclaimer ("I do not arm this PR myself") is not that
+# instruction either; _has_owner_unarmed_instruction skips those matches (#5072).
 _OWNER_UNARMED = re.compile(
-    r"\b(?:leave|stay|keep|remain) unarmed\b|\bdo not (?:requeue|arm)\b",
+    r"\b(?:leave|stay|keep|remain) unarmed\b|\b(?:do not|don't|don’t) (?:requeue|arm)\b",
     re.IGNORECASE,
 )
+_FIRST_PERSON_SUBJECT = re.compile(
+    r"(?:\bi\b|\bwe\b)(?:\s+(?:myself|ourselves|personally|just|really))*\s*$",
+    re.IGNORECASE,
+)
+_SENTENCE_BOUNDARY = re.compile(r"[.;:\n!?]")
+
+
+def _has_owner_unarmed_instruction(body: str) -> bool:
+    """True when ``body`` carries an imperative owner-unarmed instruction.
+
+    Pre: ``body`` is comment or description text.
+    Post: a match governed by a first-person subject in the same sentence
+    (``I do not arm ... myself``, ``I don't arm PRs``) is an author handoff
+    disclaimer and does not count. A later imperative match still counts.
+    """
+    for match in _OWNER_UNARMED.finditer(body):
+        prefix = body[max(0, match.start() - 64) : match.start()]
+        same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
+        if _FIRST_PERSON_SUBJECT.search(same_sentence):
+            continue
+        return True
+    return False
+
+
 # The owner login whose approval or unblock releases a stale hold (#4906).
 _OWNER_LOGIN = "dieterolson"
 _OWNER_UNBLOCK = re.compile(r"\bowner unblock approved\b", re.IGNORECASE)
@@ -707,7 +733,7 @@ def _description_hold(node: Mapping[str, Any]) -> tuple[str, str, str] | None:
     and cannot clear one.
     """
     body = _text(node.get("body"))
-    if not body or not _OWNER_UNARMED.search(body):
+    if not body or not _has_owner_unarmed_instruction(body):
         return None
     stamp = _text(node.get("lastEditedAt")) or _text(node.get("createdAt"))
     if not stamp:
@@ -748,7 +774,7 @@ def _owner_unarmed_active(
     saw_unarmed = False
     for created_at, author, body in sorted(comments, key=lambda row: row[0]):
         if author == _PR_DESCRIPTION_AUTHOR:
-            if _OWNER_UNARMED.search(body):
+            if _has_owner_unarmed_instruction(body):
                 held = True
                 held_at = created_at
                 saw_unarmed = True
@@ -758,7 +784,7 @@ def _owner_unarmed_active(
         if _RETRY_AUTHORIZED.search(body):
             held = False
             held_at = ""
-        elif _OWNER_UNARMED.search(body):
+        elif _has_owner_unarmed_instruction(body):
             held = True
             held_at = created_at
             saw_unarmed = True
