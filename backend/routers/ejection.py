@@ -1,21 +1,32 @@
 """HTTP entry for the ejection responder (#4920).
 
-Writes need ``coordination.write``. Reads need a fleet peer. The handler
-builds one responder from the environment and does not touch hold labels.
+Writes need ``coordination.write``. Reads need a fleet peer. The raw GitHub
+webhook authenticates by ``X-Hub-Signature-256`` against
+``GITHUB_WEBHOOK_SECRET`` (fail closed when unset) and is exempt from the
+operator CSRF check for that reason. Every handler builds one responder from
+the environment and does not touch hold labels.
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+from ci_fix_events import GITHUB_WEBHOOK_SECRET_ENV, verify_github_signature
+from coordination.ejection_events import parse_failure_delivery
 from coordination.ejection_ports import build_responder
-from coordination.ejection_responder import FailureEvent, FailureEvidence
-from fastapi import APIRouter, Depends
+from coordination.ejection_responder import ContractError, FailureEvent, FailureEvidence
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from identity import require_fleet_peer, require_scope
 from pydantic import BaseModel, Field
 
+log = logging.getLogger("dashboard.ejection.router")
+
 router = APIRouter(prefix="/api/coordination/ejection", tags=["ejection-responder"])
+WEBHOOK_PATH = "/api/coordination/ejection/webhook"
 require_ejection_writer = require_scope("coordination.write")
 require_ejection_reader = require_fleet_peer
 _Writer = Annotated[Any, Depends(require_ejection_writer)]
@@ -86,6 +97,42 @@ def _public(decision: Any) -> dict[str, Any]:
             "at": audit.at,
         },
     }
+
+
+@router.post("/webhook", status_code=202)
+async def ejection_webhook(
+    request: Request,
+    x_hub_signature_256: str | None = Header(None, alias="X-Hub-Signature-256"),
+    x_github_event: str = Header("", alias="X-GitHub-Event"),
+) -> dict[str, Any]:
+    """Accept one signed raw GitHub delivery.
+
+    Pre: ``request`` carries the exact bytes GitHub signed.
+    Post: 503 without ``GITHUB_WEBHOOK_SECRET``, 401 on a bad signature, 400 on
+    invalid JSON and 422 on a non-object body or a malformed delivery identity.
+    A delivery that is not an ejection trigger is 202 ``accepted=False``; an
+    accepted one is ingested idempotently by the responder.
+    """
+    body = await request.body()
+    secret = os.environ.get(GITHUB_WEBHOOK_SECRET_ENV, "").strip()
+    if not secret:
+        log.error("ejection webhook: %s is not set; rejecting delivery", GITHUB_WEBHOOK_SECRET_ENV)
+        raise HTTPException(status_code=503, detail="GitHub webhook secret not configured")
+    if not verify_github_signature(body, x_hub_signature_256, secret):
+        raise HTTPException(status_code=401, detail="Signature verification failed")
+    try:
+        payload = json.loads(body)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=422, detail="Expected JSON object body")
+    try:
+        ingested = parse_failure_delivery(x_github_event, payload)
+    except ContractError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if ingested is None:
+        return {"accepted": False, "reason": "event is not an ejection trigger"}
+    return {"accepted": True, "decision": _public(build_responder().ingest(ingested.event))}
 
 
 @router.post("/events")
