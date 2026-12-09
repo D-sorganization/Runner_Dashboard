@@ -14,7 +14,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "muse-ember-1.1",
     [ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]
-    [string]$ReasoningEffort = "high",
+    [string]$ReasoningEffort = "medium",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
     [int]$MaxWallTimeSec = 900,
     [int]$MaxModelSteps = 0
