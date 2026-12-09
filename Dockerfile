@@ -23,10 +23,13 @@ WORKDIR /app
 # closed if Debian's fixed security versions are unavailable. Pin expat as well.
 RUN OPENSSL_DEBIAN_SECURITY_VERSION='3.5.10-1~deb13u1' \
     && CURL_DEBIAN_SECURITY_VERSION='8.14.1-2+deb13u7' \
+    && LIBC_DEBIAN_SECURITY_VERSION='2.41-12+deb13u6' \
     && apt-get update && apt-get install -y --no-install-recommends \
     curl="${CURL_DEBIAN_SECURITY_VERSION}" \
     git \
     gzip='1.13-1+deb13u1' \
+    libc-bin="${LIBC_DEBIAN_SECURITY_VERSION}" \
+    libc6="${LIBC_DEBIAN_SECURITY_VERSION}" \
     libcurl3t64-gnutls="${CURL_DEBIAN_SECURITY_VERSION}" \
     libcurl4t64="${CURL_DEBIAN_SECURITY_VERSION}" \
     libexpat1='2.9.0-1~deb13u1' \

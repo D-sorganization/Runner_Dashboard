@@ -27,6 +27,7 @@ _CURL_DEBIAN_SECURITY_VERSION = "8.14.1-2+deb13u7"
 _EXPAT_DEBIAN_SECURITY_VERSION = "2.9.0-1~deb13u1"
 _ZLIB_DEBIAN_SECURITY_VERSION = "1:1.3.dfsg+really1.3.1-1+deb13u1"
 _ZSTD_DEBIAN_SECURITY_VERSION = "1.5.7+dfsg-1+deb13u1"
+_LIBC_DEBIAN_SECURITY_VERSION = "2.41-12+deb13u6"
 
 # ── Issue #391: new hardening directives ─────────────────────────────────────
 # These must appear in both the .service template files AND in the setup.sh
@@ -197,6 +198,19 @@ def test_dockerfile_pins_libzstd_security_version() -> None:
     """Image must install Debian's fixed libzstd1 (CVE-2026-124851)."""
     content = _read(_DOCKERFILE)
     assert f"libzstd1='{_ZSTD_DEBIAN_SECURITY_VERSION}'" in content
+
+
+def test_dockerfile_pins_libc_security_version() -> None:
+    """Image must install Debian's fixed glibc runtime and tools (CVE-2026-136270)."""
+    content = _read(_DOCKERFILE)
+    version_arg = "LIBC_DEBIAN_SECURITY_VERSION"
+    assert f"ARG {version_arg}" not in content
+    assert f"&& {version_arg}='{_LIBC_DEBIAN_SECURITY_VERSION}'" in content
+    for package in ("libc-bin", "libc6"):
+        assert f'{package}="${{{version_arg}}}"' in content, (
+            f"Dockerfile must pin {package} to patched version {_LIBC_DEBIAN_SECURITY_VERSION}"
+        )
+    assert "2.41-12+deb13u4" not in content, "Dockerfile contains vulnerable glibc package version 2.41-12+deb13u4"
 
 
 def test_uv_lock_urllib3_meets_security_baseline() -> None:

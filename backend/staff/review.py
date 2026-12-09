@@ -194,7 +194,11 @@ def select_reviewer_provider(
     Post: never returns ``antigravity`` for a repo where Gemini is restricted (#4888).
     """
     from staff.provider_failover_config import resolve_failover_chain
-    from staff.role_provider_chains import is_antigravity_restricted_repo
+    from staff.role_provider_chains import (
+        is_antigravity_restricted_repo,
+        prioritize_reviewer_chain,
+        prioritize_reviewer_providers,
+    )
 
     chain: tuple[Any, ...] = ()
     healthy = list(role_providers or []) if role_providers else None
@@ -204,6 +208,9 @@ def select_reviewer_provider(
         if healthy is not None:
             allowed = frozenset(healthy)
             chain = tuple(s for s in chain if s.provider in allowed)
+        # #5085: never open a review on a provider that is in an active quota cooldown; a
+        # usable independent reviewer (claude/antigravity) outranks codex.
+        chain = prioritize_reviewer_chain(chain)
         providers = [s.provider for s in chain] or list(healthy or DEFAULT_REVIEWER_PROVIDERS)
     else:
         providers = list(healthy or DEFAULT_REVIEWER_PROVIDERS)
@@ -211,6 +218,7 @@ def select_reviewer_provider(
         # Filter the final list (fail closed): an empty healthy list must not fall back to defaults
         # that include antigravity. ``chain`` is already repo-filtered by resolve_failover_chain.
         providers = [p for p in providers if p != "antigravity"]
+    providers = list(prioritize_reviewer_providers(tuple(providers)))
     if not providers:
         # Fall back to Claude but keep flowing through the tail so a Claude author is
         # still detected as same-provider and downgraded to the alternate model (#4888).
