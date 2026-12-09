@@ -74,6 +74,7 @@ class FakeQueueGh:
         arrived: str = ARRIVED,
         queue_rows: Sequence[tuple[str, str, str, str]] = (),
         comments: Sequence[dict[str, object]] = (),
+        labels: Sequence[str] = (),
         base: str = "main",
     ) -> None:
         self.head_sha = head_sha
@@ -83,7 +84,7 @@ class FakeQueueGh:
         self.calls: list[list[str]] = []
         self.pull = {
             "draft": False,
-            "labels": [],
+            "labels": [{"name": label} for label in labels],
             "body": "",
             "user": {"login": "octocat"},
             "head": {"sha": head_sha, "ref": "feat/x", "repo": {"full_name": RD_REPO}},
@@ -140,6 +141,20 @@ class FakeQueueGh:
 
 def _row(at: str, event: str, reason: str, actor: str) -> tuple[str, str, str, str]:
     return (at, event, reason, actor)
+
+
+AUTHOR_LABEL = "agent-model:gpt-5-codex"
+
+
+def _pass_comment(sha: str) -> dict[str, object]:
+    """A certified independent exact-head PASS at ``sha`` (#4249/#4976)."""
+    return {
+        "body": (
+            f"### Independent Exact-Head Acceptance Review (`seat` / `antigravity-Brick`) — Verdict: `PASS @{sha}`"
+        ),
+        "created_at": "2026-11-10T08:00:00Z",
+        "user": {"login": "d-sorg-runner-dashboard[bot]"},
+    }
 
 
 # --------------------------------------------------------------------------
@@ -332,10 +347,14 @@ def test_enqueue_allows_requeue_once_a_new_head_is_pushed(ledger: Path) -> None:
     automerge_guard.record_queue_ejection(
         RD_REPO, 7, head_sha=HEAD_1, ejected_at=EJECTED_AT, reason="failed_checks", path=ledger
     )
+    # Since #5064 admission itself needs the #4976 exact-head PASS, so the new
+    # head carries the certified verdict a reviewer would have posted.
     fake = FakeQueueGh(
         head_sha=HEAD_2,
         arrived="2026-12-07T09:30:00Z",
         queue_rows=[_row(EJECTED_AT, "removed_from_merge_queue", "failed_checks", BOT)],
+        comments=[_pass_comment(HEAD_2)],
+        labels=[AUTHOR_LABEL],
     )
     result = automerge_guard.enqueue_stalled_pr(RD_REPO, 7, runner=fake)
     assert result.armed is True
