@@ -29,10 +29,10 @@ _SKIP_WIN_USERS = {"Public", "Default", "Default User", "All Users", "desktop.in
 
 def discover_windows_homes(mnt_users: Path = Path("/mnt/c/Users")) -> list[Path]:
     """Return candidate Windows user profile directories on WSL hosts."""
-    if not mnt_users.is_dir():
-        return []
     candidates: list[Path] = []
     try:
+        if not mnt_users.is_dir():
+            return []
         entries = sorted(mnt_users.iterdir())
     except OSError as exc:
         log.warning("cannot list %s: %s", mnt_users, exc)
