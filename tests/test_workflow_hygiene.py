@@ -709,6 +709,21 @@ def test_ci_secrets_gitleaks_pr_range_and_full_history() -> None:
     assert "gitleaks (PR commit range)" in text
 
 
+def test_ci_secrets_repository_scan_is_scoped_to_checked_out_history() -> None:
+    """A bare `gitleaks detect` walks every cached ref, not just the target commit.
+
+    Persistent runners keep `fetch-depth: 0` checkouts, so stale objects from
+    unmerged PR branches stay in the clone. Main run 48204195060 flagged
+    commit 33272dbe from unmerged PR #5050 -- a leak that never landed on
+    main. The repository scan must pass `--log-opts` scoped to the
+    checked-out commit's history.
+    """
+    workflow = _load_workflow(_WORKFLOWS_DIR / "ci-secrets.yml")
+    steps = workflow["jobs"]["gitleaks"]["steps"]
+    repository_scan = next(step for step in steps if step.get("name") == "Run gitleaks on repository")
+    assert "--log-opts HEAD" in repository_scan["run"]
+
+
 def test_ci_secrets_gitleaks_download_retries_transient_errors() -> None:
     """A single upstream 504 on the release download must not turn main red.
 
