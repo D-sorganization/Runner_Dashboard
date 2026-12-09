@@ -79,11 +79,28 @@ _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 #: A verdict declaration that carries no marker header (#4954). The ``VERDICT`` label has to open
 #: the line, so narrative such as ``LGTM, PASS@<sha>`` stays prose and approves nothing (#4885).
-#: Decorative markup (``**``, backticks, list dashes, heading hashes) is allowed around the label,
-#: the verdict word and the ``@``, because fleet lanes format the line several ways.
+#: Decorative markup (``**``, backticks, list dashes, heading hashes) is allowed around the label
+#: and the verdict word, because fleet lanes format the line several ways. Every verdict word is
+#: read here, not only approvals: the last declaration on the review is the one that governs, so
+#: a later objection still outranks an earlier approval.
 _UNMARKED_VERDICT = re.compile(
-    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)"
-    r"[ \t*`]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)\b",
+    re.IGNORECASE,
+)
+#: An approving verdict line in the WP-1 variants lanes type (#5076): the verdict word may be
+#: ``PASS`` or ``APPROVED``, and a parenthetical qualifier (``(`APPROVED`)``) may sit between it
+#: and the ``@sha``. The exact head is still required on the line.
+_UNMARKED_APPROVAL = re.compile(
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS)"
+    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|PASS)[ \t*`]*\))?"
+    r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
+#: A prose exact-head declaration (``head 95514d69``, ``Exact Head SHA: `35058efd` ``). It only
+#: binds an approving verdict line that names no commit itself, and only when the body declares
+#: one distinct head that GitHub's ``commit_id`` then confirms (#5076).
+_HEAD_DECLARATION = re.compile(
+    r"\bhead(?:[ \t_-]*sha)?[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
     re.IGNORECASE,
 )
 #: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance
@@ -415,9 +432,12 @@ def _unmarked_approval_verdict(
     marker block and found nothing.
     Post: a PASS row bound to ``commit_id`` only when the publisher's App login authenticates a
     provider family (the hub relay republishes another provider, so it names no reviewer, #4323),
-    a line-opening ``VERDICT: PASS @<sha>`` survives fence and quotation stripping (a relayed
-    quotation cannot approve), and the named commit is the one GitHub attests the review was
-    filed against. Anything else yields nothing: the approval *state* alone is still not evidence
+    the last line-opening verdict declaration survives fence and quotation stripping (a relayed
+    quotation cannot approve) and approves the head, and the named commit is the one GitHub
+    attests the review was filed against. The declaration may name the head inline
+    (``VERDICT: PASS (`APPROVED`) @<sha>``) or in prose (``head <sha>`` plus
+    ``**Verdict:** Approved.``), but a prose head only binds when the body names exactly one
+    (#5076). Anything else yields nothing: the approval *state* alone is still not evidence
     (#4885), and a declaration about a different commit contradicts the review it sits on.
     """
     login = comment_author_login(item)
@@ -425,13 +445,22 @@ def _unmarked_approval_verdict(
         return None
     text = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", str(item.get("body") or "")))
     match = None
-    for line in reversed(text.splitlines()):
-        match = _UNMARKED_VERDICT.match(line)
+    line = ""
+    for candidate in reversed(text.splitlines()):
+        match = _UNMARKED_VERDICT.match(candidate)
         if match is not None:
+            line = candidate
             break
-    if match is None or match.group("verdict").upper() != ACCEPT_VERDICT:
+    if match is None or match.group("verdict").upper() not in {ACCEPT_VERDICT, "APPROVED"}:
         return None
-    declared = match.group("sha")
+    approval = _UNMARKED_APPROVAL.match(line)
+    if approval is not None:
+        declared = approval.group("sha")
+    else:
+        heads = {found.group("sha").lower() for found in _HEAD_DECLARATION.finditer(text)}
+        if len(heads) != 1:
+            return None
+        declared = next(iter(heads))
     commit_id = str(item.get("commit_id") or "").strip()
     if commit_id and not head_sha_matches(declared, commit_id):
         return None
