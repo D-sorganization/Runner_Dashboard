@@ -104,3 +104,10 @@ async def test_stale_flag_while_refreshing(monkeypatch: pytest.MonkeyPatch) -> N
     assert served["hub-a"]["hostname"] == "cached"
     assert served["hub-a"]["stale"] is True
     assert served["hub-a"]["_sampled_at"] is None
+
+
+def test_cold_wait_stays_under_client_timeout() -> None:
+    """#5087: cold-path budget must fit inside the 5 s client windows."""
+    client_budget_s = 5.0
+    assert fsc.FLEET_STATUS_WAIT_TIMEOUT_S < client_budget_s
+    assert HttpTimeout.FLEET_NODE_PROBE_READ_S < fsc.FLEET_STATUS_WAIT_TIMEOUT_S
