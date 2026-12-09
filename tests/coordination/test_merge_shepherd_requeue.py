@@ -45,6 +45,8 @@ def test_first_person_author_handoff_is_not_an_owner_hold(author: str, body: str
         "stay unarmed",
         "remain unarmed",
         "Please leave unarmed until review lands.",
+        "Owner directive: do not arm this PR.",
+        "Please do not arm until the assessment board clears it.",
     ],
 )
 @pytest.mark.parametrize("author", _AUTHORS)
