@@ -1796,11 +1796,13 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
     Pre: ``events`` are the parsed re-queue timeline rows (createdAt/event/reason/actor);
     ``pass_author_login`` is the login that recorded the superseding PASS, empty when the
     caller cannot name one.
-    Post: True when no manual dequeue names an actor (an unattributed removal keeps today's
-    #4831 release), when every named dequeuer is the PASS author's own App account, or when
-    the PASS author is unknown. False means a named reviewer pulled this unchanged head out
-    of the queue and nobody but that reviewer has approved it — their veto is unresolved,
-    and #4778's rule ("another reviewer's approval answers nothing") forbids supersession.
+    Post: True when every manual dequeue names the PASS author's own App account, when no
+    removal row exists, or when the PASS author is unknown. False means a named reviewer
+    pulled this unchanged head out of the queue and nobody but that reviewer has approved
+    it — their veto is unresolved, and #4778's rule ("another reviewer's approval answers
+    nothing") forbids supersession. A removal row with a blank ``reason`` is also False:
+    GitHub's REST timeline reports ``reason: null`` for removals (#6012, RD #5032), and an
+    unattributed dequeue is nobody's question to answer (#4778), so no PASS releases it.
     When the canonical reason set cannot be read the gate stands down, matching the
     evaluator-absent posture below.
     """
@@ -1812,7 +1814,13 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
     reasons = {str(row).casefold() for row in manual}
     author = _login_family(pass_author_login)
     for event in events:
-        if str(event.get("reason", "")).casefold() not in reasons:
+        event_type = str(event.get("event", "")).casefold()
+        if event_type and event_type != "removed_from_merge_queue":
+            continue
+        reason = str(event.get("reason", "")).casefold()
+        if not reason:
+            return False
+        if reason not in reasons:
             continue
         actor = _login_family(str(event.get("actor", "")))
         if actor and actor != author:

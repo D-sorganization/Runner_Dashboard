@@ -27,7 +27,6 @@ from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
 from coordination.merge_shepherd_requeue import (
     pass_supersedes_dequeue,
     release_clears_incident,
-    removal_is_guard_hygiene,
     suppression_detail,
 )
 
@@ -457,6 +456,22 @@ def _is_pass_verdict_at_head(body_lower: str, head_sha: str) -> bool:
     return any(head.startswith(pin) for pin in _PASS_VERDICT_LINE.findall(visible))
 
 
+def _is_removal_event(event: Mapping[str, Any]) -> bool:
+    """True when a timeline row reports a pull out of the merge queue.
+
+    Pre: ``event`` is one timeline row. REST rows carry an ``event`` column from
+    ``automerge_guard._REQUEUE_TIMELINE_JQ``; the shepherd's GraphQL selection is
+    removal-only (``merge_shepherd_requeue.evidence_from_node``), so a row with no
+    type marker is a removal (RD #5032).
+    Post: ``added_to_merge_queue`` and any other typed row answer False; a marker
+    that names ``removed_from_merge_queue`` in snake or camel case answers True.
+    """
+    marker = str(event.get("event") or event.get("__typename") or "").casefold()
+    if not marker:
+        return True
+    return "removedfrommergequeue" in re.sub(r"[^a-z]", "", marker)
+
+
 def has_deterministic_failure_or_unauthorized_requeue(
     timeline_events: Sequence[Mapping[str, Any]],
     comments: Sequence[Mapping[str, Any]],
@@ -474,6 +489,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
     count only when they also name this head. ``superseding_pass_at`` is the UTC stamp of the
     fresh independent PASS at this head; when it postdates the newest dequeue the manual hold is
     stale and lifts, while an unarmed instruction or a deterministic failure keeps holding (#4831).
+    A removal row counts even when REST returned a blank ``reason``, and a guard-hygiene
+    marker note no longer exempts one: admission needs a newer commit, an attributed-PASS
+    release, an owner release, or an authorized retry (RD #5032). An unattributed removal
+    is nobody's question to answer, so no PASS releases it (#4778).
     ``owner_release_at`` is the latest owner approval, owner unblock, or ready-for-review stamp.
     When it is at least as new as a manual dequeue or unarmed note, that hold lifts (#4906).
     ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
@@ -485,27 +504,32 @@ def has_deterministic_failure_or_unauthorized_requeue(
     deterministic_fail = False
     incident_at: list[str] = []
     manual_at: list[str] = []
+    unattributed_at: list[str] = []
     unarmed_at: list[str] = []
     comment_rows: list[tuple[str, str, str]] = []
-    hygiene_rows = _comment_triples_from_mappings(comments)
 
     for event in timeline_events:
         if not isinstance(event, Mapping):
+            continue
+        if not _is_removal_event(event):
             continue
         created_at = str(event.get("createdAt") or "")
         if not _on_current_head(created_at, head_committed_at):
             continue
         reason = str(event.get("reason") or "").casefold()
-        if not reason or reason in NOT_A_BOUNCE:
-            continue
-        if reason in _MANUAL_DEQUEUE_REASONS and removal_is_guard_hygiene(created_at, hygiene_rows):
+        if reason in NOT_A_BOUNCE:
             continue
         if created_at:
             incident_at.append(created_at)
-        if reason in _MANUAL_DEQUEUE_REASONS:
+        # A blank reason is an unattributed manual dequeue: REST reports ``reason:
+        # null`` where GraphQL reports ``manual`` (#6012, RD #5032), and a guard's
+        # own audit note is not an authorized disposition, so it cannot launder one.
+        if not reason or reason in _MANUAL_DEQUEUE_REASONS:
             manual_dequeue = True
             if created_at:
                 manual_at.append(created_at)
+                if not reason:
+                    unattributed_at.append(created_at)
 
     for comment in comments:
         if not isinstance(comment, Mapping):
@@ -561,8 +585,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
     if deterministic_fail:
         return True, "deterministic_failure_unchanged_head"
     latest_manual = max(manual_at) if manual_at else ""
+    latest_unattributed = max(unattributed_at) if unattributed_at else ""
+    pass_answers_removal = not (latest_unattributed and latest_unattributed >= latest_manual)
     manual_released = not force_hold and (
-        pass_supersedes_dequeue(dequeue_at=latest_manual, pass_at=superseding_pass_at)
+        (pass_answers_removal and pass_supersedes_dequeue(dequeue_at=latest_manual, pass_at=superseding_pass_at))
         or release_clears_incident(incident_at=latest_manual, release_at=owner_release_at)
     )
     if manual_dequeue and not manual_released:
