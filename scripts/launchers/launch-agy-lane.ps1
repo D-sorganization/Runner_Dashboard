@@ -14,6 +14,13 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lane-exit-codes.ps1"
 
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'agy' -CliCommandName 'wsl.exe' `
+        -WorkDir $WorkDir -Model $Model -AllowEmptyModel -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
+
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
@@ -91,13 +98,6 @@ $wslBashFile = Convert-ToWslPath $BashFile
 $modelFlag = ""
 if ($Model -and $Model.Trim() -ne "") {
     $modelFlag = " --model '$Model'"
-}
-
-if ($ValidateConfig) {
-    $cfgValid = $false
-    Test-LaneLauncherConfig -LauncherName 'agy' -CliCommandName 'wsl.exe' `
-        -WorkDir $WorkDir -Model $Model -AllowEmptyModel -Valid ([ref]$cfgValid)
-    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $bashBody = @"

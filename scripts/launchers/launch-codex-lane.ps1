@@ -13,6 +13,14 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lane-exit-codes.ps1"
 
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'codex' -CliCommandName 'codex.cmd' `
+        -CliFallbackPath 'C:\Users\diete\AppData\Roaming\npm\codex.cmd' `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
+
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
 
@@ -58,14 +66,6 @@ if ($MaxConcurrent -gt 0 -and $activeCodex -ge $MaxConcurrent) {
     exit $LANE_EXIT_CAP_REACHED
 }
 
-if ($ValidateConfig) {
-    $cfgValid = $false
-    Test-LaneLauncherConfig -LauncherName 'codex' -CliCommandName 'codex.cmd' `
-        -CliFallbackPath 'C:\Users\diete\AppData\Roaming\npm\codex.cmd' `
-        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
-    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
-}
-
 $ts = Get-Date -Format 'yyyyMMdd-HHmmss'
 $rand = ([guid]::NewGuid().ToString('N')).Substring(0, 4)
 $SessionId = "codex-cli-$HostTag-$ts-$rand"
@@ -91,7 +91,7 @@ Set-Location '$WorkDir'
 `$ec = `$LASTEXITCODE
 Add-Content -Path '$LogFile' -Value ("RD_SESSION_EXIT code=`$ec at " + (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ'))
 . '$(Join-Path $PSScriptRoot 'lane-exit-codes.ps1')'
-Write-LaneArtifactCheckpoint -SessionDir '$dir' -SessionId '$sid' -Provider 'codex' -Model '$Model' -ExitCode `$ec -LogFile '$logFile' | Out-Null
+Write-LaneArtifactCheckpoint -SessionDir '$SessDir' -SessionId '$SessionId' -Provider 'codex' -Model '$Model' -ExitCode `$ec -LogFile '$LogFile' | Out-Null
 try {
     `$st = Get-Content -Path '$StateFile' -Raw | ConvertFrom-Json
     `$st.status = 'exited'

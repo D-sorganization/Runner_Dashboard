@@ -13,21 +13,22 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lane-exit-codes.ps1"
 
-$bannedModels = @('composer-2.5', 'gpt-5.6-sol-high', 'gpt-5.3-codex-high', 'claude-opus-5-thinking-high', 'claude-sonnet-5-thinking-high')
-if ($bannedModels -contains $Model) {
-    throw "Refusing banned/out-of-plan Cursor model: $Model (use grok-4.7-high)"
-}
-
 $AgentExe = "C:\Users\diete\AppData\Local\cursor-agent\agent.cmd"
-if (-not (Test-Path -LiteralPath $AgentExe)) {
-    throw "Cursor CLI not found at $AgentExe"
-}
 
 if ($ValidateConfig) {
     $cfgValid = $false
     Test-LaneLauncherConfig -LauncherName 'grok' -CliCommandName 'agent.cmd' `
         -CliFallbackPath $AgentExe -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
     if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
+
+$bannedModels = @('composer-2.5', 'gpt-5.6-sol-high', 'gpt-5.3-codex-high', 'claude-opus-5-thinking-high', 'claude-sonnet-5-thinking-high')
+if ($bannedModels -contains $Model) {
+    throw "Refusing banned/out-of-plan Cursor model: $Model (use grok-4.7-high)"
+}
+
+if (-not (Test-Path -LiteralPath $AgentExe)) {
+    throw "Cursor CLI not found at $AgentExe"
 }
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'

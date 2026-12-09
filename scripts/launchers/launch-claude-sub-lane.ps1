@@ -1,4 +1,4 @@
-﻿<#
+<#
 launch-claude-sub-lane.ps1 - Launch a headless Claude CLI lane on the hub host using
 subscription-plan OAuth (claude.ai) — explicitly clears ANTHROPIC_API_KEY so it never
 bills exhausted API credits. Tracked natively by fleet-cli-inventory.ps1.
@@ -14,6 +14,18 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lane-exit-codes.ps1"
+
+$RedactScript = 'C:\Users\diete\.agents\rd-session\rd_session_redact.ps1'
+$FleetGh = Join-Path $env:USERPROFILE '.claude\fleet-gh\bin'
+
+if ($ValidateConfig) {
+    $cfgValid = $false
+    Test-LaneLauncherConfig -LauncherName 'claude-sub' -FleetGhDir $FleetGh `
+        -RedactScript $RedactScript -CliCommandName 'claude.cmd' `
+        -CliFallbackPath (Join-Path $env:APPDATA 'npm\claude.cmd') `
+        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
+    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
 
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
@@ -56,8 +68,6 @@ if ($MaxConcurrent -gt 0 -and $activeSub -ge $MaxConcurrent) {
     throw "CAP_REACHED: $activeSub/$MaxConcurrent $hostLower claude-sub lanes already active. Use Qwen/DeepSeek/Codex/Grok slots instead."
 }
 
-$RedactScript = 'C:\Users\diete\.agents\rd-session\rd_session_redact.ps1'
-$FleetGh = Join-Path $env:USERPROFILE '.claude\fleet-gh\bin'
 if (-not (Test-Path (Join-Path $FleetGh 'gh.cmd'))) { throw "Fleet gh wrapper missing at $FleetGh" }
 if (-not (Test-Path $RedactScript)) { throw "Redactor missing at $RedactScript" }
 
@@ -65,15 +75,6 @@ $claudeExe = (Get-Command 'claude.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $claudeExe) {
     $cand = Join-Path $env:APPDATA 'npm\claude.cmd'
     if (Test-Path $cand) { $claudeExe = $cand } else { throw "claude.cmd not found" }
-}
-
-if ($ValidateConfig) {
-    $cfgValid = $false
-    Test-LaneLauncherConfig -LauncherName 'claude-sub' -FleetGhDir $FleetGh `
-        -RedactScript $RedactScript -CliCommandName 'claude.cmd' `
-        -CliFallbackPath (Join-Path $env:APPDATA 'npm\claude.cmd') `
-        -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
-    if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'

@@ -141,3 +141,32 @@ def test_contract_module_provides_a_checkpoint_helper() -> None:
 def test_contract_module_provides_a_shared_config_validator() -> None:
     text = _CONTRACT.read_text(encoding="utf-8")
     assert "function Test-LaneLauncherConfig" in text
+
+
+def test_codex_checkpoint_uses_defined_session_variables() -> None:
+    text = _read("launch-codex-lane.ps1")
+    checkpoint_lines = [line for line in text.splitlines() if "Write-LaneArtifactCheckpoint" in line]
+    assert checkpoint_lines, "launch-codex-lane.ps1 must invoke Write-LaneArtifactCheckpoint"
+    call = checkpoint_lines[0]
+    assert "-SessionDir '$SessDir'" in call
+    assert "-SessionId '$SessionId'" in call
+    assert "-LogFile '$LogFile'" in call
+    assert "'$dir'" not in call
+    assert "'$sid'" not in call
+
+
+@pytest.mark.parametrize("name", ALL_LAUNCHERS)
+def test_validate_config_runs_before_side_effects_and_early_throws(name: str) -> None:
+    text = _read(name)
+    validate_pos = text.find("if ($ValidateConfig)")
+    assert validate_pos != -1, f"{name} missing if ($ValidateConfig)"
+    for forbidden_before in (
+        "New-Item -ItemType Directory",
+        "WriteAllText",
+        "Set-Content",
+        "CAP_REACHED",
+        "throw ",
+    ):
+        pos = text.find(forbidden_before)
+        if pos != -1:
+            assert validate_pos < pos, f"{name}: if ($ValidateConfig) must run before {forbidden_before!r}"

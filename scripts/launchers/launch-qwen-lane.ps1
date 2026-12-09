@@ -17,20 +17,8 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\lane-exit-codes.ps1"
 
-$HostName = $env:COMPUTERNAME.ToLower()
-$StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
-if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
-
 $RedactScript = 'C:\Users\diete\.agents\rd-session\rd_session_redact.ps1'
 $FleetGh = Join-Path $env:USERPROFILE '.claude\fleet-gh\bin'
-if (-not (Test-Path (Join-Path $FleetGh 'gh.cmd'))) { throw "Fleet gh wrapper missing at $FleetGh" }
-if (-not (Test-Path $RedactScript)) { throw "Redactor missing at $RedactScript" }
-
-$qwenExe = (Get-Command 'qwen.cmd' -ErrorAction SilentlyContinue).Source
-if (-not $qwenExe) {
-    $cand = Join-Path $env:APPDATA 'npm\qwen.cmd'
-    if (Test-Path $cand) { $qwenExe = $cand } else { throw "qwen.cmd not found" }
-}
 
 if ($ValidateConfig) {
     $cfgValid = $false
@@ -39,6 +27,19 @@ if ($ValidateConfig) {
         -CliFallbackPath (Join-Path $env:APPDATA 'npm\qwen.cmd') `
         -WorkDir $WorkDir -Model $Model -Valid ([ref]$cfgValid)
     if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
+}
+
+$HostName = $env:COMPUTERNAME.ToLower()
+$StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
+if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
+
+if (-not (Test-Path (Join-Path $FleetGh 'gh.cmd'))) { throw "Fleet gh wrapper missing at $FleetGh" }
+if (-not (Test-Path $RedactScript)) { throw "Redactor missing at $RedactScript" }
+
+$qwenExe = (Get-Command 'qwen.cmd' -ErrorAction SilentlyContinue).Source
+if (-not $qwenExe) {
+    $cand = Join-Path $env:APPDATA 'npm\qwen.cmd'
+    if (Test-Path $cand) { $qwenExe = $cand } else { throw "qwen.cmd not found" }
 }
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
