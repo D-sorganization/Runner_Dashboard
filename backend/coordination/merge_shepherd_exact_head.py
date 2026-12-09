@@ -671,22 +671,71 @@ _MARKER_VERDICT_AT_SHA = re.compile(
 )
 
 
-def _approved_review_is_explicit_pass(body: str, commit_sha: str) -> bool:
+# MIRRORED from shared_scripts.independent_exact_head_review._UNMARKED_VERDICT/_UNMARKED_APPROVAL/
+# _HEAD_DECLARATION (#4359, #5076). The approval line has to open the line, so a generic
+# ``LGTM`` or a bare APPROVED click still proves nothing (#4885).
+_APPROVED_ANY_VERDICT = re.compile(
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)\b",
+    re.IGNORECASE,
+)
+_APPROVED_VERDICT_AT_SHA = re.compile(
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS)"
+    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|PASS)[ \t*`]*\))?"
+    r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    re.IGNORECASE,
+)
+_APPROVED_HEAD_DECLARATION = re.compile(
+    r"\bhead(?:[ \t_-]*sha)?[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    re.IGNORECASE,
+)
+
+
+def _fleet_approved_review_names_head(text: str, commit_sha: str, reviewer_login: str) -> bool:
+    """A provider App's APPROVED review that declares the exact head in a WP-1 variant (#5076).
+
+    Pre: ``text`` is the review body with fences and quotations stripped. Post: true only for
+    a login that authenticates a provider family (the hub relay and the veto-only fleet App
+    name none), when the last line-opening verdict declaration approves, and either its own
+    ``@<sha>`` or the body's single ``head <sha>`` declaration is ``commit_sha``. A declaration
+    about another commit, two conflicting head declarations, or a later objection is false.
+    """
+    if _login_provider(reviewer_login) in {"", "fleet"}:
+        return False
+    line = ""
+    match = None
+    for candidate in reversed(text.splitlines()):
+        match = _APPROVED_ANY_VERDICT.match(candidate)
+        if match is not None:
+            line = candidate
+            break
+    if match is None or match.group("verdict").upper() not in {"PASS", "APPROVED"}:
+        return False
+    inline = _APPROVED_VERDICT_AT_SHA.match(line)
+    if inline is not None:
+        return head_sha_matches(inline.group("sha"), commit_sha)
+    heads = {found.group("sha").lower() for found in _APPROVED_HEAD_DECLARATION.finditer(text)}
+    return len(heads) == 1 and head_sha_matches(next(iter(heads)), commit_sha)
+
+
+def _approved_review_is_explicit_pass(body: str, commit_sha: str, reviewer_login: str = "") -> bool:
     """Whether an APPROVED review body carries the explicit exact-head PASS for its commit.
 
-    Pre: ``commit_sha`` is the review's own commit. Post: true only when the last
-    unquoted ``Independent Exact-Head Acceptance Review`` block's first verdict is
-    ``PASS@<sha>`` and that SHA is ``commit_sha``. A plain GitHub approval, a bare
-    ``PASS@`` without the marker, a quoted verdict or a verdict for another commit
-    proves nothing, which is the same rule ``automerge_guard`` applies through
+    Pre: ``commit_sha`` is the review's own commit; ``reviewer_login`` is the review's author.
+    Post: true when the last unquoted ``Independent Exact-Head Acceptance Review`` block's
+    first verdict is ``PASS@<sha>`` and that SHA is ``commit_sha``, or when a provider App's
+    APPROVED review declares the same head in one of the WP-1 approval variants
+    (:func:`_fleet_approved_review_names_head`, #5076). A plain GitHub approval, a bare
+    ``PASS@`` without the marker, a quoted verdict or a verdict for another commit proves
+    nothing, which is the same rule ``automerge_guard`` applies through
     ``parse_independent_review_comment`` (#4884/#4885).
     """
     unquoted = _strip_quoted_text(body)
     idx = unquoted.rfind("Independent Exact-Head Acceptance Review")
-    if idx < 0:
-        return False
-    match = _MARKER_VERDICT_AT_SHA.search(unquoted[idx:])
-    return bool(match and match.group("verdict").upper() == "PASS" and head_sha_matches(match.group("sha"), commit_sha))
+    if idx >= 0:
+        match = _MARKER_VERDICT_AT_SHA.search(unquoted[idx:])
+        if match and match.group("verdict").upper() == "PASS" and head_sha_matches(match.group("sha"), commit_sha):
+            return True
+    return _fleet_approved_review_names_head(unquoted, commit_sha, reviewer_login)
 
 
 def collect_review_passes_from_github_reviews(
@@ -707,8 +756,9 @@ def collect_review_passes_from_github_reviews(
         sha = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
         if not sha:
             continue
+        reviewer_login = str((r.get("author") or {}).get("login") or "")
         if state == "APPROVED":
-            if not _approved_review_is_explicit_pass(str(r.get("body") or ""), sha):
+            if not _approved_review_is_explicit_pass(str(r.get("body") or ""), sha, reviewer_login):
                 continue
             mapped = "approve"
         elif state == "CHANGES_REQUESTED":
@@ -717,7 +767,6 @@ def collect_review_passes_from_github_reviews(
             mapped = "reject"
         else:
             continue
-        reviewer_login = str((r.get("author") or {}).get("login") or "")
         if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
             continue
         rows.append(
