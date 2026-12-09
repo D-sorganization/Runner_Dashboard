@@ -24,12 +24,11 @@ This pins the WP4 provisioning contract:
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from bash_host import as_bash_path, require_bash
 
 INSTALLER = Path(__file__).resolve().parents[2] / "deploy" / "install-fleet-gh.sh"
 AGY_LAUNCHER = Path(__file__).resolve().parents[2] / "scripts" / "launchers" / "launch-agy-lane.ps1"
@@ -110,11 +109,10 @@ def test_installer_header_documents_install_real_gh() -> None:
     assert f"sed -n '2,{header_end}p'" in text, "the in-script help window must cover the whole header"
 
 
-@pytest.mark.skipif(os.name != "posix", reason="bash is the native POSIX CI shell")
 @pytest.mark.unit
 def test_installer_bash_syntax_parses() -> None:
-    assert shutil.which("bash") is not None
-    done = subprocess.run(["bash", "-n", str(INSTALLER)], capture_output=True, text=True, timeout=60)
+    bash = require_bash()
+    done = subprocess.run([bash, "-n", as_bash_path(INSTALLER)], capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stdout + done.stderr
 
 
