@@ -37,7 +37,7 @@ printed, snapshot preserved); 2 = usage error.
 param(
     [string[]]$Hosts = @(),
     [string]$HostsFile = '',
-    [string[]]$Clis = @('claude', 'codex', 'gemini', 'agy', 'cursor-agent', 'grok', 'qwen', 'cline', 'ollama', 'jules', 'muse'),
+    [string[]]$Clis = @('claude', 'codex', 'gemini', 'agy', 'cursor-agent', 'grok', 'qwen', 'cline', 'ollama', 'jules', 'muse', 'opencode'),
     [int]$RemoteTimeoutSec = 30,
     [int]$ConnectTimeoutSec = 8,
     [string]$RemoteShell = 'powershell',

@@ -575,6 +575,30 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
         ),
     ),
     ProviderEntry(
+        dashboard_id="opencode_cli",
+        conductor_id="opencode-cli",
+        label="OpenCode CLI (free-promo, public repos only)",
+        execution_mode="local_exec",
+        dispatch_mode="dashboard_local",
+        auth_mode="local",
+        resource="runner",
+        capabilities=("code_edit", "ci_fix", "test_fix", "refactor", "doc"),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        models=("opencode/big-pickle",),
+        availability_probe=("opencode",),
+        credential_id="opencode_cli",
+        setup_hint="Install the OpenCode CLI (`opencode`); promo models need no paid key",
+        editable=False,
+        enabled=False,
+        cloud_mutation_allowed=False,
+        notes=(
+            "Issue #5082: headless lane provider; promo models are tier=free-promo, public_only. "
+            "Catalog/TTL/quota breaker: backend/opencode_catalog.py; launcher: "
+            "scripts/launchers/launch-opencode-lane.ps1. Ships inert for dispatch (enabled=False)."
+        ),
+    ),
+    ProviderEntry(
         dashboard_id="subq_api",
         conductor_id="subq-api",
         label="SubQ (OpenAI-compatible prepaid)",
