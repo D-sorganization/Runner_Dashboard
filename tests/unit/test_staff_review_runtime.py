@@ -104,7 +104,8 @@ def test_prepare_selects_from_the_code_reviewer_roster_providers() -> None:
     )
 
     assert params["role"] == "code-reviewer"
-    assert params["provider"] == "codex"
+    # #5085: a usable independent reviewer outranks codex even with no cooldown.
+    assert params["provider"] == "claude"
 
 
 @pytest.mark.unit
