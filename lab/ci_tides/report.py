@@ -1,6 +1,6 @@
 """Print a tide table for the recorded PR-traffic snapshot.
 
-    python -m lab.ci_tides.report
+python -m lab.ci_tides.report
 """
 
 from __future__ import annotations
@@ -23,8 +23,13 @@ def main() -> None:
     counts = [float(c) for c in snap["counts"]]
     start = datetime.fromisoformat(snap["start"])
     model = fit(counts)
-    logger.info("snapshot: %d PRs over %d h (%.1f days) from %s",
-                snap["n_events"], len(counts), len(counts) / 24, start.isoformat())
+    logger.info(
+        "snapshot: %d PRs over %d h (%.1f days) from %s",
+        snap["n_events"],
+        len(counts),
+        len(counts) / 24,
+        start.isoformat(),
+    )
     logger.info("mean %.3f PR/h, trend %+.5f PR/h per day", model.mean, model.trend * 24)
     logger.info("%-4s %8s %10s  %s", "name", "period_h", "amp PR/h", "crest")
     for c in model.constituents:
@@ -32,8 +37,12 @@ def main() -> None:
         when = crest.strftime("%H:%M UTC") if c.period_h <= 24.5 else crest.strftime("%a %H:%M UTC")
         logger.info("%-4s %8.2f %10.3f  %s", c.name, c.period_h, c.amplitude, when)
     s = skill(counts)
-    logger.info("hold-out (last 25%%): rmse tide %.3f | mean %.3f | yesterday %.3f",
-                s["rmse_tide"], s["rmse_mean"], s["rmse_yesterday"])
+    logger.info(
+        "hold-out (last 25%%): rmse tide %.3f | mean %.3f | yesterday %.3f",
+        s["rmse_tide"],
+        s["rmse_mean"],
+        s["rmse_yesterday"],
+    )
     logger.info("skill vs mean %+.3f, vs yesterday %+.3f", s["skill_vs_mean"], s["skill_vs_yesterday"])
 
 

@@ -12,7 +12,7 @@ import argparse
 import json
 import logging
 import subprocess
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -25,15 +25,14 @@ def bin_hourly(stamps: list[str]) -> dict[str, object]:
     if not stamps:
         raise ValueError("no timestamps to bin")
     hours = sorted(
-        datetime.fromisoformat(s.replace("Z", "+00:00")).replace(minute=0, second=0, microsecond=0)
-        for s in stamps
+        datetime.fromisoformat(s.replace("Z", "+00:00")).replace(minute=0, second=0, microsecond=0) for s in stamps
     )
     start, end = hours[0], hours[-1]
     n = int((end - start) / timedelta(hours=1)) + 1
     counts = [0] * n
     for h in hours:
         counts[int((h - start) / timedelta(hours=1))] += 1
-    return {"start": start.astimezone(timezone.utc).isoformat(), "counts": counts}
+    return {"start": start.astimezone(UTC).isoformat(), "counts": counts}
 
 
 def main() -> None:
@@ -43,9 +42,24 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=2000)
     args = ap.parse_args()
     out = subprocess.run(
-        ["gh", "pr", "list", "--repo", args.repo, "--state", "all", "--limit", str(args.limit),
-         "--json", "createdAt", "--jq", "[.[].createdAt]"],
-        check=True, capture_output=True, text=True,
+        [
+            "gh",
+            "pr",
+            "list",
+            "--repo",
+            args.repo,
+            "--state",
+            "all",
+            "--limit",
+            str(args.limit),
+            "--json",
+            "createdAt",
+            "--jq",
+            "[.[].createdAt]",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
     ).stdout
     stamps = json.loads(out)
     payload = bin_hourly(stamps)
