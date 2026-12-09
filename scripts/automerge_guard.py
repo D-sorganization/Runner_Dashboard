@@ -1457,9 +1457,7 @@ def _on_unchanged_head(created_at: str, head_committed_at: str) -> bool:
     return True
 
 
-def _bot_ejections_of_head(
-    events: Sequence[Mapping[str, Any]], *, head_committed_at: str
-) -> list[Mapping[str, Any]]:
+def _bot_ejections_of_head(events: Sequence[Mapping[str, Any]], *, head_committed_at: str) -> list[Mapping[str, Any]]:
     """The merge-queue bot's counted removals of the current head, oldest first.
 
     Pre: ``events`` are parsed queue timeline rows (``createdAt``, ``event``,
@@ -1488,9 +1486,7 @@ def _bot_ejections_of_head(
     return counted
 
 
-def _local_ejection_stop(
-    ejections: Sequence[Mapping[str, Any]], comments: Sequence[Mapping[str, Any]]
-) -> str:
+def _local_ejection_stop(ejections: Sequence[Mapping[str, Any]], comments: Sequence[Mapping[str, Any]]) -> str:
     """Cap-1 fallback for a vendored copy without ``backend/coordination``.
 
     Pre: ``ejections`` already passed :func:`_bot_ejections_of_head`.
@@ -1662,9 +1658,7 @@ def record_queue_ejection(
     return _atomic_write_json(ledger, data)
 
 
-def ledger_refusal_reason(
-    repo: str, pr: int, head_sha: str, *, path: Path | str | None = None
-) -> str:
+def ledger_refusal_reason(repo: str, pr: int, head_sha: str, *, path: Path | str | None = None) -> str:
     """The stop recorded in the ledger for exactly this head, else ``""``.
 
     Pre: ``head_sha`` is the PR's current head.
