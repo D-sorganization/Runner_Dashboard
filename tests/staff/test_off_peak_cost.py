@@ -180,15 +180,16 @@ def _make_role(providers: tuple[str, ...]) -> RoleSpec:
 
 
 def _make_adapter(provider: str, *, installed: bool = True) -> MagicMock:
-    from staff.adapters import ProviderAdapter
+    from staff.adapters import ADAPTERS, ProviderAdapter
 
+    real = ADAPTERS.get(provider)
     return MagicMock(
         spec=ProviderAdapter,
         provider_id=provider,
         executable=f"{provider}-test-cli",
         argv=("-p", "{prompt}"),
-        default_model=None,
-        models=(),
+        default_model=real.default_model if real else None,
+        models=real.models if real else (),
         prompt_via_stdin=False,
         json_lines=True,
         max_concurrency=1,
