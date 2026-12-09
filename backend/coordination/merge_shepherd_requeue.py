@@ -66,8 +66,12 @@ _AUTHORIZED_RETRY_LOGINS = frozenset(
 _RETRY_AUTHORIZED = re.compile(r"\b(?:retry|requeue) authorized\b", re.IGNORECASE)
 # An owner or Barb instruction to leave the PR unarmed. A new head does not lift it.
 # A status sentence that merely mentions "unarmed" is not that instruction.
+# A first-person author handoff such as "I do not arm or merge this PR myself"
+# describes the author's own restraint, not an instruction, so it is not a hold
+# (#5072). The negative lookbehinds are fixed-width as the regex engine requires.
 _OWNER_UNARMED = re.compile(
-    r"\b(?:leave|stay|keep|remain) unarmed\b|\bdo not (?:requeue|arm)\b",
+    r"\b(?:leave|stay|keep|remain) unarmed\b"
+    r"|(?<!\bI\s)(?<!\bWe\s)\bdo not (?:requeue|arm)\b",
     re.IGNORECASE,
 )
 # The owner login whose approval or unblock releases a stale hold (#4906).
