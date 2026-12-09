@@ -15712,6 +15712,51 @@
         "tags": ["lane-exit"]
       }
     },
+    "/api/coordination/lane-exit/failure-buckets": {
+      "get": {
+        "operationId": "get_lane_exit_failure_buckets_api_coordination_lane_exit_failure_buckets_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "window_hours",
+            "required": false,
+            "schema": {
+              "default": 24.0,
+              "exclusiveMinimum": 0,
+              "maximum": 720,
+              "title": "Window Hours",
+              "type": "number"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Lane Exit Failure Buckets Api Coordination Lane Exit Failure Buckets Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Lane Exit Failure Buckets",
+        "tags": ["lane-exit"]
+      }
+    },
     "/api/coordination/lane-exit/metrics": {
       "get": {
         "operationId": "get_lane_exit_metrics_api_coordination_lane_exit_metrics_get",
