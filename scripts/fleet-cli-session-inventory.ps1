@@ -36,7 +36,7 @@ $ErrorActionPreference = 'SilentlyContinue'
 $root = Join-Path $env:USERPROFILE '.rd-sessions'
 $cutoff = (Get-Date).AddHours(-__HOURS__)
 $procs = @{}
-$cimFilter = "Name='powershell.exe' OR Name='pwsh.exe' OR Name='cmd.exe' OR Name='node.exe' OR Name='claude.exe' OR Name='codex.exe' OR Name='qwen.exe' OR Name='agent.exe' OR Name='agy.exe'"
+$cimFilter = "Name='powershell.exe' OR Name='pwsh.exe' OR Name='cmd.exe' OR Name='node.exe' OR Name='claude.exe' OR Name='codex.exe' OR Name='qwen.exe' OR Name='agent.exe' OR Name='agy.exe' OR Name LIKE 'muse%'"
 $liveSidPids = @{}
 foreach ($p in (Get-CimInstance Win32_Process -Filter $cimFilter | Select-Object ProcessId, Name, CreationDate, CommandLine)) {
     $procs[[int]$p.ProcessId] = $p
@@ -97,7 +97,7 @@ function Test-BenignLogLine([string]$Line, [bool]$InNativeCommandErrorBlock) {
     if ($InNativeCommandErrorBlock -and $t -match '^\+\s') { return $true }
     # An agy stderr wrapper is benign unless it carries failure text; a real
     # non-startup failure keeps its message and exit/error context (#5003).
-    if ($t -match '^agy(\.exe)?\s*:') {
+    if ($t -match '^((agy|muse)(\.exe)?)\s*:') {
         return -not ($t -match $FailureContextPattern)
     }
     return $false
@@ -219,10 +219,12 @@ if (Test-Path $root) {
         }
         $focus = ($focus -replace '[\x00-\x1f\x7f]', ' ').Trim()
         $lastLine = ($lastLine -replace '[\x00-\x1f\x7f]', ' ').Trim()
+        $providerStr = [string]$st.provider
+        if (-not $providerStr -and $sid -like 'muse-cli-*') { $providerStr = 'muse' }
         $rows.Add([PSCustomObject]@{
             host       = $env:COMPUTERNAME
             session_id = $sid
-            provider   = [string]$st.provider
+            provider   = $providerStr
             model      = [string]$st.model
             pid        = $pidInt
             alive      = $alive

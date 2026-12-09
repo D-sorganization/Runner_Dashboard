@@ -12,8 +12,8 @@ param(
     [ValidateSet("plan", "default", "auto-edit", "auto", "yolo")]
     [string]$ApprovalMode = "auto",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [string]$MaxWallTime = "15m",
-    [int]$MaxSessionTurns = 60
+    [string]$MaxWallTime = "30m",
+    [int]$MaxSessionTurns = 90
 )
 $ErrorActionPreference = 'Stop'
 

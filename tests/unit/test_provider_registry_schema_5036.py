@@ -183,6 +183,27 @@ class TestNewProvidersShipInert:
             assert entry.models, provider_id
 
 
+class TestMuseAliasCoexistence:
+    """Merge invariant from #5033 x #5036: ``muse`` resolves to ``muse_cli``.
+
+    Both PRs added a ``"muse"`` key to ``PROVIDER_ID_COMPATIBILITY``; a silent
+    dict-key collision would re-route the Muse Code CLI lane to the inert
+    Meta Muse Contributor row and break ``test_muse_launcher_5033``.
+    """
+
+    def test_muse_alias_resolves_to_muse_cli(self) -> None:
+        from agent_remediation.provider_registry import canonical_provider_id  # noqa: PLC0415
+
+        assert canonical_provider_id("muse") == "muse_cli"
+        assert canonical_provider_id("muse-cli") == "muse_cli"
+
+    def test_meta_muse_aliases_resolve_to_meta_muse_contributor(self) -> None:
+        from agent_remediation.provider_registry import canonical_provider_id  # noqa: PLC0415
+
+        assert canonical_provider_id("meta-muse") == "meta_muse_contributor"
+        assert canonical_provider_id("meta-muse-contributor") == "meta_muse_contributor"
+
+
 class TestRegistryPayloadExposesSchema:
     def test_build_registry_payload_includes_schema_fields(self) -> None:
         from routers.providers import build_registry  # noqa: PLC0415

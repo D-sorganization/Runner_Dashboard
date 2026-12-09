@@ -1,6 +1,10 @@
 <#
 launch-agy-lane.ps1 - Launch a headless Antigravity CLI (`agy`) or `/swarm` lane on the hub host
 via WSL Ubuntu-22.04. Tracked natively by fleet-cli-inventory.ps1.
+gh transport (#5035, WP4): the session carries gh only over native Linux gh and fails closed
+(exit 2) before agy starts when the only resolvable transport is the Windows interop one
+(/mnt/c gh.exe or a powershell.exe-wrapped pipe), which is the audited AGY WSL pipe-hang
+vector. Provision native gh inside WSL with deploy/install-fleet-gh.sh.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Lane,
@@ -95,6 +99,19 @@ $bashBody = @"
 #!/usr/bin/env bash
 set -uo pipefail
 export PATH="`$HOME/.local/bin:/usr/local/bin:`$PATH"
+# Native Linux gh transport pre-flight (#5035, WP4): the audited AGY WSL hang is a
+# gh call riding the Windows interop pipe (powershell.exe gh or /mnt/c gh.exe),
+# which never flushes inside a WSL session. Only native Linux gh (installed via
+# deploy/install-fleet-gh.sh) may carry this session's gh traffic; anything else
+# fails closed here instead of hanging mid-run.
+GH_BIN="`$(command -v gh 2>/dev/null || true)"
+export GH_BIN
+echo "AGY_GH_NATIVE_PREFLIGHT gh=`${GH_BIN:-missing}"
+case "`$GH_BIN" in
+  "" ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=no_gh_on_wsl_path (install native Linux gh via deploy/install-fleet-gh.sh)"; exit 2 ;;
+  /mnt/* ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=windows_interop_gh=`$GH_BIN (interop pipe transport hangs inside WSL)"; exit 2 ;;
+  powershell* ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=powershell_wrapped_gh=`$GH_BIN (interop pipe transport hangs inside WSL)"; exit 2 ;;
+esac
 cd '$wslWorkDir'
 PROMPT=`$(cat '$wslPromptFile')
 agy --print "`$PROMPT" --dangerously-skip-permissions --print-timeout '$PrintTimeout'$modelFlag

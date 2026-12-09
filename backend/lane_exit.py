@@ -38,6 +38,21 @@ _QUARANTINE_FASTS = 3
 _PROVIDER_PAUSE_FASTS = 2
 _HOUR_S = 3600.0
 _DELIVERY_LIMIT = 256
+
+# WP8 failure-bucket taxonomy (#5040), keyed by launcher exit code. The two
+# named buckets carry the Dec 8 audit evidence (5 ollama-cloud sessions dead at
+# the --max-wall-time kill = exit 55, 1 at the turn default = exit 53); WP2's
+# launcher exit-code contract extends this mapping rather than inventing keys.
+_EXIT_55 = 55
+_EXIT_53 = 53
+_EXIT_CODE_BUCKETS: Mapping[int, str] = {
+    _EXIT_55: "wall_time_abort",
+    _EXIT_53: "turn_limit_abort",
+}
+_CATCHALL_FAIL_BUCKET = "other_failure"
+_SUCCESS_BUCKET = "success"
+_FAILURE_BUCKETS: tuple[str, ...] = ("wall_time_abort", "turn_limit_abort", _CATCHALL_FAIL_BUCKET)
+_MAX_FAILURE_WINDOW_HOURS = 30 * 24
 _HARD_WEBHOOK_STATUSES = frozenset({400, 401, 404, 413})
 _DELIVERED_STATUSES = frozenset({200, 202})
 
@@ -184,6 +199,19 @@ def _parse_exit(payload: Mapping[str, object]) -> _Exit:
         elapsed_s=float(elapsed),
         artifact_url=artifact,
     )
+
+
+def bucket_for_exit_code(exit_code: int) -> str:
+    """Map a launcher exit code to its WP8 failure bucket (#5040).
+
+    Pre: ``exit_code`` is an int launcher exit code.
+    Post: 0 maps to ``success``; codes named by ``_EXIT_CODE_BUCKETS`` map to
+    their bucket; any other non-zero code falls into the fail-safe catch-all,
+    never silently into a success bucket.
+    """
+    if exit_code == 0:
+        return _SUCCESS_BUCKET
+    return _EXIT_CODE_BUCKETS.get(exit_code, _CATCHALL_FAIL_BUCKET)
 
 
 def _median(values: list[float]) -> float | None:
@@ -391,6 +419,44 @@ class LaneExitService:
                     "collision_rate": (collisions / attempts) if attempts else 0.0,
                 },
             }
+
+    def failure_buckets(self, window_hours: float = 24.0) -> dict[str, object]:
+        """Aggregate lane exits in the trailing window into WP8 buckets (#5040).
+
+        Pre: 0 < window_hours <= 720, else ``ContractError``.
+        Post: ``buckets`` always carries every canonical failure key (zero
+        filled), bucket values sum to ``failures``, and ``by_provider`` is
+        sorted by provider name.
+        """
+        window_hours = float(window_hours)
+        if window_hours <= 0 or window_hours > _MAX_FAILURE_WINDOW_HOURS:
+            raise ContractError("window_hours must be in (0, 720]")
+        now = self._clock()
+        with self._mu:
+            rows = self._db.execute(
+                "SELECT provider, exit_code FROM lane_exits WHERE received_at >= ?",
+                (now - window_hours * _HOUR_S,),
+            ).fetchall()
+        buckets = dict.fromkeys(_FAILURE_BUCKETS, 0)
+        by_provider: dict[str, dict[str, int]] = {}
+        successes = 0
+        for provider, exit_code in rows:
+            bucket = bucket_for_exit_code(int(exit_code))
+            if bucket == _SUCCESS_BUCKET:
+                successes += 1
+                continue
+            buckets[bucket] += 1
+            provider_buckets = by_provider.setdefault(provider, dict.fromkeys(_FAILURE_BUCKETS, 0))
+            provider_buckets[bucket] += 1
+        return {
+            "window_hours": window_hours,
+            "computed_at": datetime.fromtimestamp(now, UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "total_exits": len(rows),
+            "successes": successes,
+            "failures": len(rows) - successes,
+            "buckets": buckets,
+            "by_provider": {provider: by_provider[provider] for provider in sorted(by_provider)},
+        }
 
     def claim(self, payload: Mapping[str, object]) -> dict[str, object]:
         repo = _require_text(payload.get("repo"), "repo", 200)
@@ -917,6 +983,14 @@ def post_lane_exit_sweep(service: LaneExitService = _LaneAuth) -> dict[str, obje
 @router.get("/lane-exit/metrics")
 def get_lane_exit_metrics(service: LaneExitService = _LaneAuth) -> dict[str, object]:
     return service.metrics()
+
+
+@router.get("/lane-exit/failure-buckets")
+def get_lane_exit_failure_buckets(
+    service: LaneExitService = _LaneAuth,
+    window_hours: float = Query(default=24.0, gt=0, le=_MAX_FAILURE_WINDOW_HOURS),
+) -> dict[str, object]:
+    return _or_contract(lambda: service.failure_buckets(window_hours))
 
 
 @router.post("/leases/claim")

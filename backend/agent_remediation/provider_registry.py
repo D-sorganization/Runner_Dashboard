@@ -221,6 +221,14 @@ _QWEN_MODELS = (
     "qwen3.6-flash",
     "qwen4-max-preview",
 )
+# Verified via `muse model-profile show` on fleet hosts (#5033).
+_MUSE_MODELS = (
+    "muse-ember-1.1",
+    "muse-ember-1.0",
+    "muse-spark-1.3",
+    "muse-spark-1.3-contributor",
+    "muse-wonder-1.0",
+)
 
 #: Notes for the providers retired fleet-wide by RM#1483 / RM#1505 (#1193).
 _JULES_RETIRED_NOTE = (
@@ -537,6 +545,36 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
         ),
     ),
     ProviderEntry(
+        dashboard_id="muse_cli",
+        conductor_id="muse-cli",
+        label="Muse Code CLI",
+        execution_mode="local_exec",
+        dispatch_mode="dashboard_local",
+        auth_mode="local",
+        resource="runner",
+        capabilities=("code_edit", "ci_fix", "test_fix", "refactor", "doc"),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        models=_MUSE_MODELS,
+        availability_probe=("muse",),
+        credential_id="muse_cli",
+        setup_hint=(
+            "Install Muse Code CLI (`muse`), then `muse login` (device-code OAuth) or set META_API_KEY on the host"
+        ),
+        editable=False,
+        enabled=False,
+        cloud_mutation_allowed=False,
+        notes=(
+            "Issue #5033: registry/inventory row for the Muse Code CLI (`muse exec`) lane. "
+            "Auth/billing prerequisite per host: `muse login` device-code OAuth (stored at "
+            "`~/.config/muse/auth.json`) or a billed `META_API_KEY`; binary presence alone "
+            "does not prove auth — `scripts/launchers/launch-muse-lane.ps1` fails closed "
+            "with MUSE_AUTH_MISSING when neither is present. Ships inert for dispatch "
+            "(enabled=False, like grok_cli) until a dashboard dispatch adapter lands; the "
+            "headless launcher lane and muse-cli-* session inventory are live today."
+        ),
+    ),
+    ProviderEntry(
         dashboard_id="subq_api",
         conductor_id="subq-api",
         label="SubQ (OpenAI-compatible prepaid)",
@@ -655,6 +693,8 @@ PROVIDER_ID_COMPATIBILITY: dict[str, str] = {
     "grok-cli": "grok_cli",
     "qwen": "qwen_cli",
     "qwen-code": "qwen_cli",
+    "muse": "muse_cli",
+    "muse-cli": "muse_cli",
     "subq": "subq_api",
     "subq-api": "subq_api",
     "ollama-local": "ollama",
@@ -664,7 +704,6 @@ PROVIDER_ID_COMPATIBILITY: dict[str, str] = {
     "nvidia-nim-api": "nvidia_nim_api",
     "meta-muse": "meta_muse_contributor",
     "meta-muse-contributor": "meta_muse_contributor",
-    "muse": "meta_muse_contributor",
 }
 
 
