@@ -42,6 +42,11 @@ def scheduled_repo(repos: tuple[str, ...] | list[str], now: datetime) -> str:
     return repos[now.toordinal() % len(repos)] if repos else ""
 
 
+def is_repo_unavailable_error(error: str | None) -> bool:
+    """True when a lookup error is HTTP 422 (renamed/unavailable repo), which is skipped rather than reported."""
+    return bool(error) and "HTTP 422" in str(error)
+
+
 def fetch_open_issues(repo: str) -> tuple[list[dict[str, Any]], str | None]:
     """Best-effort open-issue fetch for one repository (pull requests are filtered out)."""
     repo_full = claim_guard.full_repo(repo)
@@ -122,6 +127,9 @@ def pick_issue_target(
     reasons: list[str] = []
     for repo_idx, repo in enumerate(rotated):
         issues, fetch_error = open_issues(repo)
+        if fetch_error and is_repo_unavailable_error(fetch_error):
+            reasons.append(f"{repo}: repo unavailable (HTTP 422), skipped")
+            continue
         if fetch_error:
             reasons.append(f"{repo}: issue lookup failed ({fetch_error})")
             continue
