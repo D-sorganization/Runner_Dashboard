@@ -107,12 +107,20 @@ def _shepherd_base_candidate(c: Candidate) -> PRCandidate:
     """Map review-arm verified state into merge-shepherd inputs (#4573)."""
     review_passes: tuple[HeadReviewPass, ...] = ()
     if c.checks_green and c.checks_head == c.head_sha:
+        # Synthetic base-policy passes, not real reviews: they only encode
+        # "checks are green at this head" for the shepherd base gate, and the
+        # WP7 quorum (#5043) applies to real collected passes at arm time.
+        stamp = datetime.now(UTC).isoformat()
         review_passes = (
+            HeadReviewPass(
+                pr=c.pr, head_sha=c.head_sha, verdict="approve", recorded_at=stamp, reviewer_model="gpt-6-luna"
+            ),
             HeadReviewPass(
                 pr=c.pr,
                 head_sha=c.head_sha,
                 verdict="approve",
-                recorded_at=datetime.now(UTC).isoformat(),
+                recorded_at=stamp,
+                reviewer_model="claude-sonnet-4-6",
             ),
         )
     return PRCandidate(

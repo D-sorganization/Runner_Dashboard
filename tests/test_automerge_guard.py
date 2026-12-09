@@ -1122,6 +1122,16 @@ def _independent_pass_comment(sha: str = HEAD_SHA) -> dict[str, str | dict[str, 
     }
 
 
+def _independent_quorum_pass_comments(sha: str = HEAD_SHA) -> list[dict[str, str | dict[str, str]]]:
+    """PASS pair spanning two model families (google + anthropic), for the WP7 quorum (#5043)."""
+    second = _independent_pass_comment(sha)
+    second["body"] = (
+        f"### Independent Exact-Head Acceptance Review (`seat` / `claude-sonnet-4-6`) — Verdict: `PASS @{sha}`"
+    )
+    second["created_at"] = "2026-11-10T08:05:00Z"
+    return [_independent_pass_comment(sha), second]
+
+
 def test_independent_fix_needed_at_head_holds_arm_and_merge() -> None:
     fake = CleanGh(
         labels=["agent-model:agy-desk-001"],
@@ -1138,7 +1148,7 @@ def test_independent_pass_at_head_clears_hold_but_clean_pr_is_never_merged() -> 
     fake = CleanGh(
         queue=False,
         labels=["agent-model:agy-desk-001"],
-        issue_comments=[_independent_pass_comment()],
+        issue_comments=_independent_quorum_pass_comments(),
     )
     assert automerge_guard.evaluate_hold("o/r", 7, runner=fake).held is False
     result = automerge_guard.arm_auto_merge("o/r", 7, runner=fake)
@@ -1153,7 +1163,7 @@ def test_stale_fix_needed_does_not_hold_when_pass_at_head() -> None:
         labels=["agent-model:agy-desk-001"],
         issue_comments=[
             _independent_fix_needed_comment(other),
-            _independent_pass_comment(HEAD_SHA),
+            *_independent_quorum_pass_comments(HEAD_SHA),
         ],
     )
     assert automerge_guard.evaluate_hold("o/r", 7, runner=fake).held is False
@@ -1245,7 +1255,7 @@ def test_bot_author_login_accepts_independent_pass_and_rejects_same_model() -> N
     fake_pass = CleanGh(
         queue=False,
         author_login="d-sorgclaudeagent[bot]",
-        issue_comments=[_independent_pass_comment()],
+        issue_comments=_independent_quorum_pass_comments(),
     )
     assert automerge_guard.evaluate_hold("o/r", 7, runner=fake_pass).held is False
 

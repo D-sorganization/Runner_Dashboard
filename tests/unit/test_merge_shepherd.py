@@ -52,6 +52,14 @@ def _armable_candidate(repo: str, pr_number: int, **kwargs: object) -> PRCandida
                     head_sha=head,
                     verdict="approve",
                     recorded_at="2026-11-20T10:00:00+00:00",
+                    reviewer_model="gpt-6-luna",
+                ),
+                HeadReviewPass(
+                    pr=pr_number,
+                    head_sha=head,
+                    verdict="approve",
+                    recorded_at="2026-11-20T10:00:00+00:00",
+                    reviewer_model="claude-sonnet-4-6",
                 ),
             ),
         ),
@@ -72,13 +80,26 @@ class TestMergeShepherdEvaluator(unittest.TestCase):
         self.assertEqual(merge_shepherd_exact_head.DEFAULT_REVIEW_PASS_TTL_HOURS, 72)
         head = "abcd1234" * 5
         stale = HeadReviewPass(pr=1, head_sha=head, verdict="approve", recorded_at="2026-11-18T09:59:00+00:00")
-        fresh = HeadReviewPass(pr=1, head_sha=head, verdict="approve", recorded_at="2026-11-18T10:01:00+00:00")
+        fresh = HeadReviewPass(
+            pr=1,
+            head_sha=head,
+            verdict="approve",
+            recorded_at="2026-11-18T10:01:00+00:00",
+            reviewer_model="gpt-6-luna",
+        )
+        fresh2 = HeadReviewPass(
+            pr=1,
+            head_sha=head,
+            verdict="approve",
+            recorded_at="2026-11-18T10:01:00+00:00",
+            reviewer_model="claude-sonnet-4-6",
+        )
         self.assertEqual(
             merge_shepherd_exact_head.pass_at_head((stale,), pr=1, head_sha=head),
             (False, "stale_unverified"),
         )
         self.assertEqual(
-            merge_shepherd_exact_head.pass_at_head((fresh,), pr=1, head_sha=head),
+            merge_shepherd_exact_head.pass_at_head((fresh, fresh2), pr=1, head_sha=head),
             (True, "exact_head_pass"),
         )
 
@@ -219,6 +240,14 @@ class TestMergeShepherdEvaluator(unittest.TestCase):
                     head_sha=head,
                     verdict="approve",
                     recorded_at="2026-11-20T10:00:00+00:00",
+                    reviewer_model="gpt-6-luna",
+                ),
+                HeadReviewPass(
+                    pr=4573,
+                    head_sha=head,
+                    verdict="approve",
+                    recorded_at="2026-11-20T10:00:00+00:00",
+                    reviewer_model="claude-sonnet-4-6",
                 ),
             ),
         )

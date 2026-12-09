@@ -62,6 +62,7 @@ def test_stale_fix_needed_does_not_block_when_pass_on_new_head() -> None:
         [
             _independent_comment("FIX-NEEDED", _OLD_HEAD, created_at="2026-11-10T07:00:00Z"),
             _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:00:00Z"),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")
         ]
     )
     reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR)
@@ -71,7 +72,7 @@ def test_stale_fix_needed_does_not_block_when_pass_on_new_head() -> None:
 
 
 def test_pass_at_head_allows_merge() -> None:
-    reviews = parse_issue_comments([_independent_comment("PASS", _HEAD)])
+    reviews = parse_issue_comments([_independent_comment("PASS", _HEAD), _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")])
     assert independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR) == []
 
 
@@ -153,8 +154,7 @@ def test_guard_ignores_generalagent_verdict_comments() -> None:
 
 def test_guard_accepts_runner_dashboard_bot_author() -> None:
     row = _independent_comment("PASS", _HEAD, login=RUNNER_DASHBOARD_BOT_LOGIN)
-    reviews = parse_issue_comments([row])
-    assert len(reviews) == 1
+    reviews = parse_issue_comments([row, _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")])
     assert independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR) == []
 
 
@@ -238,6 +238,7 @@ def test_fix_needed_at_recorded_head_history_still_clears() -> None:
         [
             _independent_comment("FIX-NEEDED", _OLD_HEAD, created_at="2026-11-10T07:00:00Z"),
             _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:00:00Z"),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")
         ]
     )
     assert (
@@ -251,6 +252,7 @@ def test_short_cited_sha_bound_to_head_history_is_not_flagged() -> None:
         [
             _independent_comment("FIX-NEEDED", _OLD_HEAD[:8], created_at="2026-11-10T07:00:00Z"),
             _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:00:00Z"),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")
         ]
     )
     assert (
@@ -265,6 +267,7 @@ def test_unbound_verdict_check_is_inert_without_known_shas() -> None:
         [
             _independent_comment("FIX-NEEDED", _TYPO_HEAD, created_at="2026-11-10T07:00:00Z"),
             _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:00:00Z"),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")
         ]
     )
     assert independent_review_hold_reason(reviews, head_sha=_HEAD, author_model=_AUTHOR) == []
@@ -331,9 +334,10 @@ def test_a_later_withdrawal_by_another_bot_does_not_resurrect_a_retired_veto() -
             _published("WITHDRAWN", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T21:20:00Z"),
             _published("WITHDRAWN", login=_GEMINI_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:01:52Z"),
             _published("PASS", login=_GEMINI_BOT, model="gemini-3.8-flash", created_at="2026-11-30T22:10:00Z"),
+            _published("PASS", login=_CLAUDE_BOT, model=_CLAUDE_MODEL, created_at="2026-11-30T22:11:00Z"),
         ]
     )
-    assert [row.verdict for row in reviews] == ["FIX-NEEDED", "WITHDRAWN", "WITHDRAWN", "PASS"]
+    assert [row.verdict for row in reviews] == ["FIX-NEEDED", "WITHDRAWN", "WITHDRAWN", "PASS", "PASS"]
     assert unresolved_veto_at_head(reviews, head_sha=_RD4805_HEAD) is None
     assert independent_review_hold_reason(reviews, head_sha=_RD4805_HEAD, author_model=_RD4805_AUTHOR) == []
 
@@ -517,6 +521,7 @@ def test_an_abort_at_another_head_does_not_hold_the_current_head() -> None:
         [
             _abort_comment(_OLD_HEAD),
             _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:30:00Z"),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T09:00:00Z", reviewer="claude-sonnet-4-6")
         ]
     )
     assert _barrier_hold(reviews, author_model=_AUTHOR) == []
@@ -537,6 +542,13 @@ def test_a_strictly_later_independent_pass_clears_the_barrier(
             _abort_comment(_HEAD, created_at="2026-11-10T07:45:00Z"),
             _independent_comment(
                 "PASS", _HEAD, created_at="2026-11-10T08:30:00Z", login=login, reviewer=reviewer
+            ),
+            _independent_comment(
+                "PASS",
+                _HEAD,
+                created_at="2026-11-10T08:45:00Z",
+                login="d-sorggeminiagent[bot]" if reviewer.startswith("claude") else "d-sorgclaudeagent[bot]",
+                reviewer="gemini-3-flash" if reviewer.startswith("claude") else "claude-sonnet-4-6",
             ),
         ]
     )

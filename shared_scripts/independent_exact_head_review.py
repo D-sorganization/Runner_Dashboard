@@ -176,6 +176,36 @@ def author_provider_family(author_model: str) -> str:
     return ""
 
 
+#: WP7 (#5043): an exact head needs PASSes from this many distinct model families.
+MIN_INDEPENDENT_PASS_FAMILIES = 2
+
+
+def model_family(reviewer_model: str, reviewer_login: str = "") -> str:
+    """Model family of a reviewer: authenticated App login first, then the model token.
+
+    Pre: both are strings. Post: a fleet reviewer App login names its family
+    unforgeably and wins over the self-declared token; otherwise the first token
+    naming a known family decides (``qwen3.8-flash`` is Alibaba, ``gpt-5-codex``
+    is OpenAI); an unrecognised model is its own family, and ``""`` when nameless.
+    """
+    login_family = reviewer_login_family(reviewer_login)
+    if login_family:
+        return login_family
+    normalized = normalize_model_token(reviewer_model)
+    if not normalized:
+        return ""
+    tokens = [t for t in re.split(r"[^a-z0-9]+", normalized) if t]
+    for token in tokens:
+        family = _AUTHOR_PROVIDER_TOKENS.get(token)
+        if family:
+            return family
+    for token in tokens:
+        for key in sorted(_AUTHOR_PROVIDER_TOKENS, key=len, reverse=True):
+            if len(key) >= 3 and token.startswith(key):
+                return _AUTHOR_PROVIDER_TOKENS[key]
+    return normalized
+
+
 def reviewer_is_same_provider_lane(reviewer_login: str, author_model: str) -> bool:
     """True when the reviewer's App bot and the PR author are authenticated as one provider.
 
@@ -831,6 +861,54 @@ def unresolved_veto_at_head(
     return min(vetoes, key=lambda row: row.created_at or "")
 
 
+def _eligible_passes_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+) -> list[IndependentHeadReview]:
+    """PASS rows at ``head_sha`` independent of the author (mirrors the latest-verdict eligibility)."""
+    if author_model:
+        return [
+            row
+            for row in reviews
+            if row.verdict == ACCEPT_VERDICT
+            and verdict_is_independent(row, author_model)
+            and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+            and head_sha_matches(row.head_sha, head_sha)
+        ]
+    return [
+        row
+        for row in reviews
+        if head_sha_matches(row.head_sha, head_sha) and non_author_pass_for_unknown_author(row, author_login)
+    ]
+
+
+def independent_pass_families(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+) -> frozenset[str]:
+    """Distinct model families behind independent PASS rows at ``head_sha`` (WP7, #5043).
+
+    Two PASSes from one family (``claude-sonnet`` and ``claude-opus``) count once.
+    Eligibility stays the existing independence rule (#4249 model string plus the
+    authenticated-login lane check): a PASS from the author's vendor under a
+    different model string counts toward its own family, as it always has.
+    """
+    families = {
+        family
+        for row in _eligible_passes_at_head(
+            reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+        )
+        if (family := model_family(row.reviewer_model, row.reviewer_login))
+    }
+    return frozenset(families)
+
+
 def latest_independent_verdict_record_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -848,21 +926,9 @@ def latest_independent_verdict_record_at_head(
     veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
         return veto, veto.html_url
-    if author_model:
-        eligible = [
-            row
-            for row in reviews
-            if row.verdict == ACCEPT_VERDICT
-            and verdict_is_independent(row, author_model)
-            and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
-            and head_sha_matches(row.head_sha, head_sha)
-        ]
-    else:
-        eligible = [
-            row
-            for row in reviews
-            if head_sha_matches(row.head_sha, head_sha) and non_author_pass_for_unknown_author(row, author_login)
-        ]
+    eligible = _eligible_passes_at_head(
+        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+    )
     if not eligible:
         return None, "no_independent_verdict_at_head"
     latest = max(eligible, key=lambda row: row.created_at or "")
@@ -995,8 +1061,12 @@ def independent_review_hold_reason(
     unreadable: bool = False,
     known_shas: Sequence[str] = (),
     author_login: str = "",
+    min_pass_families: int = MIN_INDEPENDENT_PASS_FAMILIES,
 ) -> list[str]:
     """Signal 5: independent exact-head verdicts at the current head gate arm and merge.
+
+    WP7 (#5043): PASSes must span ``min_pass_families`` distinct model families
+    (default 2); a single-family set of PASSes holds with a quorum reason.
 
     ``known_shas`` names the heads this PR has actually had (its current head plus
     the SHAs recorded on its commits). When supplied, an independent FIX-NEEDED
@@ -1005,6 +1075,8 @@ def independent_review_hold_reason(
     used to hold any head unreadably; now a PASS published by a fleet App login
     other than the author's own binds it, and only that fallback clears it (#4954).
     """
+    if min_pass_families < 1:
+        raise ValueError("min_pass_families must be >= 1")
     if unreadable:
         return ["independent exact-head review state is unreadable"]
     if not independent_review_gate_active(reviews, author_model=author_model, labels=labels):
@@ -1026,7 +1098,9 @@ def independent_review_hold_reason(
             reviews, head_sha=head_sha, author_model="", author_login=author_login
         )
         if row is not None:
-            return unbound
+            return unbound + _quorum_hold(
+                reviews, head_sha=head_sha, author_model="", author_login=author_login, minimum=min_pass_families
+            )
         return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
     row, detail = latest_independent_verdict_record_at_head(
         reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
@@ -1034,5 +1108,29 @@ def independent_review_hold_reason(
     if row is not None and row.verdict in VETO_VERDICTS:
         return [_format_veto_reason(head_sha, row)] + unbound
     if row is not None and row.verdict == ACCEPT_VERDICT:
-        return unbound
+        return unbound + _quorum_hold(
+            reviews, head_sha=head_sha, author_model=author_model, author_login=author_login, minimum=min_pass_families
+        )
     return unbound or [f"no independent exact-head verdict at current head ({detail})"]
+
+
+def _quorum_hold(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str,
+    minimum: int,
+) -> list[str]:
+    """Quorum hold reason when independent PASS families at ``head_sha`` are below ``minimum``."""
+    if minimum <= 1:
+        return []
+    families = independent_pass_families(
+        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+    )
+    if len(families) >= minimum:
+        return []
+    return [
+        f"independent exact-head review quorum not met at {head_sha}: "
+        f"{len(families)} of {minimum} distinct model families ({', '.join(sorted(families)) or 'none'})"
+    ]

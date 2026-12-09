@@ -15,14 +15,21 @@ from coordination.merge_shepherd_exact_head import (
 from tests.unit.test_exact_head_parser_alignment_4884 import explicit_pass_body
 
 
-def _pass(pr: int, sha: str, *, recorded_at: str = "2026-11-10T12:00:00+00:00") -> HeadReviewPass:
+def _pass(
+    pr: int, sha: str, *, recorded_at: str = "2026-11-10T12:00:00+00:00", model: str = "gpt-6-luna"
+) -> HeadReviewPass:
     return HeadReviewPass(
         pr=pr,
         head_sha=sha,
         verdict="approve",
         recorded_at=recorded_at,
-        reviewer_model="gpt-6-luna",
+        reviewer_model=model,
     )
+
+
+def _quorum(pr: int, sha: str) -> tuple[HeadReviewPass, HeadReviewPass]:
+    """Two fresh approves from distinct model families (WP7 quorum, #5043)."""
+    return _pass(pr, sha), _pass(pr, sha, model="claude-sonnet-4-6")
 
 
 def test_head_sha_matches_accepts_short_prefix() -> None:
@@ -131,7 +138,7 @@ def test_shepherd_arm_eligibility_reviewed_requires_pass_at_head() -> None:
         files_complete=True,
         pr_number=42,
         head_sha="sha42full",
-        review_passes=[_pass(42, "sha42fu")],
+        review_passes=list(_quorum(42, "sha42fu")),
         now=datetime(2026, 11, 10, 13, tzinfo=UTC),
     )
     assert kind2 == "reviewed"
@@ -151,7 +158,7 @@ def test_shepherd_arm_eligibility_accepts_exact_head_pass_without_formal_review_
         files_complete=True,
         pr_number=100,
         head_sha="a1b2c3d4e5f6",  # pragma: allowlist secret
-        review_passes=[_pass(100, "a1b2c3d4")],  # pragma: allowlist secret
+        review_passes=list(_quorum(100, "a1b2c3d4")),  # pragma: allowlist secret
         now=datetime(2026, 11, 10, 13, tzinfo=UTC),
     )
     assert kind == "reviewed"

@@ -13,6 +13,60 @@ from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normal
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
+#: WP7 (#5043): arm paths opt into this many distinct model families for fresh PASSes.
+#: ``pass_at_head`` itself keeps the legacy single-pass default (1) so base-policy
+#: and dequeue consumers are unchanged; the review-arm armer and the Signal-5
+#: merge guard enforce the quorum on the real arm path.
+MIN_PASS_FAMILIES = 2
+
+#: MIRRORED from ``shared_scripts.independent_exact_head_review._AUTHOR_PROVIDER_TOKENS``
+#: (the deploy artifact has no repo root on sys.path, #4359); pinned by quorum tests.
+_MODEL_FAMILY_TOKENS: dict[str, str] = {
+    "claude": "anthropic",
+    "anthropic": "anthropic",
+    "codex": "openai",
+    "gpt": "openai",
+    "openai": "openai",
+    "gemini": "google",
+    "agy": "google",
+    "antigravity": "google",
+    "google": "google",
+    "cursor": "cursor",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "grok": "xai",
+    "xai": "xai",
+    "deepseek": "deepseek",
+}
+
+
+def model_family_for(reviewer_model: str, reviewer_login: str = "") -> str:
+    """Model family of a review pass: authenticated fleet App login first, then model token.
+
+    MIRRORED CONTRACT of ``shared_scripts.independent_exact_head_review.model_family``:
+    an unrecognised model is its own family, ``""`` when nameless, and the shared
+    ``fleet`` login names no single-vendor family so it falls through to the token.
+    """
+    provider = _login_provider(reviewer_login) if reviewer_login else ""
+    if provider and provider != "fleet":
+        login_family = _provider_family(provider)
+        if login_family:
+            return login_family
+    normalized = reviewer_model.strip().lower()
+    if not normalized:
+        return ""
+    tokens = [t for t in re.split(r"[^a-z0-9]+", normalized) if t]
+    for token in tokens:
+        family = _MODEL_FAMILY_TOKENS.get(token)
+        if family:
+            return family
+    for token in tokens:
+        for key in sorted(_MODEL_FAMILY_TOKENS, key=len, reverse=True):
+            if len(key) >= 3 and token.startswith(key):
+                return _MODEL_FAMILY_TOKENS[key]
+    return normalized
+
+
 #: Reviewer outcomes that settle a head: an approval, or an objection naming a defect.
 #:
 #: ``escalate`` is deliberately absent. It is what a reviewer emits when the review never
@@ -136,8 +190,12 @@ def governing_pass_at_head(
     head_sha: str,
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+    min_pass_families: int = 1,
 ) -> tuple[HeadReviewPass | None, str]:
     """Return the fresh approve that governs ``head_sha``, else ``None`` with the reason.
+
+    WP7 (#5043): when ``min_pass_families`` > 1, fresh approves must span that many
+    distinct model families, else ``"quorum_not_met"``.
 
     Pre: ``passes`` are verdict rows already filtered for reviewer independence.
     Post: the row is returned only with detail ``"exact_head_pass"``. A reject recorded
@@ -171,6 +229,17 @@ def governing_pass_at_head(
     clock = now if now is not None else datetime.now(tz=UTC)
     if clock - recorded > timedelta(hours=max(1, ttl_hours)):
         return None, "stale_unverified"
+    if min_pass_families > 1:
+        ttl = timedelta(hours=max(1, ttl_hours))
+        families = {
+            family
+            for row, stamp in dated
+            if stamp is not None
+            and clock - stamp <= ttl
+            and (family := model_family_for(row.reviewer_model, row.reviewer_login))
+        }
+        if len(families) < min_pass_families:
+            return None, "quorum_not_met"
     return winner, "exact_head_pass"
 
 
@@ -181,14 +250,16 @@ def pass_at_head(
     head_sha: str,
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+    min_pass_families: int = 1,
 ) -> tuple[bool, str]:
-    """Whether the governing verdict at ``head_sha`` is a fresh approve."""
+    """Whether the governing verdict at ``head_sha`` is a fresh approve meeting the family quorum."""
     row, detail = governing_pass_at_head(
         passes,
         pr=pr,
         head_sha=head_sha,
         now=now,
         ttl_hours=ttl_hours,
+        min_pass_families=min_pass_families,
     )
     return row is not None, detail
 
@@ -323,6 +394,7 @@ def shepherd_arm_eligibility(
     review_passes: Sequence[HeadReviewPass] = (),
     now: datetime | None = None,
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+    min_pass_families: int = 1,
 ) -> tuple[str, str]:
     """Arming requires an exact-head PASS at ``head_sha`` (no docs/tests-only shortcut)."""
     if str(checks_state).upper() != "SUCCESS":
@@ -340,6 +412,7 @@ def shepherd_arm_eligibility(
         head_sha=head_sha,
         now=now,
         ttl_hours=review_pass_ttl_hours,
+        min_pass_families=min_pass_families,
     )
     if ok:
         decision_label = (

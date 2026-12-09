@@ -28,7 +28,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from coordination.merge_shepherd import latest_bot_ejection, same_head_bot_ejection_stop  # noqa: E402
-from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head  # noqa: E402
+from coordination.merge_shepherd_exact_head import MIN_PASS_FAMILIES, HeadReviewPass, pass_at_head  # noqa: E402
 
 from scripts import automerge_guard  # noqa: E402
 
@@ -245,7 +245,10 @@ class GitHubArmer:
             refusal = "draft"
         elif node.get("headRefOid") != head:
             refusal = f"head moved (reviewed {head[:8]}, now {str(node.get('headRefOid'))[:8]})"
-        elif review_passes is None or not pass_at_head(review_passes, pr=pr, head_sha=head)[0]:
+        elif (
+            review_passes is None
+            or not pass_at_head(review_passes, pr=pr, head_sha=head, min_pass_families=MIN_PASS_FAMILIES)[0]
+        ):
             refusal = "no_exact_head_pass"
         elif node.get("autoMergeRequest"):
             return ArmOutcome(True, "already armed")
