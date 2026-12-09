@@ -127,8 +127,14 @@ def _plan(repo: str, node: dict[str, Any]) -> tuple[list[Any], list[dict[str, An
     return arms, skips
 
 
-def test_ud16080_hygiene_dequeue_after_the_pass_does_not_suppress() -> None:
-    """UD#16080: approve 16:40:05Z, guard dequeue 16:51:35Z, still eligible to arm."""
+def test_ud16080_hygiene_dequeue_after_the_pass_suppresses() -> None:
+    """UD#16080: approve 16:40:05Z, guard dequeue 16:51:35Z, admission refused.
+
+    RD#5032 supersedes the hygiene exemption this test used to rely on: a guard's
+    own ``<!-- automerge-guard:dequeue -->`` note is an audit row describing the
+    removal, not an authorized disposition of it. Only a newer commit, an owner
+    release, or a PASS posted *after* the attributed removal reopens admission.
+    """
     node = _node(
         16080,
         repo_head=UD_HEAD,
@@ -138,8 +144,8 @@ def test_ud16080_hygiene_dequeue_after_the_pass_does_not_suppress() -> None:
         reviews=[_approval(UD_PASS, UD_HEAD)],
     )
     arms, skips = _plan(UD, node)
-    assert [action.pr_number for action in arms] == [16080]
-    assert skips == []
+    assert arms == []
+    assert {"repo": UD, "pr": 16080, "reason": "manual_dequeue"} in skips
 
 
 def test_rd4807_approval_after_hygiene_dequeue_arms() -> None:
@@ -195,7 +201,13 @@ def test_owner_manual_removal_after_the_pass_still_suppresses() -> None:
 
 
 def test_two_failed_checks_still_hit_the_bounce_cap() -> None:
-    """Required-check ejections still count; a hygiene note does not add one."""
+    """Required-check ejections still count; a hygiene note does not add one.
+
+    RD#5032 makes the guard's own removal an unresolved manual dequeue instead of
+    exempting it, and the specific admission veto is reported ahead of the bounce
+    cap. The PR is still refused, which is what this test guarantees; only the
+    reason names the newest still-open block.
+    """
     node = _node(
         16080,
         repo_head=UD_HEAD,
@@ -210,7 +222,7 @@ def test_two_failed_checks_still_hit_the_bounce_cap() -> None:
     )
     arms, skips = _plan(UD, node)
     assert arms == []
-    assert {"repo": UD, "pr": 16080, "reason": "bounce_limit"} in skips
+    assert {"repo": UD, "pr": 16080, "reason": "manual_dequeue"} in skips
 
 
 def test_guard_arms_when_the_later_removal_is_its_own_hygiene_note() -> None:

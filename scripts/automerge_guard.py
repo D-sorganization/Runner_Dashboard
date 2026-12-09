@@ -1457,9 +1457,7 @@ def _on_unchanged_head(created_at: str, head_committed_at: str) -> bool:
     return True
 
 
-def _bot_ejections_of_head(
-    events: Sequence[Mapping[str, Any]], *, head_committed_at: str
-) -> list[Mapping[str, Any]]:
+def _bot_ejections_of_head(events: Sequence[Mapping[str, Any]], *, head_committed_at: str) -> list[Mapping[str, Any]]:
     """The merge-queue bot's counted removals of the current head, oldest first.
 
     Pre: ``events`` are parsed queue timeline rows (``createdAt``, ``event``,
@@ -1488,9 +1486,7 @@ def _bot_ejections_of_head(
     return counted
 
 
-def _local_ejection_stop(
-    ejections: Sequence[Mapping[str, Any]], comments: Sequence[Mapping[str, Any]]
-) -> str:
+def _local_ejection_stop(ejections: Sequence[Mapping[str, Any]], comments: Sequence[Mapping[str, Any]]) -> str:
     """Cap-1 fallback for a vendored copy without ``backend/coordination``.
 
     Pre: ``ejections`` already passed :func:`_bot_ejections_of_head`.
@@ -1662,9 +1658,7 @@ def record_queue_ejection(
     return _atomic_write_json(ledger, data)
 
 
-def ledger_refusal_reason(
-    repo: str, pr: int, head_sha: str, *, path: Path | str | None = None
-) -> str:
+def ledger_refusal_reason(repo: str, pr: int, head_sha: str, *, path: Path | str | None = None) -> str:
     """The stop recorded in the ledger for exactly this head, else ``""``.
 
     Pre: ``head_sha`` is the PR's current head.
@@ -1796,11 +1790,13 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
     Pre: ``events`` are the parsed re-queue timeline rows (createdAt/event/reason/actor);
     ``pass_author_login`` is the login that recorded the superseding PASS, empty when the
     caller cannot name one.
-    Post: True when no manual dequeue names an actor (an unattributed removal keeps today's
-    #4831 release), when every named dequeuer is the PASS author's own App account, or when
-    the PASS author is unknown. False means a named reviewer pulled this unchanged head out
-    of the queue and nobody but that reviewer has approved it — their veto is unresolved,
-    and #4778's rule ("another reviewer's approval answers nothing") forbids supersession.
+    Post: True when every manual dequeue names the PASS author's own App account, when no
+    removal row exists, or when the PASS author is unknown. False means a named reviewer
+    pulled this unchanged head out of the queue and nobody but that reviewer has approved
+    it — their veto is unresolved, and #4778's rule ("another reviewer's approval answers
+    nothing") forbids supersession. A removal row with a blank ``reason`` is also False:
+    GitHub's REST timeline reports ``reason: null`` for removals (#6012, RD #5032), and an
+    unattributed dequeue is nobody's question to answer (#4778), so no PASS releases it.
     When the canonical reason set cannot be read the gate stands down, matching the
     evaluator-absent posture below.
     """
@@ -1812,7 +1808,13 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
     reasons = {str(row).casefold() for row in manual}
     author = _login_family(pass_author_login)
     for event in events:
-        if str(event.get("reason", "")).casefold() not in reasons:
+        event_type = str(event.get("event", "")).casefold()
+        if event_type and event_type != "removed_from_merge_queue":
+            continue
+        reason = str(event.get("reason", "")).casefold()
+        if not reason:
+            return False
+        if reason not in reasons:
             continue
         actor = _login_family(str(event.get("actor", "")))
         if actor and actor != author:

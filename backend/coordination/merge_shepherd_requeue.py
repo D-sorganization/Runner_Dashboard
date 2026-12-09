@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any
 
 from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
@@ -24,13 +24,7 @@ from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 # generic bounce (``count_queue_bounces``) so older fixtures keep that gate.
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
-MANUAL_REASONS = frozenset({"manual", "manual_dequeue", "manually_removed"})
-# Same token ``scripts/automerge_guard.py`` writes on a dequeue it performed.
-# The note says the removal is not a hold; GitHub still records reason ``manual``.
-GUARD_DEQUEUE_MARKER = "<!-- automerge-guard:dequeue -->"
-_GUARD_DEQUEUE_LOGIN = "d-sorggeneralagent"
-# The audit comment lands a couple of seconds after ``dequeuePullRequest``.
-_HYGIENE_WINDOW = timedelta(seconds=120)
+MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -102,33 +96,6 @@ def _stamp(value: str) -> datetime | None:
     if parsed.tzinfo is None:
         return None
     return parsed.astimezone(UTC)
-
-
-def _guard_login(login: str) -> bool:
-    return login.casefold().removesuffix("[bot]").strip() == _GUARD_DEQUEUE_LOGIN
-
-
-def removal_is_guard_hygiene(created_at: str, comments: Sequence[tuple[str, str, str]]) -> bool:
-    """True when ``created_at`` is a dequeue the merge guard itself just logged.
-
-    Pre: each comment is ``(created_at, author, body)``.
-    Post: only a ``d-sorggeneralagent`` comment carrying :data:`GUARD_DEQUEUE_MARKER`
-    within :data:`_HYGIENE_WINDOW` after the removal matches. An owner removal with
-    no such note stays a manual dequeue, and a later note cannot launder an older one.
-    """
-    removed = _stamp(created_at)
-    if removed is None:
-        return False
-    for comment_at, author, body in comments:
-        if GUARD_DEQUEUE_MARKER not in body or not _guard_login(author):
-            continue
-        noted = _stamp(comment_at)
-        if noted is None:
-            continue
-        delta = noted - removed
-        if timedelta(0) <= delta <= _HYGIENE_WINDOW:
-            return True
-    return False
 
 
 def _after_head(stamp: str, head_at: str) -> bool:
@@ -539,7 +506,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
             continue
         created_at = _text(event.get("createdAt"))
         reason = _text(event.get("reason")).casefold()
-        if created_at and reason:
+        # The query window is removal-only, and a blank reason is still a removal:
+        # REST reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
+        if created_at:
             removals.append((created_at, reason))
         if not head_sha or not _after_head(created_at, head_at):
             continue
@@ -849,26 +818,32 @@ def _manual_dequeue_without_authorization(
     ready-for-review stamp. ``force_hold`` is true for ``do-not-merge`` or
     ``needs-canonical-model``.
     Post: an unauthorized later ``retry authorized`` comment leaves this True. A PASS
-    recorded after the newest dequeue supersedes it (#4831). An owner release that is
-    at least as new as the dequeue also supersedes it (#4906). ``force_hold`` keeps
-    the dequeue in force. A removal the guard logged with :data:`GUARD_DEQUEUE_MARKER`
-    is its own audit entry, not a dequeue that needs superseding. The PASS never
-    overrules an owner unarmed instruction, which :func:`suppression_detail` still checks
-    after this returns False.
+    recorded after the newest dequeue supersedes it (#4831), but only when the newest
+    removal names its actor: an unattributed one is nobody's question to answer (#4778),
+    and GitHub's blank REST ``reason`` is such a removal (#6012, RD #5032). An owner
+    release that is at least as new as the dequeue also supersedes it (#4906).
+    ``force_hold`` keeps the dequeue in force. A guard's own
+    :data:`GUARD_DEQUEUE_MARKER` note is an audit entry, not an authorized disposition,
+    so it no longer exempts the removal it accompanies. The PASS never overrules an
+    owner unarmed instruction, which :func:`suppression_detail` still checks after this
+    returns False.
     """
     manual_at = [
         created_at
         for created_at, reason in removals
-        if _after_head(created_at, head_committed_at)
-        and reason in MANUAL_REASONS
-        and not removal_is_guard_hygiene(created_at, comments)
+        if _after_head(created_at, head_committed_at) and (not reason or reason in MANUAL_REASONS)
     ]
     if not manual_at:
         return False
     latest = max(manual_at)
     if force_hold:
         return True
-    if pass_supersedes_dequeue(dequeue_at=latest, pass_at=superseding_pass_at):
+    unattributed_at = [
+        created_at for created_at, reason in removals if not reason and _after_head(created_at, head_committed_at)
+    ]
+    latest_unattributed = max(unattributed_at) if unattributed_at else ""
+    pass_answers_removal = not (latest_unattributed and latest_unattributed >= latest)
+    if pass_answers_removal and pass_supersedes_dequeue(dequeue_at=latest, pass_at=superseding_pass_at):
         return False
     if release_clears_incident(incident_at=latest, release_at=owner_release_at):
         return False

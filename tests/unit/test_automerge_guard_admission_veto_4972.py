@@ -138,8 +138,14 @@ def test_graphql_shaped_dequeuer_login_matches_the_rest_pass_author() -> None:
     assert result.armed is True, result.detail
 
 
-def test_guard_hygiene_dequeue_still_arms_after_another_reviewers_pass() -> None:
-    """A marked guard dequeue is not a veto: the evaluator's hygiene skip keeps releasing it."""
+def test_guard_hygiene_dequeue_suppresses_after_another_reviewers_pass() -> None:
+    """A marked guard dequeue is still a removal: another reviewer's PASS cannot answer it.
+
+    RD#5032 supersedes the hygiene exemption: the ``<!-- automerge-guard:dequeue -->``
+    note records the guard's own removal, it does not dispose of it. Only the App that
+    dequeued the head, an owner release, a newer commit, or an authorized retry reopens
+    admission (#4778: another reviewer's approval answers nothing).
+    """
     removal_at = _ago(3)
     marker_at = (datetime.strptime(removal_at, STAMP).replace(tzinfo=UTC) + timedelta(seconds=45)).strftime(STAMP)
     fake = _dequeued_by(
@@ -150,7 +156,9 @@ def test_guard_hygiene_dequeue_still_arms_after_another_reviewers_pass() -> None
         ],
     )
     result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
-    assert result.armed is True, result.detail
+    assert result.armed is False, result.detail
+    assert "manual_dequeue_without_authorization" in result.detail
+    assert fake.armed is False
 
 
 def test_actorless_removal_shape_keeps_the_shipped_supersession() -> None:
