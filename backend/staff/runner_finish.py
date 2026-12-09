@@ -54,7 +54,13 @@ def finish_run_after_execution(
         opens_pr=opens_pr,
         probe=verification.GhCliPrProbe(),
     )
-    same_provider = review.is_same_provider_review(rec.prompt)
+    same_provider = review.same_provider_at_completion(
+        provider=str(plan.provider or ""),
+        repo=plan.repo or rec.repo,
+        pr_number=getattr(rec, "pr_number", None),
+        branch=str(getattr(plan, "head_ref", "") or getattr(rec, "branch", "") or ""),
+        prompt=rec.prompt,
+    )
     status, failure_class, retryable, error, remediation = ops.apply_code_reviewer_post_classification(
         store, rec, plan, rc, status, failure_class, retryable, error, remediation, result_line, transcript
     )

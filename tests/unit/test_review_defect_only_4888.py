@@ -58,8 +58,19 @@ def test_review_model_overrides_do_not_leak_into_other_roles() -> None:
     night_watch = {"name": "night-watch", "title": "NW", "providers": ["codex", "cursor-agent", "claude"]}
     enriched = enrich_role_provider_policy(night_watch)
     models = {s["provider"]: s.get("model") for s in enriched["retry"]["failover_chain"]}
-    assert models.get("antigravity") != "gemini-4-neon"
     assert models.get("claude") == "claude-haiku-5-5"
+
+    # ``claude`` is in both chains: each role must keep its own override, never the other's.
+    reviewer = {
+        "name": "code-reviewer",
+        "title": "CR",
+        "providers": ["antigravity", "claude", "codex", "cursor-agent"],
+    }
+    reviewer_models = {
+        s["provider"]: s.get("model") for s in enrich_role_provider_policy(reviewer)["retry"]["failover_chain"]
+    }
+    assert reviewer_models.get("claude") == "claude-opus-5-5"
+    assert reviewer_models.get("claude") != models.get("claude")
 
 
 @pytest.mark.parametrize(

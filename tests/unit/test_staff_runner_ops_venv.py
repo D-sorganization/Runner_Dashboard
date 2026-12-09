@@ -11,24 +11,20 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from staff import runner_ops
 from staff.runner_venv import (
     ensure_staff_pytest_environment,
     resolve_staff_venv_dir,
+    venv_python_executable,
 )
 
+from staff import runner_ops
 
-def _cp(
-    argv: list[str], code: int, stdout: str = "", stderr: str = ""
-) -> subprocess.CompletedProcess[str]:
+
+def _cp(argv: list[str], code: int, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.CompletedProcess(argv, code, stdout=stdout, stderr=stderr)
 
 
-_STUB_VERIFY_GATES = (
-    "import argparse\n"
-    "if __name__ == '__main__':\n"
-    "    argparse.ArgumentParser().parse_args()\n"
-)
+_STUB_VERIFY_GATES = "import argparse\nif __name__ == '__main__':\n    argparse.ArgumentParser().parse_args()\n"
 
 
 @pytest.mark.unit
@@ -49,15 +45,11 @@ def test_setup_with_read_only_home_creates_writable_venv_without_user_install(
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     (worktree / "scripts").mkdir()
-    (worktree / "scripts" / "verify_merge_gates.py").write_text(
-        _STUB_VERIFY_GATES, encoding="utf-8"
-    )
+    (worktree / "scripts" / "verify_merge_gates.py").write_text(_STUB_VERIFY_GATES, encoding="utf-8")
 
     calls: list[list[str]] = []
 
-    def fake_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
         if "--help" in command:
             return _cp(command, 0, "usage\n")
@@ -85,7 +77,7 @@ def test_setup_with_read_only_home_creates_writable_venv_without_user_install(
         assert result.ok is True
         assert "python" in result.python_executable
         # Writable venv was resolved in writable per-role cache
-        assert result.venv_dir.endswith("/.venvs/rd-barb")
+        assert Path(result.venv_dir).parts[-2:] == (".venvs", "rd-barb")
         # Crucial invariant: pip must never receive --user
         assert not any("--user" in cmd for cmd in calls)
         # Venv was created and pip install was invoked in the venv
@@ -114,16 +106,15 @@ def test_reusable_venv_with_existing_pytest_skips_venv_creation_and_install(
     worktree = tmp_path / "worktree"
     worktree.mkdir()
     venv_dir = worktree / ".venv"
-    bin_dir = venv_dir / "bin"
-    bin_dir.mkdir(parents=True)
-    fake_python = bin_dir / "python"
+    venv_dir.mkdir(parents=True)
+    # The executable lives under bin/ on POSIX and Scripts/ on Windows.
+    fake_python = venv_python_executable(venv_dir)
+    fake_python.parent.mkdir(parents=True, exist_ok=True)
     fake_python.touch()
 
     calls: list[list[str]] = []
 
-    def fake_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         calls.append(command)
         # venv python already has pytest
         if str(fake_python) in command[0] and "-m" in command and "pytest" in command:
@@ -177,9 +168,7 @@ def test_venv_creation_failure_fails_preflight_cleanly(tmp_path: Path) -> None:
     worktree = tmp_path / "worktree"
     worktree.mkdir()
 
-    def fake_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[:3] == ["python3.11", "-m", "pytest"]:
             return _cp(command, 1, stderr="No module named pytest")
         if command[:3] == ["python3.11", "-m", "venv"]:
@@ -203,9 +192,7 @@ def test_pip_install_failure_fails_preflight_cleanly(tmp_path: Path) -> None:
     worktree = tmp_path / "worktree"
     worktree.mkdir()
 
-    def fake_run(
-        command: list[str], **kwargs: object
-    ) -> subprocess.CompletedProcess[str]:
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if command[:3] == ["python3.11", "-m", "pytest"]:
             return _cp(command, 1, stderr="No module named pytest")
         if command[:3] == ["python3.11", "-m", "venv"]:

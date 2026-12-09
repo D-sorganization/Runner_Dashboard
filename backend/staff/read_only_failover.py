@@ -47,6 +47,29 @@ def code_read_only_chain_warnings(data: dict[str, Any]) -> list[str]:
     return warnings
 
 
+def author_family_skips_for_target(
+    *,
+    repo: str,
+    pr_number: int | None,
+    branch: str = "",
+    store: Any = None,
+    gh_probe: Any = None,
+) -> frozenset[str] | None:
+    """Providers to skip for author independence: the author's whole vendor family (#5051)."""
+    if not repo:
+        return None
+    from staff.review import detect_author_provider, provider_family_members  # noqa: PLC0415
+
+    author = detect_author_provider(
+        repo=repo,
+        pr_number=int(pr_number or 0),
+        branch=branch,
+        store=store,
+        gh_probe=gh_probe,
+    )
+    return provider_family_members(author) if author else None
+
+
 def read_only_substitution_skips(
     req: RunRequest,
     *,
@@ -56,18 +79,13 @@ def read_only_substitution_skips(
     """Providers to skip when substituting for an explicit non-read-only request (cross-provider rule)."""
     if not req.pr or not req.repo:
         return None
-    from staff.review import detect_author_provider  # noqa: PLC0415 — re-exported for tests
-
-    author = detect_author_provider(
+    return author_family_skips_for_target(
         repo=req.repo,
         pr_number=int(req.pr),
         branch=req.head_ref or "",
         store=store,
         gh_probe=gh_probe,
     )
-    if not author:
-        return None
-    return frozenset({author})
 
 
 def _skip_reason(
