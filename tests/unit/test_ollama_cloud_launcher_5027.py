@@ -43,15 +43,19 @@ def _line_containing(text: str, needle: str) -> str:
 def test_launcher_self_identifies_in_its_doc_header() -> None:
     """Anti-phantom Rule 3 matches issue-body paths against PR files; the header must name this file."""
     header = _text().splitlines()[1]
-    assert LAUNCHER.name in header, f"doc header must self-identify as {LAUNCHER.name}, got: {header!r}"
+    assert (
+        LAUNCHER.name in header
+    ), f"doc header must self-identify as {LAUNCHER.name}, got: {header!r}"
 
 
 def test_launcher_routes_qwen_openai_transport_to_ollama_cloud() -> None:
     text = _text()
-    assert "$env:OPENAI_BASE_URL = 'https://ollama.com/v1'" in text, (
-        "Ollama Cloud is reached over its OpenAI-compatible endpoint"
-    )
-    assert "--auth-type openai" in text, "the qwen CLI must run in OpenAI-compatible auth mode"
+    assert (
+        "$env:OPENAI_BASE_URL = 'https://ollama.com/v1'" in text
+    ), "Ollama Cloud is reached over its OpenAI-compatible endpoint"
+    assert (
+        "--auth-type openai" in text
+    ), "the qwen CLI must run in OpenAI-compatible auth mode"
     assert "--model '$Model'" in text
     assert "qwen.cmd" in text
 
@@ -59,26 +63,42 @@ def test_launcher_routes_qwen_openai_transport_to_ollama_cloud() -> None:
 def test_launcher_reads_ollama_key_from_env_or_vault_and_never_echoes_it() -> None:
     text = _text()
     assert "$env:OLLAMA_API_KEY" in text, "the key comes from the environment first"
-    assert "OpenBot\\agent-api-keys\\.vault" in text, "the launcher must fall back to the key vault"
-    assert "OLLAMA_API_KEY_MISSING" in text and "exit 5" in text, "a missing key must fail closed with a visible marker"
-    assert "$($ollamaKey)" not in text, "the key value must never be interpolated into a written string"
-    assert not re.search(r"['\"]\s*\+\s*\$ollamaKey", text), (
-        "the key value must never be concatenated into a written string"
-    )
+    assert (
+        "OpenBot\\agent-api-keys\\.vault" in text
+    ), "the launcher must fall back to the key vault"
+    assert (
+        "OLLAMA_API_KEY_MISSING" in text and "exit 5" in text
+    ), "a missing key must fail closed with a visible marker"
+    assert (
+        "$($ollamaKey)" not in text
+    ), "the key value must never be interpolated into a written string"
+    assert not re.search(
+        r"['\"]\s*\+\s*\$ollamaKey", text
+    ), "the key value must never be concatenated into a written string"
 
 
 def test_launcher_state_record_carries_no_secret_fields() -> None:
     text = _text()
-    meta = text[text.index("$meta = [ordered]@{") : text.index("}", text.index("$meta = [ordered]@{"))]
-    assert "key" not in meta.lower(), f"state/meta must never record the credential: {meta!r}"
+    meta = text[
+        text.index("$meta = [ordered]@{") : text.index(
+            "}", text.index("$meta = [ordered]@{")
+        )
+    ]
+    assert (
+        "key" not in meta.lower()
+    ), f"state/meta must never record the credential: {meta!r}"
 
 
 def test_launcher_redacts_cli_output_and_exception_text() -> None:
     text = _text()
     assert REDACT_SCRIPT in text
-    assert ". '$RedactScript'" in text, "the runner must dot-source the redactor before logging"
+    assert (
+        ". '$RedactScript'" in text
+    ), "the runner must dot-source the redactor before logging"
     invoke = _line_containing(text, "qwenExe' --auth-type openai")
-    assert "Protect-RdSecrets ([string]" in invoke, "CLI stream output must pass through the redactor before Out-File"
+    assert (
+        "Protect-RdSecrets ([string]" in invoke
+    ), "CLI stream output must pass through the redactor before Out-File"
     assert "Out-File -LiteralPath '$logFile'" in invoke
     exception = _line_containing(text, "RD_SESSION_EXCEPTION")
     assert "Protect-RdSecrets" in exception, "exception text can carry a key too"
@@ -86,7 +106,9 @@ def test_launcher_redacts_cli_output_and_exception_text() -> None:
 
 def test_launcher_writes_inventory_compatible_state() -> None:
     text = _text()
-    assert "provider = 'ollama-cloud'" in text, "session inventory reports state.json provider verbatim"
+    assert (
+        "provider = 'ollama-cloud'" in text
+    ), "session inventory reports state.json provider verbatim"
     for field in (
         "session_id",
         "host",
@@ -99,9 +121,13 @@ def test_launcher_writes_inventory_compatible_state() -> None:
         "lane",
         "work_dir",
     ):
-        assert re.search(rf"^\s*{field}\s*=", text, re.MULTILINE), f"state.json field {field!r} missing"
+        assert re.search(
+            rf"^\s*{field}\s*=", text, re.MULTILINE
+        ), f"state.json field {field!r} missing"
     assert "'state.json'" in text and "'meta.json'" in text
-    assert "-RdSessionId" in text, "the runner argv must keep the session id discoverable by the inventory probe"
+    assert (
+        "-RdSessionId" in text
+    ), "the runner argv must keep the session id discoverable by the inventory probe"
 
 
 def test_launcher_uses_classifier_guarded_approval_mode() -> None:
@@ -115,7 +141,9 @@ def test_launcher_uses_classifier_guarded_approval_mode() -> None:
 
 def test_launcher_verifies_fleet_app_identity_before_running() -> None:
     text = _text()
-    assert "IDENTITY_PREFLIGHT_FAILED" in text, "a personal gh login must abort the lane before any work"
+    assert (
+        "IDENTITY_PREFLIGHT_FAILED" in text
+    ), "a personal gh login must abort the lane before any work"
     assert "Resource not accessible by integration" in text
 
 
@@ -134,3 +162,11 @@ def test_launcher_parses_as_powershell() -> None:
         timeout=120,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_launcher_defaults_to_cheaper_model_and_blocks_expensive_models() -> None:
+    text = _text()
+    assert '[string]$Model = "mimo-v2.6-flash"' in text
+    assert "'kimi-k2.7-code'" in text and "'mimo-v2.6-pro'" in text
+    assert "BLOCKED:" in text
+    assert "CAP_REACHED:" in text and "$activeOllama.Count -ge 2" in text

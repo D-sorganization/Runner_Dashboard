@@ -48,7 +48,9 @@ def _line_containing(text: str, needle: str) -> str:
 
 def test_launcher_self_identifies_in_its_doc_header() -> None:
     header = _text().splitlines()[1]
-    assert LAUNCHER.name in header, f"doc header must self-identify as {LAUNCHER.name}, got: {header!r}"
+    assert (
+        LAUNCHER.name in header
+    ), f"doc header must self-identify as {LAUNCHER.name}, got: {header!r}"
 
 
 def test_launcher_builds_headless_muse_exec_argv() -> None:
@@ -67,7 +69,10 @@ def test_launcher_builds_headless_muse_exec_argv() -> None:
     ):
         assert flag in text, f"muse exec argv fragment {flag!r} missing"
     assert '[string]$Model = "muse-ember-1.1"' in text
-    assert '[ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]' in text
+    assert (
+        '[ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]'
+        in text
+    )
     assert '[string]$ReasoningEffort = "high"' in text
     assert "'--max-model-steps'" in text, "optional model-step cap must stay wired"
 
@@ -75,9 +80,13 @@ def test_launcher_builds_headless_muse_exec_argv() -> None:
 def test_launcher_resolves_muse_binary_and_caps_wall_time() -> None:
     text = _text()
     assert "Get-Command muse" in text, "PATH resolution must be tried"
-    assert ".local" in text and "provider-runtimes" in text, "fleet install locations must be probed"
+    assert (
+        ".local" in text and "provider-runtimes" in text
+    ), "fleet install locations must be probed"
     assert "[int]$MaxWallTimeSec = 900" in text
-    assert "watchdog.ps1" in text and "'-Seconds', '$MaxWallTimeSec'" in text, "the wall-time watchdog must stay wired"
+    assert (
+        "watchdog.ps1" in text and "'-Seconds', '$MaxWallTimeSec'" in text
+    ), "the wall-time watchdog must stay wired"
     assert "Start-Sleep -Seconds $Seconds" in text
     assert "Name LIKE 'muse%'" in text, "the watchdog must target muse* processes"
 
@@ -85,30 +94,44 @@ def test_launcher_resolves_muse_binary_and_caps_wall_time() -> None:
 def test_launcher_redacts_output_and_verifies_fleet_identity_first() -> None:
     text = _text()
     assert REDACT_SCRIPT in text
-    assert ". '$RedactScript'" in text, "the runner must dot-source the redactor before logging"
+    assert (
+        ". '$RedactScript'" in text
+    ), "the runner must dot-source the redactor before logging"
     invoke = _line_containing(text, "'$museExe' @museArgs")
-    assert "Protect-RdSecrets ([string]" in invoke, "CLI stream output must pass through the redactor"
+    assert (
+        "Protect-RdSecrets ([string]" in invoke
+    ), "CLI stream output must pass through the redactor"
     assert "Resource not accessible by integration" in text
     assert "IDENTITY_PREFLIGHT_FAILED" in text
-    assert text.index("IDENTITY_PREFLIGHT_FAILED") < text.index("'$museExe' @museArgs"), (
-        "identity preflight must run before the muse lane starts"
-    )
+    assert text.index("IDENTITY_PREFLIGHT_FAILED") < text.index(
+        "'$museExe' @museArgs"
+    ), "identity preflight must run before the muse lane starts"
 
 
 def test_launcher_requires_muse_auth_without_recording_secrets() -> None:
     text = _text()
     assert "META_API_KEY" in text, "META_API_KEY auth path must be honoured"
-    assert "MUSE_AUTH_MISSING" in text, "no login and no key must fail closed with a visible marker"
-    meta = text[text.index("$meta = [ordered]@{") : text.index("}", text.index("$meta = [ordered]@{"))]
-    assert "META_API_KEY" not in meta and "api_key" not in meta.lower(), (
-        f"state/meta must never record the credential: {meta!r}"
-    )
+    assert (
+        "MUSE_AUTH_MISSING" in text
+    ), "no login and no key must fail closed with a visible marker"
+    meta = text[
+        text.index("$meta = [ordered]@{") : text.index(
+            "}", text.index("$meta = [ordered]@{")
+        )
+    ]
+    assert (
+        "META_API_KEY" not in meta and "api_key" not in meta.lower()
+    ), f"state/meta must never record the credential: {meta!r}"
 
 
 def test_launcher_writes_inventory_compatible_state() -> None:
     text = _text()
-    assert "provider = 'muse'" in text, "session inventory reports state.json provider verbatim"
-    assert re.search(r'\$sid\s*=\s*"muse-cli-\$Host', text), "session ids must carry the muse-cli-* prefix"
+    assert (
+        "provider = 'muse'" in text
+    ), "session inventory reports state.json provider verbatim"
+    assert re.search(
+        r'\$sid\s*=\s*"muse-cli-\$Host', text
+    ), "session ids must carry the muse-cli-* prefix"
     for field in (
         "session_id",
         "host",
@@ -120,16 +143,22 @@ def test_launcher_writes_inventory_compatible_state() -> None:
         "lane",
         "work_dir",
     ):
-        assert re.search(rf"^\s*{field}\s*=", text, re.MULTILINE), f"state.json field {field!r} missing"
+        assert re.search(
+            rf"^\s*{field}\s*=", text, re.MULTILINE
+        ), f"state.json field {field!r} missing"
     assert "'state.json'" in text and "'meta.json'" in text
-    assert "-RdSessionId" in text, "the runner argv must keep the session id discoverable by the inventory probe"
+    assert (
+        "-RdSessionId" in text
+    ), "the runner argv must keep the session id discoverable by the inventory probe"
     assert "RD_SESSION_EXIT" in text
 
 
 def test_session_inventory_tracks_muse_processes_and_sessions() -> None:
     text = _text(SESSION_INVENTORY)
     assert "Name LIKE 'muse%'" in text, "the CIM filter must include muse* processes"
-    assert "$sid -like 'muse-cli-*'" in text, "muse-cli-* sessions must resolve to provider 'muse'"
+    assert (
+        "$sid -like 'muse-cli-*'" in text
+    ), "muse-cli-* sessions must resolve to provider 'muse'"
 
 
 def test_cli_inventory_default_set_includes_muse() -> None:
@@ -150,8 +179,12 @@ def test_provider_registry_registers_muse_cli_for_the_dashboard() -> None:
     entry = provider_registry.by_dashboard_id()["muse_cli"]
     assert entry.conductor_id == "muse-cli"
     assert entry.availability_probe == ("muse",)
-    assert _MUSE_MODELS <= set(entry.models), f"registry models missing verified ids: {entry.models!r}"
-    assert "muse login" in entry.setup_hint, "setup hint must document the auth prerequisite"
+    assert _MUSE_MODELS <= set(
+        entry.models
+    ), f"registry models missing verified ids: {entry.models!r}"
+    assert (
+        "muse login" in entry.setup_hint
+    ), "setup hint must document the auth prerequisite"
     assert canonical_provider_id("muse") == "muse_cli"
     assert canonical_provider_id("muse-cli") == "muse_cli"
     assert entry in provider_registry.PROVIDER_REGISTRY
@@ -172,3 +205,11 @@ def test_launcher_parses_as_powershell() -> None:
         timeout=120,
     )
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_launcher_enforces_muse_ember_and_single_lane_cap() -> None:
+    text = _text()
+    assert '[string]$Model = "muse-ember-1.1"' in text
+    assert "$Model -notmatch '^muse-ember'" in text
+    assert "BLOCKED:" in text
+    assert "CAP_REACHED:" in text and "$activeMuse.Count -ge 1" in text
