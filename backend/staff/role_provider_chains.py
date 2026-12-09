@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Callable
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -119,6 +120,54 @@ def filter_chain_for_repo(chain: tuple[FailoverStep, ...], repo: str) -> tuple[F
     if not chain or not is_antigravity_restricted_repo(repo):
         return chain
     return tuple(s for s in chain if s.provider != "antigravity")
+
+
+# Independent code-reviewer providers: they carry no stake in the PR's changes (#5085).
+_INDEPENDENT_REVIEW_PROVIDERS: frozenset[str] = frozenset({"claude", "antigravity"})
+
+
+def _provider_in_cooldown(provider: str) -> bool:
+    from staff.provider_cooldown import provider_in_cooldown  # noqa: PLC0415 - avoids an import cycle
+
+    return provider_in_cooldown(provider)
+
+
+def _reviewer_rank(provider: str, *, cooling: bool) -> int:
+    if cooling:
+        return 2
+    return 0 if provider in _INDEPENDENT_REVIEW_PROVIDERS else 1
+
+
+def prioritize_reviewer_providers(
+    providers: tuple[str, ...],
+    *,
+    is_cooling: Callable[[str], bool] | None = None,
+) -> tuple[str, ...]:
+    """Stable code-reviewer order: usable independent reviewers, others, cooling last (#5085).
+
+    A provider in an active cooldown (quota exhausted, capacity, rate limited) fails
+    immediately when dispatched first, so it moves behind every usable provider.
+    When all are cooling the policy order is kept: the launch path then reports
+    ``providers_exhausted`` instead of an empty chain.
+    """
+    check = is_cooling or _provider_in_cooldown
+    ranks = {p: _reviewer_rank(p, cooling=check(p)) for p in providers}
+    if not ranks or all(rank == 2 for rank in ranks.values()):
+        return providers
+    return tuple(sorted(providers, key=lambda p: ranks[p]))
+
+
+def prioritize_reviewer_chain(
+    chain: tuple[FailoverStep, ...],
+    *,
+    is_cooling: Callable[[str], bool] | None = None,
+) -> tuple[FailoverStep, ...]:
+    """``prioritize_reviewer_providers`` for chain steps, keeping each step's model."""
+    check = is_cooling or _provider_in_cooldown
+    ranks = {s.provider: _reviewer_rank(s.provider, cooling=check(s.provider)) for s in chain}
+    if not ranks or all(rank == 2 for rank in ranks.values()):
+        return chain
+    return tuple(sorted(chain, key=lambda s: ranks[s.provider]))
 
 
 def infer_author_provider_from_branch(branch: str) -> str | None:

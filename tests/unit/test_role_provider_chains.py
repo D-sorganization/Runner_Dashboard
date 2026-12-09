@@ -244,6 +244,83 @@ def test_pr_remediator_enrichment_resolves_antigravity_with_gemini_model() -> No
     assert resolved[-1].model == "gemini-4-hydrogen"
 
 
+# --- #5085: code-reviewer chain must skip quota-cooled providers ----------------
+
+
+def _code_reviewer_spec(
+    providers: tuple[str, ...] = ("codex", "antigravity", "claude", "cursor-agent"),
+) -> object:
+    return parse_role(
+        {
+            "name": "code-reviewer",
+            "title": "Code Reviewer",
+            "providers": list(providers),
+            "retry": {"failover_chain": [{"provider": p} for p in providers]},
+        },
+        "code-reviewer.yml",
+    )
+
+
+def test_prioritize_reviewer_providers_puts_usable_independent_reviewers_first() -> None:
+    from staff.role_provider_chains import prioritize_reviewer_providers
+
+    ordered = prioritize_reviewer_providers(
+        ("codex", "antigravity", "claude", "cursor-agent"),
+        is_cooling=lambda provider: provider == "claude",
+    )
+    assert ordered == ("antigravity", "codex", "cursor-agent", "claude")
+
+
+def test_prioritize_reviewer_providers_keeps_policy_order_when_all_cool() -> None:
+    from staff.role_provider_chains import prioritize_reviewer_providers
+
+    chain = ("codex", "claude")
+    assert prioritize_reviewer_providers(chain, is_cooling=lambda provider: True) == chain
+
+
+def test_reviewer_selection_skips_quota_cooled_codex() -> None:
+    from staff.provider_cooldown import mark_provider_cooldown
+    from staff.review import select_reviewer_provider
+
+    mark_provider_cooldown("codex", "quota_exhausted")
+    sel = select_reviewer_provider(None, role_spec=_code_reviewer_spec(), repo="Runner_Dashboard")
+    assert sel.provider != "codex"
+    assert sel.provider in {"antigravity", "claude"}
+
+
+def test_reviewer_selection_prefers_non_exhausted_claude_over_codex() -> None:
+    from staff.provider_cooldown import mark_provider_cooldown
+    from staff.review import select_reviewer_provider
+
+    mark_provider_cooldown("antigravity", "quota_exhausted")
+    sel = select_reviewer_provider(None, role_spec=_code_reviewer_spec(), repo="Runner_Dashboard")
+    assert sel.provider == "claude"
+
+
+def test_reviewer_selection_keeps_antigravity_restriction_when_codex_cools(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from staff.provider_cooldown import mark_provider_cooldown
+    from staff.review import select_reviewer_provider
+
+    from staff import role_provider_chains as rpc
+
+    monkeypatch.setattr(rpc, "antigravity_restricted_repo_bases", lambda: frozenset({"RestrictedRepo"}))
+    mark_provider_cooldown("codex", "quota_exhausted")
+    sel = select_reviewer_provider(None, role_spec=_code_reviewer_spec(), repo="org/RestrictedRepo")
+    assert sel.provider == "claude"
+
+
+def test_reviewer_selection_keeps_author_exclusion_when_codex_cools() -> None:
+    from staff.provider_cooldown import mark_provider_cooldown
+    from staff.review import select_reviewer_provider
+
+    mark_provider_cooldown("codex", "quota_exhausted")
+    sel = select_reviewer_provider("antigravity", role_spec=_code_reviewer_spec(), repo="Runner_Dashboard")
+    assert sel.provider == "claude"
+    assert sel.same_provider is False
+
+
 def test_all_policy_roles_parse_cleanly() -> None:
     from staff.role_provider_chains import approved_chain_for_role
 
