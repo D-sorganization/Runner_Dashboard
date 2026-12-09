@@ -72,7 +72,9 @@ class TestContractShape:
             assert key in data, f"missing top-level key {key!r}"
 
     def test_schema_version(self, client: TestClient) -> None:
-        assert _registry(client)["schema_version"] == "1.0.0"
+        # 1.1.0 (#5036): additive per-provider schema fields (rpm_cap,
+        # off_peak_windows, floors, privacy tags, embedding_models).
+        assert _registry(client)["schema_version"] == "1.1.0"
 
     def test_each_provider_has_full_contract(self, client: TestClient) -> None:
         required = {
