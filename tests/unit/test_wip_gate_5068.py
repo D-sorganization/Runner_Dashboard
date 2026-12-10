@@ -194,3 +194,75 @@ def test_guard_honours_concatenated_repo_shorthand(verb: str) -> None:
     ok, err = check_wip_gate(["pr", verb, f"-R{ORG}/Other", "-t", "feat: x"], "gh", env=ENV, run=_runner(10, calls))
     assert not ok and f"{ORG}/Other" in err
     assert all(cmd[1:3] != ["repo", "view"] for cmd in calls)
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["-R", f"{ORG}/Other", "pr", "create", "-t", "feat: x"],
+        ["--repo", f"{ORG}/Other", "pr", "ready", "7"],
+        [f"-R{ORG}/Other", "pr", "create", "-t", "feat: x"],
+        [f"--repo={ORG}/Other", "pr", "ready", "7"],
+    ],
+)
+def test_guard_gates_global_repo_flag_before_pr(argv: list[str]) -> None:
+    """A global ``-R/--repo`` before ``pr`` must not bypass the gate and sets the target repo."""
+    calls: list[list[str]] = []
+    ok, err = check_wip_gate(argv, "gh", env=ENV, run=_runner(10, calls))
+    assert not ok and f"{ORG}/Other" in err and "fleet_cap" in err
+    assert all(cmd[1:3] != ["repo", "view"] for cmd in calls)
+
+
+def test_guard_ignores_global_repo_flag_with_non_activating_command() -> None:
+    calls: list[list[str]] = []
+    run = _runner(20, calls)
+    assert check_wip_gate(["-R", f"{ORG}/R0", "pr", "list"], "gh", env=ENV, run=run) == (True, "")
+    assert check_wip_gate(["-R", f"{ORG}/R0", "pr", "create", "--draft"], "gh", env=ENV, run=run) == (True, "")
+    assert calls == []
+
+
+def _load_wrapper():  # noqa: ANN202
+    import importlib.util
+    from importlib.machinery import SourceFileLoader
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[2] / "backend" / "staff" / "wrappers" / "gh"
+    loader = SourceFileLoader("staff_wrappers_gh_5068", str(path))
+    spec = importlib.util.spec_from_loader("staff_wrappers_gh_5068", loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize(
+    ("args", "refused"),
+    [
+        (["pr", "create", "-t", "x"], True),
+        (["-R", "o/r", "pr", "ready", "3"], True),
+        (["pr", "create", "--draft"], False),
+        (["pr", "ready", "3", "--undo"], False),
+        (["pr", "list"], False),
+    ],
+)
+def test_wrapper_fails_closed_when_wip_guard_raises(
+    monkeypatch: pytest.MonkeyPatch, args: list[str], refused: bool
+) -> None:
+    import sys
+    import types
+
+    wrapper = _load_wrapper()
+    ran: list[list[str]] = []
+
+    def boom(*_a: object, **_k: object) -> tuple[bool, str]:
+        raise RuntimeError("guard broke")
+
+    monkeypatch.setitem(sys.modules, "staff.gh_wip_gate_guard", types.SimpleNamespace(check_wip_gate=boom))
+    monkeypatch.setattr(wrapper, "_real_gh_path", lambda: "gh")
+    monkeypatch.setattr(wrapper, "_inject_fleet_github_token", lambda env: env)
+    monkeypatch.setattr(
+        wrapper.subprocess, "run", lambda cmd, **_k: ran.append(cmd) or types.SimpleNamespace(returncode=0)
+    )
+    monkeypatch.setattr(sys, "argv", ["gh", *args])
+    code = wrapper.main()
+    assert (code == 2 and not ran) if refused else (code == 0 and ran)

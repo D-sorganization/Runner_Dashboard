@@ -66,6 +66,17 @@ def _inject_fleet_github_token(env: dict[str, str]) -> dict[str, str]:
     return apply_fleet_app_token(cleaned)
 
 
+def _looks_activating(args: list[str]) -> bool:
+    """Conservative import-free check: a non-draft ``pr create`` or a ``pr ready`` (not ``--undo``)."""
+    for i, tok in enumerate(args[:-1]):
+        if tok == "pr" and args[i + 1] in ("create", "ready"):
+            rest = args[i + 2 :]
+            if args[i + 1] == "create":
+                return "--draft" not in rest and "-d" not in rest
+            return "--undo" not in rest
+    return False
+
+
 def main() -> int:
     real_gh = _real_gh_path()
     if not real_gh:
@@ -81,7 +92,6 @@ def main() -> int:
     try:
         from staff.gh_cli_guard import check_and_prepare_issue_close, sanitize_pr_body_args
         from staff.gh_drain_gate_guard import check_drain_gate_for_pr_create
-        from staff.gh_wip_gate_guard import check_wip_gate
 
         args = sanitize_pr_body_args(args, env=env)
         allowed, args, err = check_and_prepare_issue_close(real_gh, args, env=env)
@@ -92,12 +102,21 @@ def main() -> int:
         if not drain_ok:
             sys.stderr.write(drain_err + "\n")
             return 2
+    except Exception:  # noqa: BLE001
+        pass
+
+    # The WIP gate is evaluated on its own so a guard failure cannot skip it: an activating command fails closed.
+    try:
+        from staff.gh_wip_gate_guard import check_wip_gate  # noqa: PLC0415
+
         wip_ok, wip_err = check_wip_gate(args, real_gh, env=env)
         if not wip_ok:
             sys.stderr.write(wip_err + "\n")
             return 2
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        if _looks_activating(args):
+            sys.stderr.write(f"ERROR [wip-gate]: WIP gate failed ({type(exc).__name__}); refusing. Open it with --draft.\n")
+            return 2
 
     completed = subprocess.run([real_gh, *args], env=env, check=False)  # noqa: S603
     return int(completed.returncode)
