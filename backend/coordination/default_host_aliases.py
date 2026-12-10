@@ -12,3 +12,8 @@ from __future__ import annotations
 from types import MappingProxyType
 
 DEFAULT_HOST_ALIASES = MappingProxyType({"controltower": "ct"})
+
+# Default refill host for lane-target auto-refill (#5102). Kept here
+# with the other sanctioned live hostname so policy modules can
+# import it instead of spelling the hostname in tracked code.
+DEFAULT_REFILL_HOST = "brick"
