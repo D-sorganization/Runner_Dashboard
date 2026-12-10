@@ -151,6 +151,14 @@ _SCANNED_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK})
 COVERAGE_COMPLETE = "complete"
 COVERAGE_PARTIAL = "partial"
 _UNREADABLE_REASON_FALLBACK = "unspecified fetch failure"
+#: Hold-read availability (#5079). ``stale`` means a read was attempted and failed
+#: (timeout/unreachable); ``missing`` means it was never configured or never recorded,
+#: so an absent read can never present as ``ok``.
+HOLD_READ_OK = "ok"
+HOLD_READ_STALE = "stale"
+HOLD_READ_MISSING = "missing"
+#: A fleet scan older than this is stale: the Queue SLO must not call itself fresh on it.
+FLEET_SCAN_STALE_MINUTES = 120
 
 
 def _utc_now() -> datetime:
@@ -652,6 +660,9 @@ class PassSummary:
     completed_scans: dict[str, str] = field(default_factory=dict)
     #: Per-head eligibility and merge_group start events (#4853). Enqueue acks are added by the CLI.
     admission: list[dict[str, Any]] = field(default_factory=list)
+    #: Age of the oldest queued PR across the fleet, and the hub hold-read result (#5079).
+    oldest_queued_pr_age_minutes: float | None = None
+    hold_read: dict[str, Any] | None = None
 
 
 def default_skip_path(repo_root: Path) -> Path:
@@ -804,14 +815,24 @@ def resolve_live_arming(
 
 
 def holds_gate_failed_payload(
-    *, live: bool, reason: str, last_complete_passes: Mapping[str, str] | None = None
+    *,
+    live: bool,
+    reason: str,
+    last_complete_passes: Mapping[str, str] | None = None,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
-    stamp = utc_stamp(_utc_now())
+    moment = now or _utc_now()
+    stamp = utc_stamp(moment)
     summary = PassSummary(
         errors=[reason],
         scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
     )
-    payload = summary_to_json(summary, last_complete_passes=last_complete_passes)
+    payload = summary_to_json(
+        summary,
+        last_complete_passes=last_complete_passes,
+        now=moment,
+        hold_read=hold_read_snapshot(reason, checked_at=stamp),
+    )
     payload["live"] = live
     payload["armed"] = []
     payload["executed"] = []
@@ -972,6 +993,116 @@ def coverage_status_for_ledger(
     if not all(outcomes.get(repo) in _SCANNED_OUTCOMES for repo in configured):
         return COVERAGE_PARTIAL
     return COVERAGE_COMPLETE
+
+
+def _as_utc(value: str) -> datetime | None:
+    """Parse an ISO-8601 stamp into UTC; ``None`` for blank or malformed text."""
+    text = (value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def oldest_queued_pr_age_minutes(nodes: Sequence[Mapping[str, Any]], *, now: datetime) -> float | None:
+    """Age of the oldest open PR actually sitting in a merge queue (#5079).
+
+    Post: minutes since ``createdAt`` for queued PRs only, ``None`` when nothing is
+    queued. An unqueued PR is never counted, so a long-lived PR cannot inflate the
+    queue age on a quiet queue.
+    """
+    moment = now if now.tzinfo else now.replace(tzinfo=UTC)
+    ages: list[float] = []
+    for node in nodes:
+        if not isinstance(node, Mapping):
+            continue
+        entry = node.get("mergeQueueEntry")
+        if not isinstance(entry, Mapping) or entry.get("position") is None:
+            continue
+        created = _as_utc(str(node.get("createdAt") or ""))
+        if created is not None:
+            ages.append(max(0.0, (moment - created).total_seconds() / 60.0))
+    return max(ages) if ages else None
+
+
+def hold_read_snapshot(reason: str | None, *, checked_at: str) -> dict[str, Any]:
+    """Availability of the hub hold read (#5079).
+
+    Post: ``ok`` only with no error. A failed read is ``stale`` when it was a
+    timeout/unreachable attempt, ``missing`` when it was never configured or recorded.
+    """
+    text = (reason or "").strip()
+    if not text:
+        return {"available": True, "status": HOLD_READ_OK, "reason": "", "checked_at": checked_at}
+    status = HOLD_READ_STALE if text.startswith(f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable") else HOLD_READ_MISSING
+    return {"available": False, "status": status, "reason": text, "checked_at": checked_at}
+
+
+def fleet_scan_snapshot(
+    ledger: Sequence[Mapping[str, Any]],
+    last_complete_passes: Mapping[str, str] | None,
+    *,
+    now: datetime,
+    configured: Sequence[str] = SHEPHERD_REPOS,
+    stale_after_minutes: int = FLEET_SCAN_STALE_MINUTES,
+) -> dict[str, Any]:
+    """7-repo scan coverage plus the last complete fleet scan (#5079).
+
+    Post: ``status`` is ``complete`` only when every configured repo was read this
+    pass. ``freshness`` is ``missing`` without a complete history, ``stale`` when that
+    history is older than ``stale_after_minutes``, else ``fresh``.
+    """
+    moment = now if now.tzinfo else now.replace(tzinfo=UTC)
+    scanned = set(scanned_repos_from_ledger(ledger))
+    required = list(configured)
+    missing = [repo for repo in required if repo not in scanned]
+    history = {repo: _as_utc(str((last_complete_passes or {}).get(repo) or "")) for repo in required}
+    if required and all(history[repo] is not None for repo in required):
+        last_complete = min(stamp for stamp in history.values() if stamp is not None)
+        last_complete_stamp: str | None = utc_stamp(last_complete)
+        age_minutes = (moment - last_complete).total_seconds() / 60.0
+        freshness = "stale" if age_minutes > stale_after_minutes else "fresh"
+    else:
+        last_complete_stamp = None
+        freshness = "missing"
+    return {
+        "required_repos": len(required),
+        "scanned_repos": len(required) - len(missing),
+        "status": COVERAGE_COMPLETE if required and not missing else COVERAGE_PARTIAL,
+        "last_complete_fleet_scan_utc": last_complete_stamp,
+        "freshness": freshness,
+        "missing_repos": missing,
+    }
+
+
+def queue_slo_snapshot(
+    *,
+    oldest_queued_pr_age_minutes: float | None,
+    hold_read: Mapping[str, Any],
+    scan_coverage: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Assemble the Queue SLO block so a green aggregate cannot mask a red input (#5079).
+
+    Post: ``aggregate_ok`` is true only when the hold read is available and the scan is
+    complete and fresh; ``masked_reasons`` names every input that is not.
+    """
+    masked: list[str] = []
+    if not hold_read.get("available"):
+        masked.append(f"hold_read_{hold_read.get('status')}")
+    if scan_coverage.get("status") != COVERAGE_COMPLETE:
+        masked.append(f"scan_coverage_{scan_coverage.get('status')}")
+    elif scan_coverage.get("freshness") != "fresh":
+        masked.append(f"scan_coverage_{scan_coverage.get('freshness')}")
+    return {
+        "oldest_queued_pr_age_minutes": oldest_queued_pr_age_minutes,
+        "hold_read": dict(hold_read),
+        "scan_coverage": dict(scan_coverage),
+        "aggregate_ok": not masked,
+        "masked_reasons": masked,
+    }
 
 
 def _pr_file_metadata(node: Mapping[str, Any]) -> tuple[tuple[str, ...], int, int, bool]:
@@ -1620,11 +1751,18 @@ def run_merge_shepherd_pass(
             now=now_at,
             admission_events=summary.admission,
         )
+        oldest_queued_age = oldest_queued_pr_age_minutes(nodes, now=now_at)
+        if oldest_queued_age is not None:
+            previous = summary.oldest_queued_pr_age_minutes
+            summary.oldest_queued_pr_age_minutes = (
+                oldest_queued_age if previous is None else max(previous, oldest_queued_age)
+            )
         repo_row = {
             "repo": full,
             "open_prs": len(nodes),
             "armed_count": armed_count,
             "queue_depth": queue_depth,
+            "oldest_queued_pr_age_minutes": oldest_queued_age,
             "planned_arms": len(actions),
             "planned_disarms": len(disarm_actions),
             "skipped": len(skips),
@@ -1667,9 +1805,27 @@ def run_merge_shepherd_pass(
     return summary
 
 
-def summary_to_json(summary: PassSummary, *, last_complete_passes: Mapping[str, str] | None = None) -> dict[str, Any]:
+def summary_to_json(
+    summary: PassSummary,
+    *,
+    last_complete_passes: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+    hold_read: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     ledger = summary.scan_ledger
     last_complete = {**(last_complete_passes or {}), **summary.completed_scans}
+    moment = now or _utc_now()
+    hold = dict(
+        hold_read
+        or summary.hold_read
+        or hold_read_snapshot(f"{HOLDS_UNAVAILABLE_PREFIX}:not_recorded", checked_at=utc_stamp(moment))
+    )
+    scan = fleet_scan_snapshot(ledger, last_complete, now=moment)
+    queue_slo = queue_slo_snapshot(
+        oldest_queued_pr_age_minutes=summary.oldest_queued_pr_age_minutes,
+        hold_read=hold,
+        scan_coverage=scan,
+    )
     return {
         "repos": summary.repos,
         "armed": summary.armed,
@@ -1692,6 +1848,9 @@ def summary_to_json(summary: PassSummary, *, last_complete_passes: Mapping[str, 
         "coverage_status": coverage_status_for_ledger(ledger),
         "scanned_repos": scanned_repos_from_ledger(ledger),
         "unreadable_repos": unreadable_repos_from_ledger(ledger),
+        # Oldest queued PR age, hold-read availability and 7-repo coverage in one block;
+        # aggregate_ok is false whenever one of them is red (#5079).
+        "queue_slo": queue_slo,
         "escalations": summary.escalations,
         "admission": summary.admission,
     }
