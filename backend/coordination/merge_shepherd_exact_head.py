@@ -74,6 +74,39 @@ def _parse_recorded_at(stamp: str) -> datetime | None:
         return None
 
 
+def _validate_freshness_args(*, now: datetime, ttl_hours: int) -> None:
+    """Pre: ``ttl_hours`` is an int >= 1 (never a bool) and ``now`` is timezone-aware (#5100)."""
+    if isinstance(ttl_hours, bool) or not isinstance(ttl_hours, int) or ttl_hours < 1:
+        raise ValueError(f"ttl_hours must be an int >= 1, got {ttl_hours!r}")
+    if now.tzinfo is None or now.tzinfo.utcoffset(now) is None:
+        raise ValueError("now must be timezone-aware")
+
+
+def parse_fresh_recorded_at(
+    recorded_at: str,
+    *,
+    now: datetime,
+    ttl_hours: int,
+    max_future_skew: timedelta = timedelta(minutes=5),
+) -> datetime | None:
+    """Parsed UTC stamp when it is fresh for ``now``/``ttl_hours``, else ``None``.
+
+    Pre: ``ttl_hours`` is an int >= 1 and ``now`` is timezone-aware; violations raise
+    ``ValueError`` instead of being silently clamped (#5100).
+    Post: ``None`` for an unparseable stamp, one older than ``ttl_hours`` (exactly
+    ``ttl_hours`` is still fresh) or one more than ``max_future_skew`` ahead of ``now``
+    (clock skew is rejected, not trusted); otherwise the aware UTC timestamp.
+    """
+    _validate_freshness_args(now=now, ttl_hours=ttl_hours)
+    recorded = _parse_recorded_at(recorded_at)
+    if recorded is None:
+        return None
+    age = now - recorded
+    if age < -max_future_skew or age > timedelta(hours=ttl_hours):
+        return None
+    return recorded
+
+
 def _login_key(login: str) -> str:
     """Identity of a known fleet App or the hub relay, in REST or GraphQL form; "" otherwise.
 
@@ -171,7 +204,7 @@ def governing_pass_at_head(
     if recorded is None:
         return None, "pass_timestamp_unparseable"
     clock = now if now is not None else datetime.now(tz=UTC)
-    if clock - recorded > timedelta(hours=max(1, ttl_hours)):
+    if parse_fresh_recorded_at(winner.recorded_at, now=clock, ttl_hours=ttl_hours) is None:
         return None, "stale_unverified"
     return winner, "exact_head_pass"
 
@@ -256,6 +289,119 @@ def _provider_family(provider: str) -> str:
     return PROVIDER_FAMILY.get(value, value if value in known else "")
 
 
+#: Harnesses that route to many vendors, so a provider/login token alone names no family.
+_MULTI_VENDOR_ROUTERS = frozenset(
+    {
+        "ollama",
+        "opencode",
+        "openrouter",
+        "openrouter-cli",
+        "openrouter_cli",
+        "cursor",
+        "cursor-agent",
+        "cline",
+        "agy",
+        "fleet",
+    }
+)
+
+#: Family tokens that name no single vendor and never attribute a reviewer or author.
+_UNATTRIBUTABLE_FAMILIES = frozenset({"", "fleet"})
+
+_MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("claude-", "anthropic"), "anthropic"),
+    (("gpt-", "o1-", "o3-", "o4-", "codex-", "openai"), "openai"),
+    (("gemini-", "gemma-", "google"), "google"),
+    (("grok-", "x-ai", "xai"), "xai"),
+    (("qwen", "alibaba"), "alibaba"),
+    (("deepseek",), "deepseek"),
+    (("kimi-", "moonshot"), "moonshot"),
+    (("glm-", "z-ai", "zhipu"), "zhipu"),
+    (("nemotron", "nvidia"), "nvidia"),
+    (("llama-", "meta-llama"), "meta"),
+    (("mistral", "mixtral", "codestral"), "mistral"),
+)
+
+
+def _strip_unattributable(family: str) -> str:
+    return "" if family in _UNATTRIBUTABLE_FAMILIES else family
+
+
+def _token_model_family(token: str) -> str:
+    """Vendor family named by a model slug token, ``""`` when the token is generic."""
+    for prefixes, family in _MODEL_FAMILY_PREFIXES:
+        if token.startswith(prefixes):
+            return family
+    return ""
+
+
+def _model_family(model: str) -> str:
+    """Vendor family of a model slug, resolving routing prefixes and failing closed on conflict.
+
+    Pre: ``model`` is free text from a run record or commit trailer. Post: ``"anthropic"``
+    for ``claude-*`` and ``anthropic/claude-*``, ``"openai"`` for ``gpt-*``/``o3-*``/``codex-*``,
+    and so on; ``""`` for an empty/generic slug (``m``, ``auto``, ``default``) or when the
+    ``vendor/`` prefix and the model leaf name different attributable vendors (#5100).
+    """
+    slug = str(model or "").strip().lower()
+    if not slug:
+        return ""
+    prefix = ""
+    if "/" in slug:
+        prefix, leaf = slug.split("/", 1)[0], slug.rsplit("/", 1)[-1]
+    else:
+        leaf = slug
+    leaf = leaf.split(":", 1)[0].strip()
+    prefix_family = ""
+    if prefix:
+        prefix_family = _strip_unattributable(_token_model_family(prefix) or _provider_family(prefix))
+        if prefix in _MULTI_VENDOR_ROUTERS:
+            prefix_family = ""
+    leaf_family = _token_model_family(leaf)
+    if prefix_family and leaf_family and prefix_family != leaf_family:
+        return ""
+    return prefix_family or leaf_family
+
+
+def resolve_actor_family(provider: str, model: str = "", login: str = "") -> str:
+    """Single vendor family for an actor from every provenance channel, or ``""``.
+
+    Pre: channels come from one actor (run-store provider, model slug, App login).
+    Post: each channel is evaluated independently; router tokens (``fleet``, ``ollama``,
+    ``cursor-agent`` ...) name no vendor by themselves and defer to the model slug, while
+    two attributable channels that disagree fail closed (#5100). A shared ``fleet`` App
+    login still contributes the vendor its login authenticates.
+    """
+    provider_raw = str(provider or "").strip().lower()
+    provider_family = "" if provider_raw in _MULTI_VENDOR_ROUTERS else _provider_family(provider_raw)
+    login_raw = str(_login_provider(login) or "").strip().lower()
+    login_family = "" if login_raw in _MULTI_VENDOR_ROUTERS else _provider_family(login_raw)
+    model_family = _model_family(model)
+    provider_family = _strip_unattributable(provider_family)
+    login_family = _strip_unattributable(login_family)
+    model_family = _strip_unattributable(model_family)
+    distinct = {family for family in (provider_family, login_family, model_family) if family}
+    if len(distinct) > 1:
+        return ""
+    if (provider_raw in _MULTI_VENDOR_ROUTERS or login_raw in _MULTI_VENDOR_ROUTERS) and not (
+        provider_family or login_family
+    ):
+        return model_family
+    return next(iter(distinct)) if len(distinct) == 1 else ""
+
+
+def resolve_author_family(author_provider: str, author_model: str = "", author_login: str = "") -> str:
+    """Vendor family of the PR author, with an explicit operator sentinel for humans.
+
+    Post: ``"human"`` only when ``author_provider`` is the trusted ``human_verified``
+    sentinel (never inferred from a GitHub login); otherwise the same joint resolution as
+    :func:`resolve_actor_family`, so an unverified human login or shared App fails closed.
+    """
+    if str(author_provider or "").strip().lower() == "human_verified":
+        return "human"
+    return resolve_actor_family(author_provider, author_model, author_login)
+
+
 _HUB_RELAY_STEM = "d-sorg-runner-dashboard"
 
 
@@ -310,6 +456,38 @@ def _run_provider(rec: object) -> str:
     return str(getattr(rec, "provider", "") or "")
 
 
+def _family_quorum_gate(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    author_provider: str,
+    author_model: str,
+    author_login: str,
+    quorum: int,
+    now: datetime | None,
+    ttl_hours: int,
+) -> tuple[bool, str]:
+    """Evaluate the WP7 family quorum gate for ``head_sha``.
+
+    The import is function-local on purpose: ``merge_shepherd_family_quorum`` imports the
+    pass provenance helpers from this module, so a module-level import here would be circular.
+    """
+    from coordination.merge_shepherd_family_quorum import family_quorum_at_head
+
+    return family_quorum_at_head(
+        passes,
+        pr=pr,
+        head_sha=head_sha,
+        author_provider=author_provider,
+        author_model=author_model,
+        author_login=author_login,
+        quorum=quorum,
+        now=now,
+        ttl_hours=ttl_hours,
+    )
+
+
 def shepherd_arm_eligibility(
     *,
     review_decision: str | None,
@@ -326,19 +504,25 @@ def shepherd_arm_eligibility(
     now: datetime | None = None,
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
     author_provider: str = "",
+    author_model: str = "",
+    author_login: str = "",
     family_quorum: int = 1,
 ) -> tuple[str, str]:
     """Arming requires an exact-head PASS at ``head_sha`` (no docs/tests-only shortcut).
 
     ``family_quorum >= 2`` additionally requires that many distinct non-author model
     families to approve the exact head (WP7, #5043); the default 1 keeps the single-pass gate.
+    An author family that cannot be attributed is reported before any pass is examined
+    (#5100), so review dispatches are not spent on an unarmable candidate.
     """
-    if family_quorum < 1:
-        raise ValueError(f"family_quorum must be >= 1, got {family_quorum}")
+    if isinstance(family_quorum, bool) or not isinstance(family_quorum, int) or family_quorum < 1:
+        raise ValueError(f"family_quorum must be an int >= 1, got {family_quorum!r}")
     if str(checks_state).upper() != "SUCCESS":
         return "no_approval", "required_checks_not_green"
     if any(normalize_hold_label(lbl) in MERGE_SHEPHERD_HOLD_LABELS for lbl in labels):
         return "no_approval", "blocked_label"
+    if family_quorum >= 2 and not resolve_author_family(author_provider, author_model, author_login):
+        return "no_approval", "unknown_author_family"
     if not files_complete:
         return "no_approval", "files_incomplete"
     if not file_paths:
@@ -356,13 +540,13 @@ def shepherd_arm_eligibility(
             "review_decision_approved" if str(review_decision or "").upper() == "APPROVED" else "exact_head_verdict"
         )
         if family_quorum >= 2:
-            from coordination.merge_shepherd_family_quorum import family_quorum_at_head
-
-            ok, pass_detail = family_quorum_at_head(
+            ok, pass_detail = _family_quorum_gate(
                 review_passes,
                 pr=pr_number,
                 head_sha=head_sha,
                 author_provider=author_provider,
+                author_model=author_model,
+                author_login=author_login,
                 quorum=family_quorum,
                 now=now,
                 ttl_hours=review_pass_ttl_hours,

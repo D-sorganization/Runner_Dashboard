@@ -208,17 +208,17 @@ def test_shepherd_disarms_a_queued_pr_whose_veto_a_later_approve_voided() -> Non
 
 def test_shepherd_still_clears_a_veto_answered_by_a_new_head() -> None:
     passes = (
-        HeadReviewPass(42, OTHER_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A),
-        HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
+        HeadReviewPass(42, OTHER_HEAD, "reject", "2026-11-19T17:29:43Z", REVIEWER_A),
+        HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-19T18:39:43Z", REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=SHEP_HEAD, now=NOW)[0] is True
 
 
 def test_shepherd_honours_an_explicit_withdrawal_at_the_same_head() -> None:
     passes = (
-        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-29T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
-        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-29T18:00:00Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
-        HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-29T18:39:43Z", REVIEWER_B),
+        HeadReviewPass(42, SHEP_HEAD, "reject", "2026-11-19T17:29:43Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, SHEP_HEAD, "withdraw", "2026-11-19T18:00:00Z", REVIEWER_A, "d-sorg-runner-dashboard[bot]"),
+        HeadReviewPass(42, SHEP_HEAD, "approve", "2026-11-19T18:39:43Z", REVIEWER_B),
     )
     assert pass_at_head(passes, pr=42, head_sha=SHEP_HEAD, now=NOW)[0] is True
 
