@@ -32,6 +32,8 @@ class HeadReviewPass:
     recorded_at: str
     reviewer_model: str = ""
     reviewer_login: str = ""
+    #: Executing provider from the run store; family provenance for the WP7 quorum (#5043).
+    reviewer_provider: str = ""
 
 
 HoldReasonFn = Callable[[str, int], str]
@@ -323,8 +325,16 @@ def shepherd_arm_eligibility(
     review_passes: Sequence[HeadReviewPass] = (),
     now: datetime | None = None,
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+    author_provider: str = "",
+    family_quorum: int = 1,
 ) -> tuple[str, str]:
-    """Arming requires an exact-head PASS at ``head_sha`` (no docs/tests-only shortcut)."""
+    """Arming requires an exact-head PASS at ``head_sha`` (no docs/tests-only shortcut).
+
+    ``family_quorum >= 2`` additionally requires that many distinct non-author model
+    families to approve the exact head (WP7, #5043); the default 1 keeps the single-pass gate.
+    """
+    if family_quorum < 1:
+        raise ValueError(f"family_quorum must be >= 1, got {family_quorum}")
     if str(checks_state).upper() != "SUCCESS":
         return "no_approval", "required_checks_not_green"
     if any(normalize_hold_label(lbl) in MERGE_SHEPHERD_HOLD_LABELS for lbl in labels):
@@ -345,6 +355,20 @@ def shepherd_arm_eligibility(
         decision_label = (
             "review_decision_approved" if str(review_decision or "").upper() == "APPROVED" else "exact_head_verdict"
         )
+        if family_quorum >= 2:
+            from coordination.merge_shepherd_family_quorum import family_quorum_at_head
+
+            ok, pass_detail = family_quorum_at_head(
+                review_passes,
+                pr=pr_number,
+                head_sha=head_sha,
+                author_provider=author_provider,
+                quorum=family_quorum,
+                now=now,
+                ttl_hours=review_pass_ttl_hours,
+            )
+            if not ok:
+                return "no_approval", pass_detail
         return "reviewed", f"{decision_label}+{pass_detail}"
 
     if str(review_decision or "").upper() == "APPROVED":
@@ -412,6 +436,7 @@ def collect_review_passes_from_store(
                 verdict=mapped,
                 recorded_at=str(getattr(rec, "ended_at", "") or getattr(rec, "created_at", "") or ""),
                 reviewer_model=str(getattr(rec, "model", "") or ""),
+                reviewer_provider=reviewer,
             )
         )
     return tuple(rows)

@@ -137,6 +137,9 @@ class PRCandidate:
     line_cap: int = 0
     files_complete: bool = True
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS
+    #: WP7 (#5043): author provider id and the distinct-family approval quorum (1 = off).
+    author_provider: str = ""
+    family_quorum: int = 1
     head_committed_at: str = ""
     queue_removals: tuple[tuple[str, str], ...] = ()
     merge_group_failures: tuple[tuple[str, str, str], ...] = ()
@@ -731,6 +734,8 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
         review_passes=candidate.review_passes,
         review_pass_ttl_hours=candidate.review_pass_ttl_hours,
         now=candidate.now,
+        author_provider=candidate.author_provider,
+        family_quorum=candidate.family_quorum,
     )
     if eligibility != "reviewed":
         if _fix_pass_capped(candidate.failed_fix_passes):
