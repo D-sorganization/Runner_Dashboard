@@ -310,6 +310,94 @@ def test_guard_multihost_contenders_only_one_wins_last_slot(monkeypatch: pytest.
     assert len(server.refs) == 1
 
 
+def _wrap_ref_failures(
+    server: _FakeGitHubServer, n_open: int, *, post_rc: int | None = None, post_err: str = "", delete_rc: int = 0
+):  # type: ignore[no-untyped-def]
+    base = server.runner(n_open)
+    seen: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:  # type: ignore[override]
+        seen.append(cmd)
+        if len(cmd) >= 3 and cmd[1] == "api":
+            path = cmd[2]
+            if post_rc is not None and path.endswith("/git/refs") and "POST" in cmd:
+                return subprocess.CompletedProcess(cmd, post_rc, "", post_err)
+            if delete_rc and "/git/refs/" in path and "DELETE" in cmd:
+                return subprocess.CompletedProcess(cmd, delete_rc, "", "HTTP 403 Forbidden")
+        return base(cmd, **kw)  # type: ignore[arg-type]
+
+    return run, seen
+
+
+def _guard_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
+    monkeypatch.delenv("GH_WIP_GATE_RESERVATION_DIR", raising=False)
+    return {**ENV, "GH_WIP_GATE_RESERVATION_REPO": f"{ORG}/Runner_Dashboard"}
+
+
+def _seed_slot(server: _FakeGitHubServer, slot: int, message: str) -> None:
+    sha = f"seed{slot}"
+    server.commits[sha] = message
+    server.refs[f"refs/wip-gate-reservations/slot-{slot}"] = sha
+
+
+def test_guard_fails_closed_immediately_when_ref_post_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeGitHubServer()
+    run, seen = _wrap_ref_failures(server, 0, post_rc=403, post_err="HTTP 403 Forbidden")
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert not ok and "reservation_unavailable" in err
+    assert sum(1 for c in seen if c[2].endswith("/git/refs") and "POST" in c) == 1
+
+
+def test_guard_fails_closed_when_ref_post_races_exhaust_all_slots(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeGitHubServer()
+    run, seen = _wrap_ref_failures(server, 0, post_rc=422, post_err="HTTP 422 Reference already exists")
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert not ok and "reservation_unavailable" in err
+    assert sum(1 for c in seen if c[2].endswith("/git/refs") and "POST" in c) == 10
+
+
+def test_guard_skips_corrupt_slot_ref_and_claims_next_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeGitHubServer()
+    _seed_slot(server, 0, "not json at all")
+    ok, _err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
+    )
+    assert ok
+    assert "refs/wip-gate-reservations/slot-1" in server.refs
+
+
+def test_guard_skips_undeletable_expired_slot_ref_and_claims_next_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeGitHubServer()
+    now = datetime.now(UTC)
+    payload = {
+        "repo": f"{ORG}/R0",
+        "created_at": (now - timedelta(seconds=360)).isoformat(),
+        "expires_at": (now - timedelta(seconds=60)).isoformat(),
+    }
+    _seed_slot(server, 0, f"wip\n{json.dumps(payload)}")
+    run, _seen = _wrap_ref_failures(server, 0, delete_rc=403)
+    ok, _err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert ok
+    assert "refs/wip-gate-reservations/slot-0" in server.refs
+    assert "refs/wip-gate-reservations/slot-1" in server.refs
+
+
+def test_guard_fails_closed_when_all_slots_corrupt(monkeypatch: pytest.MonkeyPatch) -> None:
+    server = _FakeGitHubServer()
+    for slot in range(10):
+        _seed_slot(server, slot, "not json at all")
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
+    )
+    assert not ok and "reservation_unavailable" in err
+
+
 @pytest.mark.parametrize("verb", ["create", "ready"])
 def test_guard_honours_concatenated_repo_shorthand(verb: str) -> None:
     """``-R<owner/repo>`` (pflag shorthand) targets that repo, never the cwd fallback."""

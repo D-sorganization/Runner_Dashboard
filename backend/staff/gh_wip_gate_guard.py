@@ -189,8 +189,8 @@ def _aware(value: object) -> datetime:
 
 def _github_reservations(
     real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, *, at: datetime
-) -> list[tuple[int, PrRecord]]:
-    """Live GitHub slot reservations as ``(slot, synthetic record)``; expired slot refs are deleted."""
+) -> tuple[list[tuple[int, PrRecord]], set[int]]:
+    """Live GitHub slot reservations and every still-occupied slot; expired slot refs are deleted when possible."""
     listed = _gh_api(
         real_gh,
         run,
@@ -199,12 +199,14 @@ def _github_reservations(
         jq=".[] | [.ref, .object.sha] | @tsv",
     )
     live: list[tuple[int, PrRecord]] = []
+    occupied: set[int] = set()
     for line in listed.splitlines():
         ref, _, sha = line.partition("\t")
         try:
             slot = int(ref.rsplit("-", 1)[-1])
         except ValueError:
             continue
+        occupied.add(slot)
         message = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/commits/{sha.strip()}", jq=".message")
         payload: dict[str, object] | None = None
         for candidate in reversed(message.splitlines()):
@@ -229,11 +231,20 @@ def _github_reservations(
                 _gh_api(
                     real_gh, run, env, f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}", method="DELETE"
                 )
+                occupied.discard(slot)
             except subprocess.SubprocessError:
-                pass  # a racing claimant may have taken the slot; its create will arbitrate
+                pass  # ref still exists, so the slot stays occupied and must never be re-targeted
             continue
         live.append((slot, PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at))))
-    return live
+    return live, occupied
+
+
+def _is_ref_race(exc: subprocess.SubprocessError) -> bool:
+    """True only for the server's atomic-create race (HTTP 422 / ref already exists)."""
+    if not isinstance(exc, subprocess.CalledProcessError):
+        return False
+    detail = f"{exc.stderr or ''} {exc.output or ''}".lower()
+    return exc.returncode == 422 or "422" in detail or "already exists" in detail
 
 
 def _claim_github_slot(
@@ -247,17 +258,18 @@ def _claim_github_slot(
     identity: str,
     at: datetime,
 ) -> Admission:
-    """Claim a free fleet slot via atomic GitHub ref creation; re-count after losing a race and refuse if full."""
-    verdict = Admission(False, "fleet_cap", FLEET_ACTIVE_CAP, 0)
+    """Claim a free fleet slot via atomic GitHub ref creation; only a confirmed ref write may authorize."""
+    verdict = Admission(False, "reservation_unavailable", 0, 0)
+    attempted: set[int] = set()
     for _attempt in range(FLEET_ACTIVE_CAP + 1):
-        live = _github_reservations(real_gh, run, env, auth_repo, at=at)
+        live, occupied = _github_reservations(real_gh, run, env, auth_repo, at=at)
         verdict = admission(records + [record for _slot, record in live], resolved_repo, identity, at=at)
         if not verdict.allowed:
             return verdict
-        taken = {slot for slot, _record in live}
+        taken = occupied | attempted
         free = next((k for k in range(FLEET_ACTIVE_CAP) if k not in taken), None)
         if free is None:
-            return Admission(False, "fleet_cap", verdict.fleet_active, verdict.repo_active)
+            return Admission(False, "reservation_unavailable", verdict.fleet_active, verdict.repo_active)
         head_out = _gh_api(real_gh, run, env, f"repos/{auth_repo}/commits/HEAD", jq="[.sha, .commit.tree.sha] | @tsv")
         head, _, tree = head_out.partition("\t")
         payload = {
@@ -285,10 +297,13 @@ def _claim_github_slot(
                 method="POST",
                 fields=[f"ref={_SLOT_REF_PREFIX}{free}", f"sha={commit}"],
             )
-        except subprocess.SubprocessError:
-            continue  # another host won this slot; loop re-counts against the authoritative refs
+        except subprocess.SubprocessError as exc:
+            if not _is_ref_race(exc):
+                return Admission(False, "reservation_unavailable", verdict.fleet_active, verdict.repo_active)
+            attempted.add(free)  # another host won this slot; never re-target it, loop re-counts
+            continue
         return verdict
-    return verdict
+    return Admission(False, "reservation_unavailable", verdict.fleet_active, verdict.repo_active)
 
 
 def _refusal(resolved_repo: str, identity: str, verdict: Admission) -> str:

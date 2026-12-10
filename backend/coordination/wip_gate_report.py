@@ -33,7 +33,7 @@ def gh_stdout(cmd: list[str], *, run: Runner = subprocess.run, env: Mapping[str,
     """Run ``gh``; raise ``CalledProcessError`` on a non-zero exit so callers can fail closed."""
     done = run(cmd, capture_output=True, text=True, timeout=120, check=False, env=dict(env) if env else None)
     if done.returncode != 0:
-        raise subprocess.CalledProcessError(done.returncode, cmd[:3])
+        raise subprocess.CalledProcessError(done.returncode, cmd[:3], output=done.stdout, stderr=done.stderr)
     return done.stdout
 
 
