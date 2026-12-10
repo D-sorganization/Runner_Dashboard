@@ -54,6 +54,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     connection_has_next_page,
     enrich_open_pr_nodes,
     graphql_nodes,
+    hold_read_snapshot,
     holds_gate_failed_payload,
     is_retryable_fetch_error,
     open_pr_page_query,
@@ -68,6 +69,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     stitch_armed_pull_request_pages,
     stitch_connection_pages,
     summary_to_json,
+    utc_stamp,
 )
 
 log = logging.getLogger("merge_shepherd_pass")
@@ -717,6 +719,28 @@ def _step_summary_markdown(payload: dict[str, Any]) -> str:
         "",
         f"Coverage: **{coverage}** - {len(scanned)}/{len(ledger)} repos scanned, {len(unreadable)} unreadable",
         "",
+    ]
+    queue_slo = payload.get("queue_slo")
+    if isinstance(queue_slo, Mapping):
+        hold = queue_slo.get("hold_read") if isinstance(queue_slo.get("hold_read"), Mapping) else {}
+        scan = queue_slo.get("scan_coverage") if isinstance(queue_slo.get("scan_coverage"), Mapping) else {}
+        age = queue_slo.get("oldest_queued_pr_age_minutes")
+        lines += [
+            "### Queue SLO inputs",
+            "",
+            f"- oldest queued PR age: **{'none' if age is None else f'{float(age):.1f}m'}**",
+            f"- hold read: **{hold.get('status') or 'missing'}**"
+            + (f" ({hold.get('reason')})" if hold.get("reason") else ""),
+            f"- last complete 7-repo scan: **{scan.get('last_complete_fleet_scan_utc') or 'missing'}**"
+            f" (freshness: {scan.get('freshness') or 'missing'})",
+            f"- 7-repo scan coverage: **{scan.get('status') or COVERAGE_PARTIAL}**"
+            f" ({scan.get('scanned_repos', 0)}/{scan.get('required_repos', len(SHEPHERD_REPOS))} repos)",
+        ]
+        masked = [str(reason) for reason in queue_slo.get("masked_reasons") or ()]
+        if masked:
+            lines.append(f"- **aggregate not green:** {', '.join(masked)}")
+        lines.append("")
+    lines += [
         "| repo | outcome | scanned_at | scan_complete | last_complete_pass_utc | reason |",
         "| --- | --- | --- | --- | --- | --- |",
     ]
@@ -828,7 +852,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     holds, hold_error = _resolve_hub_holds()
     if hold_error:
-        payload = holds_gate_failed_payload(live=live, reason=hold_error, last_complete_passes=history)
+        payload = holds_gate_failed_payload(
+            live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
+        )
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -838,6 +864,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         fetch_graphql=budget.fetch,
         holds=holds,
     )
+    summary.hold_read = hold_read_snapshot(None, checked_at=utc_stamp(observed_at()))
     _save_scan_history(args.scan_history, {**history, **summary.completed_scans})
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []
@@ -925,7 +952,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"for {alert['window_minutes']} minutes ({alert['sweeps']} sweeps)",
             file=sys.stderr,
         )
-    payload = summary_to_json(summary, last_complete_passes=history)
+    payload = summary_to_json(summary, last_complete_passes=history, now=observed_at())
     payload["live"] = live
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
