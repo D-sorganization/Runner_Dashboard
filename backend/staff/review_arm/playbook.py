@@ -8,6 +8,7 @@ machine-readable receipt raises :class:`PlaybookActivationError`.
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
@@ -62,11 +63,16 @@ class RiskClass:
     required_families: int = 2
 
     def matches(self, repo: str, paths: tuple[str, ...], labels: frozenset[str]) -> bool:
-        if repo in self.repos or any(repo.startswith(p) for p in self.repo_prefixes):
+        # Paths and labels already match case-insensitively; repo names must too,
+        # or a differently-cased repo silently downgrades a high-risk class.
+        folded_repo = repo.casefold()
+        if folded_repo in {r.casefold() for r in self.repos} or any(
+            folded_repo.startswith(p.casefold()) for p in self.repo_prefixes
+        ):
             return True
         if labels & {label.casefold() for label in self.labels}:
             return True
-        if self.paths_only_in and repo not in self.paths_only_in:
+        if self.paths_only_in and folded_repo not in {r.casefold() for r in self.paths_only_in}:
             return False
         return any(fnmatchcase(path.casefold(), pattern) for path in paths for pattern in self.paths)
 
@@ -101,7 +107,11 @@ class PlaybookConfig:
     sequential_stop: SequentialStopConfig = field(default_factory=SequentialStopConfig)
 
     def tier(self, name: str) -> TierPolicy:
-        return self.high if name == HIGH else self.normal
+        if name == HIGH:
+            return self.high
+        if name == NORMAL:
+            return self.normal
+        raise ValueError(f"unknown tier: {name!r}")
 
 
 @dataclass(frozen=True)
@@ -135,14 +145,21 @@ def _tier(raw: Mapping[str, Any], name: str) -> TierPolicy:
     return TierPolicy(passes, post_fix)
 
 
+def _finite_float(raw: Mapping[str, Any], key: str) -> float:
+    value = raw[key]
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"pilot {key} must be a finite number")
+    return float(value)
+
+
 def _pilot(raw: Mapping[str, Any]) -> PilotConfig:
     pilot = PilotConfig(
         min_samples=raw["min_samples"],
-        update_interval_hours=float(raw["update_interval_hours"]),
+        update_interval_hours=_finite_float(raw, "update_interval_hours"),
         prior_alpha=raw["prior_alpha"],
         prior_beta=raw["prior_beta"],
-        max_escape_rate=float(raw["max_escape_rate"]),
-        decision_probability=float(raw["decision_probability"]),
+        max_escape_rate=_finite_float(raw, "max_escape_rate"),
+        decision_probability=_finite_float(raw, "decision_probability"),
     )
     if type(pilot.min_samples) is not int or pilot.min_samples < _MIN_PILOT_SAMPLES:
         raise ValueError(f"pilot min_samples must be an integer >= {_MIN_PILOT_SAMPLES}")

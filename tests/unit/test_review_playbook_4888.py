@@ -8,7 +8,15 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from staff.review_arm.playbook import HIGH, NORMAL, PlaybookConfig, classify_risk, load_playbook, merge_requirement
+from staff.review_arm.playbook import (
+    HIGH,
+    NORMAL,
+    PlaybookConfig,
+    RiskAssessment,
+    classify_risk,
+    load_playbook,
+    merge_requirement,
+)
 from staff.review_arm.sequential_stop import SequentialStopTracker, beta_cdf
 
 pytestmark = pytest.mark.unit
@@ -72,6 +80,45 @@ def test_high_risk_classes(cfg: PlaybookConfig, repo: str, path: str, label: str
 def test_unknown_paths_fail_closed_to_high(cfg: PlaybookConfig) -> None:
     risk = classify_risk(cfg, "Runner_Dashboard", None, ())
     assert risk.tier == HIGH and risk.classes == ("paths-unavailable",)
+
+
+@pytest.mark.parametrize(
+    ("repo", "path", "expected"),
+    [
+        ("gasification_model", "README.md", "private-plant"),
+        ("SBIR_phase2", "README.md", "private-plant"),
+        ("upstreamdrift", "src/physics/integrator.py", "scientific-core"),
+        ("UPSTREAMDRIFT", "src/physics/integrator.py", "scientific-core"),
+    ],
+)
+def test_repo_matching_is_case_insensitive(cfg: PlaybookConfig, repo: str, path: str, expected: str) -> None:
+    # GitHub repo names are case-insensitive; a differently-cased repo string must
+    # not silently downgrade a high-risk class to the normal tier.
+    risk = classify_risk(cfg, repo, (path,), ())
+    assert risk.tier == HIGH and expected in risk.classes
+
+
+def test_unknown_tier_fails_closed_instead_of_defaulting_to_normal(cfg: PlaybookConfig) -> None:
+    with pytest.raises(ValueError, match="unknown tier"):
+        cfg.tier("bogus")
+    with pytest.raises(ValueError, match="unknown tier"):
+        merge_requirement(
+            cfg,
+            RiskAssessment("bogus", ()),
+            approved_providers=("codex",),
+            fixed_after_review=False,
+            checks_green=True,
+        )
+
+
+@pytest.mark.parametrize("value", ["6", True, float("nan"), float("inf")])
+def test_pilot_rejects_non_numeric_or_non_finite_interval(tmp_path: Path, value: object) -> None:
+    raw = json.loads(_CONFIG.read_text(encoding="utf-8"))
+    raw["pilot"]["update_interval_hours"] = value
+    bad = tmp_path / "p.json"
+    bad.write_text(json.dumps(raw), encoding="utf-8")
+    with pytest.raises(ValueError, match="update_interval_hours"):
+        load_playbook(bad)
 
 
 _FRONTEND = ("frontend/a.tsx",)
