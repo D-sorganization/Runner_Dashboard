@@ -76,6 +76,29 @@ def test_prose_slash_pairs_are_not_repo_paths() -> None:
     assert issue_body_repo_paths(body) == []
 
 
+def test_sibling_repo_paths_are_not_local_repo_paths() -> None:
+    """#5116: `Repository_Management/src/...` is a sibling repo path, not a local `src/` file."""
+    body = (
+        "`FleetRoutineGate.cs` "
+        "(`Repository_Management/src/tools/fleet-routine-gate/src/FleetRoutineGate.cs`) "
+        "maps any `WebException` `ProtocolError` (HTTP 403) to `web ProtocolError`."
+    )
+    assert issue_body_repo_paths(body) == []
+
+
+def test_config_paths_are_repo_paths() -> None:
+    """#5116: the issue names ``config/agent_principals.yml``; config/ was not in the vocabulary."""
+    body = (
+        "- Add `openbot-willie` to `config/agent_principals.yml` with `fleet.read` scopes. "
+        "(`Repository_Management/src/tools/fleet-routine-gate/src/FleetRoutineGate.cs`)"
+    )
+    assert issue_body_repo_paths(body) == ["config/agent_principals.yml"]
+
+
+def test_local_src_path_still_detected() -> None:
+    assert issue_body_repo_paths("see `src/tools/fleet_routine_gate.py`") == ["src/tools/fleet_routine_gate.py"]
+
+
 def test_real_paths_survive_beside_prose_slash_pairs() -> None:
     """The filter is precision-only: file paths and explicit directories still count."""
     body = (
