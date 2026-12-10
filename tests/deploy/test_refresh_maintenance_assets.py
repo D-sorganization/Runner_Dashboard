@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -11,6 +13,9 @@ from bash_host import BASH, SKIP_REASON, as_bash_path
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPLOY = REPO_ROOT / "deploy"
 SCRIPT = DEPLOY / "refresh-maintenance-assets.sh"
+
+# Modules runner-scheduler imports from its own directory (#5117).
+SCHEDULER_SIBLINGS = ("runner_target_contract.py", "runner_scheduler_host_pressure.py")
 
 pytestmark = pytest.mark.skipif(BASH is None, reason=SKIP_REASON)
 
@@ -57,6 +62,8 @@ def _provision(prefix: _Prefix, scheduler_text: str = "# stale scheduler\n") -> 
     """A host provisioned by install-runner-maintenance.sh with an old scheduler."""
     installed = prefix.bin / "runner-scheduler"
     installed.write_text(scheduler_text, encoding="utf-8", newline="")
+    for name in SCHEDULER_SIBLINGS:
+        (prefix.bin / name).write_bytes((DEPLOY / name).read_bytes())
     (prefix.units / "runner-scheduler.service").write_text(
         f"[Service]\nExecStart=/venv/bin/python {as_bash_path(installed)} --apply\n", encoding="utf-8"
     )
@@ -307,3 +314,76 @@ def test_installer_points_restore_at_the_mirror() -> None:
     src = (DEPLOY / "install-runner-maintenance.sh").read_text(encoding="utf-8")
     assert "/opt/runner-dashboard" not in src
     assert "/usr/local/share/runner-hooks" in src
+
+
+# --- scheduler sibling modules (#5117) ----------------------------------------
+# runner-scheduler imports runner_target_contract and
+# runner_scheduler_host_pressure from its own directory. Refreshing only the
+# scheduler left DeskComputer's unit dying on ModuleNotFoundError.
+
+
+def _stale_scheduler_siblings(prefix: _Prefix) -> None:
+    for name in SCHEDULER_SIBLINGS:
+        (prefix.bin / name).write_text(f"# stale {name}\n", encoding="utf-8")
+
+
+def test_stale_scheduler_siblings_are_refreshed(prefix: _Prefix) -> None:
+    _provision(prefix)
+    _stale_scheduler_siblings(prefix)
+
+    result = prefix.run()
+
+    assert result.returncode == 0, result.stderr
+    for name in SCHEDULER_SIBLINGS:
+        assert (prefix.bin / name).read_bytes() == (DEPLOY / name).read_bytes()
+
+
+def test_missing_scheduler_siblings_are_installed(prefix: _Prefix) -> None:
+    """A host provisioned before the siblings existed must be healed, not skipped."""
+    _provision(prefix)
+    for name in SCHEDULER_SIBLINGS:
+        (prefix.bin / name).unlink()
+
+    result = prefix.run()
+
+    assert result.returncode == 0, result.stderr
+    for name in SCHEDULER_SIBLINGS:
+        assert (prefix.bin / name).read_bytes() == (DEPLOY / name).read_bytes()
+
+
+def test_check_mode_reports_scheduler_sibling_drift_without_writing(prefix: _Prefix) -> None:
+    _provision(prefix)
+    _stale_scheduler_siblings(prefix)
+
+    result = prefix.run("--check")
+
+    assert result.returncode == 1
+    for name in SCHEDULER_SIBLINGS:
+        assert name in result.stdout
+        assert (prefix.bin / name).read_text(encoding="utf-8") == f"# stale {name}\n"
+
+
+def test_installed_scheduler_help_runs_isolated_without_repo_pythonpath(prefix: _Prefix, tmp_path: Path) -> None:
+    """The installed trio must import from the install dir alone, no repo PYTHONPATH."""
+    _provision(prefix)
+    assert prefix.run().returncode == 0
+
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    result = subprocess.run(
+        [sys.executable, str(prefix.bin / "runner-scheduler"), "--help"],
+        capture_output=True,
+        text=True,
+        cwd=str(tmp_path),
+        env=env,
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "usage:" in result.stdout
+
+
+def test_installer_installs_scheduler_siblings() -> None:
+    src = (DEPLOY / "install-runner-maintenance.sh").read_text(encoding="utf-8")
+    for name in SCHEDULER_SIBLINGS:
+        assert f'${{SCRIPT_DIR}}/{name}" /usr/local/bin/{name}' in src
