@@ -121,6 +121,73 @@ def test_invalidate_repo_clears_all_issues(monkeypatch: pytest.MonkeyPatch) -> N
     assert calls.count(1) == 2 and calls.count(2) == 1
 
 
+def test_invalidate_one_issue_keeps_other_issues_fresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+
+    def check(_repo: str, issue: int) -> dict:
+        calls.append(issue)
+        return _payload()
+
+    monkeypatch.setattr(cache, "_loader", check)
+    first = cache.read("Tools", 1)
+    cache.invalidate("Tools", 2)  # a write on an unrelated issue
+    second = cache.read("Tools", 1)
+
+    assert calls == [1]
+    assert second["as_of"] == first["as_of"]
+
+
+def test_invalidate_one_issue_keeps_other_issues_stale_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    t = {"now": 0.0}
+    monkeypatch.setattr(cache, "_clock", lambda: t["now"])
+    gate = threading.Event()
+
+    monkeypatch.setattr(cache, "_loader", lambda _r, _i: _payload())
+    monkeypatch.setenv("CLAIMS_CHECK_CACHE_TTL_SECONDS", "60")
+    cache.read("Tools", 1)
+
+    def slow_check(_repo: str, _issue: int) -> dict:
+        gate.wait(timeout=5.0)
+        return _payload(held=True)
+
+    monkeypatch.setattr(cache, "_loader", slow_check)
+    monkeypatch.setenv("CLAIMS_CHECK_REQUEST_BUDGET_SECONDS", "0.1")
+    t["now"] = 120.0  # past TTL: only the stale fallback is left for issue 1
+    try:
+        cache.invalidate("Tools", 2)
+        stale = cache.read("Tools", 1)
+    finally:
+        gate.set()
+
+    assert stale["stale"] is True
+    assert stale["held"] is False
+
+
+def test_invalidate_repo_keeps_other_repos_stale_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    t = {"now": 0.0}
+    monkeypatch.setattr(cache, "_clock", lambda: t["now"])
+    gate = threading.Event()
+
+    monkeypatch.setattr(cache, "_loader", lambda _r, _i: _payload())
+    monkeypatch.setenv("CLAIMS_CHECK_CACHE_TTL_SECONDS", "60")
+    cache.read("Tools", 1)
+
+    def slow_check(_repo: str, _issue: int) -> dict:
+        gate.wait(timeout=5.0)
+        return _payload(held=True)
+
+    monkeypatch.setattr(cache, "_loader", slow_check)
+    monkeypatch.setenv("CLAIMS_CHECK_REQUEST_BUDGET_SECONDS", "0.1")
+    t["now"] = 120.0
+    try:
+        cache.invalidate_repo("Other")
+        stale = cache.read("Tools", 1)
+    finally:
+        gate.set()
+
+    assert stale["stale"] is True
+
+
 def test_stale_fallback_when_budget_exceeded(monkeypatch: pytest.MonkeyPatch) -> None:
     t = {"now": 0.0}
     monkeypatch.setattr(cache, "_clock", lambda: t["now"])

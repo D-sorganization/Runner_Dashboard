@@ -29,7 +29,9 @@ _pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="claims-check")
 _lock = threading.Lock()
 _cache: dict[str, _CacheEntry] = {}
 _inflight: dict[str, Future[_CacheEntry]] = {}
-_generation = 0
+# One generation per ``repo#issue``: a write on one issue must not discard the
+# fresh or stale fallback entries cached for every other issue.
+_generations: dict[str, int] = {}
 _clock = time.monotonic
 
 
@@ -57,35 +59,33 @@ class ClaimCheckUnavailable(RuntimeError):
 
 def reset() -> None:
     """Drop cached reads and in-flight work (tests)."""
-    global _generation
     with _lock:
+        # Bump before clearing so a load still running from before the reset can
+        # never store its result afterwards.
+        for key in {*_cache, *_inflight, *_generations}:
+            _generations[key] = _generations.get(key, 0) + 1
         _cache.clear()
         _inflight.clear()
-        _generation += 1
 
 
 def invalidate(repo: str, issue: int) -> None:
     """Drop one ``repo#issue`` entry after a write changed claim state."""
-    global _generation
     key = _cache_key(repo, issue)
     with _lock:
         _cache.pop(key, None)
         _inflight.pop(key, None)
-        _generation += 1
+        _generations[key] = _generations.get(key, 0) + 1
 
 
 def invalidate_repo(repo: str) -> None:
     """Drop every cached claim read for ``repo`` (e.g. presence release)."""
-    global _generation
     prefix = f"{repo.casefold()}#"
     with _lock:
-        for key in list(_cache):
+        for key in {*_cache, *_inflight, *_generations}:
             if key.startswith(prefix):
                 _cache.pop(key, None)
-        for key in list(_inflight):
-            if key.startswith(prefix):
                 _inflight.pop(key, None)
-        _generation += 1
+                _generations[key] = _generations.get(key, 0) + 1
 
 
 def read(repo: str, issue: int, *, budget_seconds: float | None = None) -> dict[str, Any]:
@@ -127,7 +127,7 @@ def _read_bound(repo: str, issue: int, *, budget_seconds: float | None, request_
             retry_after=_retry_after_seconds(),
         ) from exc
 
-    if entry.generation != _current_generation():
+    if entry.generation != _current_generation(_cache_key(repo, issue)):
         stale = _stale_hit(repo, issue)
         if stale is not None:
             envelope = _envelope(stale, stale=True)
@@ -156,9 +156,9 @@ def _retry_after_seconds() -> float:
     return float(os.environ.get("CLAIMS_CHECK_RETRY_AFTER_SECONDS", DEFAULT_RETRY_AFTER_SECONDS))
 
 
-def _current_generation() -> int:
+def _current_generation(key: str) -> int:
     with _lock:
-        return _generation
+        return _generations.get(key, 0)
 
 
 def _cache_key(repo: str, issue: int) -> str:
@@ -184,7 +184,7 @@ def _compute_and_store(repo: str, issue: int, generation: int, key: str, request
     with claim_telemetry.claims_request_scope(request_id):
         entry = _compute(repo, issue, generation)
     with _lock:
-        if generation == _generation:
+        if generation == _generations.get(key, 0):
             _cache[key] = entry
     return entry
 
@@ -201,11 +201,15 @@ def _shared_load(repo: str, issue: int, request_id: str) -> Future[_CacheEntry]:
         # never submit a second _loader call.
         cached = _cache.get(key)
         now = _clock()
-        if cached is not None and cached.generation == _generation and now - cached.completed_mono < _ttl_seconds():
+        if (
+            cached is not None
+            and cached.generation == _generations.get(key, 0)
+            and now - cached.completed_mono < _ttl_seconds()
+        ):
             resolved: Future[_CacheEntry] = Future()
             resolved.set_result(cached)
             return resolved
-        generation = _generation
+        generation = _generations.get(key, 0)
         future = _pool.submit(_compute_and_store, repo, issue, generation, key, request_id)
         _inflight[key] = future
         future.add_done_callback(lambda completed: _drop_inflight(key, completed))
@@ -217,7 +221,7 @@ def _fresh_hit(repo: str, issue: int) -> _CacheEntry | None:
     now = _clock()
     with _lock:
         hit = _cache.get(key)
-        if hit is None or hit.generation != _generation:
+        if hit is None or hit.generation != _generations.get(key, 0):
             return None
         if now - hit.completed_mono < _ttl_seconds():
             return hit
@@ -230,7 +234,7 @@ def _stale_hit(repo: str, issue: int) -> _CacheEntry | None:
         hit = _cache.get(key)
         if hit is None:
             return None
-        return hit if hit.generation == _generation else None
+        return hit if hit.generation == _generations.get(key, 0) else None
 
 
 def _age_sec(as_of: str) -> float:
