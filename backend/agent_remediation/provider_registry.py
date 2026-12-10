@@ -326,6 +326,31 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
         ),
     ),
     ProviderEntry(
+        dashboard_id="openrouter_cli",
+        conductor_id="openrouter-cli",
+        label="OpenRouter CLI",
+        execution_mode="local_exec",
+        dispatch_mode="future",
+        auth_mode="api_key",
+        resource="runner",
+        capabilities=("code_review",),
+        cost_per_task=0.0,
+        max_concurrency=1,
+        availability_probe=("openrouter",),
+        required_env=("OPENROUTER_API_KEY",),
+        credential_id="openrouter_cli",
+        setup_hint="Install the OpenRouter CLI, set OPENROUTER_API_KEY, then explicitly enable the provider",
+        editable=False,
+        remote=False,
+        enabled=False,
+        cloud_mutation_allowed=False,
+        notes=(
+            "Issue #5083: narrow fail-closed adapter (backend/openrouter_adapter.py) for cross-family "
+            "reviews. Ships inert — enabled=False and dispatch_mode='future' until an operator enables "
+            "it on the host; the adapter refuses unless enabled, keyed, and the CLI binary resolves."
+        ),
+    ),
+    ProviderEntry(
         dashboard_id="codex_cli",
         conductor_id="codex-cli",
         label="Codex CLI",
