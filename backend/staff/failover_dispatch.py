@@ -112,7 +112,9 @@ def _target_scope_allows(provider: str, req: RunRequest | None) -> bool:
     """
     if provider != "cursor-agent":
         return True
-    return req is not None and bool(req.issue or req.pr)
+    from coordination.cursor_dispatch_lease import has_dispatch_scope  # noqa: PLC0415
+
+    return has_dispatch_scope(req.issue if req else None, req.pr if req else None)
 
 
 def _provider_installed(adapters: Mapping[str, ProviderAdapter], provider: str) -> bool:

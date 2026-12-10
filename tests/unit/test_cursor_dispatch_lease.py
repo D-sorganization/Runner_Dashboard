@@ -29,6 +29,14 @@ def test_cursor_dispatch_scope_requires_a_target() -> None:
         cursor_dispatch_scope(None, None)
 
 
+def test_has_dispatch_scope_matches_the_lease_requirement() -> None:
+    from coordination.cursor_dispatch_lease import has_dispatch_scope
+
+    assert has_dispatch_scope(42, None) is True
+    assert has_dispatch_scope(None, 7) is True
+    assert has_dispatch_scope(None, None) is False
+
+
 def test_pre_launch_recheck_acquires_when_free() -> None:
     from coordination.cursor_dispatch_lease import pre_launch_lease_recheck
 

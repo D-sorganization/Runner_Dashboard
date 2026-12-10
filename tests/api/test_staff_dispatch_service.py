@@ -157,7 +157,11 @@ async def test_auto_dispatch_keeps_local_target_after_provider_fallback(
     monkeypatch.setattr(dispatch_service, "_resolve_target", choose_local)
     monkeypatch.setattr(fleet_mod, "post_json", lambda *args, **kwargs: pytest.fail("unexpected peer dispatch"))
 
-    result = await _execute({"role": "ad-hoc", "provider": "codex", "prompt": "hi", "machine": "auto"})
+    # cursor-agent is only a legal fallback when the run carries an issue/PR lease
+    # scope (#5101), so this scenario targets an issue.
+    result = await _execute(
+        {"role": "ad-hoc", "provider": "codex", "prompt": "hi", "machine": "auto", "issue": 5101}
+    )
 
     assert result.success, result.error
     assert selected == ["codex"]
