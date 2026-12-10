@@ -399,5 +399,138 @@ class TestExecuteTool(unittest.IsolatedAsyncioTestCase):
         self.assertIn("network error", entry["outcome"])
 
 
+class TestAnthropicAdvisorToolBeta(unittest.IsolatedAsyncioTestCase):
+    """Advisor Tool beta (#5099): opt-in via RD_ANTHROPIC_ADVISOR_ENABLED."""
+
+    def _mock_client(self, content=None):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "stop_reason": "end_turn",
+            "content": content or [{"type": "text", "text": "ok"}],
+        }
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        return mock_client
+
+    async def _call(self, mock_client, **kwargs):
+        kwargs.setdefault("api_key", "test-key")
+        kwargs.setdefault("prompt", "hi")
+        kwargs.setdefault("context", {"current_tab": "overview"})
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            return await assistant_tools.call_anthropic_with_tools(**kwargs)
+
+    def test_advisor_disabled_by_default(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(assistant_tools.advisor_enabled())
+
+    def test_advisor_env_parsing(self) -> None:
+        for value in ("true", "1", "yes", "on", " TRUE "):
+            with patch.dict(os.environ, {"RD_ANTHROPIC_ADVISOR_ENABLED": value}):
+                self.assertTrue(assistant_tools.advisor_enabled(), value)
+        for value in ("false", "0", "no", "off", "", "banana"):
+            with patch.dict(os.environ, {"RD_ANTHROPIC_ADVISOR_ENABLED": value}):
+                self.assertFalse(assistant_tools.advisor_enabled(), value)
+
+    def test_advisor_tool_definition_shape_and_validation(self) -> None:
+        tool = assistant_tools.get_advisor_tool_definition("claude-fable-5-2")
+        self.assertEqual(tool["type"], "advisor_20260301")
+        self.assertEqual(tool["name"], "advisor")
+        self.assertEqual(tool["model"], "claude-fable-5-2")
+        with self.assertRaises(ValueError):
+            assistant_tools.get_advisor_tool_definition("claude-haiku-5-5")
+        with self.assertRaises(ValueError):
+            assistant_tools.get_advisor_tool_definition("")
+
+    async def test_disabled_sends_no_beta_header_or_advisor_tool(self) -> None:
+        mock_client = self._mock_client()
+        await self._call(
+            mock_client,
+            advisor_enabled=False,
+        )
+        _, kwargs = mock_client.post.call_args
+        self.assertNotIn("anthropic-beta", kwargs["headers"])
+        tools = kwargs["json"]["tools"]
+        self.assertTrue(all(t.get("type") != "advisor_20260301" for t in tools))
+
+    async def test_enabled_via_env_sends_beta_header_and_advisor_tool(self) -> None:
+        mock_client = self._mock_client()
+        with patch.dict(os.environ, {"RD_ANTHROPIC_ADVISOR_ENABLED": "true"}):
+            await self._call(mock_client, model="claude-sonnet-5-5")
+        _, kwargs = mock_client.post.call_args
+        self.assertEqual(kwargs["headers"]["anthropic-beta"], "advisor-tool-2026-03-01")
+        payload = kwargs["json"]
+        self.assertEqual(payload["model"], "claude-sonnet-5-5")
+        advisor = [t for t in payload["tools"] if t.get("type") == "advisor_20260301"]
+        self.assertEqual(len(advisor), 1)
+        self.assertEqual(advisor[0]["name"], "advisor")
+        self.assertEqual(advisor[0]["model"], "claude-opus-5-5")
+
+    async def test_enabled_via_param_with_advisor_model_override(self) -> None:
+        mock_client = self._mock_client()
+        await self._call(
+            mock_client,
+            model="claude-haiku-5-5",
+            advisor_enabled=True,
+            advisor_model="claude-fable-5-2",
+        )
+        _, kwargs = mock_client.post.call_args
+        self.assertEqual(kwargs["headers"]["anthropic-beta"], "advisor-tool-2026-03-01")
+        advisor = kwargs["json"]["tools"][-1]
+        self.assertEqual(advisor["model"], "claude-fable-5-2")
+
+    async def test_explicit_false_overrides_enabled_env(self) -> None:
+        mock_client = self._mock_client()
+        with patch.dict(os.environ, {"RD_ANTHROPIC_ADVISOR_ENABLED": "true"}):
+            await self._call(mock_client, model="claude-sonnet-5-5", advisor_enabled=False)
+        _, kwargs = mock_client.post.call_args
+        self.assertNotIn("anthropic-beta", kwargs["headers"])
+
+    async def test_enabled_rejects_non_executor_model_before_http(self) -> None:
+        mock_client = self._mock_client()
+        with self.assertRaises(ValueError):
+            await self._call(
+                mock_client,
+                model="claude-haiku-4-5-20251001",
+                advisor_enabled=True,
+            )
+        mock_client.post.assert_not_called()
+
+    async def test_enabled_rejects_unknown_advisor_model_before_http(self) -> None:
+        mock_client = self._mock_client()
+        with self.assertRaises(ValueError):
+            await self._call(
+                mock_client,
+                model="claude-sonnet-5-5",
+                advisor_enabled=True,
+                advisor_model="claude-sonnet-5-5",
+            )
+        mock_client.post.assert_not_called()
+
+    async def test_enabled_requires_tools_enabled(self) -> None:
+        mock_client = self._mock_client()
+        with self.assertRaises(ValueError):
+            await self._call(
+                mock_client,
+                model="claude-sonnet-5-5",
+                advisor_enabled=True,
+                tools_enabled=False,
+            )
+        mock_client.post.assert_not_called()
+
+    async def test_advisor_result_block_is_ignored_not_a_tool_call(self) -> None:
+        mock_client = self._mock_client(
+            content=[
+                {"type": "advisor_tool_result", "content": [{"type": "text", "text": "advice"}]},
+                {"type": "text", "text": "final answer"},
+            ]
+        )
+        result = await self._call(mock_client, model="claude-haiku-5-5", advisor_enabled=True)
+        self.assertEqual(result["message"]["content"], "final answer")
+        self.assertEqual(result["tool_calls"], [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -21,11 +21,65 @@ See ``TOOL_ALLOWLIST`` for the full set of permitted tools.
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections import deque
 from typing import Any
 
 log = logging.getLogger("dashboard.assistant_tools")
+
+# ─── Anthropic Advisor Tool beta (opt-in, #5099) ──────────────────────────────
+# Disabled by default; set RD_ANTHROPIC_ADVISOR_ENABLED=true to A/B test a
+# fast executor paired with an advisor model. Production behavior is
+# unchanged while disabled: no beta header and no advisor tool are sent.
+ADVISOR_BETA_HEADER = "advisor-tool-2026-03-01"
+ADVISOR_TOOL_TYPE = "advisor_20260301"
+ADVISOR_TOOL_NAME = "advisor"
+ADVISOR_ENABLED_ENV = "RD_ANTHROPIC_ADVISOR_ENABLED"
+ADVISOR_MODEL_ENV = "RD_ANTHROPIC_ADVISOR_MODEL"
+DEFAULT_ADVISOR_MODEL = "claude-opus-5-5"
+_ADVISOR_EXECUTOR_MODELS = frozenset({"claude-sonnet-5-5", "claude-haiku-5-5"})
+_ADVISOR_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
+_TRUE_VALUES = frozenset({"1", "true", "yes", "on"})
+
+
+def advisor_enabled() -> bool:
+    """Return whether the Advisor Tool beta is enabled via the environment."""
+    return os.environ.get(ADVISOR_ENABLED_ENV, "").strip().lower() in _TRUE_VALUES
+
+
+_advisor_enabled_from_env = advisor_enabled
+
+
+def _resolve_advisor_model(advisor_model: str | None) -> str:
+    if advisor_model is not None:
+        return advisor_model.strip()
+    return os.environ.get(ADVISOR_MODEL_ENV, "").strip() or DEFAULT_ADVISOR_MODEL
+
+
+def get_advisor_tool_definition(advisor_model: str) -> dict[str, Any]:
+    """Return the ``advisor_20260301`` tool definition for *advisor_model*.
+
+    Raises:
+        ValueError: if *advisor_model* is not an allowed advisor model.
+    """
+    if advisor_model not in _ADVISOR_MODELS:
+        raise ValueError(f"Advisor model must be one of {sorted(_ADVISOR_MODELS)}, got {advisor_model!r}")
+    return {"type": ADVISOR_TOOL_TYPE, "name": ADVISOR_TOOL_NAME, "model": advisor_model}
+
+
+def _validate_advisor_pair(*, executor_model: str, advisor_model: str) -> dict[str, Any]:
+    """Validate an executor/advisor pair (DbC) and return the advisor tool."""
+    if executor_model not in _ADVISOR_EXECUTOR_MODELS:
+        raise ValueError(
+            f"Executor model must be one of {sorted(_ADVISOR_EXECUTOR_MODELS)} "
+            f"when the advisor is enabled, got {executor_model!r}"
+        )
+    tool = get_advisor_tool_definition(advisor_model)
+    if advisor_model == executor_model:  # pragma: no cover - disjoint sets above
+        raise ValueError("Advisor and executor models must differ")
+    return tool
+
 
 # ─── Allowlist ────────────────────────────────────────────────────────────────
 
@@ -207,6 +261,8 @@ async def call_anthropic_with_tools(
     context: dict[str, Any],
     model: str = "claude-haiku-4-5-20251001",
     tools_enabled: bool = True,
+    advisor_enabled: bool | None = None,
+    advisor_model: str | None = None,
 ) -> dict[str, Any]:
     """
     Send a chat message to Anthropic and return a dict with:
@@ -216,8 +272,24 @@ async def call_anthropic_with_tools(
 
     Each tool_call dict has:
       ``id``, ``name``, ``input`` (dict), ``requires_confirmation`` (bool)
+
+    Advisor beta (#5099): when enabled (``advisor_enabled`` override, else
+    ``RD_ANTHROPIC_ADVISOR_ENABLED``), *model* must be an allowed executor
+    and the resolved advisor model an allowed advisor; invalid pairs raise
+    ``ValueError`` before any HTTP call. Server-side ``advisor_tool_result``
+    blocks are not surfaced as tool calls.
     """
     import httpx  # already a dep of server.py
+
+    use_advisor = advisor_enabled if advisor_enabled is not None else _advisor_enabled_from_env()
+    advisor_tool: dict[str, Any] | None = None
+    if use_advisor:
+        if not tools_enabled:
+            raise ValueError("Advisor beta requires tools_enabled=True")
+        advisor_tool = _validate_advisor_pair(
+            executor_model=model,
+            advisor_model=_resolve_advisor_model(advisor_model),
+        )
 
     system_prompt = (
         "You are an AI assistant embedded in the D-sorganization runner dashboard. "
@@ -249,15 +321,21 @@ async def call_anthropic_with_tools(
     }
     if tools_enabled:
         payload["tools"] = get_tool_definitions()
+        if advisor_tool is not None:
+            payload["tools"].append(advisor_tool)
+
+    headers = {
+        "x-api-key": api_key,
+        "anthropic-version": "2023-06-01",
+        "content-type": "application/json",
+    }
+    if advisor_tool is not None:
+        headers["anthropic-beta"] = ADVISOR_BETA_HEADER
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(
             "https://api.anthropic.com/v1/messages",
-            headers={
-                "x-api-key": api_key,
-                "anthropic-version": "2023-06-01",
-                "content-type": "application/json",
-            },
+            headers=headers,
             json=payload,
         )
 
