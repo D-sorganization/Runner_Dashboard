@@ -1072,3 +1072,62 @@ def test_bootstrap_submodules_holds_clone_file_lock(monkeypatch: pytest.MonkeyPa
 
     assert held["flock_calls"] >= 2
     assert held["locked"] is False
+
+
+def _submodule_failing_run(tmp_path: Path, detail: str):
+    (tmp_path / ".gitmodules").write_text(
+        '[submodule "vendor/ud-tools"]\n\tpath = vendor/ud-tools\n',
+        encoding="utf-8",
+    )
+
+    def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if command[:2] == ["git", "--version"]:
+            return _cp(command, 0, "git version 2.47.1\n")
+        if command[:3] == ["git", "submodule", "status"]:
+            return _cp(command, 0, "-abc123 vendor/ud-tools\n")
+        if command[:2] == ["git", "worktree"]:
+            return _cp(command, 0, f"worktree {tmp_path}\n")
+        if "submodule" in command and "update" in command:
+            return _cp(command, 128, stderr=detail)
+        raise AssertionError(f"unexpected command: {command}")
+
+    return fake_run
+
+
+@pytest.mark.unit
+def test_read_only_role_does_not_fail_on_nonretryable_submodule_init_5075(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """tooling-scout (read-only) must not die on submodule_init; it only needs the main tree (#5075)."""
+    from types import SimpleNamespace
+
+    from staff import runner_ops_worktree_bootstrap as boot
+
+    monkeypatch.setattr(
+        "staff.roles.load_roles",
+        lambda *a, **k: {"tooling-scout": SimpleNamespace(code_read_only=True, opens_pr=False)},
+    )
+    assert boot.role_requires_submodules("tooling-scout") is False
+    fake_run = _submodule_failing_run(tmp_path, "Cloning into 'shared/models/myosuite/myo_sim'...")
+    result = boot._bootstrap_submodules_for_role(tmp_path, fake_run, role="tooling-scout")
+    assert result is None
+
+
+@pytest.mark.unit
+def test_pr_opening_role_still_fails_on_submodule_init_5075(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from staff import runner_ops_worktree_bootstrap as boot
+
+    monkeypatch.setattr(
+        "staff.roles.load_roles",
+        lambda *a, **k: {"coder": SimpleNamespace(code_read_only=False, opens_pr=True)},
+    )
+    assert boot.role_requires_submodules("coder") is True
+    assert boot.role_requires_submodules("") is True
+    assert boot.role_requires_submodules("unknown-role") is True
+    fake_run = _submodule_failing_run(tmp_path, "Cloning into 'x'...")
+    failure = boot._bootstrap_submodules_for_role(tmp_path, fake_run, role="coder")
+    assert failure is not None and failure.failure_class == "submodule_init"

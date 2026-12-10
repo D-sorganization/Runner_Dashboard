@@ -63,6 +63,16 @@ def role_requires_pre_pr_entrypoint(role: str) -> bool:
     return True
 
 
+def role_requires_submodules(role: str) -> bool:
+    """Whether a submodule init failure must abort bootstrap (#5075).
+
+    Read-only roles (``code_read_only`` or no ``opens_pr``), e.g. ``tooling-scout``,
+    only need the main checkout, so a transient or auth-related submodule clone
+    failure must not fail the run. Unknown or empty roles fail closed.
+    """
+    return role_requires_pre_pr_entrypoint(role)
+
+
 def _pre_pr_candidate_commands(worktree: Path, python_executable: str) -> list[tuple[str, list[str]]]:
     """Ordered pre-PR probe commands for a worktree (specific before generic)."""
     py = python_executable
@@ -345,6 +355,26 @@ def _submodule_bootstrap_clone_lock(worktree: Path, run: _Run) -> Iterator[None]
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+
+
+def _bootstrap_submodules_for_role(
+    worktree: Path,
+    run: _Run,
+    *,
+    role: str = "",
+    is_git_process_active: Callable[[Path], bool] | None = None,
+) -> WorktreeBootstrapPreflight | None:
+    """Bootstrap submodules, downgrading failures to a warning for read-only roles (#5075)."""
+    failure = _bootstrap_submodules(worktree, run, is_git_process_active=is_git_process_active)
+    if failure is not None and not role_requires_submodules(role):
+        log.warning(
+            "submodule bootstrap failed in %s; continuing because role %s is read-only: %s",
+            worktree,
+            role,
+            failure.attention,
+        )
+        return None
+    return failure
 
 
 def _bootstrap_submodules(
@@ -658,7 +688,7 @@ def run_worktree_bootstrap_preflight(
     clean_stale_git_locks(worktree, run=run, is_git_process_active=is_git_process_active)
 
     if (worktree / ".gitmodules").is_file() and not _submodules_already_populated(worktree, run):
-        failure = _bootstrap_submodules(worktree, run, is_git_process_active=is_git_process_active)
+        failure = _bootstrap_submodules_for_role(worktree, run, role=role, is_git_process_active=is_git_process_active)
         if failure is not None:
             return failure
 
