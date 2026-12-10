@@ -23,9 +23,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from staff.review_arm.intake import Backoff
+from staff.review_arm.playbook import PlaybookConfig
 from staff.review_arm.playbook_shadow import ShadowComparison, summarize_shadow
-from staff.review_arm.policy import HELD_PRS, Candidate, Decision, decide
+from staff.review_arm.policy import HELD_PRS, Candidate, Decision, ReviewArmPolicy
 from staff.review_arm.processor import VerdictProcessor
+from staff.review_arm.sequential_stop import PlaybookAutoRevertEvent, SequentialStopEvaluator
 
 log = logging.getLogger(__name__)
 
@@ -76,6 +78,8 @@ class ReviewArmService:
         alert: Alert | None = None,
         host: str = "",
         shadow: Shadow | None = None,
+        playbook: PlaybookConfig | None = None,
+        sequential_evaluator: SequentialStopEvaluator | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if max_dispatch < 0 or stall_minutes < 1:
@@ -90,6 +94,9 @@ class ReviewArmService:
         self._stall = timedelta(minutes=stall_minutes)
         self._alert = alert
         self._shadow = shadow
+        self._playbook = playbook
+        self._sequential = sequential_evaluator
+        self._policy = ReviewArmPolicy(playbook, held_prs)
         self._clock = clock
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -125,6 +132,8 @@ class ReviewArmService:
                 # Observation only (#4888): agreement evidence over the bounded
                 # decision journal; the playbook stays enabled: false.
                 "shadow_evidence": summarize_shadow(self._recent).as_dict(),
+                "playbook_state": self._playbook_state(),
+                "auto_revert_event": self._auto_revert_event(),
                 "escalations": [dict(e) for e in self._escalations],
                 "recent_decisions": [dict(d) for d in self._recent],
             }
@@ -136,6 +145,57 @@ class ReviewArmService:
                 self._times[kind] = now
             if fields:
                 self._recent.append({"at": now.isoformat(), "event": kind, **fields})
+
+    def _decide(self, c: Candidate) -> Decision:
+        """Risk-tiered decision when configured; the shipped playbook stays legacy."""
+        return self._policy.decide(c, self._playbook, self._sequential)
+
+    def _playbook_state(self) -> dict[str, object]:
+        cfg = self._playbook
+        sequential = self._sequential
+        state: dict[str, object] = {
+            "configured": cfg is not None,
+            "enabled": bool(cfg and cfg.enabled),
+            "auto_reverted": bool(sequential and sequential.auto_reverted),
+        }
+        if cfg is not None:
+            from staff.review_arm.playbook import validate_playbook_activation  # noqa: PLC0415
+
+            try:
+                validate_playbook_activation(cfg)
+                state["activation"] = "active" if cfg.enabled else "on_hold"
+            except ValueError as exc:
+                state["activation"] = f"blocked:{exc}"
+        if sequential is not None:
+            state.update(sequential.state())
+        return state
+
+    def _auto_revert_event(self) -> PlaybookAutoRevertEvent | None:
+        if self._sequential is None or not self._sequential.auto_reverted:
+            return None
+        return self._sequential.state().get("event")  # type: ignore[return-value]
+
+    def record_outcome(
+        self,
+        *,
+        escaped_defect: bool,
+        observed_at: datetime | None = None,
+        pr: str = "",
+    ) -> PlaybookAutoRevertEvent | None:
+        """Feed one post-merge outcome to the Bayesian stop rule and surface any revert."""
+        if self._sequential is None:
+            return None
+        at = observed_at or self._clock()
+        self._sequential.record_outcome(escaped_defect=escaped_defect, observed_at=at, pr=pr)
+        event = self._sequential.update_and_check(at)
+        if event is not None:
+            log.warning("review playbook auto-reverted after %s samples: %s", event.samples, event.reason)
+            if self._alert is not None:
+                try:
+                    self._alert("review playbook auto-reverted", event.reason)
+                except Exception:  # noqa: BLE001 - an alert failure must not undo the revert
+                    log.exception("review playbook auto-revert alert failed")
+        return event
 
     def cycle(self) -> None:
         """Disabled means no reads; errors fail closed and are visible by reason."""
@@ -229,7 +289,7 @@ class ReviewArmService:
     ) -> None:
         decision: Decision | None = None
         try:
-            decision = decide(c, self._held_prs)
+            decision = self._decide(c)
             # Counted ahead of every early return: a cap-deferred or head-moved PR is still
             # CLEAN work the loop has not armed, so the gauge must not track the decision path.
             if _is_clean_unarmed(c):
@@ -244,7 +304,7 @@ class ReviewArmService:
                     counts["head_moved"] += 1
                     return
                 c = fresh
-                decision = decide(c, self._held_prs)
+                decision = self._decide(c)
             key = decision.reason if decision.action == "skip" else decision.action
             counts[key] += 1
             self._record_outcome(c, decision)

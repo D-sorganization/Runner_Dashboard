@@ -1,7 +1,17 @@
 {
   "version": 1,
-  "description": "Brother playbook core (RD#4888 slice 2): normal PRs get one defect-only pre-merge pass and merge on green CI after a fix; high-risk classes keep two independent provider families pre-merge. Shadow only (enabled=false) while Tier 1 post-merge review is held behind the RD#4887 veto retest.",
+  "description": "Brother playbook core (RD#4888 slice 2): normal PRs get one defect-only pre-merge pass and merge on green CI after a fix; high-risk classes keep two independent provider families pre-merge. Shadow only (enabled=false) while Tier 1 post-merge review is held behind the RD#4897 veto retest recorded in precondition_gate.",
   "enabled": false,
+  "precondition_gate": {
+    "issue_ref": "#4897",
+    "required_verdict": "PASS",
+    "recorded_verdict": "",
+    "recorded_by": "",
+    "recorded_head_sha": "",
+    "recorded_at": "",
+    "evidence_ref": ""
+  },
+  "allow_same_provider_fallback_standard": true,
   "tiers": {
     "normal": {
       "review_passes": 1,
@@ -15,11 +25,13 @@
   "risk_classes": {
     "security": {
       "paths": ["*auth*", "*secur*", "*secret*", "*token*", "*credential*"],
-      "labels": ["security"]
+      "labels": ["security"],
+      "required_families": 2
     },
     "ci": {
       "paths": [".github/workflows/*", ".github/actions/*", "ci/*"],
-      "labels": ["ci"]
+      "labels": ["ci"],
+      "required_families": 2
     },
     "merge-gate": {
       "paths": [
@@ -31,17 +43,20 @@
         "config/required_status_checks_policy.json",
         "config/review_playbook.json"
       ],
-      "labels": ["merge-gate"]
+      "labels": ["merge-gate"],
+      "required_families": 2
     },
     "scientific-core": {
       "paths": ["*physics*", "*solver*", "*conservation*", "*kinetics*"],
       "paths_only_in": ["UpstreamDrift", "AffineDrift", "Gasification_Model"],
-      "labels": ["scientific-core"]
+      "labels": ["scientific-core"],
+      "required_families": 2
     },
     "private-plant": {
       "repos": ["Gasification_Model", "Tools_Private"],
       "repo_prefixes": ["SBIR"],
-      "labels": ["private-plant"]
+      "labels": ["private-plant"],
+      "required_families": 2
     }
   },
   "pilot": {
@@ -51,5 +66,9 @@
     "prior_beta": 1,
     "max_escape_rate": 0.1,
     "decision_probability": 0.95
+  },
+  "sequential_stop": {
+    "alert_escape_rate": 0.2,
+    "credible_interval": 0.95
   }
 }
