@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
@@ -85,7 +86,7 @@ def _reservation_lock(directory: Path) -> Iterator[None]:
     lock_path = directory / ".wip-gate.lock"
     handle = lock_path.open("a+b")
     try:
-        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts via threads
+        if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts via threads
             import msvcrt
 
             handle.seek(0, os.SEEK_END)
@@ -99,7 +100,7 @@ def _reservation_lock(directory: Path) -> Iterator[None]:
         yield
     finally:
         try:
-            if os.name == "nt":  # pragma: no cover
+            if sys.platform == "win32":  # pragma: no cover
                 import msvcrt
 
                 handle.seek(0)
