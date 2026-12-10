@@ -16,13 +16,18 @@ from path_lease_store import LeaseConflictError, PathLeaseRecord, PathLeaseStore
 _active_leases: dict[str, tuple[PathLeaseRecord, int | None, int | None]] = {}
 
 
+def has_dispatch_scope(issue_number: int | None, pr_number: int | None) -> bool:
+    """Whether a Cursor dispatch target carries the issue/PR scope its lease requires."""
+    return bool(issue_number or pr_number)
+
+
 def cursor_dispatch_scope(issue_number: int | None, pr_number: int | None) -> str:
     """The lease scope key for a Cursor dispatch target: ``issue:<n>`` or ``pr:<n>``."""
+    if not has_dispatch_scope(issue_number, pr_number):
+        raise ValueError("Cursor dispatch requires an issue or PR number for its lease scope")
     if issue_number:
         return f"issue:{issue_number}"
-    if pr_number:
-        return f"pr:{pr_number}"
-    raise ValueError("Cursor dispatch requires an issue or PR number for its lease scope")
+    return f"pr:{pr_number}"
 
 
 def pre_launch_lease_recheck(
