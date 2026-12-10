@@ -1,0 +1,187 @@
+"""Creation-time WIP admission gate and GitHub-computed opened_while_over_cap (#5068)."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from coordination.wip_gate import (
+    HOLD_LABEL,
+    PrRecord,
+    admission,
+    opened_while_over_cap,
+    opening_identity,
+    plan_backstop_holds,
+)
+from coordination.wip_gate_report import record_from_node
+from staff.gh_wip_gate_guard import check_wip_gate
+
+pytestmark = pytest.mark.unit
+
+T0 = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
+ORG = "D-sorganization"
+
+
+def _pr(repo: str, number: int, minutes: int, **kw: object) -> PrRecord:
+    created = T0 + timedelta(minutes=minutes)
+    fields: dict[str, object] = {"author": "d-sorgclaudeagent[bot]", "activated_at": created, **kw}
+    return PrRecord(repo=f"{ORG}/{repo}", number=number, created_at=created, **fields)  # type: ignore[arg-type]
+
+
+def _fleet(n: int, repos: int = 5) -> list[PrRecord]:
+    return [_pr(f"R{i % repos}", 100 + i, i) for i in range(n)]
+
+
+@pytest.mark.parametrize(
+    ("author", "labels", "expected"),
+    [
+        ("d-sorgclaudeagent[bot]", (), "claude"),
+        ("d-sorgagyagent", (), "antigravity"),
+        ("app/d-sorg-runner-dashboard", (), "runner-dashboard"),
+        ("d-sorg-runner-dashboard[bot]", ("agent:codex",), "codex"),
+        ("dieterolson", (), "owner"),
+        ("somebody", (), "unknown"),
+        ("app/d-sorg-runner-dashboard", ("agent:codex", "agent:claude"), "unknown"),
+    ],
+)
+def test_opening_identity_resolves_label_then_login(author: str, labels: tuple[str, ...], expected: str) -> None:
+    assert opening_identity(author, frozenset(labels)) == expected
+
+
+LATER = T0 + timedelta(hours=1)
+HELD = frozenset({"do-not-merge"})
+
+
+@pytest.mark.parametrize(
+    ("records", "repo", "identity", "expected"),
+    [
+        ([], "R0", "unknown", (False, "unknown_identity", 0, 0)),
+        (
+            [*_fleet(9), _pr("R0", 900, 1, activated_at=None), _pr("R4", 901, 1, labels=HELD)],
+            "R4",
+            "claude",
+            (True, "ok", 9, 1),
+        ),
+        (_fleet(10), "Fresh", "claude", (False, "fleet_cap", 10, 0)),
+        ([_pr("UD", n, n) for n in range(4)], "UD", "gemini", (False, "repo_cap", 4, 4)),
+        ([_pr("UD", n, n, closed_at=T0 + timedelta(minutes=30)) for n in range(4)], "UD", "claude", (True, "ok", 0, 0)),
+    ],
+    ids=["unknown-identity-first", "drafts-held-free", "fleet-cap", "repo-cap", "closed-free"],
+)
+def test_admission(records: list[PrRecord], repo: str, identity: str, expected: tuple[object, ...]) -> None:
+    v = admission(records, f"{ORG}/{repo}", identity, at=LATER)
+    assert (v.allowed, v.reason, v.fleet_active, v.repo_active) == expected
+
+
+def test_fan_out_counts_one_per_target_repo() -> None:
+    """O2: one change sent to N repos counts N times against the cap."""
+    records = [*_fleet(8), *(_pr(f"Fan{i}", 500 + i, 60, author="d-sorggeminiagent[bot]") for i in range(3))]
+    assert opened_while_over_cap(records).by_identity == {"gemini": 1}
+
+
+def test_draft_promoted_over_cap_is_counted_at_ready_time() -> None:
+    """Tools#6307 path: opened draft_no_arm, readied by another bot while the fleet was full."""
+    ready = T0 + timedelta(hours=2)
+    promoted = _pr(
+        "Tools", 6307, 0, author="app/d-sorg-runner-dashboard", activated_at=ready, promoted_by="d-sorgcodexagent[bot]"
+    )
+    report = opened_while_over_cap([*_fleet(10), promoted])
+    assert report.total == 1
+    ((pr, reason),) = report.rows
+    assert (pr.number, pr.identity, pr.promoted_by, reason) == (
+        6307,
+        "runner-dashboard",
+        "d-sorgcodexagent[bot]",
+        "fleet_cap",
+    )
+
+
+def test_unknown_identity_is_counted_and_unpromoted_draft_is_not() -> None:
+    records = [*_fleet(10), _pr("UD", 9, 60, author="somebody"), _pr("Tools", 7, 30, activated_at=None)]
+    assert opened_while_over_cap(records).by_identity == {"unknown": 1}
+
+
+def test_backstop_holds_open_agent_prs_admitted_over_cap_but_not_owner_or_held() -> None:
+    over = [
+        _pr("UD", 1, 90),
+        _pr("UD", 2, 91, author="dieterolson"),
+        _pr("UD", 3, 92, labels=frozenset({HOLD_LABEL})),
+        _pr("UD", 4, 93, closed_at=T0 + timedelta(hours=3)),
+    ]
+    holds = plan_backstop_holds([*_fleet(10), *over])
+    assert [(r.repo, r.number) for r in holds] == [(f"{ORG}/UD", 1)]
+
+
+def _node(i: int, repo: str = "R", **kw: object) -> dict[str, object]:
+    return {
+        "number": i,
+        "createdAt": "2026-12-09T10:00:00Z",
+        "isDraft": False,
+        "repository": {"nameWithOwner": f"{ORG}/{repo}{i % 5 if repo == 'R' else ''}"},
+        "author": {"login": "d-sorgclaudeagent"},
+        **kw,
+    }
+
+
+def _runner(n_open: int, calls: list[list[str]]):  # type: ignore[no-untyped-def]
+    def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        lines = [f"{ORG}/R0"] if cmd[1:3] == ["repo", "view"] else [json.dumps(_node(i)) for i in range(n_open)]
+        out = "\n".join(lines)
+        return subprocess.CompletedProcess(cmd, 0, out, "")
+
+    return run
+
+
+ENV = {"STAFF_ROLE": "issue-remediator"}
+
+
+def test_guard_ignores_unrelated_and_draft_commands() -> None:
+    calls: list[list[str]] = []
+    run = _runner(20, calls)
+    assert check_wip_gate(["pr", "list"], "gh", env=ENV, run=run) == (True, "")
+    assert check_wip_gate(["pr", "create", "--draft", "-R", f"{ORG}/R0"], "gh", env=ENV, run=run) == (True, "")
+    assert check_wip_gate(["pr", "ready", "5", "--undo"], "gh", env=ENV, run=run) == (True, "")
+    assert calls == []
+
+
+def test_guard_refuses_create_and_ready_over_cap_resolving_ready_repo_from_cwd() -> None:
+    ok, err = check_wip_gate(["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=ENV, run=_runner(10, []))
+    assert not ok and "wip-gate" in err and "fleet_cap" in err and "--draft" in err
+    calls: list[list[str]] = []
+    ok, err = check_wip_gate(["pr", "ready", "12"], "gh", env=ENV, run=_runner(10, calls))
+    assert not ok and "fleet_cap" in err and calls[0][1:3] == ["repo", "view"]
+
+
+def test_guard_allows_headroom_and_red_main_and_refuses_unknown_identity() -> None:
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"]
+    assert check_wip_gate(argv, "gh", env=ENV, run=_runner(3, []))[0]
+    ok, err = check_wip_gate(argv, "gh", env={}, run=_runner(3, []))
+    assert not ok and "unknown_identity" in err
+
+
+def test_guard_fails_closed_when_github_is_unreadable_and_honours_bypass() -> None:
+    def broken(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502")
+
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"]
+    ok, err = check_wip_gate(argv, "gh", env=ENV, run=broken)
+    assert not ok and "unavailable" in err
+    assert check_wip_gate(argv, "gh", env={**ENV, "GH_BYPASS_WIP_GATE": "1"}, run=broken) == (True, "")
+
+
+def test_guard_exempts_red_main_fix() -> None:
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "fix(ci): red main"]
+    assert check_wip_gate(argv, "gh", env=ENV, run=_runner(10, []))[0]
+
+
+def test_graphql_node_activates_at_last_ready_event_and_report_window_filters() -> None:
+    ready = {"nodes": [{"createdAt": "2026-12-09T11:30:11Z", "actor": {"login": "d-sorgcodexagent"}}]}
+    node = _node(6307, "Tools", author={"login": "d-sorg-runner-dashboard"}, timelineItems=ready)
+    rec = record_from_node(node)
+    assert (rec.activated_at, rec.promoted_by) == (datetime(2026, 12, 9, 11, 30, 11, tzinfo=UTC), "d-sorgcodexagent")
+    assert record_from_node({**node, "isDraft": True}).activated_at is None
+    assert record_from_node({**node, "timelineItems": {"nodes": []}}).activated_at == T0
+    assert opened_while_over_cap([*_fleet(10), rec], since=T0 + timedelta(hours=3)).total == 0
