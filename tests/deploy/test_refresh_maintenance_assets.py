@@ -319,7 +319,7 @@ def test_installer_points_restore_at_the_mirror() -> None:
 # --- scheduler sibling modules (#5117) ----------------------------------------
 # runner-scheduler imports runner_target_contract and
 # runner_scheduler_host_pressure from its own directory. Refreshing only the
-# scheduler left DeskComputer's unit dying on ModuleNotFoundError.
+# scheduler left the unit dying on ModuleNotFoundError.
 
 
 def _stale_scheduler_siblings(prefix: _Prefix) -> None:
