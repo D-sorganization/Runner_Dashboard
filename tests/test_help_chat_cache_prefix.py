@@ -39,7 +39,7 @@ class TestHelpChatCachePrefix(unittest.IsolatedAsyncioTestCase):
         # Avoid every DASHBOARD_FAQ key substring so the FAQ short-circuit is skipped.
         question = "How do I frobnicate a widget?"
         with (
-            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),
+            patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"}),  # pragma: allowlist secret
             patch("httpx.AsyncClient", return_value=mock_client),
         ):
             result = await server.help_chat(

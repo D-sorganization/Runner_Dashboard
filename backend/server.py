@@ -2756,9 +2756,7 @@ async def help_chat(
             # the user message so the cached prefix stays stable (#5097).
             from assistant_tools import build_help_chat_payload  # noqa: PLC0415
 
-            payload_json = build_help_chat_payload(
-                question=question, current_tab=current_tab, model=DEFAULT_LLM_MODEL
-            )
+            payload_json = build_help_chat_payload(question=question, current_tab=current_tab, model=DEFAULT_LLM_MODEL)
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
                     "https://api.anthropic.com/v1/messages",
