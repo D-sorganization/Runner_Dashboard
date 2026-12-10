@@ -22,6 +22,15 @@ _DRAIN_PATH = "/api/directives/drain"
 _FAIL_OPEN_WARNING = "WARNING [gh-drain-gate]: hub drain status unavailable; allowing gh pr create (fail-open)."
 
 
+def inline_repo(tok: str) -> str | None:
+    """Repo from a single-token flag: ``--repo=<r>`` or pflag shorthand ``-R<r>`` / ``-R=<r>``."""
+    if tok.startswith("--repo="):
+        return tok.split("=", 1)[1]
+    if tok.startswith("-R") and len(tok) > 2:
+        return tok[2:].removeprefix("=")
+    return None
+
+
 def parse_pr_create_args(argv: Sequence[str]) -> tuple[str | None, str | None, list[str]]:
     """Return ``(repo, title, labels)`` parsed from ``gh pr create`` argv."""
     if len(argv) < 2 or argv[0] != "pr" or argv[1] != "create":
@@ -34,8 +43,8 @@ def parse_pr_create_args(argv: Sequence[str]) -> tuple[str | None, str | None, l
         if tok in ("-R", "--repo") and i + 1 < len(argv):
             repo = argv[i + 1]
             i += 2
-        elif tok.startswith("--repo="):
-            repo = tok.split("=", 1)[1]
+        elif inline_repo(tok) is not None:
+            repo = inline_repo(tok)
             i += 1
         elif tok in ("-t", "--title") and i + 1 < len(argv):
             title = argv[i + 1]

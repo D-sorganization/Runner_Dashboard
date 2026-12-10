@@ -185,3 +185,12 @@ def test_graphql_node_activates_at_last_ready_event_and_report_window_filters() 
     assert record_from_node({**node, "isDraft": True}).activated_at is None
     assert record_from_node({**node, "timelineItems": {"nodes": []}}).activated_at == T0
     assert opened_while_over_cap([*_fleet(10), rec], since=T0 + timedelta(hours=3)).total == 0
+
+
+@pytest.mark.parametrize("verb", ["create", "ready"])
+def test_guard_honours_concatenated_repo_shorthand(verb: str) -> None:
+    """``-R<owner/repo>`` (pflag shorthand) targets that repo, never the cwd fallback."""
+    calls: list[list[str]] = []
+    ok, err = check_wip_gate(["pr", verb, f"-R{ORG}/Other", "-t", "feat: x"], "gh", env=ENV, run=_runner(10, calls))
+    assert not ok and f"{ORG}/Other" in err
+    assert all(cmd[1:3] != ["repo", "view"] for cmd in calls)

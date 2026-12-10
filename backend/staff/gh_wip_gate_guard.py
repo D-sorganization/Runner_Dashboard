@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from coordination.drain_directive_gate import classify_pr_create_exemption
 from coordination.wip_gate import UNKNOWN, admission, opening_identity
 from coordination.wip_gate_report import Runner, gh_stdout, search_prs
-from staff.gh_drain_gate_guard import parse_pr_create_args
+from staff.gh_drain_gate_guard import inline_repo, parse_pr_create_args
 
 _DRAFT_HINT = "Open it with --draft and leave it unarmed until active WIP drains."
 
@@ -27,7 +27,7 @@ def _activating_target(argv: Sequence[str]) -> tuple[str | None, str, list[str]]
         return repo, title or "", labels
     if argv[1] == "ready" and "--undo" not in argv:
         flags = {argv[i]: argv[i + 1] for i in range(len(argv) - 1) if argv[i] in ("-R", "--repo")}
-        inline = [tok.split("=", 1)[1] for tok in argv if tok.startswith("--repo=")]
+        inline = [r for r in map(inline_repo, argv) if r is not None]
         return next(iter([*flags.values(), *inline]), None), "", []
     return None
 
