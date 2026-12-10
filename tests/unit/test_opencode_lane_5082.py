@@ -7,6 +7,9 @@ in the launcher, and OpenCode tracking in fleet-cli-inventory.ps1.
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -176,6 +179,64 @@ def test_launcher_sh_parity() -> None:
     assert "never run gh pr merge --auto" in text
     assert "Never self-approve" in text
     assert "\r" not in text
+
+
+def _find_bash() -> str:
+    candidates = [os.environ.get("RD_TEST_BASH"), shutil.which("bash")]
+    candidates += [
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files\Git\usr\bin\bash.exe",
+    ]
+    for cand in candidates:
+        if cand and Path(cand).name.lower() == "bash.exe":
+            # The WSL launcher at C:\Windows\System32\bash.exe mangles Windows
+            # paths; prefer a real Git-for-Windows bash when one is present.
+            if "system32" in cand.lower() and any(p and Path(p).exists() for p in candidates[2:]):
+                continue
+            return cand
+    pytest.skip("bash not available")
+    raise AssertionError("unreachable")
+
+
+def _run_launcher_sh_with_stub_gh(tmp_path: Path, gh_body: str) -> subprocess.CompletedProcess[str]:
+    bash = _find_bash()
+    stub_dir = tmp_path / "stubbin"
+    stub_dir.mkdir()
+    gh_stub = stub_dir / "gh"
+    gh_stub.write_text(f"#!/usr/bin/env bash\n{gh_body}\n", encoding="utf-8")
+    oc_stub = stub_dir / "opencode"
+    oc_stub.write_text("#!/usr/bin/env bash\necho OPENCODE_STUB_RAN\n", encoding="utf-8")
+    gh_stub.chmod(0o755)
+    oc_stub.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = f"{stub_dir}:{env.get('PATH', '')}"
+    env["WORK_DIR"] = str(tmp_path)
+    return subprocess.run(
+        [bash, LAUNCHER_SH.as_posix(), "--lane", "test-lane", "--focus", "focus"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=str(tmp_path),
+        timeout=30,
+        check=False,
+    )
+
+
+def test_launcher_sh_identity_preflight_passes_on_fleet_403(tmp_path: Path) -> None:
+    # Fleet App identity: `gh api user` prints HTTP 403 and exits non-zero.
+    # Under `set -euo pipefail` the preflight must not fail closed here.
+    result = _run_launcher_sh_with_stub_gh(
+        tmp_path, "echo 'gh: Resource not accessible by integration (HTTP 403)' >&2; exit 1"
+    )
+    assert "IDENTITY_PREFLIGHT_FAILED" not in result.stdout + result.stderr
+    assert "OPENCODE_STUB_RAN" in result.stdout
+    assert result.returncode == 0
+
+
+def test_launcher_sh_identity_preflight_fails_without_403(tmp_path: Path) -> None:
+    result = _run_launcher_sh_with_stub_gh(tmp_path, 'echo \'{"login": "someone"}\'; exit 0')
+    assert result.returncode == 4
+    assert "IDENTITY_PREFLIGHT_FAILED" in result.stdout + result.stderr
 
 
 # --- inventory ----------------------------------------------------------------

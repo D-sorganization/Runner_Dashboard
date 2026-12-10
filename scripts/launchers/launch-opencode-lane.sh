@@ -47,10 +47,16 @@ fi
 [ -n "$LANE" ] && [ -n "$FOCUS" ] || { echo "--lane and --focus required" >&2; exit "$EXIT_LAUNCHER_ERROR"; }
 
 # Identity preflight: fleet App must get HTTP 403 from `gh api user`.
-if ! gh api user 2>&1 | grep -q 403; then
-  echo "IDENTITY_PREFLIGHT_FAILED"
-  exit "$EXIT_IDENTITY_PREFLIGHT_FAILED"
-fi
+# `gh api user` exits non-zero on the expected 403, so capture output with
+# `|| true` first; a pipeline under `set -o pipefail` would fail closed here.
+id_out="$(gh api user 2>&1 || true)"
+case "$id_out" in
+  *403*) ;;
+  *)
+    echo "IDENTITY_PREFLIGHT_FAILED"
+    exit "$EXIT_IDENTITY_PREFLIGHT_FAILED"
+    ;;
+esac
 
 PROMPT="You are an autonomous headless OpenCode CLI worker lane ($LANE, model $MODEL) for D-sorganization.
 RULES:

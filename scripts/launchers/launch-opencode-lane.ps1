@@ -147,7 +147,8 @@ $cim = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @
 if ($cim.ReturnValue -ne 0 -or -not $cim.ProcessId) { throw "Win32_Process.Create failed rc=$($cim.ReturnValue)" }
 $pidVal = [int]$cim.ProcessId
 Start-Sleep -Milliseconds 300
-$createdUtc = (Get-Process -Id $pidVal -ErrorAction SilentlyContinue).StartTime.ToUniversalTime().ToString('o')
+$proc = Get-Process -Id $pidVal -ErrorAction SilentlyContinue
+$createdUtc = if ($proc) { $proc.StartTime.ToUniversalTime().ToString('o') } else { (Get-Date).ToUniversalTime().ToString('o') }
 
 $meta = [ordered]@{
     session_id = $sid
