@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """CI merge-queue SLO metrics and 60-minute stall alarm (#2896)."""
+
 from __future__ import annotations
 
 import argparse
@@ -23,8 +24,11 @@ MERGE_QUEUE_DEPTH_GRAPHQL = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     mergeQueue {
-      entries(first: 1) {
+      entries(first: 20) {
         totalCount
+        nodes {
+          enqueuedAt
+        }
       }
     }
   }
@@ -170,17 +174,54 @@ def merge_queue_is_active(dataset: QueueDataset) -> bool:
     return False
 
 
+def _oldest_entry_enqueued_at(dataset: QueueDataset) -> datetime | None:
+    """Earliest queue-entry ``enqueuedAt``; ``None`` when no entry carries one."""
+    times: list[datetime] = []
+    for entry in dataset.merge_queue_entries:
+        for key in ("enqueued_at", "enqueuedAt"):
+            raw = str(entry.get(key) or "").strip()
+            if raw:
+                try:
+                    times.append(_parse_ts(raw))
+                except ValueError:
+                    pass
+                break
+    return min(times) if times else None
+
+
+def _entry_too_new_to_stall(dataset: QueueDataset, *, targets: SloTargets) -> str | None:
+    """Detail when the oldest queued entry has waited < threshold, else ``None``.
+
+    Time since the last merge accrues while the queue is empty too, so a PR
+    enqueued minutes ago after a quiet spell is not a stall (run 48600984164:
+    last merge 15:46, entry enqueued 17:03, fired at 17:08).
+    """
+    enqueued = _oldest_entry_enqueued_at(dataset)
+    if enqueued is None:
+        return None
+    age = dataset.as_of - enqueued
+    if age >= timedelta(minutes=targets.stall_no_merge_minutes):
+        return None
+    return f"oldest queue entry enqueued {age.total_seconds() / 60:.0f}m ago"
+
+
 def stall_alarm(dataset: QueueDataset, *, targets: SloTargets | None = None) -> tuple[bool, str]:
     t = targets or DEFAULT_TARGETS
     if not merge_queue_is_active(dataset):
         return False, "merge queue empty"
     merged_in_window = [row for row in dataset.merged_prs if row.get("merged_at")]
     if not merged_in_window:
+        too_new = _entry_too_new_to_stall(dataset, targets=t)
+        if too_new:
+            return False, too_new
         depth = dataset.merge_queue_depth or len(dataset.merge_queue_entries)
         return True, f"no merges in lookback; merge queue depth {depth}"
     latest = max(_parse_ts(str(row["merged_at"])) for row in merged_in_window)
     idle = dataset.as_of - latest
     if idle >= timedelta(minutes=t.stall_no_merge_minutes):
+        too_new = _entry_too_new_to_stall(dataset, targets=t)
+        if too_new:
+            return False, f"{too_new}; latest merge {idle.total_seconds() / 60:.0f}m ago"
         detail = (
             f"no merge for {idle.total_seconds() / 60:.0f}m with active queue "
             f"(merge_queue_depth={dataset.merge_queue_depth})"
@@ -260,6 +301,17 @@ def merge_queue_depth_from_graphql(payload: Mapping[str, Any]) -> int:
     return int(entries.get("totalCount") or 0)
 
 
+def merge_queue_entries_from_graphql(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Queue entries normalized to ``enqueued_at`` for the stall alarm."""
+    repo = payload.get("data", {}).get("repository") or {}
+    entries = (repo.get("mergeQueue") or {}).get("entries") or {}
+    out: list[dict[str, Any]] = []
+    for node in entries.get("nodes") or []:
+        if isinstance(node, Mapping) and node.get("enqueuedAt"):
+            out.append({"enqueued_at": str(node["enqueuedAt"])})
+    return out
+
+
 def gh_api(
     path: str,
     *,
@@ -297,6 +349,7 @@ def fetch_live_dataset(repo: str, *, lookback_hours: int = 24, runner: CommandRu
     owner, name = repo.split("/", 1)
     open_prs = gh_api(f"repos/{owner}/{name}/pulls", runner=runner, params={"state": "open", "per_page": "100"})
     open_count = len(open_prs) if isinstance(open_prs, list) else 0
+
     def runs(**params: str) -> list[dict[str, Any]]:
         payload = gh_api(f"repos/{owner}/{name}/actions/runs", runner=runner, params=params)
         return list(payload.get("workflow_runs") or []) if isinstance(payload, dict) else list(payload)
@@ -318,12 +371,11 @@ def fetch_live_dataset(repo: str, *, lookback_hours: int = 24, runner: CommandRu
             "enqueued_at": pr.get("updated_at"),
         }
         for pr in (closed if isinstance(closed, list) else [])
-        if isinstance(pr, dict)
-        and pr.get("merged_at")
-        and _parse_ts(str(pr["merged_at"])) >= lookback_start
+        if isinstance(pr, dict) and pr.get("merged_at") and _parse_ts(str(pr["merged_at"])) >= lookback_start
     ]
     mq_payload = gh_graphql(MERGE_QUEUE_DEPTH_GRAPHQL, {"owner": owner, "name": name}, runner=runner)
     merge_queue_depth = merge_queue_depth_from_graphql(mq_payload)
+    merge_queue_entries = merge_queue_entries_from_graphql(mq_payload)
     sample = {
         "at": now.isoformat().replace("+00:00", "Z"),
         "queued_runs": len(queued_merge_group),
@@ -335,7 +387,7 @@ def fetch_live_dataset(repo: str, *, lookback_hours: int = 24, runner: CommandRu
         as_of=now,
         open_pr_count=open_count,
         queue_samples=[sample],
-        merge_queue_entries=([{"depth": merge_queue_depth}] if merge_queue_depth else []),
+        merge_queue_entries=merge_queue_entries or ([{"depth": merge_queue_depth}] if merge_queue_depth else []),
         merge_queue_depth=merge_queue_depth,
         merged_prs=merged_prs,
         workflow_runs=merge_list,

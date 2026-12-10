@@ -112,6 +112,63 @@ def test_stall_alarm_windows() -> None:
     assert not slo.stall_alarm(healthy)[0] and slo.run_check(healthy, mode="stall") == 0
 
 
+def test_stall_alarm_waits_for_oldest_entry_age_after_quiet_queue() -> None:
+    """Run 48600984164: queue was empty 15:46-17:03, entry enqueued 17:03.
+
+    The 82m since the last merge accrued mostly while nothing was queued, so
+    the alarm must not fire 5m after enqueue.
+    """
+    dataset = slo.QueueDataset(
+        datetime(2026, 12, 10, 17, 8, tzinfo=UTC),
+        2,
+        [{"queued_runs": 0, "queued_merge_group_runs": 0, "merge_queue_depth": 1}],
+        [{"enqueued_at": "2026-12-10T17:03:50Z"}],
+        1,
+        [_merged_row("2026-12-10T15:46:10Z", "2026-12-10T15:00:00Z")],
+        [],
+        {},
+    )
+    assert not slo.stall_alarm(dataset)[0]
+    assert slo.run_check(dataset, mode="stall") == 0
+
+
+def test_stall_alarm_fires_when_oldest_entry_has_waited_past_threshold() -> None:
+    dataset = slo.QueueDataset(
+        datetime(2026, 12, 10, 17, 8, tzinfo=UTC),
+        2,
+        [{"queued_runs": 0, "queued_merge_group_runs": 0, "merge_queue_depth": 1}],
+        [{"enqueued_at": "2026-12-10T15:50:00Z"}],
+        1,
+        [_merged_row("2026-12-10T15:46:10Z", "2026-12-10T15:00:00Z")],
+        [],
+        {},
+    )
+    assert slo.stall_alarm(dataset)[0]
+    assert slo.run_check(dataset, mode="stall") == 1
+
+
+def test_merge_queue_entries_from_graphql_reads_enqueued_at() -> None:
+    payload = {
+        "data": {
+            "repository": {
+                "mergeQueue": {
+                    "entries": {
+                        "totalCount": 2,
+                        "nodes": [
+                            {"enqueuedAt": "2026-12-10T17:03:50Z"},
+                            {"enqueuedAt": "2026-12-10T17:05:00Z"},
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    assert slo.merge_queue_entries_from_graphql(payload) == [
+        {"enqueued_at": "2026-12-10T17:03:50Z"},
+        {"enqueued_at": "2026-12-10T17:05:00Z"},
+    ]
+
+
 def test_stall_alarm_ignores_unrelated_queued_workflows() -> None:
     """Scheduled stall checks must not fire when only non-merge_group jobs are queued."""
     dataset = slo.QueueDataset(
