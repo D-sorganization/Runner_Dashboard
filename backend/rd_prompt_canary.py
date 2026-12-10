@@ -47,15 +47,10 @@ def validate_rd_prompt_canary_receipt(
     """
     surface = _require_text(receipt, "surface")
     if surface != DESKTOP_SURFACE:
-        raise RdPromptCanaryRefusal(
-            f"canary receipt surface {surface!r} is not the native "
-            f"{DESKTOP_SURFACE!r} surface"
-        )
+        raise RdPromptCanaryRefusal(f"canary receipt surface {surface!r} is not the native {DESKTOP_SURFACE!r} surface")
     issue_ref = receipt.get("issue_ref")
     if issue_ref != CANARY_ISSUE_REF:
-        raise RdPromptCanaryRefusal(
-            f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}"
-        )
+        raise RdPromptCanaryRefusal(f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}")
     return RdPromptCanaryReceipt(
         surface=surface,
         issue_ref=issue_ref,
