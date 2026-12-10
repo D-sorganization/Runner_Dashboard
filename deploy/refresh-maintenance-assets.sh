@@ -9,6 +9,8 @@
 # content differs from the repo copy:
 #
 #   runner-scheduler            /usr/local/bin           (from runner-scheduler.py)
+#   runner_target_contract.py   /usr/local/bin           (imported by runner-scheduler, #5117)
+#   runner_scheduler_host_pressure.py  /usr/local/bin    (imported by runner-scheduler, #5117)
 #   wsl-cache-trim              /usr/local/sbin
 #   wsl-cache-trim.{service,timer}  /etc/systemd/system  (daemon-reload on change)
 #   runner-hooks/{job-started,job-completed,force-drain}.sh  /usr/local/bin/runner-hooks
@@ -84,6 +86,11 @@ sync_asset() {
 scheduler_unit="$UNIT_DIR/runner-scheduler.service"
 if [[ -f "$scheduler_unit" ]] && grep -qF "$BIN_DIR/runner-scheduler" "$scheduler_unit"; then
     refresh_asset "$SCRIPT_DIR/runner-scheduler.py" "$BIN_DIR/runner-scheduler" 0755
+    # runner-scheduler imports these two siblings from its own directory, so the
+    # unit dies with ModuleNotFoundError when they are missing (#5117). The host
+    # is provisioned (its unit runs the bin copy), so create them if absent.
+    sync_asset "$SCRIPT_DIR/runner_target_contract.py" "$BIN_DIR/runner_target_contract.py" 0644
+    sync_asset "$SCRIPT_DIR/runner_scheduler_host_pressure.py" "$BIN_DIR/runner_scheduler_host_pressure.py" 0755
 else
     echo "[INFO] runner-scheduler not host-managed here (qualified release or unprovisioned); skipped"
 fi
