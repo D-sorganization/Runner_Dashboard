@@ -40,11 +40,13 @@ _NOW = datetime(2026, 12, 9, 18, 0, tzinfo=UTC)
 _STAMP = "2026-12-09T18:00:00Z"
 
 
-def _node(created: str, position: int | None) -> dict[str, Any]:
-    return {
-        "createdAt": created,
-        "mergeQueueEntry": None if position is None else {"position": position, "state": "QUEUED"},
-    }
+def _node(created: str, position: int | None, enqueued: str | None = None) -> dict[str, Any]:
+    entry: dict[str, Any] | None = None
+    if position is not None:
+        entry = {"position": position, "state": "QUEUED"}
+        if enqueued is not None:
+            entry["enqueuedAt"] = enqueued
+    return {"createdAt": created, "mergeQueueEntry": entry}
 
 
 def _ledger(scanned: int, failed: int = 0) -> list[dict[str, Any]]:
@@ -63,11 +65,24 @@ def _history(minutes_ago: int = 10) -> dict[str, str]:
 
 def test_oldest_queued_pr_age_ignores_prs_not_in_the_merge_queue() -> None:
     nodes = [
-        _node("2026-12-09T17:55:00Z", position=1),  # 5 minutes
-        _node("2026-12-09T17:00:00Z", position=2),  # 60 minutes - oldest
+        _node("2026-12-09T17:55:00Z", position=1, enqueued="2026-12-09T17:55:00Z"),  # 5 minutes queued
+        _node("2026-12-09T17:00:00Z", position=2, enqueued="2026-12-09T17:00:00Z"),  # 60 minutes - oldest
         _node("2026-12-09T16:00:00Z", None),  # oldest of all, but not queued
     ]
     assert oldest_queued_pr_age_minutes(nodes, now=_NOW) == 60.0
+
+
+def test_oldest_queued_pr_age_uses_enqueued_at_not_created_at() -> None:
+    # Long-lived PR newly enqueued: created 3 days ago, queued 5 minutes ago (#5096).
+    nodes = [_node("2026-12-06T18:00:00Z", position=1, enqueued="2026-12-09T17:55:00Z")]
+    assert oldest_queued_pr_age_minutes(nodes, now=_NOW) == 5.0
+
+
+def test_oldest_queued_pr_age_is_none_when_enqueued_at_missing() -> None:
+    nodes = [_node("2026-12-06T18:00:00Z", position=1)]
+    assert oldest_queued_pr_age_minutes(nodes, now=_NOW) is None
+    nodes_bad = [_node("2026-12-06T18:00:00Z", position=1, enqueued="not-a-date")]
+    assert oldest_queued_pr_age_minutes(nodes_bad, now=_NOW) is None
 
 
 def test_oldest_queued_pr_age_is_none_without_a_queue() -> None:
