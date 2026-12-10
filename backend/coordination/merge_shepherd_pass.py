@@ -217,7 +217,7 @@ _OPEN_PR_NODE_SELECTION = """        number
           nodes { path }
         }
         autoMergeRequest { enabledAt }
-        mergeQueueEntry { position state }
+        mergeQueueEntry { position state enqueuedAt }
         commits(last: 20) {
           nodes {
             commit {
@@ -1008,11 +1008,12 @@ def _as_utc(value: str) -> datetime | None:
 
 
 def oldest_queued_pr_age_minutes(nodes: Sequence[Mapping[str, Any]], *, now: datetime) -> float | None:
-    """Age of the oldest open PR actually sitting in a merge queue (#5079).
+    """Age of the oldest open PR actually sitting in a merge queue (#5079, #5096).
 
-    Post: minutes since ``createdAt`` for queued PRs only, ``None`` when nothing is
-    queued. An unqueued PR is never counted, so a long-lived PR cannot inflate the
-    queue age on a quiet queue.
+    Post: minutes since the current merge-queue entry ``enqueuedAt`` for queued
+    PRs only, ``None`` when nothing is queued or ``enqueuedAt`` is unavailable.
+    ``createdAt`` is never used as a fallback, so a long-lived PR newly enqueued
+    cannot inflate the queue age.
     """
     moment = now if now.tzinfo else now.replace(tzinfo=UTC)
     ages: list[float] = []
@@ -1022,9 +1023,9 @@ def oldest_queued_pr_age_minutes(nodes: Sequence[Mapping[str, Any]], *, now: dat
         entry = node.get("mergeQueueEntry")
         if not isinstance(entry, Mapping) or entry.get("position") is None:
             continue
-        created = _as_utc(str(node.get("createdAt") or ""))
-        if created is not None:
-            ages.append(max(0.0, (moment - created).total_seconds() / 60.0))
+        enqueued = _as_utc(str(entry.get("enqueuedAt") or ""))
+        if enqueued is not None:
+            ages.append(max(0.0, (moment - enqueued).total_seconds() / 60.0))
     return max(ages) if ages else None
 
 
