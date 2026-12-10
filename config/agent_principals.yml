@@ -125,6 +125,15 @@ agents:
     roles:
       - bot
       - barb
+  # Read-only OpenBot helper principal (#5116): fleet/staff dashboards only.
+  # roles: [] is deliberate — the ``bot`` preset would add write scopes.
+  - id: openbot-willie
+    kind: other
+    name: "OpenBot Willie (read-only fleet/staff reader, #5116)"
+    roles: []
+    scopes:
+      - fleet.read
+      - staff.read
   - id: email-intake
     name: Verified email intake
     roles:
