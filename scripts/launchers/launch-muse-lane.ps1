@@ -118,7 +118,13 @@ $watchdogFile = Join-Path $dir 'watchdog.ps1'
 $watchdogLines = @(
     'param([int]$Seconds, [string]$Sid, [int]$ParentPid)',
     'Start-Sleep -Seconds $Seconds',
-    "Get-CimInstance Win32_Process -Filter `"Name LIKE 'muse%'`" -ErrorAction SilentlyContinue | Where-Object { `$_.CommandLine -like `"*`$Sid*`" -or `$_.ParentProcessId -eq `$ParentPid } | ForEach-Object { Stop-Process -Id `$_.ProcessId -Force -ErrorAction SilentlyContinue }"
+    # #5098: Stop-Process on muse* left grandchildren (git, pytest, node helpers)
+    # holding the runner's stdout pipe open. Collect the roots, then taskkill /T
+    # so the whole tree dies with the wall-time cap. The watchdog excludes itself
+    # because its own parent is $ParentPid.
+    "`$targets = @(); `$targets += Get-CimInstance Win32_Process -Filter `"Name LIKE 'muse%'`" -ErrorAction SilentlyContinue | Where-Object { `$_.CommandLine -like `"*`$Sid*`" -or `$_.ParentProcessId -eq `$ParentPid }",
+    "`$targets += Get-CimInstance Win32_Process -Filter `"ParentProcessId = `$ParentPid`" -ErrorAction SilentlyContinue | Where-Object { `$_.ProcessId -ne `$PID }",
+    "foreach (`$proc in `$targets) { & taskkill.exe /PID `$proc.ProcessId /T /F 2>&1 | Out-Null; Stop-Process -Id `$proc.ProcessId -Force -ErrorAction SilentlyContinue }"
 )
 Set-Content -Path $watchdogFile -Value ($watchdogLines -join "`r`n") -Encoding UTF8
 

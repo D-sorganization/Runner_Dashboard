@@ -82,6 +82,23 @@ def test_launcher_resolves_muse_binary_and_caps_wall_time() -> None:
     assert "Name LIKE 'muse%'" in text, "the watchdog must target muse* processes"
 
 
+def test_watchdog_terminates_the_full_process_tree() -> None:
+    """#5098: the wall-time kill must reap child commands, not just muse by name.
+
+    ``Stop-Process`` on muse* processes leaves grandchildren (git, pytest, node
+    helpers) alive holding the runner's stdout pipe, so the lane hangs past its
+    cap. The watchdog must taskkill the discovered roots with /T /F.
+    """
+    text = _text()
+    kill_line = _line_containing(text, "taskkill.exe /PID")
+    assert "/PID" in kill_line and "/T" in kill_line and "/F" in kill_line, (
+        f"watchdog must taskkill the root with /T /F: {kill_line!r}"
+    )
+    assert "ParentProcessId" in text, (
+        "root discovery must also cover the runner's direct child (muse.cmd -> cmd.exe -> node)"
+    )
+
+
 def test_launcher_redacts_output_and_verifies_fleet_identity_first() -> None:
     text = _text()
     assert REDACT_SCRIPT in text
