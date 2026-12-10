@@ -352,11 +352,40 @@ def _strip_markdown_code(body: str) -> str:
     return _INLINE_CODE_RE.sub(" ", without_fences)
 
 
+def _label_token_is_directive(lowered: str, phrase: str) -> bool:
+    """True when a hyphenated hold label is used as a directive, not mentioned in prose (#5108).
+
+    Directive positions: line or sentence start (optionally after markdown
+    markers or ``please``), after a short ``Label:`` prefix such as ``HOLD:``
+    or ``Status:``, or after an unmatched backtick (malformed code span, so
+    fail closed). A mid-sentence prose mention of the label does not count.
+    """
+    token = re.escape(phrase)
+    lead = r"[ \t]*(?:[#>\-*+]+[ \t]*)*(?:\d+[.)][ \t]*)?(?:\*\*|__)?"
+    patterns = (
+        rf"(?m)^{lead}(?:please[ \t]+|kindly[ \t]+)?{token}\b",
+        rf"(?m)^{lead}[a-z][a-z \-]{{0,30}}?(?:\*\*|__)?[ \t]*:[ \t]*(?:\*\*|__)?[ \t]*(?:please[ \t]+)?{token}\b",
+        rf"[.!?][ \t]+(?:please[ \t]+|kindly[ \t]+)?{token}\b",
+    )
+    if any(re.search(pattern, lowered) for pattern in patterns):
+        return True
+    return any("`" in line[: line.find(phrase)] for line in lowered.splitlines() if phrase in line)
+
+
 def body_hold_phrase(body: str) -> str | None:
-    """Return the first :data:`OWNER_HOLD_PHRASES` substring outside markdown code, else ``None``."""
+    """Return the first :data:`OWNER_HOLD_PHRASES` hold outside markdown code, else ``None``.
+
+    Verb phrases (``do not merge``, ``deliberately unarmed``, ...) hold anywhere
+    outside code. Hyphenated label tokens (``needs-owner``, ``do-not-arm``)
+    hold only in an explicit directive position (#5108); prose describing the
+    hold-label vocabulary is not a hold.
+    """
     lowered = _strip_markdown_code(body).casefold()
     for phrase in OWNER_HOLD_PHRASES:
-        if phrase in lowered:
+        if "-" in phrase:
+            if _label_token_is_directive(lowered, phrase):
+                return phrase
+        elif phrase in lowered:
             return phrase
     return None
 
