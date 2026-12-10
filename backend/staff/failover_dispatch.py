@@ -104,6 +104,17 @@ def _usable_provider(
     return _provider_installed(adapters, pid) and can_run_unattended(adapters, pid)
 
 
+def _target_scope_allows(provider: str, req: RunRequest | None) -> bool:
+    """Whether ``provider`` can run this request's target scope.
+
+    cursor-agent's dispatch lease is scoped to an issue or PR number, so a
+    prompt-only run (no issue, no PR) must never select it (#5101).
+    """
+    if provider != "cursor-agent":
+        return True
+    return req is not None and bool(req.issue or req.pr)
+
+
 def _provider_installed(adapters: Mapping[str, ProviderAdapter], provider: str) -> bool:
     """Whether the adapter's executable is available on this node."""
     adapter = adapters.get(provider)
@@ -571,6 +582,7 @@ def select_provider_from_chain(
         skip_providers=skip_providers,
         cost_aware=(req is not None and getattr(req, "requested_by", "") == "scheduler"),
     )
+    chain = tuple(step for step in chain if _target_scope_allows(step.provider, req))
     step = pick_launch_step(chain, adapters, role, skip_cooling=True, machine=machine, auth_skipped=auth_skipped)
     if step is None:
         step = pick_launch_step(chain, adapters, role, skip_cooling=False, machine=machine, auth_skipped=auth_skipped)
@@ -598,7 +610,9 @@ def select_provider_from_chain(
                 (
                     pid
                     for pid in role.providers
-                    if not provider_switch_mod.is_disabled(pid) and not (skip_providers and pid in skip_providers)
+                    if not provider_switch_mod.is_disabled(pid)
+                    and not (skip_providers and pid in skip_providers)
+                    and _target_scope_allows(pid, req)
                 ),
                 None,
             )

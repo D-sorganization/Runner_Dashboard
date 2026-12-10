@@ -243,6 +243,65 @@ def test_explicit_unknown_disallowed_or_chat_only_provider_stays_fail_closed(
         )
 
 
+_CURSOR_MODELS = ("composer-2.5", "grok-4.7-high")
+
+
+def _patch_selection(
+    monkeypatch: pytest.MonkeyPatch, *, cooling: tuple[str, ...], chain: tuple[FailoverStep, ...]
+) -> None:
+    from staff import failover_dispatch
+
+    monkeypatch.setattr(failover_dispatch, "_provider_auth_blocks", lambda provider, machine: False)
+    monkeypatch.setattr(failover_dispatch, "provider_in_cooldown", lambda provider: provider in cooling)
+    monkeypatch.setattr(failover_dispatch.quota_mod, "ceiling_percent", lambda value: None)
+    monkeypatch.setattr(failover_dispatch.quota_mod, "headroom", lambda provider, ceiling: (True, ""))
+    monkeypatch.setattr(
+        failover_dispatch,
+        "resolve_failover_chain",
+        lambda role, **kwargs: chain,
+    )
+
+
+def test_prompt_only_run_skips_cursor_agent_when_codex_cools(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5101: cursor-agent's dispatch lease needs an issue/PR, so a prompt-only run must not pick it."""
+    from staff.plan import RunRequest
+
+    role = _role(("codex", "cursor-agent", "claude"))
+    adapters = {pid: _adapter(pid, installed=True) for pid in role.providers}
+    adapters["cursor-agent"].models = _CURSOR_MODELS
+    _patch_selection(
+        monkeypatch,
+        cooling=("codex",),
+        chain=(FailoverStep("codex"), FailoverStep("cursor-agent"), FailoverStep("claude")),
+    )
+
+    provider, _, _, _ = resolve_provider_and_model(adapters, "local", RunRequest(role="worker", prompt="task"), role)
+
+    assert provider == "claude"
+
+
+def test_issue_target_may_still_use_cursor_agent(monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff.plan import RunRequest
+
+    role = _role(("codex", "cursor-agent"))
+    adapters = {pid: _adapter(pid, installed=True) for pid in role.providers}
+    adapters["cursor-agent"].models = _CURSOR_MODELS
+    _patch_selection(
+        monkeypatch,
+        cooling=("codex",),
+        chain=(FailoverStep("codex"), FailoverStep("cursor-agent")),
+    )
+
+    provider, _, _, _ = resolve_provider_and_model(
+        adapters,
+        "local",
+        RunRequest(role="worker", prompt="task", issue=5101, repo="Runner_Dashboard"),
+        role,
+    )
+
+    assert provider == "cursor-agent"
+
+
 def test_pick_machine_for_chain_prefers_node_with_healthy_provider() -> None:
     board = {
         "machines": {
