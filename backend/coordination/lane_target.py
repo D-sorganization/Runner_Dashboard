@@ -1,18 +1,20 @@
-"""18-24 lane target, reviewer-first reservation, and Brick auto-refill (#5102).
+"""18-24 lane target, reviewer-first reservation, and refill-host auto-refill (#5102).
 
 Pure policy for the fleet CLI inventory: keep active lanes inside an 18-24
 band, reserve the top slots for reviewers so review capacity is never starved
-by implementers, and refill from Brick (host ``brick``) when below the floor.
+by implementers, and refill from the refill host (see ``REFILL_HOST``) when below the floor.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 
+from coordination.default_host_aliases import DEFAULT_REFILL_HOST
+
 LANE_TARGET_MIN = 18
 LANE_TARGET_MAX = 24
 REVIEWER_RESERVE = 4
-BRICK_HOST = "brick"
+REFILL_HOST = DEFAULT_REFILL_HOST
 _REVIEWER_ROLES = frozenset({"reviewer", "review"})
 
 
@@ -43,7 +45,7 @@ class LaneAdmission:
 
 
 @dataclass(frozen=True)
-class BrickRefillPlan:
+class RefillPlan:
     host: str
     active: int
     deficit: int
@@ -98,38 +100,36 @@ def lane_admission(active: int, *, role: str = "implementer") -> LaneAdmission:
     )
 
 
-def plan_brick_refill(
-    active: int, *, host: str = BRICK_HOST, brick_online: bool, brick_free_slots: int
-) -> BrickRefillPlan:
-    """Brick auto-refill: start only enough lanes on Brick to reach the 18 floor, never above free slots."""
+def plan_refill(active: int, *, host: str = REFILL_HOST, refill_online: bool, refill_free_slots: int) -> RefillPlan:
+    """Refill-host auto-refill: start only enough lanes on the refill host to reach the 18 floor."""
     _require_non_negative("active", active)
-    _require_non_negative("brick_free_slots", brick_free_slots)
-    if host.strip().lower() != BRICK_HOST:
-        raise ValueError(f"host must be {BRICK_HOST!r} for Brick auto-refill, got {host!r}")
+    _require_non_negative("refill_free_slots", refill_free_slots)
+    if host.strip().lower() != REFILL_HOST:
+        raise ValueError(f"host must be {REFILL_HOST!r} for refill, got {host!r}")
     deficit = max(0, LANE_TARGET_MIN - active)
     if deficit == 0:
         reason, to_start = "at_or_above_minimum", 0
-    elif not brick_online:
-        reason, to_start = "brick_offline", 0
-    elif brick_free_slots == 0:
-        reason, to_start = "brick_at_capacity", 0
+    elif not refill_online:
+        reason, to_start = "refill_offline", 0
+    elif refill_free_slots == 0:
+        reason, to_start = "refill_at_capacity", 0
     else:
-        reason, to_start = "below_target_brick_refill", min(deficit, brick_free_slots)
-    return BrickRefillPlan(
-        host=BRICK_HOST,
+        reason, to_start = "below_target_refill", min(deficit, refill_free_slots)
+    return RefillPlan(
+        host=REFILL_HOST,
         active=active,
         deficit=deficit,
         to_start=to_start,
         reason=reason,
-        online=brick_online,
-        free_slots=brick_free_slots,
+        online=refill_online,
+        free_slots=refill_free_slots,
     )
 
 
-def lane_target_payload(active: int, *, brick_online: bool = False, brick_free_slots: int = 0) -> dict[str, object]:
-    """JSON-ready inventory section combining target band, reviewer reservation, and Brick refill."""
+def lane_target_payload(active: int, *, refill_online: bool = False, refill_free_slots: int = 0) -> dict[str, object]:
+    """JSON-ready inventory section combining target band, reviewer reservation, and refill."""
     status = lane_target_status(active)
-    refill = plan_brick_refill(active, brick_online=brick_online, brick_free_slots=brick_free_slots)
+    refill = plan_refill(active, refill_online=refill_online, refill_free_slots=refill_free_slots)
     return {
         "lane_target": {
             "min": status.minimum,
@@ -146,7 +146,7 @@ def lane_target_payload(active: int, *, brick_online: bool = False, brick_free_s
             "reviewer_max": LANE_TARGET_MAX,
             "reviewer_first_threshold": LANE_TARGET_MAX - REVIEWER_RESERVE,
         },
-        "brick_refill": {
+        "refill": {
             "host": refill.host,
             "online": refill.online,
             "free_slots": refill.free_slots,

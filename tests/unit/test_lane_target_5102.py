@@ -1,4 +1,4 @@
-"""18-24 lane target, reviewer-first reservation, Brick auto-refill (#5102)."""
+"""18-24 lane target, reviewer-first reservation, refill-host auto-refill (#5102)."""
 
 from __future__ import annotations
 
@@ -9,15 +9,16 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from coordination.default_host_aliases import DEFAULT_REFILL_HOST
 from coordination.lane_target import (
-    BRICK_HOST,
     LANE_TARGET_MAX,
     LANE_TARGET_MIN,
+    REFILL_HOST,
     REVIEWER_RESERVE,
     lane_admission,
     lane_target_payload,
     lane_target_status,
-    plan_brick_refill,
+    plan_refill,
 )
 
 pytestmark = pytest.mark.unit
@@ -31,7 +32,7 @@ needs_pwsh = pytest.mark.skipif(PWSH is None, reason="PowerShell not available o
 def test_target_constants_are_18_to_24_with_reviewer_reserve() -> None:
     assert (LANE_TARGET_MIN, LANE_TARGET_MAX) == (18, 24)
     assert 0 < REVIEWER_RESERVE < LANE_TARGET_MAX - LANE_TARGET_MIN + 1
-    assert BRICK_HOST == "brick"
+    assert REFILL_HOST == DEFAULT_REFILL_HOST
 
 
 @pytest.mark.parametrize(
@@ -76,31 +77,31 @@ def test_reviewer_first_reservation(active: int, role: str, allowed: bool, reaso
 @pytest.mark.parametrize(
     ("active", "online", "free", "to_start", "reason"),
     [
-        (12, True, 10, 6, "below_target_brick_refill"),
-        (12, True, 2, 2, "below_target_brick_refill"),
-        (12, False, 10, 0, "brick_offline"),
+        (12, True, 10, 6, "below_target_refill"),
+        (12, True, 2, 2, "below_target_refill"),
+        (12, False, 10, 0, "refill_offline"),
         (18, True, 10, 0, "at_or_above_minimum"),
         (30, True, 10, 0, "at_or_above_minimum"),
-        (12, True, 0, 0, "brick_at_capacity"),
+        (12, True, 0, 0, "refill_at_capacity"),
     ],
 )
-def test_brick_auto_refill_plan(active: int, online: bool, free: int, to_start: int, reason: str) -> None:
-    plan = plan_brick_refill(active, brick_online=online, brick_free_slots=free)
-    assert (plan.host, plan.to_start, plan.reason) == ("brick", to_start, reason)
+def test_refill_plan(active: int, online: bool, free: int, to_start: int, reason: str) -> None:
+    plan = plan_refill(active, refill_online=online, refill_free_slots=free)
+    assert (plan.host, plan.to_start, plan.reason) == (REFILL_HOST, to_start, reason)
     assert plan.deficit == max(0, LANE_TARGET_MIN - active)
 
 
-def test_brick_refill_contract_rejects_bad_inputs() -> None:
+def test_refill_contract_rejects_bad_inputs() -> None:
     with pytest.raises(ValueError, match="host"):
-        plan_brick_refill(1, host="desk", brick_online=True, brick_free_slots=1)
-    with pytest.raises(ValueError, match="brick_free_slots"):
-        plan_brick_refill(1, brick_online=True, brick_free_slots=-1)
+        plan_refill(1, host="desk", refill_online=True, refill_free_slots=1)
+    with pytest.raises(ValueError, match="refill_free_slots"):
+        plan_refill(1, refill_online=True, refill_free_slots=-1)
     with pytest.raises(ValueError, match="active"):
-        plan_brick_refill(-1, brick_online=True, brick_free_slots=1)
+        plan_refill(-1, refill_online=True, refill_free_slots=1)
 
 
 def test_inventory_payload_combines_all_three_rules() -> None:
-    payload = lane_target_payload(12, brick_online=True, brick_free_slots=10)
+    payload = lane_target_payload(12, refill_online=True, refill_free_slots=10)
     assert payload["lane_target"] == {
         "min": 18,
         "max": 24,
@@ -116,8 +117,8 @@ def test_inventory_payload_combines_all_three_rules() -> None:
         "reviewer_max": 24,
         "reviewer_first_threshold": 20,
     }
-    assert payload["brick_refill"]["to_start"] == 6
-    assert payload["brick_refill"]["host"] == "brick"
+    assert payload["refill"]["to_start"] == 6
+    assert payload["refill"]["host"] == REFILL_HOST
 
 
 def test_fleet_cli_inventory_script_declares_lane_target() -> None:
