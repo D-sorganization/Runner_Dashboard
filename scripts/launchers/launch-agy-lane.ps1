@@ -93,7 +93,10 @@ $MetaFile = Join-Path $SessDir 'meta.json'
 
 # Write UTF-8 without BOM, LF-only
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
+# The transport fence below cannot stop the agent from invoking the interop
+# pipe by hand, which is the audited hang vector; the prompt must forbid it.
+$wslRule = "WSL EXECUTION RULE: This session runs inside WSL. Use native Linux tools (gh, git, python3) only. NEVER invoke powershell.exe or cmd.exe from this session: a powershell.exe -Command `"gh ...`" call hangs forever on the WSL-to-Windows pipe. Convert Windows paths with wslpath instead."
+[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $wslRule + "`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
 
 $wslWorkDir = Convert-ToWslPath $WorkDir
 $wslPromptFile = Convert-ToWslPath $PromptFile
@@ -120,6 +123,21 @@ case "`$GH_BIN" in
   "" ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=no_gh_on_wsl_path (provision native Linux gh inside the distro: deploy/install-fleet-gh.sh --install-real-gh)"; exit 2 ;;
   /mnt/* ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=windows_interop_gh=`$GH_BIN (interop pipe transport hangs inside WSL)"; exit 2 ;;
   powershell* ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=powershell_wrapped_gh=`$GH_BIN (interop pipe transport hangs inside WSL)"; exit 2 ;;
+  /* ) if [ ! -x "`$GH_BIN" ]; then echo "GH_NATIVE_PREFLIGHT_FAILED reason=gh_not_executable=`$GH_BIN"; exit 2; fi ;;
+  * ) echo "GH_NATIVE_PREFLIGHT_FAILED reason=non_path_gh=`$GH_BIN (shell function/alias/relative token; native Linux gh must be an executable path)"; exit 2 ;;
+esac
+# Fleet App identity pre-flight (#5024): the App token answers /user with HTTP 403.
+# Capture first, then match, and bound the call: a wrapper hiding an interop
+# transport must time out instead of hanging lane start.
+ID_OUT=""
+if command -v timeout >/dev/null 2>&1; then
+  ID_OUT="`$(timeout 20 gh api user 2>&1 || true)"
+else
+  ID_OUT="`$(gh api user 2>&1 || true)"
+fi
+case "`$ID_OUT" in
+  *403*|*"Resource not accessible by integration"*) ;;
+  * ) echo "GH_IDENTITY_PREFLIGHT_FAILED reason=not_fleet_app output=`${ID_OUT:0:200}"; exit 2 ;;
 esac
 cd '$wslWorkDir'
 PROMPT=`$(cat '$wslPromptFile')
