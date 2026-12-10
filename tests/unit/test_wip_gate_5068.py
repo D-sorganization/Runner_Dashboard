@@ -245,6 +245,9 @@ class _FakeGitHubServer:
         self.commits: dict[str, str] = {}
         self.lock = threading.Lock()
         self.counter = 0
+        # Optional hook invoked (under the lock) when one slot ref is read, to simulate another host
+        # re-targeting the slot between the listing and the cleanup's compare-before-delete read.
+        self.on_single_ref_read: object = None
 
     def runner(self, n_open: int):  # type: ignore[no-untyped-def]
         def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
@@ -273,6 +276,15 @@ class _FakeGitHubServer:
                 with self.lock:
                     lines = [f"{ref}\t{sha}" for ref, sha in sorted(self.refs.items())]
                 return done("\n".join(lines) + ("\n" if lines else ""))
+            if "/git/ref/" in path and method == "GET":
+                name = "refs/" + path.rsplit("/git/ref/", 1)[-1]
+                with self.lock:
+                    if self.on_single_ref_read is not None:
+                        self.on_single_ref_read(name)  # type: ignore[operator]
+                    sha = self.refs.get(name)
+                if sha is None:
+                    return done("", 404, "HTTP 404 Not Found")
+                return done(sha + "\n")
             if path.endswith("/git/commits") and method == "POST":
                 with self.lock:
                     self.counter += 1
@@ -385,6 +397,83 @@ def test_guard_skips_undeletable_expired_slot_ref_and_claims_next_slot(monkeypat
     )
     assert ok
     assert "refs/wip-gate-reservations/slot-0" in server.refs
+    assert "refs/wip-gate-reservations/slot-1" in server.refs
+
+
+def _reservation_payload(*, created: datetime, expires: datetime) -> str:
+    payload = {"repo": f"{ORG}/R0", "created_at": created.isoformat(), "expires_at": expires.isoformat()}
+    return f"wip\n{json.dumps(payload)}"
+
+
+def _expired_slot(server: _FakeGitHubServer, slot: int) -> None:
+    now = datetime.now(UTC)
+    _seed_slot(
+        server, slot, _reservation_payload(created=now - timedelta(seconds=360), expires=now - timedelta(seconds=60))
+    )
+
+
+def test_guard_deletes_expired_slot_only_while_sha_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The happy path still frees an expired slot: matching SHA, delete, then the slot is re-claimed."""
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    ok, _err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
+    )
+    assert ok
+    assert server.refs["refs/wip-gate-reservations/slot-0"] != "seed0"
+    assert "refs/wip-gate-reservations/slot-1" not in server.refs
+
+
+def test_guard_expired_slot_cleanup_never_deletes_newer_owners_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two-host acceptance (#5103): host B re-claims an expired slot before host A's cleanup read.
+
+    A must compare the SHA it read with the ref's current SHA and skip the delete, leaving B's
+    reservation in place (and the slot occupied so A cannot hand it out twice).
+    """
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    now = datetime.now(UTC)
+    newer_sha = "newer-owner"
+    server.commits[newer_sha] = _reservation_payload(created=now, expires=now + timedelta(seconds=180))
+    deleted: list[str] = []
+
+    def host_b_takes_over(ref: str) -> None:
+        if ref == "refs/wip-gate-reservations/slot-0" and server.refs.get(ref) == "seed0":
+            server.refs[ref] = newer_sha
+
+    server.on_single_ref_read = host_b_takes_over
+    base = server.runner(0)
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 3 and cmd[1] == "api" and "/git/refs/" in cmd[2] and "DELETE" in cmd:
+            deleted.append(cmd[2])
+        return base(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert ok, err
+    assert server.refs["refs/wip-gate-reservations/slot-0"] == newer_sha
+    assert deleted == []
+    assert "refs/wip-gate-reservations/slot-1" in server.refs
+
+
+def test_guard_keeps_expired_slot_occupied_when_compare_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unreadable ref cannot be proven stale, so it is left alone and the next slot is claimed."""
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    base = server.runner(0)
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if len(cmd) >= 3 and cmd[1] == "api" and "/git/ref/" in cmd[2]:
+            return subprocess.CompletedProcess(cmd, 403, "", "HTTP 403 Forbidden")
+        return base(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, _err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert ok
+    assert server.refs["refs/wip-gate-reservations/slot-0"] == "seed0"
     assert "refs/wip-gate-reservations/slot-1" in server.refs
 
 

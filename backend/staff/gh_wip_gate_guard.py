@@ -187,10 +187,41 @@ def _aware(value: object) -> datetime:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
+def _cleanup_expired_slot(
+    real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, slot: int, expected_sha: str
+) -> str:
+    """Delete an expired slot ref only while it still points at the reservation that was read.
+
+    The ref is re-read immediately before the delete: if another host has already taken the slot
+    over, its SHA differs and the newer owner's reservation is left untouched. Returns
+    ``"deleted"``, ``"gone"`` (ref no longer exists), ``"retargeted"`` or ``"error"``; anything but
+    the first two leaves the slot occupied so it can never be handed out twice.
+    """
+    ref = f"wip-gate-reservations/slot-{slot}"
+    try:
+        current = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/ref/{ref}", jq=".object.sha").strip()
+    except subprocess.CalledProcessError as exc:
+        detail = f"{exc.stderr or ''} {exc.output or ''}".lower()
+        return "gone" if exc.returncode == 404 or "404" in detail or "not found" in detail else "error"
+    except subprocess.SubprocessError:
+        return "error"
+    if current != expected_sha:
+        return "retargeted"
+    try:
+        _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/refs/{ref}", method="DELETE")
+    except subprocess.SubprocessError:
+        return "error"
+    return "deleted"
+
+
 def _github_reservations(
     real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, *, at: datetime
 ) -> tuple[list[tuple[int, PrRecord]], set[int]]:
-    """Live GitHub slot reservations and every still-occupied slot; expired slot refs are deleted when possible."""
+    """Live GitHub slot reservations and every still-occupied slot.
+
+    Expired slot refs are deleted only after re-reading the ref and confirming its SHA still matches
+    the expired reservation, so cleanup can never delete a newer owner's reservation.
+    """
     listed = _gh_api(
         real_gh,
         run,
@@ -227,13 +258,8 @@ def _github_reservations(
         except (KeyError, TypeError, ValueError):
             continue
         if expires <= at:
-            try:
-                _gh_api(
-                    real_gh, run, env, f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}", method="DELETE"
-                )
+            if _cleanup_expired_slot(real_gh, run, env, auth_repo, slot, sha.strip()) in ("deleted", "gone"):
                 occupied.discard(slot)
-            except subprocess.SubprocessError:
-                pass  # ref still exists, so the slot stays occupied and must never be re-targeted
             continue
         live.append((slot, PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at))))
     return live, occupied
