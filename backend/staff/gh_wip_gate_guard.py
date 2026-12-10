@@ -7,7 +7,9 @@ Admission is atomic fleet-wide (#5093 review, issuecomment-7576017014): by defau
 slot ref created on GitHub itself -- ref creation is atomic server-side, so two hosts competing for the
 last slot cannot both win. ``GH_WIP_GATE_RESERVATION_DIR`` selects a local single-host directory instead
 (tests/dev only; it cannot enforce the cap across hosts). Reservations expire after
-``_RESERVATION_TTL_SECONDS`` and are counted as active until then.
+``_RESERVATION_TTL_SECONDS`` and are counted as active until then; an expired slot ref is reclaimed
+by a fast-forward ref update (compare-and-swap), never deleted, so a host that took the slot over in
+between is never overwritten.
 """
 
 from __future__ import annotations
@@ -187,40 +189,15 @@ def _aware(value: object) -> datetime:
     return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
-def _cleanup_expired_slot(
-    real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, slot: int, expected_sha: str
-) -> str:
-    """Delete an expired slot ref only while it still points at the reservation that was read.
-
-    The ref is re-read immediately before the delete: if another host has already taken the slot
-    over, its SHA differs and the newer owner's reservation is left untouched. Returns
-    ``"deleted"``, ``"gone"`` (ref no longer exists), ``"retargeted"`` or ``"error"``; anything but
-    the first two leaves the slot occupied so it can never be handed out twice.
-    """
-    ref = f"wip-gate-reservations/slot-{slot}"
-    try:
-        current = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/ref/{ref}", jq=".object.sha").strip()
-    except subprocess.CalledProcessError as exc:
-        detail = f"{exc.stderr or ''} {exc.output or ''}".lower()
-        return "gone" if exc.returncode == 404 or "404" in detail or "not found" in detail else "error"
-    except subprocess.SubprocessError:
-        return "error"
-    if current != expected_sha:
-        return "retargeted"
-    try:
-        _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/refs/{ref}", method="DELETE")
-    except subprocess.SubprocessError:
-        return "error"
-    return "deleted"
-
-
 def _github_reservations(
     real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, *, at: datetime
-) -> tuple[list[tuple[int, PrRecord]], set[int]]:
-    """Live GitHub slot reservations and every still-occupied slot.
+) -> tuple[list[tuple[int, PrRecord]], list[tuple[int, str]], set[int]]:
+    """Live reservations, expired reservations eligible for takeover, and every occupied slot.
 
-    Expired slot refs are deleted only after re-reading the ref and confirming its SHA still matches
-    the expired reservation, so cleanup can never delete a newer owner's reservation.
+    Expired refs are never deleted. A delete by ref name cannot be made atomic with another
+    host re-creating the same slot, so expiry is reclaimed by a fast-forward ref update
+    (compare-and-swap) in ``_claim_github_slot``: a ref that moved in between makes the update
+    fail instead of removing the newer owner's reservation.
     """
     listed = _gh_api(
         real_gh,
@@ -230,6 +207,7 @@ def _github_reservations(
         jq=".[] | [.ref, .object.sha] | @tsv",
     )
     live: list[tuple[int, PrRecord]] = []
+    expired: list[tuple[int, str]] = []
     occupied: set[int] = set()
     for line in listed.splitlines():
         ref, _, sha = line.partition("\t")
@@ -258,19 +236,18 @@ def _github_reservations(
         except (KeyError, TypeError, ValueError):
             continue
         if expires <= at:
-            if _cleanup_expired_slot(real_gh, run, env, auth_repo, slot, sha.strip()) in ("deleted", "gone"):
-                occupied.discard(slot)
+            expired.append((slot, sha.strip()))
             continue
         live.append((slot, PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at))))
-    return live, occupied
+    return live, expired, occupied
 
 
 def _is_ref_race(exc: subprocess.SubprocessError) -> bool:
-    """True only for the server's atomic-create race (HTTP 422 / ref already exists)."""
+    """True only for a lost server-side ref race (create: 422 already exists; update: 409/422)."""
     if not isinstance(exc, subprocess.CalledProcessError):
         return False
     detail = f"{exc.stderr or ''} {exc.output or ''}".lower()
-    return exc.returncode == 422 or "422" in detail or "already exists" in detail
+    return exc.returncode in (409, 422) or "409" in detail or "422" in detail or "already exists" in detail
 
 
 def _claim_github_slot(
@@ -284,17 +261,18 @@ def _claim_github_slot(
     identity: str,
     at: datetime,
 ) -> Admission:
-    """Claim a free fleet slot via atomic GitHub ref creation; only a confirmed ref write may authorize."""
+    """Claim a fleet slot by atomic ref creation or a fast-forward takeover; only a confirmed ref write authorizes."""
     verdict = Admission(False, "reservation_unavailable", 0, 0)
     attempted: set[int] = set()
     for _attempt in range(FLEET_ACTIVE_CAP + 1):
-        live, occupied = _github_reservations(real_gh, run, env, auth_repo, at=at)
+        live, expired, occupied = _github_reservations(real_gh, run, env, auth_repo, at=at)
         verdict = admission(records + [record for _slot, record in live], resolved_repo, identity, at=at)
         if not verdict.allowed:
             return verdict
+        takeover = next(((slot, sha) for slot, sha in expired if slot not in attempted), None)
         taken = occupied | attempted
-        free = next((k for k in range(FLEET_ACTIVE_CAP) if k not in taken), None)
-        if free is None:
+        free = None if takeover is not None else next((k for k in range(FLEET_ACTIVE_CAP) if k not in taken), None)
+        if takeover is None and free is None:
             return Admission(False, "reservation_unavailable", verdict.fleet_active, verdict.repo_active)
         head_out = _gh_api(real_gh, run, env, f"repos/{auth_repo}/commits/HEAD", jq="[.sha, .commit.tree.sha] | @tsv")
         head, _, tree = head_out.partition("\t")
@@ -305,6 +283,37 @@ def _claim_github_slot(
             "nonce": uuid.uuid4().hex,
         }
         message = f"wip-gate-reservation\n{json.dumps(payload)}"
+        if takeover is not None:
+            slot, expected = takeover
+            # Parent the new reservation on the expired commit so the default fast-forward-only
+            # PATCH succeeds only while the ref still points at what we read. A host that took the
+            # slot over in between wrote a sibling commit, so our update is refused, never applied.
+            commit = _gh_api(
+                real_gh,
+                run,
+                env,
+                f"repos/{auth_repo}/git/commits",
+                method="POST",
+                fields=[f"message={message}", f"tree={tree.strip()}", f"parents[]={expected}"],
+                jq=".sha",
+            ).strip()
+            try:
+                _gh_api(
+                    real_gh,
+                    run,
+                    env,
+                    f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}",
+                    method="PATCH",
+                    fields=[f"sha={commit}"],
+                )
+            except subprocess.SubprocessError:
+                # Not provably reclaimable: leave the ref untouched, never re-target it, and let the
+                # next listing decide (a free slot may still be usable).
+                attempted.add(slot)
+                continue
+            return verdict
+        if free is None:  # unreachable: a takeover or a free slot was selected above
+            return Admission(False, "reservation_unavailable", verdict.fleet_active, verdict.repo_active)
         commit = _gh_api(
             real_gh,
             run,
