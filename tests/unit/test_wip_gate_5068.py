@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -243,11 +244,24 @@ class _FakeGitHubServer:
     def __init__(self) -> None:
         self.refs: dict[str, str] = {}
         self.commits: dict[str, str] = {}
+        self.parents: dict[str, str | None] = {}
+        self.deletes: list[str] = []
         self.lock = threading.Lock()
         self.counter = 0
-        # Optional hook invoked (under the lock) when one slot ref is read, to simulate another host
-        # re-targeting the slot between the listing and the cleanup's compare-before-delete read.
-        self.on_single_ref_read: object = None
+        # Optional hook invoked (under the lock) just before a slot ref is updated, to simulate another
+        # host re-targeting the slot in the interval between our listing read and our compare-and-swap.
+        self.on_patch: object = None
+
+    def _descends_from(self, sha: str, ancestor: str) -> bool:
+        """True when ``ancestor`` is reachable from ``sha`` through recorded commit parents."""
+        seen: set[str] = set()
+        current: str | None = sha
+        while current is not None and current not in seen:
+            if current == ancestor:
+                return True
+            seen.add(current)
+            current = self.parents.get(current)
+        return False
 
     def runner(self, n_open: int):  # type: ignore[no-untyped-def]
         def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
@@ -279,8 +293,6 @@ class _FakeGitHubServer:
             if "/git/ref/" in path and method == "GET":
                 name = "refs/" + path.rsplit("/git/ref/", 1)[-1]
                 with self.lock:
-                    if self.on_single_ref_read is not None:
-                        self.on_single_ref_read(name)  # type: ignore[operator]
                     sha = self.refs.get(name)
                 if sha is None:
                     return done("", 404, "HTTP 404 Not Found")
@@ -290,6 +302,7 @@ class _FakeGitHubServer:
                     self.counter += 1
                     sha = f"commit{self.counter}"
                     self.commits[sha] = fields.get("message", "")
+                    self.parents[sha] = fields.get("parents[]")
                 return done(sha + "\n")
             if "/git/commits/" in path:
                 return done(self.commits.get(path.rsplit("/", 1)[-1], "") + "\n")
@@ -300,8 +313,22 @@ class _FakeGitHubServer:
                         return done("", 422, "Reference already exists")
                     self.refs[ref] = fields.get("sha", "")
                 return done(ref + "\n")
+            if "/git/refs/" in path and method == "PATCH":
+                name = "refs/" + path.rsplit("/git/refs/", 1)[-1]
+                new = fields.get("sha", "")
+                with self.lock:  # atomic compare-and-swap: the fast-forward check and write share the lock
+                    if self.on_patch is not None:
+                        self.on_patch(name)  # type: ignore[operator]
+                    current = self.refs.get(name)
+                    if current is None:
+                        return done("", 404, "HTTP 404 Not Found")
+                    if not self._descends_from(new, current):
+                        return done("", 422, "Update is not a fast forward")
+                    self.refs[name] = new
+                return done("")
             if "/git/refs/" in path and method == "DELETE":
                 with self.lock:
+                    self.deletes.append("refs/" + path.rsplit("/git/refs/", 1)[-1])
                     self.refs.pop("refs/" + path.rsplit("/git/refs/", 1)[-1], None)
                 return done("")
             return done("", 1, f"unexpected api path {path}")
@@ -323,7 +350,7 @@ def test_guard_multihost_contenders_only_one_wins_last_slot(monkeypatch: pytest.
 
 
 def _wrap_ref_failures(
-    server: _FakeGitHubServer, n_open: int, *, post_rc: int | None = None, post_err: str = "", delete_rc: int = 0
+    server: _FakeGitHubServer, n_open: int, *, post_rc: int | None = None, post_err: str = "", patch_rc: int = 0
 ):  # type: ignore[no-untyped-def]
     base = server.runner(n_open)
     seen: list[list[str]] = []
@@ -334,8 +361,8 @@ def _wrap_ref_failures(
             path = cmd[2]
             if post_rc is not None and path.endswith("/git/refs") and "POST" in cmd:
                 return subprocess.CompletedProcess(cmd, post_rc, "", post_err)
-            if delete_rc and "/git/refs/" in path and "DELETE" in cmd:
-                return subprocess.CompletedProcess(cmd, delete_rc, "", "HTTP 403 Forbidden")
+            if patch_rc and "/git/refs/" in path and "PATCH" in cmd:
+                return subprocess.CompletedProcess(cmd, patch_rc, "", "HTTP 403 Forbidden")
         return base(cmd, **kw)  # type: ignore[arg-type]
 
     return run, seen
@@ -349,7 +376,17 @@ def _guard_env(monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
 def _seed_slot(server: _FakeGitHubServer, slot: int, message: str) -> None:
     sha = f"seed{slot}"
     server.commits[sha] = message
+    server.parents[sha] = None
     server.refs[f"refs/wip-gate-reservations/slot-{slot}"] = sha
+
+
+def _live_slot(server: _FakeGitHubServer, slot: int) -> None:
+    now = datetime.now(UTC)
+    _seed_slot(
+        server,
+        slot,
+        _reservation_payload(created=now, expires=now + timedelta(seconds=180), repo=f"{ORG}/Live{slot}"),
+    )
 
 
 def test_guard_fails_closed_immediately_when_ref_post_forbidden(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -382,7 +419,9 @@ def test_guard_skips_corrupt_slot_ref_and_claims_next_slot(monkeypatch: pytest.M
     assert "refs/wip-gate-reservations/slot-1" in server.refs
 
 
-def test_guard_skips_undeletable_expired_slot_ref_and_claims_next_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guard_keeps_expired_slot_when_takeover_is_forbidden_and_claims_next_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     server = _FakeGitHubServer()
     now = datetime.now(UTC)
     payload = {
@@ -391,17 +430,17 @@ def test_guard_skips_undeletable_expired_slot_ref_and_claims_next_slot(monkeypat
         "expires_at": (now - timedelta(seconds=60)).isoformat(),
     }
     _seed_slot(server, 0, f"wip\n{json.dumps(payload)}")
-    run, _seen = _wrap_ref_failures(server, 0, delete_rc=403)
+    run, _seen = _wrap_ref_failures(server, 0, patch_rc=403)
     ok, _err = check_wip_gate(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
     )
-    assert ok
+    assert ok, _err
     assert "refs/wip-gate-reservations/slot-0" in server.refs
     assert "refs/wip-gate-reservations/slot-1" in server.refs
 
 
-def _reservation_payload(*, created: datetime, expires: datetime) -> str:
-    payload = {"repo": f"{ORG}/R0", "created_at": created.isoformat(), "expires_at": expires.isoformat()}
+def _reservation_payload(*, created: datetime, expires: datetime, repo: str = f"{ORG}/R0") -> str:
+    payload = {"repo": repo, "created_at": created.isoformat(), "expires_at": expires.isoformat()}
     return f"wip\n{json.dumps(payload)}"
 
 
@@ -412,8 +451,8 @@ def _expired_slot(server: _FakeGitHubServer, slot: int) -> None:
     )
 
 
-def test_guard_deletes_expired_slot_only_while_sha_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The happy path still frees an expired slot: matching SHA, delete, then the slot is re-claimed."""
+def test_guard_reclaims_expired_slot_by_fast_forward_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The happy path reclaims an expired slot in place: no ref is ever deleted."""
     server = _FakeGitHubServer()
     _expired_slot(server, 0)
     ok, _err = check_wip_gate(
@@ -422,59 +461,59 @@ def test_guard_deletes_expired_slot_only_while_sha_is_unchanged(monkeypatch: pyt
     assert ok
     assert server.refs["refs/wip-gate-reservations/slot-0"] != "seed0"
     assert "refs/wip-gate-reservations/slot-1" not in server.refs
+    assert server.deletes == []
 
 
-def test_guard_expired_slot_cleanup_never_deletes_newer_owners_reservation(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Two-host acceptance (#5103): host B re-claims an expired slot before host A's cleanup read.
+def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interval acceptance (#5113): host B re-claims the expired slot between A's read and A's write.
 
-    A must compare the SHA it read with the ref's current SHA and skip the delete, leaving B's
-    reservation in place (and the slot occupied so A cannot hand it out twice).
+    A's compare-and-swap must lose, leaving B's reservation in place; A then falls back to another
+    slot instead of handing slot 0 out a second time.
     """
     server = _FakeGitHubServer()
     _expired_slot(server, 0)
     now = datetime.now(UTC)
     newer_sha = "newer-owner"
     server.commits[newer_sha] = _reservation_payload(created=now, expires=now + timedelta(seconds=180))
-    deleted: list[str] = []
+    server.parents[newer_sha] = None
 
     def host_b_takes_over(ref: str) -> None:
         if ref == "refs/wip-gate-reservations/slot-0" and server.refs.get(ref) == "seed0":
             server.refs[ref] = newer_sha
 
-    server.on_single_ref_read = host_b_takes_over
-    base = server.runner(0)
-
-    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
-        if len(cmd) >= 3 and cmd[1] == "api" and "/git/refs/" in cmd[2] and "DELETE" in cmd:
-            deleted.append(cmd[2])
-        return base(cmd, **kw)  # type: ignore[arg-type]
-
+    server.on_patch = host_b_takes_over
     ok, err = check_wip_gate(
-        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
     )
     assert ok, err
     assert server.refs["refs/wip-gate-reservations/slot-0"] == newer_sha
-    assert deleted == []
+    assert server.deletes == []
     assert "refs/wip-gate-reservations/slot-1" in server.refs
 
 
-def test_guard_keeps_expired_slot_occupied_when_compare_read_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An unreadable ref cannot be proven stale, so it is left alone and the next slot is claimed."""
+def test_guard_multihost_takeover_of_expired_slot_only_one_wins(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two-host acceptance (#5113): 9 live + 1 expired, two hosts racing -- at most one takeover wins."""
     server = _FakeGitHubServer()
-    _expired_slot(server, 0)
-    base = server.runner(0)
-
-    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
-        if len(cmd) >= 3 and cmd[1] == "api" and "/git/ref/" in cmd[2]:
-            return subprocess.CompletedProcess(cmd, 403, "", "HTTP 403 Forbidden")
-        return base(cmd, **kw)  # type: ignore[arg-type]
-
-    ok, _err = check_wip_gate(
-        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
-    )
-    assert ok
-    assert server.refs["refs/wip-gate-reservations/slot-0"] == "seed0"
-    assert "refs/wip-gate-reservations/slot-1" in server.refs
+    for slot in range(9):
+        _live_slot(server, slot)
+    _expired_slot(server, 9)
+    env = _guard_env(monkeypatch)
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(check_wip_gate, argv, "gh", env=env, run=server.runner(0)) for _ in range(2)]
+        results = [f.result() for f in futures]
+    assert sorted(ok for ok, _ in results) == [False, True], results
+    now = datetime.now(UTC)
+    live = 0
+    for slot in range(10):
+        message = server.commits[server.refs[f"refs/wip-gate-reservations/slot-{slot}"]]
+        payload = json.loads(message.splitlines()[-1])
+        if datetime.fromisoformat(payload["expires_at"]) > now:
+            live += 1
+    assert live == 10
+    assert server.deletes == []
 
 
 def test_guard_fails_closed_when_all_slots_corrupt(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -566,3 +605,18 @@ def test_wrapper_fails_closed_when_wip_guard_raises(
     monkeypatch.setattr(sys, "argv", ["gh", *args])
     code = wrapper.main()
     assert (code == 2 and not ran) if refused else (code == 0 and ran)
+
+
+def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
+    """Installed-path acceptance (#5113): the deployed credential helper must not enforce the WIP gate.
+
+    Runs only on a host that points ``FLEET_GH_INSTALL_DIR`` at an installed fleet-gh tree; the
+    receipt (path + no WIP-gate references) is what a pre-enforcement cutover review records.
+    """
+    root = os.environ.get("FLEET_GH_INSTALL_DIR", "").strip()
+    if not root:
+        pytest.skip("FLEET_GH_INSTALL_DIR not set; installed-path verification runs on an install host")
+    helper = Path(root) / "gh_app_credential.py"
+    assert helper.is_file(), helper
+    text = helper.read_text(encoding="utf-8", errors="replace").lower()
+    assert "wip" not in text, f"installed wrapper {helper} references the WIP gate; enforcement is not advisory"
