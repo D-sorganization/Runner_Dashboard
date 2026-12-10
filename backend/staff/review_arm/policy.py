@@ -5,10 +5,15 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 from coordination.merge_shepherd import HOLD_LABELS, PRCandidate, ShepherdAction, evaluate_pr_shepherd_eligibility
-from coordination.merge_shepherd_exact_head import HeadReviewPass, _login_provider
+from coordination.merge_shepherd_exact_head import HeadReviewPass, _login_provider, head_sha_matches
+from coordination.merge_shepherd_family_quorum import family_quorum_at_head
 from staff.review import PROVIDER_FAMILY
+
+if TYPE_CHECKING:
+    from staff.review_arm.playbook import PlaybookConfig
 
 # Fleet arm intake holds (review-arm only); merge-shepherd tokens live in merge_shepherd_holds.py.
 HOLD_LABELS = HOLD_LABELS | frozenset(
@@ -86,6 +91,12 @@ class Candidate:
     reviewed: bool = False
     prior_runs: int = 0
     providers: tuple[str, ...] = ("codex", "claude")
+    #: Playbook inputs (#4888); empty paths fail closed to the high-risk tier.
+    author_model: str = ""
+    file_paths: tuple[str, ...] = ()
+    files_complete: bool = True
+    #: Exact-head review rows, so the two-family quorum can replay #5100 at this head.
+    review_passes: tuple[HeadReviewPass, ...] = ()
 
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", self.repo) or ".." in self.repo:
@@ -198,6 +209,59 @@ def decide(c: Candidate, held_prs: frozenset[tuple[str, int]] = HELD_PRS) -> Dec
             continue
         return Decision("review", "independent_reviewer", provider)
     return Decision("escalate", "no_independent_reviewer")
+
+
+@dataclass
+class ReviewArmPolicy:
+    """Risk-tiered wrapper over :func:`decide` (#4888).
+
+    With the playbook disabled (the shipped config), or after a Bayesian
+    auto-revert, it is exactly the legacy policy. With it enabled and the #4897
+    receipt valid, a high-risk head must pass the exact-head two-family quorum
+    (#4251/#5100) before an arm decision stands.
+    """
+
+    playbook: PlaybookConfig | None = None
+    held_prs: frozenset[tuple[str, int]] = HELD_PRS
+
+    def decide(
+        self,
+        c: Candidate,
+        playbook: PlaybookConfig | None = None,
+        sequential_state: Any = None,
+    ) -> Decision:
+        cfg = playbook if playbook is not None else self.playbook
+        base = decide(c, self.held_prs)
+        if cfg is None or not cfg.enabled:
+            return base
+        if sequential_state is not None and getattr(sequential_state, "auto_reverted", False):
+            return base
+        from staff.review_arm.playbook import classify_risk, validate_playbook_activation  # noqa: PLC0415
+
+        validate_playbook_activation(cfg)
+        risk = classify_risk(cfg, c.repo, c.file_paths or None, c.labels, files_complete=c.files_complete)
+        if risk.required_families < 2 or base.action != "arm":
+            return base
+        known_shas = tuple({row.head_sha for row in c.review_passes if row.pr == c.pr} | {c.head_sha})
+        at_head = tuple(
+            row
+            for row in c.review_passes
+            if row.pr == c.pr and head_sha_matches(row.head_sha, c.head_sha, known_shas=known_shas)
+        )
+        if c.review_passes and not at_head:
+            return Decision("skip", "stale_head_approval")
+        ok, reason = family_quorum_at_head(
+            c.review_passes,
+            pr=c.pr,
+            head_sha=c.head_sha,
+            author_provider=c.author_provider,
+            quorum=risk.required_families,
+            author_model=c.author_model,
+            author_login=c.author_login,
+        )
+        if not ok:
+            return Decision("skip", reason)
+        return base
 
 
 @dataclass(frozen=True)

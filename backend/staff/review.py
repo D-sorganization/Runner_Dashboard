@@ -6,9 +6,9 @@ import logging
 import os
 import re
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -31,6 +31,122 @@ DEFECT_ONLY_REVIEW_POLICY = (
     "failure scenario (inputs or state that lead to the wrong result or crash); a finding "
     "without both is dropped. With no blocking finding, approve."
 )
+
+
+@dataclass(frozen=True)
+class Finding:
+    """One structured review finding; ``severity`` is the P0-P3 scale."""
+
+    severity: str
+    summary: str = ""
+    file: str = ""
+    line: int | None = None
+
+
+_VERDICT_ALIASES: dict[str, str] = {
+    "APPROVE": "APPROVE",
+    "APPROVED": "APPROVE",
+    "PASS": "APPROVE",
+    "COMMENT": "COMMENT",
+    "REQUEST_CHANGES": "REQUEST_CHANGES",
+    "REQUEST-CHANGES": "REQUEST_CHANGES",
+    "CHANGES_REQUESTED": "REQUEST_CHANGES",
+    "CHANGES-REQUESTED": "REQUEST_CHANGES",
+    "REJECT": "REQUEST_CHANGES",
+    "REJECTED": "REQUEST_CHANGES",
+    "FAIL": "REQUEST_CHANGES",
+}
+_BLOCKING_SEVERITIES = frozenset({"P0", "P1"})
+
+
+def normalize_defect_only_verdict(raw_verdict: str, findings: Iterable[Finding] = ()) -> str:
+    """Normalize a model verdict, failing closed on a contradiction (#4888).
+
+    Post: ``APPROVE``/``COMMENT``/``REQUEST_CHANGES``. An APPROVE carrying an
+    unresolved P0/P1 finding becomes REQUEST_CHANGES
+    (``verdict_finding_contradiction``), and an unknown token never earns
+    approval credit.
+    """
+    token = (raw_verdict or "").strip().upper().replace(" ", "_")
+    verdict = _VERDICT_ALIASES.get(token, "REQUEST_CHANGES")
+    if verdict == "APPROVE" and any(f.severity.strip().upper() in _BLOCKING_SEVERITIES for f in findings):
+        return "REQUEST_CHANGES"
+    return verdict
+
+
+@dataclass(frozen=True)
+class ReviewPrompt:
+    """Cache-aware split: static instructions vs volatile PR metadata (#5097)."""
+
+    system: str
+    user: str
+
+    def render(self) -> str:
+        return f"{self.system}\n\n{self.user}"
+
+
+def _review_user(*, pr: int, repo: str, head_sha: str, diff: str, file_paths: Iterable[str]) -> str:
+    files = "\n".join(f"- {path}" for path in file_paths) or "- (diff only)"
+    return f"PR #{pr} in {repo}\nhead_sha: {head_sha}\nchanged files:\n{files}\n\ndiff:\n{diff}"
+
+
+def build_review_prompt(
+    *,
+    pr: int,
+    repo: str,
+    head_sha: str,
+    diff: str,
+    file_paths: Iterable[str] = (),
+    focus: str = DEFAULT_REVIEW_FOCUS,
+) -> ReviewPrompt:
+    """Defect-only first-pass prompt; all PR metadata stays out of the static prefix."""
+    system = (
+        f"{DEFECT_ONLY_REVIEW_POLICY}\n\n"
+        f"You are the {REVIEWER_ROLE}. Focus: {focus}. "
+        "Cite file:line evidence from the diff for every blocking finding."
+    )
+    return ReviewPrompt(system, _review_user(pr=pr, repo=repo, head_sha=head_sha, diff=diff, file_paths=file_paths))
+
+
+def build_exact_head_review_prompt(
+    *,
+    pr: int,
+    repo: str,
+    head_sha: str,
+    diff: str,
+    file_paths: Iterable[str] = (),
+    focus: str = DEFAULT_REVIEW_FOCUS,
+) -> ReviewPrompt:
+    """Exact-head prompt: judge only ``head_sha``, never a moved revision (#4251)."""
+    system = (
+        f"{DEFECT_ONLY_REVIEW_POLICY}\n\n"
+        f"You are the {REVIEWER_ROLE} doing an exact-head pass. Judge only the head_sha in the user "
+        f"message; ignore any other revision. Focus: {focus}. "
+        "Cite file:line evidence from the diff for every blocking finding."
+    )
+    return ReviewPrompt(system, _review_user(pr=pr, repo=repo, head_sha=head_sha, diff=diff, file_paths=file_paths))
+
+
+def build_re_review_prompt(
+    *,
+    pr: int,
+    repo: str,
+    head_sha: str,
+    diff: str,
+    file_paths: Iterable[str] = (),
+    prior_findings: Iterable[Finding] = (),
+    focus: str = DEFAULT_REVIEW_FOCUS,
+) -> ReviewPrompt:
+    """Re-review after a fix: resolve every prior finding at the new head."""
+    prior = "\n".join(f"- {f.severity}: {f.summary}" for f in prior_findings) or "- none"
+    system = (
+        f"{DEFECT_ONLY_REVIEW_POLICY}\n\n"
+        f"You are the {REVIEWER_ROLE} re-reviewing after a fix. Resolve each prior finding at the "
+        f"head_sha in the user message. Focus: {focus}.\nPrior findings:\n{prior}"
+    )
+    return ReviewPrompt(system, _review_user(pr=pr, repo=repo, head_sha=head_sha, diff=diff, file_paths=file_paths))
+
+
 REVIEWER_ROLE = "code-reviewer"
 AUTO_REVIEW_REQUESTER = "staff:auto-review"
 # Carried in the review prompt so the runner, which only sees the run record, knows the
@@ -64,6 +180,138 @@ ALTERNATE_MODELS: dict[str, str] = {
     "claude": "haiku",
     "antigravity": "gemini-3.8-flash-medium",
 }
+
+#: Reviewer preference by risk tier: Opus [anthropic], Codex [openai], Neon [google], then the
+#: multi-vendor cursor-agent router as backup only (#4888).
+_REVIEWER_PREFERENCE: tuple[str, ...] = ("claude", "codex", "antigravity", "cursor-agent")
+_GOOGLE_FAMILY_PROVIDERS = frozenset({"antigravity", "gemini", "neon"})
+_MODEL_FAMILY_HINTS: tuple[tuple[str, str], ...] = (
+    ("claude", "anthropic"),
+    ("opus", "anthropic"),
+    ("haiku", "anthropic"),
+    ("sonnet", "anthropic"),
+    ("gpt", "openai"),
+    ("codex", "openai"),
+    ("o3", "openai"),
+    ("o4", "openai"),
+    ("gemini", "google"),
+    ("neon", "google"),
+    ("grok", "xai"),
+    ("qwen", "alibaba"),
+)
+
+
+class RiskRequirement(Protocol):
+    """Structural view of ``playbook.RiskAssessment`` (avoids a review<->playbook cycle)."""
+
+    required_families: int
+
+
+def _resolved_family(provider: str, model: str = "") -> str:
+    """Vendor family for a provider, resolving a multi-vendor router by its model slug (#5100)."""
+    family = PROVIDER_FAMILY.get(provider, provider)
+    if provider == "cursor-agent" or model:
+        lowered = (model or "").casefold()
+        for hint, hinted in _MODEL_FAMILY_HINTS:
+            if hint in lowered:
+                return hinted
+    return family
+
+
+@dataclass(frozen=True)
+class ReviewerSelection:
+    """Reviewer routing result: providers, their explicit models and any fallback flag."""
+
+    providers: tuple[str, ...] = ()
+    models: Mapping[str, str] = field(default_factory=dict)
+    same_provider: bool = False
+    fallback_mode: str = ""
+    action: str = "dispatch"
+    reason: str = ""
+
+
+def select_reviewers_for_risk_tier(
+    *,
+    repo: str,
+    author_provider: str,
+    author_model: str = "",
+    risk_req: RiskRequirement | int,
+    cooling_providers: Iterable[str] = (),
+    has_scope: bool = False,
+    allow_same_provider_fallback_standard: bool = True,
+) -> ReviewerSelection:
+    """Route independent reviewer families for this risk tier (#4888).
+
+    Pre: ``risk_req`` exposes ``required_families`` or is that int.
+    Post: picks ``required_families`` distinct non-author vendor families in
+    preference order (Opus, Codex, Neon). Gemini/antigravity is dropped for a
+    restricted repo (#4894), cursor-agent only with an explicit PR/issue scope and
+    always with a model slug (#5106/#5100). When no independent family remains, a
+    high-risk request fails closed (``cooldown_hold``/``hold_for_independent_family``);
+    a standard one may take the #5020 same-provider Haiku alternate only when allowed.
+    """
+    from staff.role_provider_chains import is_antigravity_restricted_repo, role_provider_model
+
+    required = max(1, risk_req) if isinstance(risk_req, int) else max(1, int(risk_req.required_families))
+    restricted = is_antigravity_restricted_repo(repo)
+    cooling = {p.strip().casefold() for p in cooling_providers if p}
+    author_family = _resolved_family(author_provider, author_model)
+
+    def model_for(provider: str) -> str:
+        return role_provider_model(REVIEWER_ROLE, provider) or ""
+
+    usable: list[tuple[str, str, str]] = []
+    seen_families: set[str] = set()
+    cooled_out = False
+    for provider in _REVIEWER_PREFERENCE:
+        model = model_for(provider)
+        family = _resolved_family(provider, model)
+        if restricted and (provider in _GOOGLE_FAMILY_PROVIDERS or family == "google"):
+            continue
+        if provider == "cursor-agent" and not has_scope:
+            continue
+        if provider in cooling or family in cooling:
+            cooled_out = True
+            continue
+        if family == author_family or family in seen_families:
+            continue
+        seen_families.add(family)
+        usable.append((provider, family, model))
+
+    if len(usable) >= required:
+        chosen = usable[:required]
+        return ReviewerSelection(
+            providers=tuple(p for p, _, _ in chosen),
+            models={p: m for p, _, m in chosen if m},
+            reason="independent_families",
+        )
+
+    if required >= 2:
+        reason = "cooldown_hold" if cooled_out else "hold_for_independent_family"
+        return ReviewerSelection(action=reason, reason=reason)
+
+    if allow_same_provider_fallback_standard:
+        for provider in _REVIEWER_PREFERENCE:
+            family = _resolved_family(provider, model_for(provider))
+            if family != author_family or provider in cooling or family in cooling:
+                continue
+            if restricted and (provider in _GOOGLE_FAMILY_PROVIDERS or family == "google"):
+                continue
+            if provider == "cursor-agent" and not has_scope:
+                continue
+            alternate = ALTERNATE_MODELS.get(provider)
+            if alternate:
+                mode = "same_provider_haiku" if alternate == "haiku" else "same_provider_alternate"
+                return ReviewerSelection(
+                    providers=(provider,),
+                    models={provider: alternate},
+                    same_provider=True,
+                    fallback_mode=mode,
+                    reason="no_independent_family",
+                )
+    reason = "cooldown_hold" if cooled_out else "hold_for_independent_family"
+    return ReviewerSelection(action=reason, reason=reason)
+
 
 # GitHub App logins that authenticate exactly one provider (#4764). Antigravity Desktop opens
 # PRs as d-sorggeminiagent[bot] with no run-store record and no Agent-Id trailer, so the login is
