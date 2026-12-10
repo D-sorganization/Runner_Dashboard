@@ -13,6 +13,7 @@ from dashboard_config import HttpTimeout
 
 FLEET_STATUS_FRESH_TTL_S = float(os.environ.get("RUNNER_DASHBOARD_FLEET_STATUS_FRESH_TTL_S", "10"))
 FLEET_STATUS_STALE_TTL_S = float(os.environ.get("RUNNER_DASHBOARD_FLEET_STATUS_STALE_TTL_S", "120"))
+# Cold wait = probe read + 1 s (4 s); must stay below the 5 s client windows (#5087).
 FLEET_STATUS_WAIT_TIMEOUT_S = float(
     os.environ.get("RUNNER_DASHBOARD_FLEET_STATUS_WAIT_S", str(HttpTimeout.FLEET_NODE_PROBE_READ_S + 1.0))
 )

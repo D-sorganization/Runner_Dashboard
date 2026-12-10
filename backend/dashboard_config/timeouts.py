@@ -43,9 +43,9 @@ class HttpTimeout:
 
     # Fleet status aggregation probes many nodes concurrently; each peer gets a
     # tight budget so one offline or overloaded host cannot dominate hub latency
-    # (rollout health checks use ~5 s curl windows).
+    # (rollout health checks use ~5 s curl windows; #5087 keeps cold wait < 5 s).
     FLEET_NODE_PROBE_CONNECT_S: float = 1.0
-    FLEET_NODE_PROBE_READ_S: float = 5.0
+    FLEET_NODE_PROBE_READ_S: float = 3.0
 
     # Hub-bound proxies and the default ``gh api`` budget. 15 s tolerates
     # GitHub API tail latency without holding workers too long.
