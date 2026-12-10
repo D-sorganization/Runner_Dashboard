@@ -3,9 +3,11 @@
 A PR becomes active on a non-draft ``gh pr create`` or a ``gh pr ready`` (the Tools#6307 path); both are counted
 here. Drafts stay free. Unknown identity or unreadable GitHub refuses; ``GH_BYPASS_WIP_GATE=1`` overrides.
 
-Admission is atomic across concurrent callers on this host (#5093 review): the GitHub count is checked and a
-reservation is written while holding a cross-process file lock, so two contenders cannot both take the last
-slot (TOCTOU). Reservations expire after ``_RESERVATION_TTL_SECONDS`` and are counted as active until then.
+Admission is atomic fleet-wide (#5093 review, issuecomment-7576017014): by default the reservation is a
+slot ref created on GitHub itself -- ref creation is atomic server-side, so two hosts competing for the
+last slot cannot both win. ``GH_WIP_GATE_RESERVATION_DIR`` selects a local single-host directory instead
+(tests/dev only; it cannot enforce the cap across hosts). Reservations expire after
+``_RESERVATION_TTL_SECONDS`` and are counted as active until then.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
+import threading
 import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -22,7 +24,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from coordination.drain_directive_gate import classify_pr_create_exemption
-from coordination.wip_gate import UNKNOWN, PrRecord, admission, opening_identity
+from coordination.wip_gate import FLEET_ACTIVE_CAP, UNKNOWN, Admission, PrRecord, admission, opening_identity
 from coordination.wip_gate_report import Runner, gh_stdout, search_prs
 from fcntl_compat import fcntl
 from staff.gh_drain_gate_guard import inline_repo, parse_pr_create_args
@@ -30,6 +32,17 @@ from staff.gh_drain_gate_guard import inline_repo, parse_pr_create_args
 _DRAFT_HINT = "Open it with --draft and leave it unarmed until active WIP drains."
 _RESERVATION_TTL_SECONDS = 180.0
 _RESERVATION_DIR_ENV = "GH_WIP_GATE_RESERVATION_DIR"
+_RESERVATION_REPO_ENV = "GH_WIP_GATE_RESERVATION_REPO"
+_SLOT_REF_PREFIX = "refs/wip-gate-reservations/slot-"
+_THREAD_LOCKS: dict[str, threading.Lock] = {}
+_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+def _thread_lock_for(lock_path: Path) -> threading.Lock:
+    """One lock per reservation path per process: ``flock``/``msvcrt`` alone do not exclude sibling threads."""
+    key = str(lock_path.resolve())
+    with _THREAD_LOCKS_GUARD:
+        return _THREAD_LOCKS.setdefault(key, threading.Lock())
 
 
 def _strip_global_repo(argv: Sequence[str]) -> tuple[list[str], str | None]:
@@ -74,16 +87,21 @@ def _activating_target(argv: Sequence[str]) -> tuple[tuple[str | None, str, list
     return None
 
 
+def _reservation_dir_raw(env: Mapping[str, str]) -> str:
+    return (env.get(_RESERVATION_DIR_ENV) or os.environ.get(_RESERVATION_DIR_ENV) or "").strip()
+
+
 def _reservation_dir(env: Mapping[str, str]) -> Path:
-    raw = (env.get(_RESERVATION_DIR_ENV) or os.environ.get(_RESERVATION_DIR_ENV) or "").strip()
-    return Path(raw) if raw else Path(tempfile.gettempdir()) / "rd-wip-gate-reservations"
+    return Path(_reservation_dir_raw(env))
 
 
 @contextmanager
 def _reservation_lock(directory: Path) -> Iterator[None]:
-    """Exclusive cross-process lock serialising count-check + reservation write."""
+    """Exclusive lock serialising count-check + reservation write (threads in-process, processes via file)."""
     directory.mkdir(parents=True, exist_ok=True)
     lock_path = directory / ".wip-gate.lock"
+    thread_lock = _thread_lock_for(lock_path)
+    thread_lock.acquire()
     handle = lock_path.open("a+b")
     try:
         if sys.platform == "win32":  # pragma: no cover - exercised on Windows hosts via threads
@@ -109,6 +127,7 @@ def _reservation_lock(directory: Path) -> Iterator[None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
         finally:
             handle.close()
+            thread_lock.release()
 
 
 def _live_reservations(directory: Path, *, at: datetime) -> list[PrRecord]:
@@ -126,7 +145,7 @@ def _live_reservations(directory: Path, *, at: datetime) -> list[PrRecord]:
         if at - created > timedelta(seconds=_RESERVATION_TTL_SECONDS):
             path.unlink(missing_ok=True)
             continue
-        records.append(PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=created))
+        records.append(PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at)))
     return records
 
 
@@ -136,6 +155,147 @@ def _write_reservation(directory: Path, *, repo: str, at: datetime) -> None:
     # "x" = O_EXCL: the write itself is atomic; unique name makes collision impossible in practice.
     with (directory / name).open("x", encoding="utf-8") as fh:
         json.dump(payload, fh)
+
+
+def _gh_api(
+    real_gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    path: str,
+    *,
+    method: str | None = None,
+    fields: Sequence[str] = (),
+    jq: str | None = None,
+) -> str:
+    cmd = [real_gh, "api", path]
+    if method is not None:
+        cmd += ["-X", method]
+    for field in fields:
+        cmd += ["-f", field]
+    if jq is not None:
+        cmd += ["--jq", jq]
+    return gh_stdout(cmd, run=run, env=env)
+
+
+def _authoritative_repo(env: Mapping[str, str], resolved_repo: str) -> str:
+    raw = (env.get(_RESERVATION_REPO_ENV) or os.environ.get(_RESERVATION_REPO_ENV) or "").strip()
+    return raw or f"{resolved_repo.split('/', 1)[0]}/Runner_Dashboard"
+
+
+def _aware(value: object) -> datetime:
+    parsed = datetime.fromisoformat(str(value))
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+
+
+def _github_reservations(
+    real_gh: str, run: Runner, env: Mapping[str, str], auth_repo: str, *, at: datetime
+) -> list[tuple[int, PrRecord]]:
+    """Live GitHub slot reservations as ``(slot, synthetic record)``; expired slot refs are deleted."""
+    listed = _gh_api(
+        real_gh,
+        run,
+        env,
+        f"repos/{auth_repo}/git/matching-refs/wip-gate-reservations/slot",
+        jq=".[] | [.ref, .object.sha] | @tsv",
+    )
+    live: list[tuple[int, PrRecord]] = []
+    for line in listed.splitlines():
+        ref, _, sha = line.partition("\t")
+        try:
+            slot = int(ref.rsplit("-", 1)[-1])
+        except ValueError:
+            continue
+        message = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/commits/{sha.strip()}", jq=".message")
+        payload: dict[str, object] | None = None
+        for candidate in reversed(message.splitlines()):
+            if candidate.strip().startswith("{"):
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict):
+                    payload = parsed
+                    break
+        if payload is None:
+            continue
+        try:
+            created = _aware(payload["created_at"])
+            expires = _aware(payload["expires_at"])
+            repo = str(payload["repo"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if expires <= at:
+            try:
+                _gh_api(
+                    real_gh, run, env, f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}", method="DELETE"
+                )
+            except subprocess.SubprocessError:
+                pass  # a racing claimant may have taken the slot; its create will arbitrate
+            continue
+        live.append((slot, PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at))))
+    return live
+
+
+def _claim_github_slot(
+    real_gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    *,
+    auth_repo: str,
+    records: list[PrRecord],
+    resolved_repo: str,
+    identity: str,
+    at: datetime,
+) -> Admission:
+    """Claim a free fleet slot via atomic GitHub ref creation; re-count after losing a race and refuse if full."""
+    verdict = Admission(False, "fleet_cap", FLEET_ACTIVE_CAP, 0)
+    for _attempt in range(FLEET_ACTIVE_CAP + 1):
+        live = _github_reservations(real_gh, run, env, auth_repo, at=at)
+        verdict = admission(records + [record for _slot, record in live], resolved_repo, identity, at=at)
+        if not verdict.allowed:
+            return verdict
+        taken = {slot for slot, _record in live}
+        free = next((k for k in range(FLEET_ACTIVE_CAP) if k not in taken), None)
+        if free is None:
+            return Admission(False, "fleet_cap", verdict.fleet_active, verdict.repo_active)
+        head_out = _gh_api(real_gh, run, env, f"repos/{auth_repo}/commits/HEAD", jq="[.sha, .commit.tree.sha] | @tsv")
+        head, _, tree = head_out.partition("\t")
+        payload = {
+            "repo": resolved_repo,
+            "created_at": at.isoformat(),
+            "expires_at": (at + timedelta(seconds=_RESERVATION_TTL_SECONDS)).isoformat(),
+            "nonce": uuid.uuid4().hex,
+        }
+        message = f"wip-gate-reservation\n{json.dumps(payload)}"
+        commit = _gh_api(
+            real_gh,
+            run,
+            env,
+            f"repos/{auth_repo}/git/commits",
+            method="POST",
+            fields=[f"message={message}", f"tree={tree.strip()}", f"parents[]={head.strip()}"],
+            jq=".sha",
+        ).strip()
+        try:
+            _gh_api(
+                real_gh,
+                run,
+                env,
+                f"repos/{auth_repo}/git/refs",
+                method="POST",
+                fields=[f"ref={_SLOT_REF_PREFIX}{free}", f"sha={commit}"],
+            )
+        except subprocess.SubprocessError:
+            continue  # another host won this slot; loop re-counts against the authoritative refs
+        return verdict
+    return verdict
+
+
+def _refusal(resolved_repo: str, identity: str, verdict: Admission) -> str:
+    return (
+        f"ERROR [wip-gate]: Refusing to activate a PR in {resolved_repo} for identity {identity!r}: "
+        f"{verdict.reason} (fleet active {verdict.fleet_active}, repo active {verdict.repo_active}). {_DRAFT_HINT}"
+    )
 
 
 def check_wip_gate(
@@ -156,21 +316,30 @@ def check_wip_gate(
     role = (env.get("STAFF_ROLE") or "").strip()
     identity = opening_identity("", [f"agent:{role}"]) if role else UNKNOWN
     at = now or datetime.now(UTC)
-    directory = _reservation_dir(env)
     try:
-        with _reservation_lock(directory):
-            view = [real_gh, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
-            resolved_repo = repo or gh_stdout(view, run=run, env=env).strip()
-            records = search_prs(f"org:{resolved_repo.split('/', 1)[0]} is:pr is:open", gh=real_gh, run=run, env=env)
-            pending = records + _live_reservations(directory, at=at)
-            verdict = admission(pending, resolved_repo, identity, at=at)
+        view = [real_gh, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
+        resolved_repo = repo or gh_stdout(view, run=run, env=env).strip()
+        records = search_prs(f"org:{resolved_repo.split('/', 1)[0]} is:pr is:open", gh=real_gh, run=run, env=env)
+        if _reservation_dir_raw(env):
+            directory = _reservation_dir(env)
+            with _reservation_lock(directory):
+                verdict = admission(records + _live_reservations(directory, at=at), resolved_repo, identity, at=at)
+                if not verdict.allowed:
+                    return False, _refusal(resolved_repo, identity, verdict)
+                _write_reservation(directory, repo=resolved_repo, at=at)
+        else:
+            verdict = _claim_github_slot(
+                real_gh,
+                run,
+                env,
+                auth_repo=_authoritative_repo(env, resolved_repo),
+                records=records,
+                resolved_repo=resolved_repo,
+                identity=identity,
+                at=at,
+            )
             if not verdict.allowed:
-                return False, (
-                    f"ERROR [wip-gate]: Refusing to activate a PR in {resolved_repo} for identity {identity!r}: "
-                    f"{verdict.reason} (fleet active {verdict.fleet_active}, repo active {verdict.repo_active}). "
-                    f"{_DRAFT_HINT}"
-                )
-            _write_reservation(directory, repo=resolved_repo, at=at)
+                return False, _refusal(resolved_repo, identity, verdict)
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return False, f"ERROR [wip-gate]: WIP gate unavailable ({type(exc).__name__}); refusing. {_DRAFT_HINT}"
     return True, ""

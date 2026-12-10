@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -234,6 +235,79 @@ def test_guard_concurrent_contenders_only_one_wins_last_slot() -> None:
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(lambda _: check_wip_gate(argv, "gh", env=ENV, run=run), range(2)))
     assert sorted(ok for ok, _ in results) == [False, True]
+
+
+class _FakeGitHubServer:
+    """Shared authoritative GitHub ref store, as seen by two different hosts."""
+
+    def __init__(self) -> None:
+        self.refs: dict[str, str] = {}
+        self.commits: dict[str, str] = {}
+        self.lock = threading.Lock()
+        self.counter = 0
+
+    def runner(self, n_open: int):  # type: ignore[no-untyped-def]
+        def run(cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            def done(out: str, rc: int = 0, err: str = "") -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(cmd, rc, out, err)
+
+            if cmd[1:3] == ["repo", "view"]:
+                return done(f"{ORG}/R0\n")
+            if "graphql" in cmd:
+                return done("\n".join(json.dumps(_node(i)) for i in range(n_open)))
+            if len(cmd) < 3 or cmd[1] != "api":
+                return done("", 1, "unexpected command")
+            path = cmd[2]
+            fields: dict[str, str] = {}
+            method = "GET"
+            it = iter(range(len(cmd)))
+            for i in it:
+                if cmd[i] == "-X" and i + 1 < len(cmd):
+                    method = cmd[i + 1]
+                elif cmd[i] == "-f" and i + 1 < len(cmd):
+                    key, _, value = cmd[i + 1].partition("=")
+                    fields[key] = value
+            if path.endswith("/commits/HEAD"):
+                return done("headsha\ttreesha\n")
+            if "/git/matching-refs/" in path:
+                with self.lock:
+                    lines = [f"{ref}\t{sha}" for ref, sha in sorted(self.refs.items())]
+                return done("\n".join(lines) + ("\n" if lines else ""))
+            if path.endswith("/git/commits") and method == "POST":
+                with self.lock:
+                    self.counter += 1
+                    sha = f"commit{self.counter}"
+                    self.commits[sha] = fields.get("message", "")
+                return done(sha + "\n")
+            if "/git/commits/" in path:
+                return done(self.commits.get(path.rsplit("/", 1)[-1], "") + "\n")
+            if path.endswith("/git/refs") and method == "POST":
+                with self.lock:  # atomic server-side ref creation: one winner only
+                    ref = fields.get("ref", "")
+                    if ref in self.refs:
+                        return done("", 422, "Reference already exists")
+                    self.refs[ref] = fields.get("sha", "")
+                return done(ref + "\n")
+            if "/git/refs/" in path and method == "DELETE":
+                with self.lock:
+                    self.refs.pop("refs/" + path.rsplit("/git/refs/", 1)[-1], None)
+                return done("")
+            return done("", 1, f"unexpected api path {path}")
+
+        return run
+
+
+def test_guard_multihost_contenders_only_one_wins_last_slot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Multi-host (issuecomment-7576017014): separate hosts, one authoritative store, one slot."""
+    monkeypatch.delenv("GH_WIP_GATE_RESERVATION_DIR", raising=False)
+    server = _FakeGitHubServer()
+    env = {**ENV, "GH_WIP_GATE_RESERVATION_REPO": f"{ORG}/Runner_Dashboard"}
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(check_wip_gate, argv, "gh", env=env, run=server.runner(9)) for _ in range(2)]
+        results = [f.result() for f in futures]
+    assert sorted(ok for ok, _ in results) == [False, True]
+    assert len(server.refs) == 1
 
 
 @pytest.mark.parametrize("verb", ["create", "ready"])
