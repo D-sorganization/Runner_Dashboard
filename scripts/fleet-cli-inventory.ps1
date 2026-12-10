@@ -46,7 +46,12 @@ param(
     [int]$RemoteArgvCharBudget = 8191,
     # argv prefix for the ssh launcher; override in tests to inject a stub.
     [string[]]$SshCommand = @('ssh'),
-    [string]$OutFile = ''
+    [string]$OutFile = '',
+    [int]$LaneTargetMin = 18,
+    [int]$LaneTargetMax = 24,
+    [int]$ReviewerReserve = 4,
+    [string]$RefillHost = '',
+    [int]$RefillFreeSlots = 0
 )
 
 function Get-FleetCliBootstrap {
@@ -208,9 +213,39 @@ function Complete-FleetCliProbe {
     return @{ online = $true; clis = $parsed }
 }
 
+function Get-FleetCliLaneTarget {
+    <# 18-24 lane target with reviewer-first reservation and refill-host auto-refill (#5102).
+       Mirrors backend/coordination/lane_target.py: implementers stop at
+       LaneTargetMax-ReviewerReserve, reviewers may use the reserved slots, and
+       the refill host (passed as -RefillHost) starts
+       only enough lanes to reach LaneTargetMin, bounded by free slots. #>
+    param([int]$Active, [int]$LaneTargetMin = 18, [int]$LaneTargetMax = 24,
+          [int]$ReviewerReserve = 4, [bool]$RefillHostOnline = $false, [int]$RefillFreeSlots = 0)
+    if ($Active -lt 0) { throw "Active must be >= 0, got $Active" }
+    if ($LaneTargetMin -lt 0 -or $LaneTargetMax -lt $LaneTargetMin) { throw "invalid lane target band" }
+    if ($RefillFreeSlots -lt 0) { throw "RefillFreeSlots must be >= 0, got $RefillFreeSlots" }
+    $deficit = [Math]::Max(0, $LaneTargetMin - $Active)
+    $status = if ($Active -lt $LaneTargetMin) { 'below_minimum' }
+        elseif ($Active -gt $LaneTargetMax) { 'over_maximum' } else { 'in_target' }
+    if ($deficit -eq 0) { $reason = 'at_or_above_minimum'; $toStart = 0 }
+    elseif (-not $RefillHostOnline) { $reason = 'refill_offline'; $toStart = 0 }
+    elseif ($RefillFreeSlots -eq 0) { $reason = 'refill_at_capacity'; $toStart = 0 }
+    else { $reason = 'below_target_refill'; $toStart = [Math]::Min($deficit, $RefillFreeSlots) }
+    return [ordered]@{
+        min = $LaneTargetMin; max = $LaneTargetMax; active = $Active; status = $status
+        deficit = $deficit; excess = [Math]::Max(0, $Active - $LaneTargetMax)
+        headroom = [Math]::Max(0, $LaneTargetMax - $Active)
+        reviewer_reserve = $ReviewerReserve
+        reviewer_first_threshold = $LaneTargetMax - $ReviewerReserve
+        refill = @{ online = $RefillHostOnline; free_slots = $RefillFreeSlots; deficit = $deficit; to_start = $toStart; reason = $reason }
+    }
+}
+
 function Invoke-FleetCliInventory {
     param([string[]]$Hosts, [string[]]$Clis, [int]$RemoteTimeoutSec, [int]$ConnectTimeoutSec,
-          [string]$RemoteShell, [string[]]$SshCommand, [int]$RemoteArgvCharBudget)
+          [string]$RemoteShell, [string[]]$SshCommand, [int]$RemoteArgvCharBudget,
+          [int]$LaneTargetMin = 18, [int]$LaneTargetMax = 24, [int]$ReviewerReserve = 4,
+          [string]$RefillHost = '', [int]$RefillFreeSlots = 0)
     $payload = New-FleetCliProbePayload -Clis $Clis
     $deadline = (Get-Date).AddSeconds($RemoteTimeoutSec)
     $hostsMap = [ordered]@{}
@@ -243,10 +278,15 @@ function Invoke-FleetCliInventory {
         $entry = $hostsMap[$h]
         "$h=$(if ($entry.online) { $entry.count } else { 0 })"
     }
+    $refillOnline = $false
+    if ($RefillHost -and $hostsMap.Contains($RefillHost)) { $refillOnline = [bool]$hostsMap[$RefillHost].online }
     return [ordered]@{
         generated_at   = (Get-Date).ToUniversalTime().ToString('o')
         complete       = ($warnings.Count -eq 0)
         summary        = "ACTIVE: $activeTotal | $($parts -join ' ')"
+        lane_target    = (Get-FleetCliLaneTarget -Active $activeTotal -LaneTargetMin $LaneTargetMin `
+            -LaneTargetMax $LaneTargetMax -ReviewerReserve $ReviewerReserve `
+            -RefillHostOnline $refillOnline -RefillFreeSlots $RefillFreeSlots)
         probe_warnings = @($warnings)
         hosts          = $hostsMap
     }
@@ -284,7 +324,8 @@ if (-not $hostList) {
 
 $report = Invoke-FleetCliInventory -Hosts $hostList -Clis $Clis -RemoteTimeoutSec $RemoteTimeoutSec `
     -ConnectTimeoutSec $ConnectTimeoutSec -RemoteShell $RemoteShell -SshCommand $SshCommand `
-    -RemoteArgvCharBudget $RemoteArgvCharBudget
+    -RemoteArgvCharBudget $RemoteArgvCharBudget -LaneTargetMin $LaneTargetMin -LaneTargetMax $LaneTargetMax `
+    -ReviewerReserve $ReviewerReserve -RefillHost $RefillHost -RefillFreeSlots $RefillFreeSlots
 
 $reportJson = ConvertTo-Json -InputObject $report -Compress -Depth 6
 Write-Output $reportJson
