@@ -1,4 +1,4 @@
 ---
 issue: 5116
-summary: "Declare openbot-willie as a read-only principal with fleet.read and staff.read scopes"
+summary: "Declare openbot-willie a read-only principal; ignore sibling-repo paths in Rule 3"
 ---
