@@ -1,45 +1,97 @@
-"""WP7: exact-head N=2 model-family quorum review gate (#5043).
+"""WP7: exact-head N=2 model-family quorum review gate (#5043, hardened in #5100).
 
 A single independent approve proves one other vendor read the head. The quorum gate
 asks for approvals from ``quorum`` *distinct* model families at the exact head, none of
 them the author's family, so two models from one vendor (``gpt-6.1-sol`` and
 ``gpt-6-luna``) are one vote, not two.
 
-Family provenance is the reviewer's provider (run store) or its authenticated fleet App
-login (comment/review surfaces). A row that names neither, or names the shared fleet App,
-cannot be attributed to a vendor and never counts (fail closed).
+Every attributable actor is reduced to its *latest* verdict per family partition before
+the gate counts anything (#5100): a family that approved and then rejected, commented or
+withdrew contributes no stale approval, and any partition whose latest verdict is a
+reject vetoes the head until that same partition supersedes it. Unattributable actors
+(humans, the shared fleet App without a model slug) can never approve, but their rejects
+still bind.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 
+from coordination.merge_shepherd_exact_head import (
+    _MULTI_VENDOR_ROUTERS as _MULTI_VENDOR_ROUTERS,
+)
+from coordination.merge_shepherd_exact_head import (
+    _UNATTRIBUTABLE_FAMILIES as _UNATTRIBUTABLE_FAMILIES,
+)
 from coordination.merge_shepherd_exact_head import (
     DEFAULT_REVIEW_PASS_TTL_HOURS,
     HeadReviewPass,
-    _login_provider,
-    _parse_recorded_at,
-    _provider_family,
-    governing_pass_at_head,
+    _validate_freshness_args,
     head_sha_matches,
+    parse_fresh_recorded_at,
+    resolve_actor_family,
+)
+from coordination.merge_shepherd_exact_head import (
+    _model_family as _model_family,
+)
+from coordination.merge_shepherd_exact_head import (
+    resolve_author_family as resolve_author_family,
 )
 
 DEFAULT_FAMILY_QUORUM = 2
 
-#: The shared fleet App pushes for several CLI lanes, so it names no single vendor.
-_UNATTRIBUTABLE_FAMILIES = frozenset({"", "fleet"})
+_VERDICT_ALIASES: dict[str, frozenset[str]] = {
+    "approve": frozenset({"approve", "approved", "pass"}),
+    "reject": frozenset({"reject", "rejected", "request_changes", "changes_requested", "fail"}),
+    "withdraw": frozenset({"withdraw", "withdrawn", "dismiss", "dismissed"}),
+}
+
+#: Fail-closed rank at one identical timestamp: an objection outranks a retraction,
+#: which outranks a neutral comment, which outranks an approval.
+_VERDICT_TIE_RANK: dict[str, int] = {"reject": 3, "withdraw": 2, "comment": 1, "approve": 0}
+
+
+def _normalize_verdict(raw: object) -> str:
+    """Canonical verdict token, ``""`` for an invalid/blank row.
+
+    Post: ``"approve"``/``"reject"``/``"withdraw"`` for their alias sets, ``"comment"`` for
+    any other non-empty string (neutral, but it supersedes a prior approval in its
+    partition), and ``""`` when ``raw`` is blank or not a string.
+    """
+    if not isinstance(raw, str):
+        return ""
+    value = raw.strip().lower()
+    if not value:
+        return ""
+    for canonical, aliases in _VERDICT_ALIASES.items():
+        if value in aliases:
+            return canonical
+    return "comment"
+
+
+def _verdict_tie_rank(verdict: str) -> int:
+    return _VERDICT_TIE_RANK.get(verdict, _VERDICT_TIE_RANK["comment"])
 
 
 def reviewer_family(row: HeadReviewPass) -> str:
     """Vendor family of the reviewer behind ``row``; ``""`` when it cannot be attributed."""
-    family = _provider_family(row.reviewer_provider or _login_provider(row.reviewer_login))
-    return "" if family in _UNATTRIBUTABLE_FAMILIES else family
+    return resolve_actor_family(row.reviewer_provider, row.reviewer_model, row.reviewer_login)
 
 
-def _fresh(row: HeadReviewPass, now: datetime, ttl_hours: int) -> bool:
-    recorded = _parse_recorded_at(row.recorded_at)
-    return recorded is not None and now - recorded <= timedelta(hours=max(1, ttl_hours))
+def _partition_key(row: HeadReviewPass, idx: int) -> tuple[str, str]:
+    """Partition a verdict row by vendor family, or by actor when unattributable.
+
+    Post: all rows that name the same vendor family share one partition, so two models
+    from one vendor collapse to one latest verdict. An unattributable row keeps its own
+    partition per login (or provider, or sequence position) so one actor's rejection is
+    never erased by another's approval.
+    """
+    family = reviewer_family(row)
+    if family:
+        return ("family", family)
+    actor = row.reviewer_login.strip().lower() or row.reviewer_provider.strip().lower() or f"anon:{idx}"
+    return ("unattributable", actor)
 
 
 def family_quorum_at_head(
@@ -51,38 +103,57 @@ def family_quorum_at_head(
     quorum: int = DEFAULT_FAMILY_QUORUM,
     now: datetime | None = None,
     ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+    author_model: str = "",
+    author_login: str = "",
 ) -> tuple[bool, str]:
     """Whether ``quorum`` distinct non-author families approved ``head_sha`` and none vetoed it.
 
-    Pre: ``quorum >= 2`` (one family is the existing single-pass gate) and ``head_sha`` is
-    non-blank; violations raise ``ValueError``.
-    Post: ``(True, "family_quorum_met:<families>")`` only when no reject binds the head (same
-    rule as :func:`governing_pass_at_head`) and at least ``quorum`` fresh approves at this
-    exact head come from distinct attributable families other than the author's. Otherwise
-    ``False`` with ``unknown_author_family``, ``rejected_at_head`` or
+    Pre: ``quorum`` is an int >= 2 (never a bool), ``head_sha`` is non-blank, ``ttl_hours``
+    is an int >= 1 and ``now`` (default: current UTC) is timezone-aware; violations raise
+    ``ValueError``.
+    Post: ``(True, "family_quorum_met:<families>")`` only when every partition's latest
+    fresh verdict at this exact head is non-vetoing and at least ``quorum`` distinct
+    attributable non-author families have a latest verdict of approve. Otherwise ``False``
+    with ``unknown_author_family``, ``rejected_at_head`` or
     ``family_quorum_short:<have>/<need>``.
     """
-    if quorum < 2:
-        raise ValueError(f"quorum must be >= 2, got {quorum}")
+    if isinstance(quorum, bool) or not isinstance(quorum, int) or quorum < 2:
+        raise ValueError(f"quorum must be an int >= 2, got {quorum!r}")
     if not head_sha.strip():
         raise ValueError("head_sha must be non-blank")
-    author_family = _provider_family(author_provider)
-    if author_family in _UNATTRIBUTABLE_FAMILIES:
-        return False, "unknown_author_family"
     clock = now if now is not None else datetime.now(tz=UTC)
-    _, detail = governing_pass_at_head(passes, pr=pr, head_sha=head_sha, now=clock, ttl_hours=ttl_hours)
-    if detail == "rejected_at_head":
-        return False, detail
-    known_shas = tuple(row.head_sha for row in passes)
-    families = {
-        reviewer_family(row)
-        for row in passes
-        if row.pr == pr
-        and row.verdict == "approve"
-        and head_sha_matches(row.head_sha, head_sha, known_shas=known_shas)
-        and _fresh(row, clock, ttl_hours)
+    _validate_freshness_args(now=clock, ttl_hours=ttl_hours)
+    author_family = resolve_author_family(author_provider, author_model, author_login)
+    if not author_family:
+        return False, "unknown_author_family"
+
+    known_shas = tuple({row.head_sha for row in passes if row.pr == pr} | {head_sha})
+    # (partition) -> (total-order key, latest normalized verdict)
+    reduced: dict[tuple[str, str], tuple[tuple[datetime, int, int], str]] = {}
+    for idx, row in enumerate(passes):
+        if row.pr != pr:
+            continue
+        if not head_sha_matches(row.head_sha, head_sha, known_shas=known_shas):
+            continue
+        parsed_at = parse_fresh_recorded_at(row.recorded_at, now=clock, ttl_hours=ttl_hours)
+        if parsed_at is None:
+            continue
+        verdict = _normalize_verdict(row.verdict)
+        if not verdict:
+            continue
+        order = (parsed_at, _verdict_tie_rank(verdict), idx)
+        key = _partition_key(row, idx)
+        current = reduced.get(key)
+        if current is None or order > current[0]:
+            reduced[key] = (order, verdict)
+
+    if any(verdict == "reject" for _, verdict in reduced.values()):
+        return False, "rejected_at_head"
+    approved = {
+        key_id
+        for (kind, key_id), (_, verdict) in reduced.items()
+        if kind == "family" and key_id != author_family and verdict == "approve"
     }
-    families -= {"", author_family}
-    if len(families) < quorum:
-        return False, f"family_quorum_short:{len(families)}/{quorum}"
-    return True, f"family_quorum_met:{','.join(sorted(families))}"
+    if len(approved) < quorum:
+        return False, f"family_quorum_short:{len(approved)}/{quorum}"
+    return True, f"family_quorum_met:{','.join(sorted(approved))}"

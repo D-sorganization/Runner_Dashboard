@@ -137,8 +137,10 @@ class PRCandidate:
     line_cap: int = 0
     files_complete: bool = True
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS
-    #: WP7 (#5043): author provider id and the distinct-family approval quorum (1 = off).
+    #: WP7 (#5043, #5100): author provider/model/login and the distinct-family approval quorum (1 = off).
     author_provider: str = ""
+    author_model: str = ""
+    author_login: str = ""
     family_quorum: int = 1
     head_committed_at: str = ""
     queue_removals: tuple[tuple[str, str], ...] = ()
@@ -735,6 +737,8 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
         review_pass_ttl_hours=candidate.review_pass_ttl_hours,
         now=candidate.now,
         author_provider=candidate.author_provider,
+        author_model=candidate.author_model,
+        author_login=candidate.author_login,
         family_quorum=candidate.family_quorum,
     )
     if eligibility != "reviewed":
