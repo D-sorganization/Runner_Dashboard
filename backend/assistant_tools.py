@@ -197,6 +197,95 @@ def get_audit_history(limit: int = 50) -> list[dict[str, Any]]:
     return entries[:limit]
 
 
+# ─── Anthropic prompt caching (Issue #5097) ───────────────────────────────────
+# Top-level automatic caching advances breakpoints across multi-turn
+# conversations; the explicit 1h TTL on the static system/tools blocks covers
+# direct-API sessions that idle >5m between turns (the 5m default would expire).
+
+TOP_LEVEL_CACHE_CONTROL: dict[str, str] = {"type": "ephemeral"}
+STATIC_CACHE_CONTROL: dict[str, str] = {"type": "ephemeral", "ttl": "1h"}
+
+ASSISTANT_SYSTEM_PROMPT = (
+    "You are an AI assistant embedded in the D-sorganization runner dashboard. "
+    "You help operators manage GitHub Actions runners and fix CI/CD issues. "
+    "You have access to dashboard tools to fetch live data and dispatch agents. "
+    "Always be concise. When you need to call a tool, call exactly one tool at a time "
+    "unless the request clearly requires simultaneous calls. "
+    "For state-changing tools, explain what you are about to do before calling the tool."
+)
+
+HELP_CHAT_SYSTEM_PROMPT = (
+    "You are a helpful assistant for a GitHub Actions runner dashboard. "
+    "The dashboard has these tabs: Fleet, Queue, History, Machines, Organization, "
+    "Heavy Tests, Stats, Reports, Scheduled Workflows, Runner Plan, Local Tools, "
+    "Deployment, Remediation, Workflows, Credentials, Assessments, Feature Requests, Maxwell. "
+    "Answer concisely in 1-3 sentences. Focus on how to accomplish tasks in the dashboard."
+)
+
+
+def build_anthropic_payload(
+    *,
+    model: str,
+    system_prompt: str,
+    messages: list[dict[str, Any]],
+    tools_enabled: bool = True,
+    max_tokens: int = 1024,
+) -> dict[str, Any]:
+    """Build an Anthropic Messages payload with static-before-volatile caching.
+
+    Preconditions: non-empty ``model``/``system_prompt``, non-empty ``messages``
+    (each a dict with ``role`` and ``content``), positive ``max_tokens``.
+    The system block and last tool carry explicit 1h-TTL breakpoints; a
+    top-level ephemeral ``cache_control`` enables automatic caching.
+    ``system_prompt`` must be static (no per-request volatile values such as
+    the current tab) so the cached prefix stays stable across turns.
+    """
+    if not model or not system_prompt:
+        raise ValueError("model and system_prompt must be non-empty")
+    if max_tokens <= 0:
+        raise ValueError("max_tokens must be positive")
+    if not messages or any(not isinstance(m, dict) or "role" not in m or "content" not in m for m in messages):
+        raise ValueError("messages must be non-empty dicts with role and content")
+
+    payload: dict[str, Any] = {
+        "model": model,
+        "max_tokens": max_tokens,
+        "cache_control": dict(TOP_LEVEL_CACHE_CONTROL),
+        "system": [
+            {
+                "type": "text",
+                "text": system_prompt,
+                "cache_control": dict(STATIC_CACHE_CONTROL),
+            }
+        ],
+        "messages": messages,
+    }
+    if tools_enabled:
+        tools = [dict(tool) for tool in get_tool_definitions()]
+        if tools:
+            tools[-1] = {**tools[-1], "cache_control": dict(STATIC_CACHE_CONTROL)}
+        payload["tools"] = tools
+    return payload
+
+
+def build_help_chat_payload(*, question: str, current_tab: str, model: str) -> dict[str, Any]:
+    """Build the help-chat payload: static system first, volatile tab last.
+
+    ``current_tab`` is volatile per request, so it is appended to the user
+    message after the question instead of being baked into the system prefix.
+    """
+    if not question:
+        raise ValueError("question must be non-empty")
+    tab_suffix = f"\n\n[Dashboard context] The user is currently on the '{current_tab}' tab."
+    return build_anthropic_payload(
+        model=model,
+        system_prompt=HELP_CHAT_SYSTEM_PROMPT,
+        messages=[{"role": "user", "content": f"{question}{tab_suffix}"}],
+        tools_enabled=False,
+        max_tokens=200,
+    )
+
+
 # ─── Anthropic chat-with-tools ────────────────────────────────────────────────
 
 
@@ -219,15 +308,8 @@ async def call_anthropic_with_tools(
     """
     import httpx  # already a dep of server.py
 
-    system_prompt = (
-        "You are an AI assistant embedded in the D-sorganization runner dashboard. "
-        "You help operators manage GitHub Actions runners and fix CI/CD issues. "
-        "You have access to dashboard tools to fetch live data and dispatch agents. "
-        "Always be concise. When you need to call a tool, call exactly one tool at a time "
-        "unless the request clearly requires simultaneous calls. "
-        "For state-changing tools, explain what you are about to do before calling the tool."
-    )
-
+    # Volatile context (current_tab etc.) goes in the user message below,
+    # never in the static, cacheable system prefix (Issue #5097).
     context_text = (
         f"Current tab: {context.get('current_tab', 'unknown')}. Selected run: {context.get('selected_run_id')}. "
     )
@@ -241,14 +323,12 @@ async def call_anthropic_with_tools(
         }
     ]
 
-    payload: dict[str, Any] = {
-        "model": model,
-        "max_tokens": 1024,
-        "system": system_prompt,
-        "messages": messages,
-    }
-    if tools_enabled:
-        payload["tools"] = get_tool_definitions()
+    payload = build_anthropic_payload(
+        model=model,
+        system_prompt=ASSISTANT_SYSTEM_PROMPT,
+        messages=messages,
+        tools_enabled=tools_enabled,
+    )
 
     async with httpx.AsyncClient(timeout=30.0) as client:
         resp = await client.post(

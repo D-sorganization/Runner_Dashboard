@@ -278,6 +278,77 @@ class TestCallAnthropicWithTools(unittest.IsolatedAsyncioTestCase):
         self.assertIn("401", str(ctx.exception))
 
 
+class TestCacheControlPayload(unittest.TestCase):
+    """Issue #5097: Anthropic prompt-caching payload shape."""
+
+    def test_top_level_and_static_block_cache_control(self) -> None:
+        payload = assistant_tools.build_anthropic_payload(
+            model="claude-test",
+            system_prompt=assistant_tools.ASSISTANT_SYSTEM_PROMPT,
+            messages=[{"role": "user", "content": "Current tab: prs\n\nShow PRs"}],
+            tools_enabled=True,
+        )
+        self.assertEqual(payload["cache_control"], {"type": "ephemeral"})
+        self.assertIsInstance(payload["system"], list)
+        self.assertEqual(len(payload["system"]), 1)
+        self.assertEqual(payload["system"][0]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        # Volatile current_tab lives in messages, never in the static system prefix.
+        self.assertNotIn("prs", payload["system"][0]["text"])
+
+    def test_last_tool_carries_1h_cache_control_without_mutating_defs(self) -> None:
+        before = get_tool_definitions()
+        payload = assistant_tools.build_anthropic_payload(
+            model="claude-test",
+            system_prompt="static",
+            messages=[{"role": "user", "content": "hi"}],
+            tools_enabled=True,
+        )
+        self.assertEqual(payload["tools"][-1]["cache_control"], {"type": "ephemeral", "ttl": "1h"})
+        self.assertNotIn("cache_control", get_tool_definitions()[-1])
+        self.assertEqual(before, get_tool_definitions())
+
+    def test_tools_disabled_omits_tools_but_keeps_caching(self) -> None:
+        payload = assistant_tools.build_anthropic_payload(
+            model="claude-test",
+            system_prompt="static",
+            messages=[{"role": "user", "content": "hi"}],
+            tools_enabled=False,
+        )
+        self.assertNotIn("tools", payload)
+        self.assertEqual(payload["cache_control"], {"type": "ephemeral"})
+
+    def test_help_chat_payload_static_before_volatile(self) -> None:
+        a = assistant_tools.build_help_chat_payload(question="How do I dispatch?", current_tab="remediation", model="m")
+        b = assistant_tools.build_help_chat_payload(question="How do I dispatch?", current_tab="machines", model="m")
+        self.assertEqual(a["system"], b["system"])
+        self.assertEqual(a["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(a["system"][0]["cache_control"]["ttl"], "1h")
+        self.assertNotIn("remediation", a["system"][0]["text"])
+        content = a["messages"][0]["content"]
+        self.assertTrue(content.startswith("How do I dispatch?"))
+        self.assertIn("remediation", content[len("How do I dispatch?") :])
+
+
+class TestCallAnthropicSendsCacheControl(unittest.IsolatedAsyncioTestCase):
+    async def test_sent_payload_has_top_level_cache_control(self) -> None:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {
+            "stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "ok"}],
+        }
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.post = AsyncMock(return_value=mock_resp)
+        with patch("httpx.AsyncClient", return_value=mock_client):
+            await assistant_tools.call_anthropic_with_tools(api_key="k", prompt="hi", context={"current_tab": "prs"})
+        sent = mock_client.post.call_args.kwargs["json"]
+        self.assertEqual(sent["cache_control"], {"type": "ephemeral"})
+        self.assertEqual(sent["system"][0]["cache_control"]["ttl"], "1h")
+        self.assertEqual(sent["tools"][-1]["cache_control"]["ttl"], "1h")
+
+
 class TestExecuteTool(unittest.IsolatedAsyncioTestCase):
     """execute_tool routing and confirmation enforcement."""
 

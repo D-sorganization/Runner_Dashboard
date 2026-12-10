@@ -2752,13 +2752,12 @@ async def help_chat(
         try:
             import httpx
 
-            system_prompt = (
-                "You are a helpful assistant for a GitHub Actions runner dashboard. "
-                "The dashboard has these tabs: Fleet, Queue, History, Machines, Organization, "
-                "Heavy Tests, Stats, Reports, Scheduled Workflows, Runner Plan, Local Tools, "
-                "Deployment, Remediation, Workflows, Credentials, Assessments, Feature Requests, Maxwell. "
-                f"The user is currently on the '{current_tab}' tab. "
-                "Answer concisely in 1-3 sentences. Focus on how to accomplish tasks in the dashboard."
+            # Static system prefix first; volatile current_tab rides last in
+            # the user message so the cached prefix stays stable (#5097).
+            from assistant_tools import build_help_chat_payload  # noqa: PLC0415
+
+            payload_json = build_help_chat_payload(
+                question=question, current_tab=current_tab, model=DEFAULT_LLM_MODEL
             )
             async with httpx.AsyncClient(timeout=15.0) as client:
                 resp = await client.post(
@@ -2768,12 +2767,7 @@ async def help_chat(
                         "anthropic-version": "2023-06-01",
                         "content-type": "application/json",
                     },
-                    json={
-                        "model": DEFAULT_LLM_MODEL,
-                        "max_tokens": 200,
-                        "system": system_prompt,
-                        "messages": [{"role": "user", "content": question}],
-                    },
+                    json=payload_json,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
