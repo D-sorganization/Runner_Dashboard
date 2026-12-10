@@ -67,7 +67,34 @@ RELEASE_COMPARE_JSON="${WORK_DIR}/release-compare-${SHA}.json"
 
 GATE_ATTEMPTS="${GATE_ATTEMPTS:-90}"
 GATE_SLEEP_SECS="${GATE_SLEEP_SECS:-60}"
+GH_API_ATTEMPTS="${GH_API_ATTEMPTS:-4}"
+GH_API_RETRY_SECS="${GH_API_RETRY_SECS:-5}"
 gate_ok=false
+
+# Read-only GitHub API calls are retried with backoff on transient failures
+# (HTTP 5xx, rate limits, network hiccups): one 503 must not kill a gate wait.
+# Output is buffered so a failed attempt never leaks partial pages downstream.
+gh_api() {
+  local attempt delay="$GH_API_RETRY_SECS" status buffer
+  buffer="$(mktemp)"
+  for attempt in $(seq 1 "$GH_API_ATTEMPTS"); do
+    status=0
+    gh api "$@" > "$buffer" || status=$?
+    if [[ "$status" -eq 0 ]]; then
+      cat "$buffer"
+      rm -f "$buffer"
+      return 0
+    fi
+    if [[ "$attempt" -eq "$GH_API_ATTEMPTS" ]]; then
+      echo "gh api failed after ${GH_API_ATTEMPTS} attempts (last status ${status})" >&2
+      rm -f "$buffer"
+      return "$status"
+    fi
+    echo "gh api transient failure (attempt ${attempt}/${GH_API_ATTEMPTS}); retrying in ${delay}s" >&2
+    sleep "$delay"
+    delay=$(( delay * 2 ))
+  done
+}
 
 # publish-only trusts the earlier gate job for the long wait but still takes one
 # fresh look at the check-runs (and every ordering check) right before tagging.
@@ -100,7 +127,7 @@ fail_without_release() {
 
 skip_if_main_moved() {
   [[ "$REQUIRE_CURRENT_MAIN" == "true" ]] || return 0
-  current_main_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
+  current_main_sha="$(gh_api "repos/${GITHUB_REPOSITORY}/commits/main" --jq '.sha')"
   [[ "$current_main_sha" =~ ^[0-9a-f]{40}$ ]] || {
     echo "GitHub returned an invalid current-main SHA; refusing release" >&2
     exit 1
@@ -113,7 +140,7 @@ skip_if_main_moved() {
 
 verify_main_ancestor() {
   [[ "$REQUIRE_MAIN_ANCESTOR" == "true" ]] || return 0
-  gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main" > "$MAIN_COMPARE_JSON"
+  gh_api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...main" > "$MAIN_COMPARE_JSON"
   compare_status=0
   python3 "${REPO_ROOT}/deploy/main_auto_release/publish_cli.py" verify-main-ancestor \
     --sha "$SHA" --compare-json "$MAIN_COMPARE_JSON" || compare_status=$?
@@ -136,7 +163,7 @@ verify_main_ancestor() {
 
 verify_latest_release_order() {
   [[ "$REQUIRE_MAIN_ANCESTOR" == "true" ]] || return 0
-  gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
+  gh_api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
   latest_release_sha=""
   if ! latest_release_sha="$(python3 "${REPO_ROOT}/deploy/main_auto_release/publish_cli.py" \
     latest-auto-release-sha --releases-json "$RELEASES_JSON")"; then
@@ -145,7 +172,7 @@ verify_latest_release_order() {
   fi
   [[ -n "$latest_release_sha" && "$latest_release_sha" != "$SHA" ]] || return 0
 
-  gh api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...${latest_release_sha}" > "$RELEASE_COMPARE_JSON"
+  gh_api "repos/${GITHUB_REPOSITORY}/compare/${SHA}...${latest_release_sha}" > "$RELEASE_COMPARE_JSON"
   compare_status=0
   python3 "${REPO_ROOT}/deploy/main_auto_release/publish_cli.py" verify-release-order \
     --sha "$SHA" --released-sha "$latest_release_sha" --compare-json "$RELEASE_COMPARE_JSON" || compare_status=$?
@@ -179,7 +206,7 @@ for attempt in $(seq 1 "$GATE_ATTEMPTS"); do
     # A newer commit may have been released (or main may have moved) while we waited.
     verify_automatic_release_eligibility
   fi
-  gh api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100&filter=all" --paginate | python3 -c '
+  gh_api "repos/${GITHUB_REPOSITORY}/commits/${SHA}/check-runs?per_page=100&filter=all" --paginate | python3 -c '
 import json
 import sys
 
@@ -237,7 +264,7 @@ fi
 skip_if_main_moved
 verify_automatic_release_eligibility
 
-gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
+gh_api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
 if python3 "${REPO_ROOT}/deploy/main_auto_release/publish_cli.py" should-skip \
   --sha "$SHA" --releases-json "$RELEASES_JSON"; then
   echo "Release already published for ${SHA:0:7}"
@@ -299,7 +326,7 @@ gh release create "$TAG" \
 
 echo "Published ${TAG} (${SHA:0:7}) sha256=${SHA256}"
 
-gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
+gh_api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" > "$RELEASES_JSON"
 while IFS= read -r old_tag; do
   [[ -n "$old_tag" ]] || continue
   echo "Pruning old auto-release ${old_tag}"
