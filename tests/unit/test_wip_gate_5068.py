@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 from coordination.wip_gate import (
@@ -19,6 +21,12 @@ from coordination.wip_gate_report import record_from_node
 from staff.gh_wip_gate_guard import check_wip_gate
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _isolated_reservations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GH_WIP_GATE_RESERVATION_DIR", str(tmp_path / "wip-reservations"))
+
 
 T0 = datetime(2026, 12, 9, 10, 0, tzinfo=UTC)
 ORG = "D-sorganization"
@@ -185,6 +193,47 @@ def test_graphql_node_activates_at_last_ready_event_and_report_window_filters() 
     assert record_from_node({**node, "isDraft": True}).activated_at is None
     assert record_from_node({**node, "timelineItems": {"nodes": []}}).activated_at == T0
     assert opened_while_over_cap([*_fleet(10), rec], since=T0 + timedelta(hours=3)).total == 0
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [["-R", f"{ORG}/Other"], [f"-R{ORG}/Other"], ["--repo", f"{ORG}/Other"], [f"--repo={ORG}/Other"]],
+)
+@pytest.mark.parametrize("verb", ["create", "ready"])
+def test_guard_honours_global_repo_flag_before_pr(prefix: list[str], verb: str) -> None:
+    """`gh -R <repo> pr create|ready` (global flag) is gated against that repo (FIX-1)."""
+    calls: list[list[str]] = []
+    tail = ["-t", "feat: x"] if verb == "create" else ["12"]
+    ok, err = check_wip_gate([*prefix, "pr", verb, *tail], "gh", env=ENV, run=_runner(10, calls))
+    assert not ok and f"{ORG}/Other" in err and "fleet_cap" in err
+    assert all(cmd[1:3] != ["repo", "view"] for cmd in calls)
+
+
+def test_guard_allows_global_repo_flag_with_headroom() -> None:
+    argv = ["-R", f"{ORG}/R0", "pr", "create", "-t", "feat: x"]
+    assert check_wip_gate(argv, "gh", env=ENV, run=_runner(3, []))[0]
+
+
+@pytest.mark.parametrize(
+    ("draft_tok", "allowed_over_cap"),
+    [("--draft=true", True), ("--draft=false", False), ("--draft", True)],
+)
+def test_guard_parses_draft_boolean_value(draft_tok: str, allowed_over_cap: bool) -> None:
+    calls: list[list[str]] = []
+    argv = ["pr", "create", draft_tok, "-R", f"{ORG}/R0", "-t", "feat: x"]
+    ok, _ = check_wip_gate(argv, "gh", env=ENV, run=_runner(10, calls))
+    assert ok is allowed_over_cap
+    if allowed_over_cap:
+        assert calls == []
+
+
+def test_guard_concurrent_contenders_only_one_wins_last_slot() -> None:
+    """TOCTOU (issuecomment-7574922472): two concurrent callers, one slot left, one admission."""
+    argv = ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"]
+    run = _runner(9, [])
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _: check_wip_gate(argv, "gh", env=ENV, run=run), range(2)))
+    assert sorted(ok for ok, _ in results) == [False, True]
 
 
 @pytest.mark.parametrize("verb", ["create", "ready"])

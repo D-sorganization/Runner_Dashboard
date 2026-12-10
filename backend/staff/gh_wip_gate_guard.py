@@ -2,50 +2,139 @@
 
 A PR becomes active on a non-draft ``gh pr create`` or a ``gh pr ready`` (the Tools#6307 path); both are counted
 here. Drafts stay free. Unknown identity or unreadable GitHub refuses; ``GH_BYPASS_WIP_GATE=1`` overrides.
+
+Admission is atomic across concurrent callers on this host (#5093 review): the GitHub count is checked and a
+reservation is written while holding a cross-process file lock, so two contenders cannot both take the last
+slot (TOCTOU). Reservations expire after ``_RESERVATION_TTL_SECONDS`` and are counted as active until then.
 """
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
-from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
+import tempfile
+import uuid
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 from coordination.drain_directive_gate import classify_pr_create_exemption
-from coordination.wip_gate import UNKNOWN, admission, opening_identity
+from coordination.wip_gate import UNKNOWN, PrRecord, admission, opening_identity
 from coordination.wip_gate_report import Runner, gh_stdout, search_prs
+from fcntl_compat import fcntl
 from staff.gh_drain_gate_guard import inline_repo, parse_pr_create_args
 
 _DRAFT_HINT = "Open it with --draft and leave it unarmed until active WIP drains."
+_RESERVATION_TTL_SECONDS = 180.0
+_RESERVATION_DIR_ENV = "GH_WIP_GATE_RESERVATION_DIR"
 
 
-def _strip_global_repo(argv: Sequence[str]) -> tuple[str | None, list[str]]:
-    """Split leading global ``-R/--repo`` flags (valid before the subcommand) from ``argv``."""
+def _strip_global_repo(argv: Sequence[str]) -> tuple[list[str], str | None]:
+    """Strip leading global ``-R/--repo`` flags (valid before the ``pr`` subcommand); return ``(rest, repo)``."""
     repo: str | None = None
-    rest = list(argv)
-    while rest:
-        tok = rest[0]
-        if tok in ("-R", "--repo") and len(rest) > 1:
-            repo, rest = rest[1], rest[2:]
-        elif inline_repo(tok) is not None:
-            repo, rest = inline_repo(tok), rest[1:]
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in ("-R", "--repo") and i + 1 < len(argv):
+            repo = argv[i + 1]
+            i += 2
+        elif (inline := inline_repo(tok)) is not None:
+            repo = inline
+            i += 1
         else:
             break
-    return repo, rest
+    return list(argv[i:]), repo
 
 
-def _activating_target(argv: Sequence[str]) -> tuple[str, str | None, str, list[str]] | None:
-    """``(verb, repo, title, labels)`` when ``argv`` makes a PR active; ``None`` otherwise."""
-    global_repo, args = _strip_global_repo(argv)
-    if len(args) < 2 or args[0] != "pr":
+def _is_draft_create(argv: Sequence[str]) -> bool:
+    for tok in argv:
+        if tok in ("--draft", "-d"):
+            return True
+        if tok.startswith("--draft=") and tok.split("=", 1)[1].strip().lower() in ("true", "1", "yes"):
+            return True
+    return False
+
+
+def _activating_target(argv: Sequence[str]) -> tuple[tuple[str | None, str, list[str]], list[str]] | None:
+    """``((repo, title, labels), rest)`` when ``argv`` makes a PR active; ``None`` otherwise."""
+    rest, global_repo = _strip_global_repo(argv)
+    if len(rest) < 2 or rest[0] != "pr":
         return None
-    if args[1] == "create" and "--draft" not in args and "-d" not in args:
-        repo, title, labels = parse_pr_create_args(args)
-        return "create", repo or global_repo, title or "", labels
-    if args[1] == "ready" and "--undo" not in args:
-        flags = {args[i]: args[i + 1] for i in range(len(args) - 1) if args[i] in ("-R", "--repo")}
-        inline = [r for r in map(inline_repo, args) if r is not None]
-        return "ready", next(iter([*flags.values(), *inline, *([global_repo] if global_repo else [])]), None), "", []
+    if rest[1] == "create" and not _is_draft_create(rest):
+        repo, title, labels = parse_pr_create_args(rest)
+        return ((repo or global_repo), title or "", labels), rest
+    if rest[1] == "ready" and "--undo" not in rest:
+        flags = {rest[i]: rest[i + 1] for i in range(len(rest) - 1) if rest[i] in ("-R", "--repo")}
+        inline = [r for r in map(inline_repo, rest) if r is not None]
+        repo = next(iter([*flags.values(), *inline]), None) or global_repo
+        return (repo, "", []), rest
     return None
+
+
+def _reservation_dir(env: Mapping[str, str]) -> Path:
+    raw = (env.get(_RESERVATION_DIR_ENV) or os.environ.get(_RESERVATION_DIR_ENV) or "").strip()
+    return Path(raw) if raw else Path(tempfile.gettempdir()) / "rd-wip-gate-reservations"
+
+
+@contextmanager
+def _reservation_lock(directory: Path) -> Iterator[None]:
+    """Exclusive cross-process lock serialising count-check + reservation write."""
+    directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / ".wip-gate.lock"
+    handle = lock_path.open("a+b")
+    try:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows hosts via threads
+            import msvcrt
+
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        elif fcntl is not None:  # pragma: no cover - POSIX hosts
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if os.name == "nt":  # pragma: no cover
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            elif fcntl is not None:  # pragma: no cover - POSIX hosts
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        finally:
+            handle.close()
+
+
+def _live_reservations(directory: Path, *, at: datetime) -> list[PrRecord]:
+    """Synthetic active records for unexpired reservations; stale files are pruned (caller holds the lock)."""
+    records: list[PrRecord] = []
+    for path in sorted(directory.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            created = datetime.fromisoformat(str(payload["created_at"]))
+            repo = str(payload["repo"])
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if created.tzinfo is None:
+            created = created.replace(tzinfo=UTC)
+        if at - created > timedelta(seconds=_RESERVATION_TTL_SECONDS):
+            path.unlink(missing_ok=True)
+            continue
+        records.append(PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=created))
+    return records
+
+
+def _write_reservation(directory: Path, *, repo: str, at: datetime) -> None:
+    name = f"{int(at.timestamp())}-{os.getpid()}-{uuid.uuid4().hex}.json"
+    payload = {"repo": repo, "created_at": at.isoformat()}
+    # "x" = O_EXCL: the write itself is atomic; unique name makes collision impossible in practice.
+    with (directory / name).open("x", encoding="utf-8") as fh:
+        json.dump(payload, fh)
 
 
 def check_wip_gate(
@@ -57,24 +146,30 @@ def check_wip_gate(
     now: datetime | None = None,
 ) -> tuple[bool, str]:
     """Return ``(allowed, error_message)``; only PR-activating commands are counted."""
-    target = _activating_target(argv)
-    if target is None or (env.get("GH_BYPASS_WIP_GATE") or "").strip() == "1":
+    found = _activating_target(argv)
+    if found is None or (env.get("GH_BYPASS_WIP_GATE") or "").strip() == "1":
         return True, ""
-    verb, repo, title, labels = target
-    if verb == "create" and classify_pr_create_exemption(title=title, labels=labels):
+    (repo, title, labels), rest = found
+    if rest[1] == "create" and classify_pr_create_exemption(title=title, labels=labels):
         return True, ""
     role = (env.get("STAFF_ROLE") or "").strip()
     identity = opening_identity("", [f"agent:{role}"]) if role else UNKNOWN
+    at = now or datetime.now(UTC)
+    directory = _reservation_dir(env)
     try:
-        view = [real_gh, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
-        repo = repo or gh_stdout(view, run=run, env=env).strip()
-        records = search_prs(f"org:{repo.split('/', 1)[0]} is:pr is:open", gh=real_gh, run=run, env=env)
-        verdict = admission(records, repo, identity, at=now or datetime.now(UTC))
+        with _reservation_lock(directory):
+            view = [real_gh, "repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner"]
+            resolved_repo = repo or gh_stdout(view, run=run, env=env).strip()
+            records = search_prs(f"org:{resolved_repo.split('/', 1)[0]} is:pr is:open", gh=real_gh, run=run, env=env)
+            pending = records + _live_reservations(directory, at=at)
+            verdict = admission(pending, resolved_repo, identity, at=at)
+            if not verdict.allowed:
+                return False, (
+                    f"ERROR [wip-gate]: Refusing to activate a PR in {resolved_repo} for identity {identity!r}: "
+                    f"{verdict.reason} (fleet active {verdict.fleet_active}, repo active {verdict.repo_active}). "
+                    f"{_DRAFT_HINT}"
+                )
+            _write_reservation(directory, repo=resolved_repo, at=at)
     except (subprocess.SubprocessError, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         return False, f"ERROR [wip-gate]: WIP gate unavailable ({type(exc).__name__}); refusing. {_DRAFT_HINT}"
-    if verdict.allowed:
-        return True, ""
-    return False, (
-        f"ERROR [wip-gate]: Refusing to activate a PR in {repo} for identity {identity!r}: {verdict.reason} "
-        f"(fleet active {verdict.fleet_active}, repo active {verdict.repo_active}). {_DRAFT_HINT}"
-    )
+    return True, ""
