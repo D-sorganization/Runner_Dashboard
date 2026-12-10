@@ -86,6 +86,15 @@ def test_sibling_repo_paths_are_not_local_repo_paths() -> None:
     assert issue_body_repo_paths(body) == []
 
 
+def test_config_paths_are_repo_paths() -> None:
+    """#5116: the issue names ``config/agent_principals.yml``; config/ was not in the vocabulary."""
+    body = (
+        "- Add `openbot-willie` to `config/agent_principals.yml` with `fleet.read` scopes. "
+        "(`Repository_Management/src/tools/fleet-routine-gate/src/FleetRoutineGate.cs`)"
+    )
+    assert issue_body_repo_paths(body) == ["config/agent_principals.yml"]
+
+
 def test_local_src_path_still_detected() -> None:
     assert issue_body_repo_paths("see `src/tools/fleet_routine_gate.py`") == ["src/tools/fleet_routine_gate.py"]
 
