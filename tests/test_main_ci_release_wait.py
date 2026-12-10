@@ -80,7 +80,7 @@ def _run_publisher(
     releases: list[dict[str, object]] | None = None,
     release_payloads: list[list[dict[str, object]]] | None = None,
     release_compare_payloads: list[dict[str, object]] | None = None,
-    fail_check_api: bool = False,
+    fail_check_api: int = 0,
     extra_args: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess[str]:
     if os.name == "nt":
@@ -114,6 +114,8 @@ def _run_publisher(
     releases_file.write_text(json.dumps(release_payloads or [releases or []]), encoding="utf-8")
     release_fetch_count_file = tmp_path / "release-fetch-count.txt"
     release_fetch_count_file.write_text("0", encoding="utf-8")
+    check_fail_count_file = tmp_path / "check-fail-count.txt"
+    check_fail_count_file.write_text("0", encoding="utf-8")
     sleep_log = tmp_path / "sleep.log"
     gh = tmp_path / "fake-gh.py"
     gh.write_text(
@@ -153,7 +155,11 @@ def _run_publisher(
         "    if 'filter=all' not in endpoint:\n"
         "        print('check-runs request must include filter=all', file=sys.stderr)\n"
         "        raise SystemExit(2)\n"
-        "    if os.environ.get('FAKE_CHECK_API_FAIL') == '1':\n"
+        "    fail_budget = int(os.environ.get('FAKE_CHECK_API_FAIL', '0'))\n"
+        "    fail_path = Path(os.environ['FAKE_CHECK_FAIL_COUNT'])\n"
+        "    failures = int(fail_path.read_text())\n"
+        "    if failures < fail_budget:\n"
+        "        fail_path.write_text(str(failures + 1))\n"
         "        print('fake API unavailable', file=sys.stderr)\n"
         "        raise SystemExit(1)\n"
         "    count_path = Path(os.environ['FAKE_CHECK_COUNT'])\n"
@@ -195,7 +201,8 @@ def _run_publisher(
             "FAKE_RELEASE_FETCH_COUNT": _posix_path(release_fetch_count_file),
             "FAKE_CHECK_SEQUENCE": _posix_path(sequence_file),
             "FAKE_CHECK_COUNT": _posix_path(count_file),
-            "FAKE_CHECK_API_FAIL": "1" if fail_check_api else "0",
+            "FAKE_CHECK_API_FAIL": str(fail_check_api),
+            "FAKE_CHECK_FAIL_COUNT": _posix_path(check_fail_count_file),
             "FAKE_SLEEP_LOG": _posix_path(sleep_log),
             "GATE_ATTEMPTS": "3",
             "GATE_SLEEP_SECS": "1",
@@ -217,6 +224,7 @@ def _run_publisher(
         "FAKE_CHECK_SEQUENCE",
         "FAKE_CHECK_COUNT",
         "FAKE_CHECK_API_FAIL",
+        "FAKE_CHECK_FAIL_COUNT",
         "FAKE_SLEEP_LOG",
         "GATE_ATTEMPTS",
         "GATE_SLEEP_SECS",
@@ -658,16 +666,31 @@ def test_publisher_rejects_bad_older_attempt_before_normalizing(tmp_path: Path, 
     assert publish_cli_main(["verify-gate", "--publisher", "--sha", SHA, "--check-runs-json", str(payload_path)]) == 3
 
 
-def test_github_api_error_is_a_failed_publisher_job(tmp_path: Path) -> None:
+def test_transient_github_api_error_is_retried_then_gate_passes(tmp_path: Path) -> None:
     result = _run_publisher(
         tmp_path,
         [_green_runs()],
-        fail_check_api=True,
+        fail_check_api=1,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert "DRY RUN: would publish" in result.stdout
+    assert (tmp_path / "check-count.txt").read_text(encoding="utf-8") == "1"
+    assert (tmp_path / "check-fail-count.txt").read_text(encoding="utf-8") == "1"
+
+
+def test_persistent_github_api_error_is_a_failed_publisher_job_after_bounded_retries(tmp_path: Path) -> None:
+    result = _run_publisher(
+        tmp_path,
+        [_green_runs()],
+        fail_check_api=1000,
     )
 
     assert result.returncode != 0
     assert (tmp_path / "check-count.txt").read_text(encoding="utf-8") == "0"
     assert "DRY RUN" not in result.stdout
+    retries = (tmp_path / "sleep.log").read_text(encoding="utf-8").splitlines()
+    assert retries, "transient API failures must be retried with backoff before failing"
 
 
 def test_pending_gate_waits_then_passes_current_main_dry_run(tmp_path: Path) -> None:
