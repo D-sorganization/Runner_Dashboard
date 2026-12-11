@@ -502,6 +502,32 @@ def test_guard_reclaims_slot_on_second_generation_expiry(monkeypatch: pytest.Mon
     assert "refs/wip-gate-reservations/slot-1" not in server.refs
 
 
+def test_guard_reclaims_slot_on_third_generation_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Third expiry (#5149 review): supersession is transitive, so only the chain tip is reclaimed.
+
+    Slot 0 was reclaimed twice (``slot-0-g-<sha1>`` -> sha2, ``slot-0-g-<sha2>`` -> sha3)
+    and sha3 has also expired. With sha1 < sha2 < sha3, the old canonical ``min(shas)``
+    re-selected sha1, whose generation ref already exists, so the slot could never be
+    reclaimed again.
+    """
+    server = _FakeGitHubServer()
+    now = datetime.now(UTC)
+    expired_msg = _reservation_payload(created=now - timedelta(seconds=360), expires=now - timedelta(seconds=60))
+    sha1, sha2, sha3 = "a11111111111", "b22222222222", "c33333333333"
+    for sha in (sha1, sha2, sha3):
+        server.commits[sha] = expired_msg
+        server.parents[sha] = None
+    server.refs["refs/wip-gate-reservations/slot-0"] = sha1
+    server.refs[f"refs/wip-gate-reservations/slot-0-g-{sha1[:12]}"] = sha2
+    server.refs[f"refs/wip-gate-reservations/slot-0-g-{sha2[:12]}"] = sha3
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
+    )
+    assert ok, err
+    assert f"refs/wip-gate-reservations/slot-0-g-{sha3[:12]}" in server.refs
+    assert "refs/wip-gate-reservations/slot-1" not in server.refs
+
+
 def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
