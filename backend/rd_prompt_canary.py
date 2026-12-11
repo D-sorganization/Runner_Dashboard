@@ -8,12 +8,16 @@ Desktop canary. Validation performs no I/O and executes nothing.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 CANARY_ISSUE_REF = 4975
 DESKTOP_SURFACE = "codex_desktop"
+RECORDED_CANARY_PATH = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "rd_prompt_canary_4975.json"
 
 
 class RdPromptCanaryRefusal(ValueError):
@@ -49,15 +53,28 @@ def validate_rd_prompt_canary_receipt(
     if surface != DESKTOP_SURFACE:
         raise RdPromptCanaryRefusal(f"canary receipt surface {surface!r} is not the native {DESKTOP_SURFACE!r} surface")
     issue_ref = receipt.get("issue_ref")
-    if issue_ref != CANARY_ISSUE_REF:
+    if type(issue_ref) is not int or issue_ref != CANARY_ISSUE_REF:
         raise RdPromptCanaryRefusal(f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}")
+    recorded_at = _require_text(receipt, "recorded_at")
+    _require_aware_timestamp(recorded_at)
     return RdPromptCanaryReceipt(
         surface=surface,
         issue_ref=issue_ref,
         operator=_require_text(receipt, "operator"),
-        recorded_at=_require_text(receipt, "recorded_at"),
+        recorded_at=recorded_at,
         evidence_path=_require_text(receipt, "evidence_path"),
     )
+
+
+def _require_aware_timestamp(value: str) -> None:
+    if "T" not in value:
+        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not an ISO-8601 datetime")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not ISO-8601") from exc
+    if parsed.tzinfo is None:
+        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} has no timezone")
 
 
 def is_rd_prompt_canary_satisfied(receipts: Iterable[Mapping[str, Any]]) -> bool:
@@ -69,3 +86,30 @@ def is_rd_prompt_canary_satisfied(receipts: Iterable[Mapping[str, Any]]) -> bool
             continue
         return True
     return False
+
+
+def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str, Any]]:
+    """Load recorded receipts from ``path`` (default: the #4975 fixture).
+
+    Accepts a bare JSON list or ``{"receipts": [...]}``. Missing,
+    malformed, or wrongly-shaped files raise ``RdPromptCanaryRefusal``
+    so callers fail closed instead of guessing.
+    """
+    target = RECORDED_CANARY_PATH if path is None else path
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RdPromptCanaryRefusal(f"canary receipt file unreadable: {target}") from exc
+    receipts = raw.get("receipts") if isinstance(raw, Mapping) else raw
+    if not isinstance(receipts, list) or not all(isinstance(item, Mapping) for item in receipts):
+        raise RdPromptCanaryRefusal(f"canary receipt file has wrong shape: {target}")
+    return list(receipts)
+
+
+def is_recorded_rd_prompt_canary_satisfied(path: Path | None = None) -> bool:
+    """True only when the recorded fixture holds a valid Desktop receipt."""
+    try:
+        receipts = load_rd_prompt_canary_receipts(path)
+    except RdPromptCanaryRefusal:
+        return False
+    return is_rd_prompt_canary_satisfied(receipts)
