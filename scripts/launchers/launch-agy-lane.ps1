@@ -85,6 +85,7 @@ $SessionId = "agy-cli-$HostTag-$ts-$rand"
 $SessDir = Join-Path $StateRoot $SessionId
 New-Item -ItemType Directory -Path $SessDir -Force | Out-Null
 
+$displayModel = if ($Model -and $Model.Trim() -ne "") { $Model } else { "agy-default" }
 $PromptFile = Join-Path $SessDir 'prompt.txt'
 $BashFile = Join-Path $SessDir 'run.sh'
 $LogFile = Join-Path $SessDir 'session.log'
@@ -97,7 +98,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # The transport fence below cannot stop the agent from invoking the interop
 # pipe by hand, which is the audited hang vector; the prompt must forbid it.
 $wslRule = "WSL EXECUTION RULE: This session runs inside WSL. Use native Linux tools (gh, git, python3) only. NEVER invoke powershell.exe or cmd.exe from this session: a powershell.exe -Command `"gh ...`" call hangs forever on the WSL-to-Windows pipe. Convert Windows paths with wslpath instead."
-[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $wslRule + "`nEvery commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: agy`"; RD exact-head review binds the author model from these trailers.`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
+[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $wslRule + "`nEvery commit message must end with the trailer lines `"Model: $displayModel`" and `"Agent-Id: antigravity`"; RD exact-head review binds the author model from these trailers.`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
 
 $wslWorkDir = Convert-ToWslPath $WorkDir
 $wslPromptFile = Convert-ToWslPath $PromptFile
@@ -174,7 +175,6 @@ if ($res.ReturnValue -ne 0) {
 }
 $procId = [int]$res.ProcessId
 $nowIso = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-$displayModel = if ($Model -and $Model.Trim() -ne "") { $Model } else { "agy-default" }
 
 $meta = [ordered]@{
     session_id = $SessionId

@@ -135,7 +135,10 @@ def test_launcher_uses_classifier_guarded_approval_mode() -> None:
     lane, while the excluded persistent / cross-session tools still apply."""
     text = _text()
     assert '[string]$ApprovalMode = "yolo"' in text
-    assert "--yolo --exclude-tools 'cron_create,loop_wakeup,send_message'" in text
+    # #5140 review: --yolo only when -ApprovalMode yolo; other modes reach the CLI.
+    assert "$ApprovalMode -eq 'yolo'" in text
+    assert "--approval-mode '$ApprovalMode'" in text
+    assert "$approvalFlag --exclude-tools 'cron_create,loop_wakeup,send_message'" in text
     assert "--exclude-tools 'cron_create,loop_wakeup,send_message'" in text
 
 

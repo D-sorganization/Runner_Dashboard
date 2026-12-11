@@ -94,7 +94,7 @@ $promptLines = @(
     "- One issue -> one non-draft PR targeting main, zero human reviewer requests. Never self-approve or self-arm a head you changed.",
     "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick #14276, RD#2657/#2880, or another session's worktree).",
     "- Clean up your temporary worktree after pushing your PR branch.",
-    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: ollama-cloud`"; RD exact-head review binds the author model from these trailers.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: qwen-ollama-cloud`"; RD exact-head review binds the author model from these trailers.",
     ""
 )
 $promptLines += @(
@@ -134,6 +134,9 @@ Set-Content -Path $watchdogFile -Value ($watchdogLines -join "`r`n") -Encoding U
 # tools survive every approval mode, so a one-shot lane can never schedule
 # wake-ups, outlive its session, or message other sessions. The identity
 # preflight in the runner still fails closed (exit 5) before the lane starts.
+# -ApprovalMode stays live (#5140 review): yolo emits --yolo, any other mode
+# reaches the CLI as --approval-mode '<mode>' instead of being silently ignored.
+$approvalFlag = if ($ApprovalMode -eq 'yolo') { '--yolo' } else { "--approval-mode '$ApprovalMode'" }
 $runnerLines = @(
     "param([string]`$RdSessionId)",
     "Set-Location -LiteralPath '$dir'",
@@ -168,9 +171,9 @@ $runnerLines = @(
     "    `$nodeCmd = Get-Command 'node.exe' -ErrorAction SilentlyContinue",
     "    `$qwenEntry = Join-Path `$env:APPDATA 'npm\node_modules\@qwen-code\qwen-code\cli-entry.js'",
     "    if (`$nodeCmd -and (Test-Path -LiteralPath `$qwenEntry)) {",
-    "        Get-Content -LiteralPath '$promptFile' -Raw | & `$nodeCmd.Source `$qwenEntry --auth-type openai --yolo --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
+    "        Get-Content -LiteralPath '$promptFile' -Raw | & `$nodeCmd.Source `$qwenEntry --auth-type openai $approvalFlag --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "    } else {",
-    "        Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai --yolo --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
+    "        Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai $approvalFlag --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "    }",
     "    `$rc = `$LASTEXITCODE",
     "} catch {",

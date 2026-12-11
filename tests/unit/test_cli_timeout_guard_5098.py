@@ -16,9 +16,9 @@ LAUNCHERS_DIR = Path(__file__).resolve().parents[2] / "scripts" / "launchers"
 BANNED_LANE_TOOLS = "cron_create,loop_wakeup,send_message"
 TRAILER_LAUNCHERS = {
     "launch-muse-lane.ps1": "muse",
-    "launch-agy-lane.ps1": "agy",
+    "launch-agy-lane.ps1": "antigravity",
     "launch-subq-lane.ps1": "subq",
-    "launch-ollama-cloud-lane.ps1": "ollama-cloud",
+    "launch-ollama-cloud-lane.ps1": "qwen-ollama-cloud",
     "launch-claude-api-lane.ps1": "claude",
 }
 
@@ -70,7 +70,10 @@ def test_ollama_lane_restores_yolo_beside_tool_exclusions() -> None:
     assert '[string]$MaxWallTime = "60m"' in text
     assert "[int]$MaxSessionTurns = 160" in text
     assert '[string]$ApprovalMode = "yolo"' in text
-    assert text.count(f"--yolo --exclude-tools '{BANNED_LANE_TOOLS}'") == 2
+    # --yolo only for the yolo mode; any other -ApprovalMode must reach the CLI.
+    assert "$ApprovalMode -eq 'yolo'" in text
+    assert "--approval-mode '$ApprovalMode'" in text
+    assert text.count(f"$approvalFlag --exclude-tools '{BANNED_LANE_TOOLS}'") == 2
     assert "[int]$InactivityGuardSec = 1200" in text
     assert "inactivity_guard_sec = $InactivityGuardSec" in text
     assert "watchdog.ps1" in text and "taskkill.exe /PID" in text
@@ -81,5 +84,26 @@ def test_named_launchers_stamp_model_and_agent_id_trailers() -> None:
     CLI lane prompt must order them."""
     for name, agent_id in TRAILER_LAUNCHERS.items():
         text = _read(name)
-        assert "Model: $Model" in text, f"{name} must order a Model commit trailer"
+        model_ref = "Model: $displayModel" if name == "launch-agy-lane.ps1" else "Model: $Model"
+        assert model_ref in text, f"{name} must order a Model commit trailer"
         assert f"Agent-Id: {agent_id}" in text, f"{name} must order Agent-Id: {agent_id}"
+
+
+def test_agy_lane_trailer_model_fallback_is_resolved_before_the_prompt() -> None:
+    """agy defaults $Model to "" (no --model flag); the prompt must not order
+    an empty Model trailer, so $displayModel is resolved before it is written."""
+    text = _read("launch-agy-lane.ps1")
+    assert '$displayModel = if ($Model -and $Model.Trim() -ne "") { $Model } else { "agy-default" }' in text
+    assert text.index("$displayModel = if") < text.index("Model: $displayModel")
+
+
+def test_agy_and_ollama_cloud_agent_ids_resolve_to_a_provider_family() -> None:
+    """Stamped ids must canonicalize onto PROVIDER_FAMILY keys, else review-arm
+    escalates unknown_author for these lanes (#5140 review)."""
+    from staff.review import PROVIDER_FAMILY, canonical_author_provider
+
+    assert canonical_author_provider("agy") == "antigravity"
+    assert canonical_author_provider("ollama-cloud") == "qwen"
+    assert canonical_author_provider("qwen-ollama-cloud") == "qwen"
+    for token in ("agy", "ollama-cloud", "qwen-ollama-cloud"):
+        assert canonical_author_provider(token) in PROVIDER_FAMILY
