@@ -623,6 +623,30 @@ def wip_gate_references(text: str) -> list[str]:
     return [tok for tok in _WIP_GATE_TOKENS if tok.lower() in lowered]
 
 
+_INSTALLED_SCAN_SKIP_SUFFIXES = frozenset({".pyc", ".pyo"})
+
+
+def installed_wip_gate_references(root: Path) -> dict[str, list[str]]:
+    """WIP-gate references in every live installed file under ``root``, keyed by relative path.
+
+    Scans the whole installed tree, not just the credential helper, so a gate wired into any
+    installed entry point is caught; byte-code caches and ``.bak`` backups are never executed.
+    """
+    found: dict[str, list[str]] = {}
+    for path in sorted(root.rglob("*")):
+        if not path.is_file() or "__pycache__" in path.parts:
+            continue
+        if path.suffix in _INSTALLED_SCAN_SKIP_SUFFIXES or ".bak" in path.name:
+            continue
+        try:
+            refs = wip_gate_references(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            continue
+        if refs:
+            found[path.relative_to(root).as_posix()] = refs
+    return found
+
+
 def test_guard_takeover_forbidden_with_no_free_slot_fails_closed_and_keeps_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -659,8 +683,25 @@ def test_repo_shipped_installed_fleet_gh_source_has_no_wip_gate_references() -> 
         assert refs == [], f"{path} references the WIP gate: {refs}"
 
 
+def test_installed_wip_gate_references_scans_every_live_installed_file(tmp_path: Path) -> None:
+    """Installed-path acceptance (#5113): the scan covers the whole installed tree, not one file.
+
+    A gate wired into the installed ``bin/gh`` shim (or any other installed entry point) must be
+    reported, while byte-code caches and timestamped ``.bak`` backups -- never executed -- are not.
+    """
+    (tmp_path / "gh_app_credential.py").write_text("def main() -> None: ...\n", encoding="utf-8")
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "bin" / "gh").write_text('#!/bin/sh\nexec python3 helper check_wip_gate "$@"\n', encoding="utf-8")
+    (tmp_path / "__pycache__").mkdir()
+    (tmp_path / "__pycache__" / "gh_app_credential.cpython-312.pyc").write_text("wip_gate", encoding="utf-8")
+    (tmp_path / "gh_app_credential.py.bak-2026-10-24").write_text("check_wip_gate", encoding="utf-8")
+    assert installed_wip_gate_references(tmp_path) == {"bin/gh": ["wip_gate", "WIP_GATE", "check_wip_gate"]}
+    (tmp_path / "bin" / "gh").write_text('#!/bin/sh\nexec gh "$@"\n', encoding="utf-8")
+    assert installed_wip_gate_references(tmp_path) == {}
+
+
 def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
-    """Installed-path acceptance (#5113): the deployed credential helper must not enforce the WIP gate.
+    """Installed-path acceptance (#5113): the deployed wrapper tree must not enforce the WIP gate.
 
     Runs only on a host that points ``FLEET_GH_INSTALL_DIR`` at an installed fleet-gh tree; the
     receipt (path + no WIP-gate references) is what a pre-enforcement cutover review records.
@@ -668,7 +709,8 @@ def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
     root = os.environ.get("FLEET_GH_INSTALL_DIR", "").strip()
     if not root:
         pytest.skip("FLEET_GH_INSTALL_DIR not set; installed-path verification runs on an install host")
-    helper = Path(root) / "gh_app_credential.py"
+    tree = Path(root)
+    helper = tree / "gh_app_credential.py"
     assert helper.is_file(), helper
-    refs = wip_gate_references(helper.read_text(encoding="utf-8", errors="replace"))
-    assert refs == [], f"installed wrapper {helper} references the WIP gate {refs}; enforcement is not advisory"
+    refs = installed_wip_gate_references(tree)
+    assert refs == {}, f"installed fleet-gh tree {tree} references the WIP gate {refs}; enforcement is not advisory"
