@@ -19,7 +19,7 @@ from staff.review import (
 pytestmark = pytest.mark.unit
 
 _BUILDERS = (build_review_prompt, build_exact_head_review_prompt, build_re_review_prompt)
-_FULL_SHA = "0123456789abcdef0123456789abcdef01234567"
+_FULL_SHA = "0123456789abcdef0123456789abcdef01234567"  # pragma: allowlist secret
 _DIFF = "--- a/backend/x.py\n+++ b/backend/x.py\n-old\n+new\n"
 
 
