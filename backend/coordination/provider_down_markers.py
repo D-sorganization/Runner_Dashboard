@@ -29,7 +29,7 @@ LANE_CHECKOUT_PROVIDER_CHAIN: tuple[str, ...] = (
     "qwen",
 )
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 
 
 @dataclass(frozen=True)
@@ -128,21 +128,23 @@ def _persist(markers: list[ProviderMarker]) -> None:
 def list_active_markers(*, now: float | None = None) -> list[dict[str, Any]]:
     """Active markers only; expires stale entries and rewrites state when pruning."""
     current = time.time() if now is None else float(now)
-    markers, _ok = _load_raw()
-    active = [m for m in markers if m.until > current]
-    if len(active) != len(markers):
-        _persist(active)
+    with _lock:
+        markers, _ok = _load_raw()
+        active = [m for m in markers if m.until > current]
+        if len(active) != len(markers):
+            _persist(active)
     return [m.to_dict() for m in active]
 
 
 def providers_marked_down(*, now: float | None = None) -> set[str]:
     current = time.time() if now is None else float(now)
-    markers, store_ok = _load_raw()
-    if not store_ok:
-        return set()
-    pruned = [m for m in markers if m.until > current]
-    if len(pruned) != len(markers):
-        _persist(pruned)
+    with _lock:
+        markers, store_ok = _load_raw()
+        if not store_ok:
+            return set()
+        pruned = [m for m in markers if m.until > current]
+        if len(pruned) != len(markers):
+            _persist(pruned)
     return {m.provider for m in pruned}
 
 
@@ -165,11 +167,12 @@ def set_marker(
     ts = time.time() if now is None else float(now)
     marker = ProviderMarker(provider=norm, kind=kind_norm, until=float(until), set_at=ts, reason=reason)
 
-    markers, _ = _load_raw()
-    current = ts
-    kept = [m for m in markers if m.until > current and not (m.provider == norm and m.kind == kind_norm)]
-    kept.append(marker)
-    _persist(kept)
+    with _lock:
+        markers, _ = _load_raw()
+        current = ts
+        kept = [m for m in markers if m.until > current and not (m.provider == norm and m.kind == kind_norm)]
+        kept.append(marker)
+        _persist(kept)
     return marker.to_dict()
 
 
@@ -181,9 +184,6 @@ def clear_marker(provider: str, kind: str | None = None) -> int:
     if kind_norm is not None and kind_norm not in MARKER_KINDS:
         raise ValueError(f"invalid marker kind {kind!r}")
 
-    markers, _ = _load_raw()
-    before = len(markers)
-
     def _keep(m: ProviderMarker) -> bool:
         if m.provider != norm:
             return True
@@ -191,9 +191,12 @@ def clear_marker(provider: str, kind: str | None = None) -> int:
             return False
         return m.kind != kind_norm
 
-    kept = [m for m in markers if _keep(m)]
-    if len(kept) != before:
-        _persist(kept)
+    with _lock:
+        markers, _ = _load_raw()
+        before = len(markers)
+        kept = [m for m in markers if _keep(m)]
+        if len(kept) != before:
+            _persist(kept)
     return before - len(kept)
 
 
@@ -202,23 +205,28 @@ def restore_prune_markers(
     now: float,
     provider_recovered: Callable[[str], bool],
 ) -> tuple[bool, list[dict[str, Any]], list[dict[str, Any]], int]:
-    """Drop expired markers and those whose provider has recovered (maintenance tick)."""
-    markers, store_ok = _load_raw()
-    if not store_ok:
-        return False, [], [], 0
-    cleared_expired: list[dict[str, Any]] = []
-    cleared_recovered: list[dict[str, Any]] = []
-    kept: list[ProviderMarker] = []
-    for marker in markers:
-        if marker.until <= now:
-            cleared_expired.append({**marker.to_dict(), "reason": "expired"})
-            continue
-        if provider_recovered(marker.provider):
-            cleared_recovered.append({**marker.to_dict(), "reason": "recovered"})
-            continue
-        kept.append(marker)
-    if cleared_expired or cleared_recovered:
-        _persist(kept)
+    """Drop expired markers and those whose provider has recovered (maintenance tick).
+
+    Pre: ``provider_recovered`` runs under the marker lock, so it must stay cheap
+    and must not call back into this module.
+    """
+    with _lock:
+        markers, store_ok = _load_raw()
+        if not store_ok:
+            return False, [], [], 0
+        cleared_expired: list[dict[str, Any]] = []
+        cleared_recovered: list[dict[str, Any]] = []
+        kept: list[ProviderMarker] = []
+        for marker in markers:
+            if marker.until <= now:
+                cleared_expired.append({**marker.to_dict(), "reason": "expired"})
+                continue
+            if provider_recovered(marker.provider):
+                cleared_recovered.append({**marker.to_dict(), "reason": "recovered"})
+                continue
+            kept.append(marker)
+        if cleared_expired or cleared_recovered:
+            _persist(kept)
     return store_ok, cleared_expired, cleared_recovered, len(kept)
 
 
