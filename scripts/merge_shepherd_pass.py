@@ -80,6 +80,9 @@ REPO_TIMEOUT_SEC = 90
 SCAN_TIMEOUT_SEC = 11 * 60
 PASS_TIMEOUT_SEC = 13 * 60
 
+#: The per-repo window verdict. A repo cut by it is retried once when the fleet budget allows.
+REPO_BUDGET_EXHAUSTED = "repo_scan_budget_exhausted"
+
 
 def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
     # The Linux fleet gh wrapper launches a child. Stop the whole process group on timeout.
@@ -195,20 +198,43 @@ def _run_guard_command(cmd: Sequence[str], *, deadline: float) -> subprocess.Com
 
 
 class ScanBudget:
-    """Share one deadline across all pages, enrichment and retries for a repo."""
+    """Share one deadline across all pages, enrichment and retries for a repo.
+
+    A repo cut by its own window is retried once when the fleet deadline still leaves
+    two windows: run 48751229943 lost Gasification_Model and UpstreamDrift at 90 s each
+    with ~370 s of the fleet budget unused, so the fixed split was starving big repos
+    while the pass stayed well inside :data:`SCAN_TIMEOUT_SEC`.
+    """
 
     def __init__(self, deadline: float) -> None:
         self.deadline = deadline
         self.repo = ""
         self.repo_deadline = deadline
+        self._repo_renewed = False
 
     def check(self) -> float:
         now = time.monotonic()
         if now >= self.deadline:
             raise OSError("fleet_scan_budget_exhausted")
         if now >= self.repo_deadline:
-            raise OSError("repo_scan_budget_exhausted")
+            raise OSError(REPO_BUDGET_EXHAUSTED)
         return min(self.deadline, self.repo_deadline) - now
+
+    def _renew_repo_deadline(self) -> bool:
+        """Grant one fresh per-repo window when the fleet budget can spare two.
+
+        Post: True only for a repo not yet renewed whose remaining fleet time still
+        holds two per-repo windows - this retry and at least one later repo. The
+        renewed deadline never passes the fleet deadline.
+        """
+        if self._repo_renewed:
+            return False
+        now = time.monotonic()
+        if self.deadline - now < 2 * REPO_TIMEOUT_SEC:
+            return False
+        self._repo_renewed = True
+        self.repo_deadline = min(self.deadline, now + REPO_TIMEOUT_SEC)
+        return True
 
     def run(self, cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
         return _run_command(cmd, timeout=min(REQUEST_TIMEOUT_SEC, self.check()))
@@ -221,11 +247,23 @@ class ScanBudget:
     def fetch(self, owner: str, name: str) -> Mapping[str, Any]:
         if self.repo != name:
             self.repo = name
+            self._repo_renewed = False
             self.repo_deadline = time.monotonic() + REPO_TIMEOUT_SEC
-        self.check()
-        payload = _graphql(owner, name, runner=self.run, sleep=self.sleep)
-        self.check()
-        return payload
+        while True:
+            try:
+                self.check()
+                payload = _graphql(owner, name, runner=self.run, sleep=self.sleep)
+                self.check()
+            except OSError as exc:
+                if str(exc) != REPO_BUDGET_EXHAUSTED or not self._renew_repo_deadline():
+                    raise
+                log.warning(
+                    "merge shepherd renewing %s/%s scan budget after its per-repo window expired",
+                    owner,
+                    name,
+                )
+                continue
+            return payload
 
 
 #: A command-runner seam: production uses :func:`_default_runner`, tests inject a stub.
