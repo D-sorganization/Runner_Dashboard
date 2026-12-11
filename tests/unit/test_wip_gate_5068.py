@@ -251,6 +251,9 @@ class _FakeGitHubServer:
         # Optional hook invoked (under the lock) just before a slot ref is updated, to simulate another
         # host re-targeting the slot in the interval between our listing read and our compare-and-swap.
         self.on_patch: object = None
+        # Optional hook invoked (under the lock) just before a ref create is applied, to
+        # simulate another host creating the same generation ref in the interval.
+        self.on_create: object = None
 
     def _descends_from(self, sha: str, ancestor: str) -> bool:
         """True when ``ancestor`` is reachable from ``sha`` through recorded commit parents."""
@@ -309,6 +312,8 @@ class _FakeGitHubServer:
             if path.endswith("/git/refs") and method == "POST":
                 with self.lock:  # atomic server-side ref creation: one winner only
                     ref = fields.get("ref", "")
+                    if self.on_create is not None:
+                        self.on_create(ref)  # type: ignore[operator]
                     if ref in self.refs:
                         return done("", 422, "Reference already exists")
                     self.refs[ref] = fields.get("sha", "")
@@ -350,7 +355,13 @@ def test_guard_multihost_contenders_only_one_wins_last_slot(monkeypatch: pytest.
 
 
 def _wrap_ref_failures(
-    server: _FakeGitHubServer, n_open: int, *, post_rc: int | None = None, post_err: str = "", patch_rc: int = 0
+    server: _FakeGitHubServer,
+    n_open: int,
+    *,
+    post_rc: int | None = None,
+    post_err: str = "",
+    patch_rc: int = 0,
+    gen_rc: int = 0,
 ):  # type: ignore[no-untyped-def]
     base = server.runner(n_open)
     seen: list[list[str]] = []
@@ -361,6 +372,8 @@ def _wrap_ref_failures(
             path = cmd[2]
             if post_rc is not None and path.endswith("/git/refs") and "POST" in cmd:
                 return subprocess.CompletedProcess(cmd, post_rc, "", post_err)
+            if gen_rc and path.endswith("/git/refs") and "POST" in cmd and any("-g-" in tok for tok in cmd):
+                return subprocess.CompletedProcess(cmd, gen_rc, "", "HTTP 403 Forbidden")
             if patch_rc and "/git/refs/" in path and "PATCH" in cmd:
                 return subprocess.CompletedProcess(cmd, patch_rc, "", "HTTP 403 Forbidden")
         return base(cmd, **kw)  # type: ignore[arg-type]
@@ -430,7 +443,7 @@ def test_guard_keeps_expired_slot_when_takeover_is_forbidden_and_claims_next_slo
         "expires_at": (now - timedelta(seconds=60)).isoformat(),
     }
     _seed_slot(server, 0, f"wip\n{json.dumps(payload)}")
-    run, _seen = _wrap_ref_failures(server, 0, patch_rc=403)
+    run, _seen = _wrap_ref_failures(server, 0, gen_rc=403)
     ok, _err = check_wip_gate(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
     )
@@ -451,15 +464,16 @@ def _expired_slot(server: _FakeGitHubServer, slot: int) -> None:
     )
 
 
-def test_guard_reclaims_expired_slot_by_fast_forward_takeover(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The happy path reclaims an expired slot in place: no ref is ever deleted."""
+def test_guard_reclaims_expired_slot_by_generation_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The happy path reclaims an expired slot by generation create: no ref is updated or deleted."""
     server = _FakeGitHubServer()
     _expired_slot(server, 0)
     ok, _err = check_wip_gate(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
     )
     assert ok
-    assert server.refs["refs/wip-gate-reservations/slot-0"] != "seed0"
+    assert server.refs["refs/wip-gate-reservations/slot-0"] == "seed0"
+    assert "refs/wip-gate-reservations/slot-0-g-seed0" in server.refs
     assert "refs/wip-gate-reservations/slot-1" not in server.refs
     assert server.deletes == []
 
@@ -467,9 +481,9 @@ def test_guard_reclaims_expired_slot_by_fast_forward_takeover(monkeypatch: pytes
 def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Interval acceptance (#5113): host B re-claims the expired slot between A's read and A's write.
+    """Interval acceptance (#5113): host B creates the generation ref between A's read and A's create.
 
-    A's compare-and-swap must lose, leaving B's reservation in place; A then falls back to another
+    A's create must lose, leaving B's reservation in place; A then falls back to another
     slot instead of handing slot 0 out a second time.
     """
     server = _FakeGitHubServer()
@@ -478,31 +492,33 @@ def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
     newer_sha = "newer-owner"
     server.commits[newer_sha] = _reservation_payload(created=now, expires=now + timedelta(seconds=180))
     server.parents[newer_sha] = None
+    gen_ref = "refs/wip-gate-reservations/slot-0-g-seed0"
 
     def host_b_takes_over(ref: str) -> None:
-        if ref == "refs/wip-gate-reservations/slot-0" and server.refs.get(ref) == "seed0":
+        if ref == gen_ref and ref not in server.refs:
             server.refs[ref] = newer_sha
 
-    server.on_patch = host_b_takes_over
+    server.on_create = host_b_takes_over
     ok, err = check_wip_gate(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
     )
     assert ok, err
-    assert server.refs["refs/wip-gate-reservations/slot-0"] == newer_sha
+    assert server.refs[gen_ref] == newer_sha
+    assert server.refs["refs/wip-gate-reservations/slot-0"] == "seed0"
     assert server.deletes == []
     assert "refs/wip-gate-reservations/slot-1" in server.refs
 
 
-def test_guard_expired_slot_takeover_patch_sends_explicit_force_false(
+def test_guard_expired_slot_takeover_creates_generation_ref_and_never_patches(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """CAS acceptance (#5113): the takeover PATCH must pin ``force=false`` explicitly.
+    """Live-probe acceptance (#5113): takeover must create, never PATCH in place.
 
-    The fast-forward compare-and-swap only protects a newer owner's reservation while
-    GitHub refuses non-fast-forward updates. Relying on the server default is silent:
-    a future edit adding ``force=true`` (or a default change) would overwrite the newer
-    owner without any test noticing. The fake honours ``force`` like GitHub, so this
-    test binds the interval guarantee to the explicit typed field the guard sends.
+    A live probe on 2026-12-11 proved GitHub's REST ref update accepts
+    non-fast-forward writes even with ``force=false``, so the former PATCH
+    compare-and-swap could silently overwrite a newer owner's reservation. The
+    takeover now creates one deterministic generation ref named from the expired
+    sha; this test pins that contract (exactly one such create, no PATCH at all).
     """
     server = _FakeGitHubServer()
     _expired_slot(server, 0)
@@ -517,13 +533,11 @@ def test_guard_expired_slot_takeover_patch_sends_explicit_force_false(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
     )
     assert ok, err
-    patches = [cmd for cmd in seen if "PATCH" in cmd and any("/git/refs/" in tok for tok in cmd)]
-    assert len(patches) == 1, patches
-    patch = patches[0]
-    assert "force=false" in patch, patch
-    assert "force=true" not in patch, patch
-    force_idx = patch.index("force=false")
-    assert patch[force_idx - 1] == "-F", patch
+    assert [cmd for cmd in seen if "PATCH" in cmd] == []
+    creates = [cmd for cmd in seen if "POST" in cmd and cmd[2].endswith("/git/refs")]
+    assert len(creates) == 1, creates
+    assert "ref=refs/wip-gate-reservations/slot-0-g-seed0" in creates[0], creates[0]
+    assert not any("force=true" in tok for cmd in seen for tok in cmd)
 
 
 def test_guard_multihost_takeover_of_expired_slot_only_one_wins(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -540,12 +554,12 @@ def test_guard_multihost_takeover_of_expired_slot_only_one_wins(monkeypatch: pyt
     assert sorted(ok for ok, _ in results) == [False, True], results
     now = datetime.now(UTC)
     live = 0
-    for slot in range(10):
-        message = server.commits[server.refs[f"refs/wip-gate-reservations/slot-{slot}"]]
-        payload = json.loads(message.splitlines()[-1])
+    for sha in server.refs.values():
+        payload = json.loads(server.commits[sha].splitlines()[-1])
         if datetime.fromisoformat(payload["expires_at"]) > now:
             live += 1
     assert live == 10
+    assert "refs/wip-gate-reservations/slot-9-g-seed9" in server.refs
     assert server.deletes == []
 
 
@@ -683,7 +697,7 @@ def installed_wip_gate_references(root: Path) -> dict[str, list[str]]:
 def test_guard_takeover_forbidden_with_no_free_slot_fails_closed_and_keeps_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Fail-closed acceptance (#5113): 9 live + 1 expired, takeover PATCH refused.
+    """Fail-closed acceptance (#5113): 9 live + 1 expired, takeover create refused.
 
     With no free slot to fall back to, the guard must refuse and leave the expired
     ref exactly as it was -- never delete it, never re-target it.
@@ -692,7 +706,7 @@ def test_guard_takeover_forbidden_with_no_free_slot_fails_closed_and_keeps_ref(
     for slot in range(9):
         _live_slot(server, slot)
     _expired_slot(server, 9)
-    run, _seen = _wrap_ref_failures(server, 0, patch_rc=403)
+    run, _seen = _wrap_ref_failures(server, 0, gen_rc=403)
     ok, err = check_wip_gate(
         ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
     )
