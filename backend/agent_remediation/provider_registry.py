@@ -675,6 +675,7 @@ PROVIDER_REGISTRY: tuple[ProviderEntry, ...] = (
         logs_prompts=True,
         trains_on_prompts=True,
         private_ok=False,
+        cloud_mutation_allowed=False,
         notes=(
             "Issue #5036 (Gate 0 WP1): schema row only — ships inert (no "
             "dispatch path yet; enabled=False, dispatch_mode='future'). The "
