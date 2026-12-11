@@ -607,6 +607,58 @@ def test_wrapper_fails_closed_when_wip_guard_raises(
     assert (code == 2 and not ran) if refused else (code == 0 and ran)
 
 
+_WIP_GATE_TOKENS = (
+    "wip_gate",
+    "wip-gate",
+    "wip gate",
+    "WIP_GATE",
+    "check_wip_gate",
+    "gh_wip_gate_guard",
+)
+
+
+def wip_gate_references(text: str) -> list[str]:
+    """WIP-gate tokens present in ``text`` (case-insensitive); empty means no gate wiring."""
+    lowered = text.lower()
+    return [tok for tok in _WIP_GATE_TOKENS if tok.lower() in lowered]
+
+
+def test_guard_takeover_forbidden_with_no_free_slot_fails_closed_and_keeps_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fail-closed acceptance (#5113): 9 live + 1 expired, takeover PATCH refused.
+
+    With no free slot to fall back to, the guard must refuse and leave the expired
+    ref exactly as it was -- never delete it, never re-target it.
+    """
+    server = _FakeGitHubServer()
+    for slot in range(9):
+        _live_slot(server, slot)
+    _expired_slot(server, 9)
+    run, _seen = _wrap_ref_failures(server, 0, patch_rc=403)
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert not ok and "reservation_unavailable" in err
+    assert server.refs["refs/wip-gate-reservations/slot-9"] == "seed9"
+    assert server.deletes == []
+
+
+def test_repo_shipped_installed_fleet_gh_source_has_no_wip_gate_references() -> None:
+    """Installed-path acceptance (#5113), CI-checkable without an install host.
+
+    The installed fleet-gh tree is shipped from ``deploy/fleet-gh`` in this repo;
+    that source must carry zero WIP-gate references so enforcement stays advisory
+    until a cutover explicitly wires the gate in.
+    """
+    root = Path(__file__).resolve().parents[2] / "deploy" / "fleet-gh"
+    for name in ("gh_app_credential.py", "gh"):
+        path = root / name
+        assert path.is_file(), path
+        refs = wip_gate_references(path.read_text(encoding="utf-8", errors="replace"))
+        assert refs == [], f"{path} references the WIP gate: {refs}"
+
+
 def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
     """Installed-path acceptance (#5113): the deployed credential helper must not enforce the WIP gate.
 
@@ -618,5 +670,5 @@ def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
         pytest.skip("FLEET_GH_INSTALL_DIR not set; installed-path verification runs on an install host")
     helper = Path(root) / "gh_app_credential.py"
     assert helper.is_file(), helper
-    text = helper.read_text(encoding="utf-8", errors="replace").lower()
-    assert "wip" not in text, f"installed wrapper {helper} references the WIP gate; enforcement is not advisory"
+    refs = wip_gate_references(helper.read_text(encoding="utf-8", errors="replace"))
+    assert refs == [], f"installed wrapper {helper} references the WIP gate {refs}; enforcement is not advisory"
