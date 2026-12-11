@@ -7,6 +7,8 @@ fail-closed on surface, evidence, and operator provenance.
 
 from __future__ import annotations
 
+from datetime import UTC
+
 import pytest
 
 from backend.rd_prompt_canary import (
@@ -84,6 +86,35 @@ def test_loader_reads_recorded_desktop_receipt(tmp_path) -> None:  # type: ignor
     path.write_text(json.dumps([DESKTOP_RECEIPT]), encoding="utf-8")
     assert load_rd_prompt_canary_receipts(path) == [DESKTOP_RECEIPT]
     assert is_recorded_rd_prompt_canary_satisfied(path)
+
+
+def test_future_dated_receipt_is_refused() -> None:
+    from datetime import datetime
+
+    future = {**DESKTOP_RECEIPT, "recorded_at": "2999-01-01T00:00:00Z"}
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(future)
+    assert not is_rd_prompt_canary_satisfied([future])
+
+    before = datetime(2026, 12, 10, 1, 0, 0, tzinfo=UTC)
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(dict(DESKTOP_RECEIPT), now=before)
+    at_receipt = datetime(2026, 12, 10, 1, 30, 0, tzinfo=UTC)
+    assert validate_rd_prompt_canary_receipt(dict(DESKTOP_RECEIPT), now=at_receipt).issue_ref == 4975
+
+
+def test_non_mapping_receipt_is_refused_and_skipped() -> None:
+    for junk in ["codex_desktop", 4975, None, ["codex_desktop"]]:
+        with pytest.raises(RdPromptCanaryRefusal):
+            validate_rd_prompt_canary_receipt(junk)  # type: ignore[arg-type]
+    assert not is_rd_prompt_canary_satisfied(["junk", 42, None])  # type: ignore[arg-type]
+    assert is_rd_prompt_canary_satisfied(["junk", dict(DESKTOP_RECEIPT)])  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_path", ["/etc/passwd", "C:\\secret.json", "../outside.json", "tests/../../outside.json"])
+def test_non_repo_relative_evidence_path_is_refused(bad_path: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "evidence_path": bad_path})
 
 
 def test_loader_missing_or_malformed_fails_closed(tmp_path) -> None:  # type: ignore[no-untyped-def]
