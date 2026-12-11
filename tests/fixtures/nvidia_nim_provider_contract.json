@@ -1,0 +1,32 @@
+{
+  "schema_version": "1.1.0",
+  "dashboard_id": "nvidia_nim_api",
+  "conductor_id": "nvidia-nim-api",
+  "label": "NVIDIA NIM API (free tier)",
+  "execution_mode": "remote_session",
+  "dispatch_mode": "future",
+  "auth_mode": "api_key",
+  "resource": "runner",
+  "capabilities": ["ci_fix", "code_edit", "doc", "refactor", "test_fix"],
+  "cost_per_task": 0.0,
+  "max_concurrency": 1,
+  "models": [
+    "deepseek-ai/deepseek-v3.1",
+    "meta/llama-3.1-405b-instruct",
+    "meta/llama-3.3-70b-instruct"
+  ],
+  "required_env": ["NVIDIA_API_KEY"],
+  "setup_hint": "Set NVIDIA_API_KEY in the runner-dashboard env; free-tier account only",
+  "enabled": false,
+  "cloud_mutation_allowed": false,
+  "remote": true,
+  "editable": false,
+  "experimental": false,
+  "rpm_cap": 40,
+  "off_peak_windows": [[0, 6]],
+  "min_wall_time_seconds": 120,
+  "min_turns": 2,
+  "logs_prompts": true,
+  "trains_on_prompts": true,
+  "private_ok": false
+}
