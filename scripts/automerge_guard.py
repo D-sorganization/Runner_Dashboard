@@ -215,6 +215,10 @@ class HoldVerdict:
     #: when this login is the dequeuer's own (#4972); another reviewer's PASS
     #: leaves the reviewer's veto standing.
     pass_author_login: str = ""
+    #: Latest independent PASS pinned to a previous head the PR actually had,
+    #: set only when no PASS covers the current head (#5126). A synchronize
+    #: pushed past that approval, so an arm granted on it is stale.
+    stale_pass_head_sha: str = ""
 
     def describe(self) -> str:
         if not self.held:
@@ -609,7 +613,7 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
 
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
-) -> tuple[list[str], str, str, str, str]:
+) -> tuple[list[str], str, str, str, str, str]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
     Both verdict surfaces are read, the same set the review-arm hub binds on
@@ -619,8 +623,10 @@ def _independent_review_state(
     rejected ones (#4802).
 
     Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at,
-    pass_author_login)``. ``pass_head_sha`` is the PR head when the latest
-    independent verdict at that head is PASS, else empty. ``approval_link`` is the
+    pass_author_login, stale_pass_head_sha)``. ``pass_head_sha`` is the PR head when the latest
+    independent verdict at that head is PASS, else empty; ``stale_pass_head_sha``
+    is the latest independent PASS pinned to a previous head in the PR history
+    while the current head has none (#5126). ``approval_link`` is the
     GitHub html_url of the approval comment; ``pass_created_at`` is that PASS row's
     UTC stamp — the evidence the #4831 stale-dequeue supersession is measured
     against (#4831) — and ``pass_author_login`` names who filed it, which #4972
@@ -640,9 +646,9 @@ def _independent_review_state(
         review_rows = _pr_reviews(run, repo, pr)
         messages = _commit_messages(run, repo, pr)
     except IncompleteCommentHistory as exc:
-        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", ""
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], "", "", "", ""
+        return ["independent exact-head review state is unreadable"], "", "", "", "", ""
     try:
         commit_shas = _commit_shas(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -669,13 +675,76 @@ def _independent_review_state(
         reviews, head_sha=pull.head_sha, author_model=author_model, author_login=pull.author_login
     )
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
+    stale_pass = (
+        ""
+        if accepted
+        else _stale_pass_head_sha(
+            reviews,
+            head_sha=pull.head_sha,
+            author_model=author_model,
+            author_login=pull.author_login,
+            known_shas=known_shas,
+        )
+    )
     return (
         reasons,
         pull.head_sha if accepted else "",
         approval_link if accepted else "",
         winner.created_at if accepted and winner is not None else "",
         winner.reviewer_login if accepted and winner is not None else "",
+        stale_pass,
     )
+
+
+def _stale_pass_head_sha(
+    reviews: Sequence[Any],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str,
+    known_shas: Sequence[str],
+) -> str:
+    """Latest independent PASS pinned to a previous head, or ``""`` (#5126).
+
+    A PASS pinned to a SHA the PR never had cannot prove a synchronize moved
+    the head, so history must name the recorded SHA (``known_shas``) before
+    this reports stale; without history the answer stays empty.
+    """
+    if not head_sha or not known_shas:
+        return ""
+    _repo_root_on_path()
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        ACCEPT_VERDICT,
+        head_sha_matches,
+        non_author_pass_for_unknown_author,
+        normalize_model_token,
+        reviewer_is_same_provider_lane,
+        verdict_is_independent,
+    )
+
+    current = normalize_model_token(head_sha)
+    previous = [s for s in known_shas if normalize_model_token(s) not in {"", current}]
+    if not previous:
+        return ""
+    candidates = []
+    for row in reviews:
+        if row.verdict != ACCEPT_VERDICT or not row.head_sha:
+            continue
+        if head_sha_matches(row.head_sha, head_sha, known_shas=known_shas):
+            continue
+        if not any(head_sha_matches(row.head_sha, prior, known_shas=known_shas) for prior in previous):
+            continue
+        if author_model:
+            eligible = verdict_is_independent(row, author_model) and not reviewer_is_same_provider_lane(
+                row.reviewer_login, author_model
+            )
+        else:
+            eligible = non_author_pass_for_unknown_author(row, author_login)
+        if eligible:
+            candidates.append(row)
+    if not candidates:
+        return ""
+    return str(max(candidates, key=lambda row: row.created_at or "").head_sha)
 
 
 def _conflicting_verdict_reasons(reviews: Sequence[Any], head_sha: str) -> list[str]:
@@ -923,6 +992,16 @@ def _disarm_auto_merge(
     return False
 
 
+def _stale_approval_reason(verdict: HoldVerdict) -> str:
+    """Why an armed PR's approval is stale after a synchronize, or ``""`` (#5126)."""
+    if not verdict.head_sha or verdict.pass_head_sha or not verdict.stale_pass_head_sha:
+        return ""
+    return (
+        f"stale exact-head approval at {verdict.stale_pass_head_sha}: "
+        f"head synchronized to {verdict.head_sha} with no independent PASS at the new head (#5126)"
+    )
+
+
 def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -> HoldVerdict:
     """Re-check holds on an already-armed PR; disarm when a hold applies (#4315).
 
@@ -931,15 +1010,50 @@ def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -
     merge-queue entry and verifies it left (#4746). The marker comment is posted
     only for a disarm that was verified, so a PR still sitting in the queue never
     collects a note telling the next pass that its hold is gone.
+
+    A not-held PR can still carry a stale arm: a synchronize pushed past the
+    head its PASS approved, and GitHub keeps the arm (#5126). When the PR is
+    armed or queued and its only PASS is pinned to a previous head, disarm it
+    and report that stale approval as the hold.
     """
     run = runner or _default_runner
     verdict = evaluate_hold(repo, pr, runner=run)
+    reason = _stale_approval_reason(verdict)
+    if reason:
+        disposition = read_merge_disposition(repo, pr, runner=run)
+        if not disposition_cleared(disposition):
+            stale = (
+                replace(verdict, reasons=(reason, *verdict.reasons))
+                if verdict.held
+                else replace(
+                    verdict,
+                    held=True,
+                    reasons=(reason,),
+                    pass_head_sha="",
+                    approval_link="",
+                    pass_created_at="",
+                    pass_author_login="",
+                )
+            )
+            if _disarm_auto_merge(repo, pr, run, queue_expected=disposition.in_merge_queue, reason=reason):
+                _mark_guard_disarm(repo, pr, reason, run)
+            return stale
     if not verdict.held:
         return verdict
     queued = read_merge_disposition(repo, pr, runner=run).in_merge_queue
     if _disarm_auto_merge(repo, pr, run, queue_expected=queued, reason=verdict.describe()):
         _mark_guard_disarm(repo, pr, verdict.describe(), run)
     return verdict
+
+
+def disarm_if_stale_head(repo: str, pr: int, *, runner: CommandRunner | None = None) -> HoldVerdict:
+    """Synchronize hook (#5126): disarm a stale arm left by a head move.
+
+    Same disarm path as :func:`disarm_if_held`, named for the
+    ``pull_request: synchronize`` callers that must revoke an arm granted on
+    a previous head before the new head merges unreviewed.
+    """
+    return disarm_if_held(repo, pr, runner=runner)
 
 
 _MERGE_QUEUE_EVENTS_JQ = (
@@ -1091,6 +1205,7 @@ def _verdict_from(
     approval_link: str = "",
     pass_created_at: str = "",
     pass_author_login: str = "",
+    stale_pass_head_sha: str = "",
 ) -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
@@ -1108,6 +1223,7 @@ def _verdict_from(
         approval_link="" if reasons else approval_link,
         pass_created_at="" if reasons else pass_created_at,
         pass_author_login="" if reasons else pass_author_login,
+        stale_pass_head_sha=stale_pass_head_sha,
     )
 
 
@@ -1172,15 +1288,22 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
             reasons.append("PR is a draft (mark ready first)")
         reasons += _disarm_reasons(run, repo, pr, pull.head_sha, pull.comment_count)
         reasons += _deletion_reasons(run, repo, pr, pull)
-        review_reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login = _independent_review_state(
-            run, repo, pr, pull
-        )
+        (
+            review_reasons,
+            pass_head_sha,
+            approval_link,
+            pass_created_at,
+            pass_author_login,
+            stale_pass_head_sha,
+        ) = _independent_review_state(run, repo, pr, pull)
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError) as exc:
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
-    return _verdict_from(raw, pull, reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login)
+    return _verdict_from(
+        raw, pull, reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login, stale_pass_head_sha
+    )
 
 
 def _deletions_acknowledged(lowered_labels: set[str], body: str) -> bool:
@@ -2274,6 +2397,13 @@ def _arm_cli(
     return 1
 
 
+def _disarm_cli(repo: str, pr: int, *, stale: bool, runner_kwargs: dict[str, Any]) -> int:
+    """Run a disarm CLI flag and report the verdict as the exit code."""
+    verdict = (disarm_if_stale_head if stale else disarm_if_held)(repo, pr, **runner_kwargs)
+    _emit(f"{repo}#{pr}: {verdict.describe()}")
+    return 1 if verdict.held else 0
+
+
 def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = None) -> int:
     """CLI: ``automerge_guard.py <owner/repo> <pr> [--arm] [--strategy squash]``.
 
@@ -2330,6 +2460,11 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
         action="store_true",
         help="disarm an already-armed PR when a hold applies (author-bot safety path)",
     )
+    parser.add_argument(
+        "--disarm-if-stale-head",
+        action="store_true",
+        help="disarm an already-armed PR whose PASS is pinned to a previous head (#5126 synchronize hook)",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -2357,10 +2492,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
             **runner_kwargs,
         )
 
-    if args.disarm_if_held:
-        verdict = disarm_if_held(args.repo, args.pr, **runner_kwargs)
-        _emit(f"{args.repo}#{args.pr}: {verdict.describe()}")
-        return 1 if verdict.held else 0
+    if args.disarm_if_stale_head or args.disarm_if_held:
+        return _disarm_cli(args.repo, args.pr, stale=args.disarm_if_stale_head, runner_kwargs=runner_kwargs)
     verdict = evaluate_hold(args.repo, args.pr, **runner_kwargs)
     gate = "" if verdict.held else pass_gate_block_reason(args.repo, verdict)
     if gate:
