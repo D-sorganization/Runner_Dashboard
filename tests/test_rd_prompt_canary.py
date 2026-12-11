@@ -10,8 +10,11 @@ from __future__ import annotations
 import pytest
 
 from backend.rd_prompt_canary import (
+    RECORDED_CANARY_PATH,
     RdPromptCanaryRefusal,
     is_rd_prompt_canary_satisfied,
+    is_recorded_rd_prompt_canary_satisfied,
+    load_rd_prompt_canary_receipts,
     validate_rd_prompt_canary_receipt,
 )
 
@@ -52,3 +55,51 @@ def test_receipt_for_wrong_issue_is_refused() -> None:
     wrong = {**DESKTOP_RECEIPT, "issue_ref": 4969}
     with pytest.raises(RdPromptCanaryRefusal):
         validate_rd_prompt_canary_receipt(wrong)
+
+
+@pytest.mark.parametrize("bad_ref", [4975.0, True, "4975", None])
+def test_non_int_issue_ref_is_refused(bad_ref: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "issue_ref": bad_ref})
+
+
+@pytest.mark.parametrize("bad_at", ["banana", "2026-12-10", "2026-12-10T01:30:00", "2026-12-10 01:30:00Z"])
+def test_unparseable_or_naive_recorded_at_is_refused(bad_at: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "recorded_at": bad_at})
+
+
+def test_recorded_fixture_exists_and_does_not_yet_satisfy() -> None:
+    # No native Desktop run has been recorded yet; the fixture must exist
+    # so the canary state is explicit, and it must not claim satisfaction.
+    assert RECORDED_CANARY_PATH.is_file()
+    assert load_rd_prompt_canary_receipts() == []
+    assert not is_recorded_rd_prompt_canary_satisfied()
+
+
+def test_loader_reads_recorded_desktop_receipt(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    import json
+
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps([DESKTOP_RECEIPT]), encoding="utf-8")
+    assert load_rd_prompt_canary_receipts(path) == [DESKTOP_RECEIPT]
+    assert is_recorded_rd_prompt_canary_satisfied(path)
+
+
+def test_loader_missing_or_malformed_fails_closed(tmp_path) -> None:  # type: ignore[no-untyped-def]
+    missing = tmp_path / "missing.json"
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(missing)
+    assert not is_recorded_rd_prompt_canary_satisfied(missing)
+
+    malformed = tmp_path / "bad.json"
+    malformed.write_text("{not json", encoding="utf-8")
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(malformed)
+    assert not is_recorded_rd_prompt_canary_satisfied(malformed)
+
+    wrong_shape = tmp_path / "shape.json"
+    wrong_shape.write_text('{"receipts": {}}', encoding="utf-8")
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(wrong_shape)
+    assert not is_recorded_rd_prompt_canary_satisfied(wrong_shape)
