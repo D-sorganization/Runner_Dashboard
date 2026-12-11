@@ -85,9 +85,27 @@ class ReviewPrompt:
         return f"{self.system}\n\n{self.user}"
 
 
+_HEAD_SHA_RE = re.compile(r"[0-9a-f]{7,64}")
+
+
+def _bind_head_sha(head_sha: str) -> str:
+    """Canonical exact-head binding for a review prompt (#4888, #4251).
+
+    Pre: ``head_sha`` is a hex SHA or unique short prefix (7-64 chars).
+    Post: the stripped, lowercased SHA; anything else (empty, a branch
+    name, non-hex, over-long) raises ``ValueError`` so a verdict can
+    never be rendered against an unbound or moved revision.
+    """
+    normalized = (head_sha or "").strip().lower()
+    if not _HEAD_SHA_RE.fullmatch(normalized):
+        raise ValueError("head_sha must be a 7-64 character hex SHA bound at dispatch time")
+    return normalized
+
+
 def _review_user(*, pr: int, repo: str, head_sha: str, diff: str, file_paths: Iterable[str]) -> str:
+    bound_sha = _bind_head_sha(head_sha)
     files = "\n".join(f"- {path}" for path in file_paths) or "- (diff only)"
-    return f"PR #{pr} in {repo}\nhead_sha: {head_sha}\nchanged files:\n{files}\n\ndiff:\n{diff}"
+    return f"PR #{pr} in {repo}\nhead_sha: {bound_sha}\nchanged files:\n{files}\n\ndiff:\n{diff}"
 
 
 def build_review_prompt(
