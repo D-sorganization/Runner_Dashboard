@@ -14,6 +14,7 @@ MINT_FAILURE_EXIT = 3
 MINT_FAILURE_MESSAGE = "fleet App token mint failed; refusing to fall back to personal auth"
 
 _TOKEN_KEYS = ("GH_TOKEN", "GITHUB_TOKEN")
+_INHERITED_APP_TOKEN_KEY = "FLEET_GH_APP_TOKEN"
 
 
 class FleetGhMintError(RuntimeError):
@@ -96,20 +97,25 @@ def mint_fleet_app_token(base_env: Mapping[str, str] | None = None) -> str:
 def apply_fleet_app_token(env: dict[str, str]) -> dict[str, str]:
     """Scrub inherited tokens and set only the fleet App installation token.
 
-    Pre: ``env`` may carry a fresh GitHub App installation token (``ghs_...``),
-    e.g. minted by ``actions/create-github-app-token`` for a workflow step.
+    Pre: ``env`` may carry a workflow-minted GitHub App installation token
+    (``ghs_...``) under ``FLEET_GH_APP_TOKEN``, e.g. from
+    ``actions/create-github-app-token`` for a step that opts in explicitly.
     Post: that token is kept verbatim under both token keys and no re-mint is
-    attempted; any other inherited token is scrubbed and a fresh fleet App
-    token is minted, failing closed when minting fails. Preserving ``ghs_``
-    keeps CI on the token the workflow scoped for it instead of depending on
-    the node's env-file refresh, whose failure reddened main (run 48726466914).
+    attempted; any other inherited token - including the default Actions
+    ``GITHUB_TOKEN``, which is also ``ghs_`` - is scrubbed and a fresh fleet
+    App token is minted, failing closed when minting fails. The explicit
+    opt-in keeps CI on the token the workflow scoped for it instead of
+    depending on the node's env-file refresh, whose failure reddened main
+    (run 48726466914), without silently downgrading every other step to
+    ``github-actions[bot]``.
     """
-    existing = (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
+    inherited_app = (env.get(_INHERITED_APP_TOKEN_KEY) or "").strip()
     cleaned = scrub_personal_github_tokens(env)
-    if existing.startswith("ghs_"):
-        cleaned["GH_TOKEN"] = existing
-        cleaned["GITHUB_TOKEN"] = existing
+    if inherited_app.startswith("ghs_"):
+        cleaned["GH_TOKEN"] = inherited_app
+        cleaned["GITHUB_TOKEN"] = inherited_app
         return cleaned
+    cleaned.pop(_INHERITED_APP_TOKEN_KEY, None)
     token = mint_fleet_app_token(cleaned)
     cleaned["GH_TOKEN"] = token
     cleaned["GITHUB_TOKEN"] = token

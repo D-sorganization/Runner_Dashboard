@@ -66,19 +66,51 @@ def test_apply_fleet_app_token_never_falls_back_to_personal_gh_token(gh_app: Any
 
 
 @pytest.mark.unit
-def test_apply_fleet_app_token_preserves_inherited_installation_token(gh_app: Any) -> None:
-    """A workflow-minted ``ghs_`` token is used as-is, not discarded for a re-mint.
+def test_apply_fleet_app_token_preserves_explicit_inherited_app_token(gh_app: Any) -> None:
+    """An explicitly opted-in workflow-minted ``ghs_`` token is used as-is.
 
     Regression (run 48726466914): merge-shepherd.yml mints a fleet App token via
     create-github-app-token, but the node fleet-gh wrapper scrubbed it and re-minted
     via the runner's env file; when that refresh failed every repo scan failed with
     ``gh_app_credential: required App token refresh failed`` and main went red.
     """
-    inherited = {"PATH": "/bin", "GH_TOKEN": _FAKE_GHS, "GITHUB_TOKEN": _FAKE_GHP}
+    inherited = {
+        "PATH": "/bin",
+        "FLEET_GH_APP_TOKEN": _FAKE_GHS,
+        "GH_TOKEN": _FAKE_GHS,
+        "GITHUB_TOKEN": _FAKE_GHP,
+    }
     with patch.object(gh_app, "mint_fleet_app_token", side_effect=gh_app.FleetGhMintError(_MINT_ERR)):
         env = gh_app.apply_fleet_app_token(dict(inherited))
     assert env["GH_TOKEN"] == _FAKE_GHS
     assert env["GITHUB_TOKEN"] == _FAKE_GHS
+
+
+@pytest.mark.unit
+def test_apply_fleet_app_token_remints_plain_inherited_ghs_token(gh_app: Any) -> None:
+    """Without the opt-in, an inherited ``ghs_`` token is still scrubbed and re-minted.
+
+    Every Actions ``GITHUB_TOKEN`` is also ``ghs_``; preserving those would silently
+    downgrade workflow steps to the default ``github-actions[bot]`` identity.
+    """
+    minted = "ghs_" + "M" * 40 + "_minted"
+    inherited = {"PATH": "/bin", "GH_TOKEN": _FAKE_GHS, "GITHUB_TOKEN": _FAKE_GHS}
+    with patch.object(gh_app, "mint_fleet_app_token", return_value=minted) as mint:
+        env = gh_app.apply_fleet_app_token(dict(inherited))
+    mint.assert_called_once()
+    assert env["GH_TOKEN"] == minted
+    assert env["GITHUB_TOKEN"] == minted
+
+
+@pytest.mark.unit
+def test_apply_fleet_app_token_ignores_non_installation_opt_in_token(gh_app: Any) -> None:
+    """The opt-in variable cannot smuggle a personal token past the scrub."""
+    minted = "ghs_" + "M" * 40 + "_minted"
+    inherited = {"PATH": "/bin", "FLEET_GH_APP_TOKEN": _FAKE_GHP, "GH_TOKEN": _FAKE_GHP}
+    with patch.object(gh_app, "mint_fleet_app_token", return_value=minted):
+        env = gh_app.apply_fleet_app_token(dict(inherited))
+    assert env["GH_TOKEN"] == minted
+    assert _FAKE_GHP not in env.values()
 
 
 @pytest.mark.unit
