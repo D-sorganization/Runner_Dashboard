@@ -11,8 +11,8 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
-from pathlib import Path
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 CANARY_ISSUE_REF = 4975
@@ -42,13 +42,19 @@ def _require_text(receipt: Mapping[str, Any], field: str) -> str:
 
 def validate_rd_prompt_canary_receipt(
     receipt: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
 ) -> RdPromptCanaryReceipt:
     """Return the validated receipt or raise ``RdPromptCanaryRefusal``.
 
     Preconditions enforced fail-closed: the surface is exactly the
     native Desktop surface, the receipt is bound to #4975, and
     operator / recorded_at / evidence_path provenance is present.
+    A receipt recorded after ``now`` (default: current UTC time)
+    cannot describe a run that has happened, so it is refused.
     """
+    if not isinstance(receipt, Mapping):
+        raise RdPromptCanaryRefusal(f"canary receipt is not a mapping: {type(receipt).__name__}")
     surface = _require_text(receipt, "surface")
     if surface != DESKTOP_SURFACE:
         raise RdPromptCanaryRefusal(f"canary receipt surface {surface!r} is not the native {DESKTOP_SURFACE!r} surface")
@@ -56,17 +62,22 @@ def validate_rd_prompt_canary_receipt(
     if type(issue_ref) is not int or issue_ref != CANARY_ISSUE_REF:
         raise RdPromptCanaryRefusal(f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}")
     recorded_at = _require_text(receipt, "recorded_at")
-    _require_aware_timestamp(recorded_at)
+    recorded_dt = _require_aware_timestamp(recorded_at)
+    current = datetime.now(UTC) if now is None else now
+    if current.tzinfo is None:
+        raise RdPromptCanaryRefusal("canary validation now has no timezone")
+    if recorded_dt > current:
+        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {recorded_at!r} is in the future")
     return RdPromptCanaryReceipt(
         surface=surface,
         issue_ref=issue_ref,
         operator=_require_text(receipt, "operator"),
         recorded_at=recorded_at,
-        evidence_path=_require_text(receipt, "evidence_path"),
+        evidence_path=_require_repo_relative_evidence_path(receipt),
     )
 
 
-def _require_aware_timestamp(value: str) -> None:
+def _require_aware_timestamp(value: str) -> datetime:
     if "T" not in value:
         raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not an ISO-8601 datetime")
     try:
@@ -75,13 +86,26 @@ def _require_aware_timestamp(value: str) -> None:
         raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not ISO-8601") from exc
     if parsed.tzinfo is None:
         raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} has no timezone")
+    return parsed
 
 
-def is_rd_prompt_canary_satisfied(receipts: Iterable[Mapping[str, Any]]) -> bool:
+def _require_repo_relative_evidence_path(receipt: Mapping[str, Any]) -> str:
+    value = _require_text(receipt, "evidence_path")
+    for pure in (PurePosixPath(value), PureWindowsPath(value)):
+        if pure.is_absolute() or ".." in pure.parts:
+            raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
+    return value
+
+
+def is_rd_prompt_canary_satisfied(
+    receipts: Iterable[Mapping[str, Any]],
+    *,
+    now: datetime | None = None,
+) -> bool:
     """True only when at least one receipt passes Desktop validation."""
     for receipt in receipts:
         try:
-            validate_rd_prompt_canary_receipt(receipt)
+            validate_rd_prompt_canary_receipt(receipt, now=now)
         except RdPromptCanaryRefusal:
             continue
         return True
