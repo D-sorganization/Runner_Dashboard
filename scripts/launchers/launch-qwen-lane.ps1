@@ -29,6 +29,9 @@ if ($ValidateConfig) {
     if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
+. "$PSScriptRoot\lane-provider-state.ps1"
+Stop-LaneIfProviderDown -Provider 'qwen'
+
 $HostName = $env:COMPUTERNAME.ToLower()
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
 if (-not (Test-Path $StateRoot)) { New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null }
