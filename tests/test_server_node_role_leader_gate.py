@@ -1,6 +1,6 @@
 """Issue #5138: a ``MACHINE_ROLE=node`` host must not run leader election.
 
-On Brick (``MACHINE_ROLE=node``) startup acquired the leader lock, because
+On a node host such as node-b (``MACHINE_ROLE=node``) startup acquired the leader lock, because
 nothing else on that machine held it, and then started the hub-only loops
 (runner audit, Linear sync, staff scheduler). Those loops shell out to
 ``check_agent_claim`` and the ``gh`` wrapper (``pwsh mint-gh-token.ps1``),
