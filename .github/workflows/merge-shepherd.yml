@@ -61,6 +61,9 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.general-token.outputs.token }}
           GITHUB_TOKEN: ${{ steps.general-token.outputs.token }}
+          # Explicit opt-in: the fleet-gh wrapper keeps this workflow-minted App
+          # token instead of re-minting from the node env file (#5133).
+          FLEET_GH_APP_TOKEN: ${{ steps.general-token.outputs.token }}
           RUNNER_DASHBOARD_URL: ${{ secrets.RUNNER_DASHBOARD_URL }}
           HUB_FLEET_TOKEN: ${{ secrets.HUB_FLEET_TOKEN }}
           MERGE_SHEPHERD_HUB_HOLDS: required
