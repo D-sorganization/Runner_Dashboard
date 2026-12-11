@@ -406,9 +406,10 @@ def test_deceptive_login_does_not_lift_a_manual_dequeue() -> None:
         assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
-def test_exact_barb_bot_login_lifts_a_manual_dequeue() -> None:
-    _, released = _plan([_manual_retry_node(83, "openbotgit[bot]")])
-    assert released == []
+def test_openbotgit_login_no_longer_lifts_a_manual_dequeue() -> None:
+    """FC-021 (#5147): openbotgit awaits allowlist disposition and fails closed."""
+    _, disarms = _plan([_manual_retry_node(83, "openbotgit[bot]")], pass_at=PASS_BEFORE_DEQUEUE)
+    assert [action.detail for action in disarms] == ["manual_dequeue"]
 
 
 def test_truncated_timeline_fails_closed_when_the_manual_dequeue_is_off_the_page() -> None:

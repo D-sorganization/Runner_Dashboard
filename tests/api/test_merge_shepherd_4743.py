@@ -121,7 +121,7 @@ def test_open_prs_query_node_count_within_limit() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Fix 3: d-sorggeneralagent[bot] reviews must be accepted as independent
+# Fix 3: d-sorggeneralagent[bot] names no independent vendor family (#5147)
 # ---------------------------------------------------------------------------
 
 _SHA = "b" * 40
@@ -136,17 +136,14 @@ def _comment(reviewer_login: str, verdict: str = "PASS") -> dict:
     }
 
 
-def test_general_agent_review_accepted_when_independent() -> None:
-    """d-sorggeneralagent[bot] reviewing a d-sorgcodexagent[bot]-authored PR must count."""
+def test_general_agent_review_is_not_an_independent_approval() -> None:
+    """FC-021 (#5147): the shared fleet App names no family and cannot approve independently."""
     passes = collect_review_passes_from_comments(
         [_comment("d-sorggeneralagent[bot]")],
         pr=7,
         author_login="d-sorgcodexagent[bot]",
     )
-    assert len(passes) >= 1, (
-        "d-sorggeneralagent[bot] review was dropped — _login_provider must resolve its provider family"
-    )
-    assert passes[0].verdict == "approve"
+    assert passes == ()
 
 
 def test_general_agent_review_rejected_when_same_family() -> None:
