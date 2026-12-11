@@ -9,19 +9,22 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "subq-savant-1.4",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [string]$MaxWallTime = "30m",
-    [int]$MaxSessionTurns = 100
+    [string]$MaxWallTime = "60m",
+    [int]$MaxSessionTurns = 160,
+    [int]$InactivityGuardSec = 1200
 )
 $ErrorActionPreference = 'Stop'
 
-# Enforce >= 1800s (30m) wall-time floor to prevent premature exit 55 aborts
+# Enforce >= 3600s (60m) wall-time floor to prevent premature exit 55 aborts (#5098)
+$wallSecs = 3600
 if ($MaxWallTime -match '^(\d+)([smh])?$') {
     $val = [int]$Matches[1]
     $unit = if ($Matches[2]) { $Matches[2] } else { 's' }
     $secs = switch ($unit) { 'h' { $val * 3600 } 'm' { $val * 60 } default { $val } }
-    if ($secs -lt 1800) { $MaxWallTime = '30m' }
+    if ($secs -lt 3600) { $MaxWallTime = '60m'; $secs = 3600 }
+    $wallSecs = $secs
 }
-if ($MaxSessionTurns -lt 80) { $MaxSessionTurns = 80 }
+if ($MaxSessionTurns -lt 160) { $MaxSessionTurns = 160 }
 
 $HostName = $env:COMPUTERNAME.ToLower()
 $StateRoot = Join-Path $env:USERPROFILE '.rd-sessions'
@@ -46,7 +49,30 @@ New-Item -ItemType Directory -Path $dir -Force | Out-Null
 
 $promptFile = Join-Path $dir 'prompt.txt'
 $logFile = Join-Path $dir 'session.log'
-Set-Content -Path $promptFile -Value $Focus -Encoding UTF8
+$trailerRule = "Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: subq`"; RD exact-head review binds the author model from these trailers."
+Set-Content -Path $promptFile -Value ($trailerRule + "`n`n" + $Focus) -Encoding UTF8
+
+# #5098 inactivity watchdog: poll log growth + tree CPU; on 20m idle or the
+# 60m wall cap, taskkill /T the runner's child tree so no orphan holds stdout.
+$watchdogFile = Join-Path $dir 'watchdog.ps1'
+$watchdogLines = @(
+    'param([int]$Seconds, [string]$Sid, [int]$ParentPid, [string]$LogFile, [int]$InactivitySec)',
+    '$deadline = (Get-Date).AddSeconds($Seconds)',
+    '$lastSize = -1; $lastCpu = -1.0; $idleSince = Get-Date',
+    'while ((Get-Date) -lt $deadline) {',
+    '    Start-Sleep -Seconds 30',
+    '    $size = 0',
+    '    if (Test-Path -LiteralPath $LogFile) { $size = (Get-Item -LiteralPath $LogFile).Length }',
+    '    $cpu = 0.0',
+    '    $ids = @($ParentPid) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $ParentPid" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { [int]$_.ProcessId })',
+    '    foreach ($id in $ids) { $pr = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($pr -and $pr.CPU) { $cpu += $pr.CPU } }',
+    '    if ($size -ne $lastSize -or $cpu -ne $lastCpu) { $lastSize = $size; $lastCpu = $cpu; $idleSince = Get-Date }',
+    '    elseif ($InactivitySec -gt 0 -and ((Get-Date) - $idleSince).TotalSeconds -ge $InactivitySec) { break }',
+    '}',
+    "`$targets = Get-CimInstance Win32_Process -Filter `"ParentProcessId = `$ParentPid`" -ErrorAction SilentlyContinue | Where-Object { `$_.ProcessId -ne `$PID }",
+    "foreach (`$proc in `$targets) { & taskkill.exe /PID `$proc.ProcessId /T /F 2>&1 | Out-Null; Stop-Process -Id `$proc.ProcessId -Force -ErrorAction SilentlyContinue }"
+)
+Set-Content -Path $watchdogFile -Value ($watchdogLines -join "`r`n") -Encoding UTF8
 
 $runner = Join-Path $dir 'runner.ps1'
 $runnerLines = @(
@@ -70,6 +96,10 @@ $runnerLines = @(
     ". '$RedactScript'",
     "`$idOut = (& cmd.exe /c 'gh api user 2>&1' | Out-String)",
     "if (`$idOut -notmatch 'Resource not accessible by integration') { Set-Content -LiteralPath '$logFile' -Value ('IDENTITY_PREFLIGHT_FAILED at ' + (Get-Date -Format o)); exit 5 }",
+    "`$watchdog = `$null",
+    "if ($wallSecs -gt 0) {",
+    "    `$watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', '$watchdogFile', '-Seconds', '$wallSecs', '-Sid', '$sid', '-ParentPid', `$PID, '-LogFile', '$logFile', '-InactivitySec', '$InactivityGuardSec') -PassThru -WindowStyle Hidden",
+    "}",
     "`$rc = 0",
     "try {",
     "    `$nodeCmd = Get-Command 'node.exe' -ErrorAction SilentlyContinue",
@@ -84,6 +114,7 @@ $runnerLines = @(
     "    Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXCEPTION ' + (Protect-RdSecrets `$_.Exception.Message))",
     "    `$rc = 1",
     "} finally {",
+    "    if (`$watchdog -and -not `$watchdog.HasExited) { try { Stop-Process -Id `$watchdog.Id -Force -ErrorAction SilentlyContinue } catch {} }",
     "    `$stoppedUtc = (Get-Date).ToUniversalTime().ToString('o')",
     "    Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXIT code=' + `$rc + ' at ' + `$stoppedUtc)",
     "    foreach (`$jf in @('state.json', 'meta.json')) {",
@@ -124,6 +155,7 @@ $meta = [ordered]@{
     pid_created_at = $createdUtc
     started_at     = (Get-Date).ToUniversalTime().ToString('o')
     work_dir       = $WorkDir
+    inactivity_guard_sec = $InactivityGuardSec
 }
 Set-Content -Path (Join-Path $dir 'state.json') -Value ($meta | ConvertTo-Json -Depth 4) -Encoding UTF8
 Set-Content -Path (Join-Path $dir 'meta.json') -Value ($meta | ConvertTo-Json -Depth 4) -Encoding UTF8

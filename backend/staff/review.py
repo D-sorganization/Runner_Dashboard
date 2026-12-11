@@ -507,6 +507,12 @@ def canonical_author_provider(provider: str) -> str:
     """
     token = provider.strip()
     lowered = token.lower()
+    # #5140: agy lanes stamp Agent-Id: agy (antigravity is the family key) and
+    # the Ollama Cloud qwen lane stamps ollama-cloud / qwen-ollama-cloud.
+    if lowered == "agy":
+        return "antigravity"
+    if lowered == "ollama-cloud":
+        return "qwen"
     if lowered == "qwen" or lowered.startswith(("qwen-", "qwen/")):
         return "qwen"
     if lowered == "grok" or lowered.startswith(("grok-", "grok/")):
