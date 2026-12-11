@@ -676,11 +676,15 @@ def test_repo_shipped_installed_fleet_gh_source_has_no_wip_gate_references() -> 
     until a cutover explicitly wires the gate in.
     """
     root = Path(__file__).resolve().parents[2] / "deploy" / "fleet-gh"
+    assert root.is_dir(), root
     for name in ("gh_app_credential.py", "gh"):
         path = root / name
         assert path.is_file(), path
-        refs = wip_gate_references(path.read_text(encoding="utf-8", errors="replace"))
-        assert refs == [], f"{path} references the WIP gate: {refs}"
+    # Whole-tree scan (not just the two entry files above): a gate wired into any other
+    # shipped installed entry point (e.g. ``gh-personal`` or ``git-credential-fleet-gh``)
+    # must fail here in CI, not only on a host that sets FLEET_GH_INSTALL_DIR (#5113).
+    refs = installed_wip_gate_references(root)
+    assert refs == {}, f"deploy/fleet-gh references the WIP gate: {refs}"
 
 
 def test_installed_wip_gate_references_scans_every_live_installed_file(tmp_path: Path) -> None:
