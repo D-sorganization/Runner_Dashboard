@@ -16,7 +16,7 @@
  *   npm run test:e2e -- --project="chromium-epic-compact-375"
  */
 
-import { test, expect, type Locator } from "@playwright/test";
+import { test, expect, type Locator, type Page } from "@playwright/test";
 
 // ---------------------------------------------------------------------------
 // Mobile shell — bottom navigation
@@ -159,16 +159,54 @@ test.describe("Mobile accessibility", () => {
 test.describe("Mobile horizontal overflow", () => {
   test.skip(({ isMobile }) => !isMobile, "Mobile viewport only");
 
+  // Contract coverage probes every tracked repository through the GitHub API;
+  // a cold backend can take ~20 s before that section leaves its loading state.
+  test.setTimeout(90_000);
+
+  const SECURITY_SECTIONS = [
+    "security-contracts",
+    "security-posture",
+    "security-coverage",
+    "security-findings",
+  ] as const;
+
+  /**
+   * Wait for the async sections that can change layout to render.
+   *
+   * `waitForLoadState("networkidle")` is unusable here: the dashboard keeps
+   * requests in flight (React StrictMode issues a duplicate security-contracts
+   * probe, Vite HMR holds a socket, polling hooks run), so the network never
+   * goes idle even though the page is fully rendered.
+   */
+  async function waitForSectionsToRender(page: Page, path: string): Promise<void> {
+    if (path === "/fleet/security") {
+      await expect(page.getByTestId("security-panel")).toBeVisible();
+      for (const section of SECURITY_SECTIONS) {
+        // Every section ends in ready/disabled/forbidden/error, all of which
+        // drop the loading marker.
+        await expect(page.getByTestId(`${section}-loading`)).toHaveCount(0, {
+          timeout: 60_000,
+        });
+      }
+      return;
+    }
+    // /settings: the local-apps table and the vault form are the async sections
+    // that can widen the page.
+    const localTools = page.locator("#local-tools");
+    await expect(localTools).toBeVisible();
+    await expect(localTools).not.toContainText("Loading…", { timeout: 30_000 });
+    await expect(page.getByTestId("vault-panel")).toBeVisible();
+  }
+
   for (const path of ["/fleet/security", "/settings"]) {
     test(`${path} has no horizontal overflow in main`, async ({ page }) => {
       await page.goto(path);
       const main = page.locator("main.mobile-shell__content");
       await expect(main).toBeVisible();
       // Sections load async (security contracts/posture/coverage/findings,
-      // settings' local-apps/vault); wait for data requests to settle before
-      // measuring, or the table/form that causes the overflow may not have
-      // rendered yet.
-      await page.waitForLoadState("networkidle", { timeout: 30_000 });
+      // settings' local-apps/vault); wait for them before measuring, or the
+      // table/form that causes the overflow may not have rendered yet.
+      await waitForSectionsToRender(page, path);
       const { scrollWidth, clientWidth } = await main.evaluate((el) => ({
         scrollWidth: el.scrollWidth,
         clientWidth: el.clientWidth,
