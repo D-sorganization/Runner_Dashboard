@@ -478,6 +478,30 @@ def test_guard_reclaims_expired_slot_by_generation_create(monkeypatch: pytest.Mo
     assert server.deletes == []
 
 
+def test_guard_reclaims_slot_on_second_generation_expiry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Second expiry (#5149 review): a superseded generation must not block reclaim.
+
+    Slot 0 was reclaimed once (``slot-0-g-<sha1>`` -> sha2) and sha2 has also
+    expired. With sha1 < sha2 the old canonical ``min(shas)`` re-selected sha1,
+    whose generation ref already exists, deadlocking the slot forever.
+    """
+    server = _FakeGitHubServer()
+    now = datetime.now(UTC)
+    expired_msg = _reservation_payload(created=now - timedelta(seconds=360), expires=now - timedelta(seconds=60))
+    sha1, sha2 = "a11111111111", "b22222222222"
+    for sha in (sha1, sha2):
+        server.commits[sha] = expired_msg
+        server.parents[sha] = None
+    server.refs["refs/wip-gate-reservations/slot-0"] = sha1
+    server.refs[f"refs/wip-gate-reservations/slot-0-g-{sha1[:12]}"] = sha2
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=server.runner(0)
+    )
+    assert ok, err
+    assert f"refs/wip-gate-reservations/slot-0-g-{sha2[:12]}" in server.refs
+    assert "refs/wip-gate-reservations/slot-1" not in server.refs
+
+
 def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -215,8 +215,9 @@ def _github_reservations(
     ``force=false``, #5113), so expiry is reclaimed in ``_claim_github_slot`` by creating
     a deterministic generation ref: hosts that read the same expired sha race one
     atomic create and exactly one wins. A slot with any live ref is never eligible for
-    takeover, and among expired refs for one slot every host picks the same canonical
-    sha (the smallest), so contenders converge on one generation name.
+    takeover. An expired ref whose generation successor already exists in the listing
+    was superseded by that takeover and is skipped, so a second expiry reclaims via the
+    newest generation instead of re-creating an existing generation ref forever.
     """
     listed = _gh_api(
         real_gh,
@@ -225,17 +226,25 @@ def _github_reservations(
         f"repos/{auth_repo}/git/matching-refs/wip-gate-reservations/slot",
         jq=".[] | [.ref, .object.sha] | @tsv",
     )
-    live: list[tuple[int, PrRecord]] = []
-    expired_by_slot: dict[int, list[str]] = {}
-    live_slots: set[int] = set()
-    occupied: set[int] = set()
+    listed_refs: set[str] = set()
+    entries: list[tuple[str, str, int]] = []
     for line in listed.splitlines():
         ref, _, sha = line.partition("\t")
         match = _SLOT_RE.search(ref)
         if match is None:
             continue
-        slot = int(match.group(1))
+        listed_refs.add(ref.strip())
+        entries.append((ref.strip(), sha.strip(), int(match.group(1))))
+    live: list[tuple[int, PrRecord]] = []
+    expired_by_slot: dict[int, list[str]] = {}
+    live_slots: set[int] = set()
+    occupied: set[int] = set()
+    for _ref, sha, slot in entries:
         occupied.add(slot)
+        # A ref whose generation successor already exists was superseded by that
+        # takeover; never re-select it (its generation create would 422 forever).
+        if generation_ref(f"{_SLOT_REF_PREFIX}{slot}", sha) in listed_refs:
+            continue
         message = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/commits/{sha.strip()}", jq=".message")
         payload: dict[str, object] | None = None
         for candidate in reversed(message.splitlines()):

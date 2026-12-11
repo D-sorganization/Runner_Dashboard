@@ -245,7 +245,7 @@ def _worker_create(args: argparse.Namespace) -> int:
 
 
 def _process_contention(
-    *, repo: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str]
+    *, repo: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
 ) -> list[CreateOutcome]:  # noqa: ARG001
     """Race two real worker processes; kill the winner once its create has landed."""
     import tempfile
@@ -263,6 +263,8 @@ def _process_contention(
                 "-m",
                 "staff.wip_gate_live_receipt",
                 "--worker-create",
+                "--gh",
+                gh,
                 "--repo",
                 repo,
                 "--ref",
@@ -352,13 +354,14 @@ def run_receipt(
         if _ref_sha(gh, run, call_env, repo, ref) is not None:
             raise LiveReceiptRefused(f"run ref {ref} pre-exists; refusing to touch it")
     receipt = Receipt(repo=repo, run_id=run_id, started_at=at.isoformat())
-    race: Contention = contention or _process_contention
+    owned_refs: list[str] = [ref0, ref1]
+    race: Contention = contention or (lambda **kw: _process_contention(gh=gh, **kw))
     try:
-        receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, [ref0, ref1])
+        receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, owned_refs)
     except Exception as exc:  # fail closed: report, attempt scoped cleanup, never raise mid-run
         receipt.error = f"{type(exc).__name__}: {exc}"
         receipt.event("error", "failed", error=receipt.error)
-        _cleanup(gh, run, call_env, repo, receipt, [ref0, ref1])
+        _cleanup(gh, run, call_env, repo, receipt, owned_refs)
         receipt.ok = False
     return receipt
 
@@ -393,7 +396,7 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, refs) -> bool:  #
     passed = passed and winner.killed and _ref_sha(gh, run, env, repo, ref0) == winner.sha
     # Interval: on slot-1, an interleaver creates the generation ref for the expired
     # base after our read; our stale create of the same generation must be refused.
-    own: list[str] = list(refs)
+    own: list[str] = refs  # shared with run_receipt so exception cleanup sees generation refs too
     base = _commit(
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-a", at=at), tree=tree, parent=head
     )
