@@ -22,6 +22,9 @@ if ($ValidateConfig) {
     if ($cfgValid) { exit $LANE_EXIT_OK } else { exit $LANE_EXIT_CONFIG_INVALID }
 }
 
+. "$PSScriptRoot\lane-provider-state.ps1"
+Stop-LaneIfProviderDown -Provider 'cursor'
+
 $bannedModels = @('composer-2.5', 'gpt-5.6-sol-high', 'gpt-5.3-codex-high', 'claude-opus-5-thinking-high', 'claude-sonnet-5-thinking-high')
 if ($bannedModels -contains $Model) {
     throw "Refusing banned/out-of-plan Cursor model: $Model (use grok-4.7-high)"

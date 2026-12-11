@@ -23,6 +23,10 @@ Exit-code contract (https://github.com/D-sorganization/Runner_Dashboard/issues/5
                                        QWENCLOUD_TOKEN_PLAN_API_KEY_MISSING)
   6  LANE_EXIT_CONFIG_INVALID          -ValidateConfig found a bad config;
                                        no session was spawned.
+  7  LANE_EXIT_PROVIDER_DOWN          provider has an active provider-down or
+                                       rate-limited marker in shared RD state
+                                       (#4564); the launcher prints
+                                       PROVIDER_DOWN and spawns no session.
 
 Usage (launcher head):
   . "$PSScriptRoot\lane-exit-codes.ps1"
@@ -43,6 +47,7 @@ $LANE_EXIT_AGENT_TIMEOUT = 3
 $LANE_EXIT_IDENTITY_PREFLIGHT_FAILED = 4
 $LANE_EXIT_CREDENTIAL_MISSING = 5
 $LANE_EXIT_CONFIG_INVALID = 6
+$LANE_EXIT_PROVIDER_DOWN = 7
 
 function Test-LaneLauncherConfig {
   <#

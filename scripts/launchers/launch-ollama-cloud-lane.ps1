@@ -26,6 +26,9 @@ if ($MaxWallTime -match '^(\d+)([smh])?$') {
 }
 $ErrorActionPreference = 'Stop'
 
+. "$PSScriptRoot\lane-provider-state.ps1"
+Stop-LaneIfProviderDown -Provider 'ollama-cloud'
+
 # Cost guardrail: block expensive Ollama Cloud models (Dec 8 17:44 PT directive)
 if ($Model -in @('kimi-k2.7-code', 'mimo-v2.6-pro')) {
     throw "BLOCKED: Expensive Ollama Cloud model '$Model' is disabled; use mimo-v2.6-flash, glm-5.3-flash, or deepseek-v4.1-flash."

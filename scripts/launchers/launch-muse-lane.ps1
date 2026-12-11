@@ -22,6 +22,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+. "$PSScriptRoot\lane-provider-state.ps1"
+Stop-LaneIfProviderDown -Provider 'muse'
+
 # Cost & privacy guardrails: strictly enforce muse-ember (never muse-wonder or contributor)
 if ($Model -match 'contributor') {
     throw "BLOCKED: Muse Contributor Mode ($Model) is forbidden on fleet/private repos."

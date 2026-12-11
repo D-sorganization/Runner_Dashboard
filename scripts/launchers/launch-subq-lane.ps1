@@ -15,6 +15,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 
+. "$PSScriptRoot\lane-provider-state.ps1"
+Stop-LaneIfProviderDown -Provider 'subq'
+
 # Enforce >= 3600s (60m) wall-time floor to prevent premature exit 55 aborts (#5098)
 $wallSecs = 3600
 if ($MaxWallTime -match '^(\d+)([smh])?$') {
