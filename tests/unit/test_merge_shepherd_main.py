@@ -483,6 +483,78 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     assert max(timeouts) == 5
 
 
+def test_repo_scan_budget_is_renewed_once_when_the_fleet_budget_allows(monkeypatch) -> None:
+    """Run 48751229943 cut two repos at 90 s with ~370 s of the fleet budget unused."""
+    clock = [0.0]
+    calls = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        if len(calls) == 1:
+            clock[0] = msp.REPO_TIMEOUT_SEC
+            raise OSError("repo_scan_budget_exhausted")
+        return {"repository": {"pullRequests": {"nodes": []}}}
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+
+    budget = msp.ScanBudget(660.0)
+    assert budget.fetch("D-sorganization", "UpstreamDrift") == {"repository": {"pullRequests": {"nodes": []}}}
+    assert calls == ["UpstreamDrift", "UpstreamDrift"]
+
+
+def test_repo_scan_budget_is_not_renewed_when_the_fleet_budget_is_nearly_spent(monkeypatch) -> None:
+    clock = [0.0]
+    calls = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        clock[0] = msp.REPO_TIMEOUT_SEC
+        raise OSError("repo_scan_budget_exhausted")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+
+    budget = msp.ScanBudget(2 * msp.REPO_TIMEOUT_SEC - 1)
+    with pytest.raises(OSError, match="repo_scan_budget_exhausted"):
+        budget.fetch("D-sorganization", "UpstreamDrift")
+    assert calls == ["UpstreamDrift"]
+
+
+def test_repo_scan_budget_is_renewed_only_once_per_repo(monkeypatch) -> None:
+    clock = [0.0]
+    calls = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        clock[0] += msp.REPO_TIMEOUT_SEC
+        raise OSError("repo_scan_budget_exhausted")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+
+    budget = msp.ScanBudget(660.0)
+    with pytest.raises(OSError, match="repo_scan_budget_exhausted"):
+        budget.fetch("D-sorganization", "UpstreamDrift")
+    assert calls == ["UpstreamDrift", "UpstreamDrift"]
+
+
+def test_repo_scan_budget_does_not_retry_a_real_fetch_error(monkeypatch) -> None:
+    calls = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        raise OSError("gh: HTTP 401: Bad credentials")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: 0.0)
+    monkeypatch.setattr(msp, "_graphql", graphql)
+
+    budget = msp.ScanBudget(660.0)
+    with pytest.raises(OSError, match="Bad credentials"):
+        budget.fetch("D-sorganization", "UpstreamDrift")
+    assert calls == ["UpstreamDrift"]
+
+
 def test_last_complete_pass_survives_a_later_failed_scan(monkeypatch, tmp_path, capsys) -> None:
     history = tmp_path / "history.json"
     args = ["--repo-root", str(tmp_path), "--json", "--dry-run", "--scan-history", str(history)]
