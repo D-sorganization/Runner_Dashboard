@@ -164,8 +164,12 @@ def test_ad5933_approved_reviews_clear_the_live_guard(reader: SimpleNamespace) -
     assert reader.independent_review_hold_reason(reviews, head_sha=AD_HEAD, author_model="cursor") == []
 
 
-def test_backend_and_signal5_agree_on_ad5933(reader: SimpleNamespace) -> None:
-    """The contradiction receipt: ``exact_head_pass`` may not coexist with a Signal 5 hold."""
+def test_ad5933_fleet_author_fails_closed_in_the_shepherd(reader: SimpleNamespace) -> None:
+    """FC-021 (#5147): a shared fleet App author is unattributable, so no PASS is independent.
+
+    The Signal 5 guard copy decides on the declared author model alone (this call does not
+    give it the author login), so it still clears; the shepherd now holds.
+    """
     from coordination.merge_shepherd_exact_head import (
         collect_review_passes_from_comments,
         collect_review_passes_from_github_reviews,
@@ -203,7 +207,7 @@ def test_backend_and_signal5_agree_on_ad5933(reader: SimpleNamespace) -> None:
         head_sha=AD_HEAD,
         author_model="cursor",
     )
-    assert shepherd_ok is True
+    assert shepherd_ok is False
     assert guard_reasons == []
 
 

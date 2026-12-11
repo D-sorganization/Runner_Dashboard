@@ -1,5 +1,9 @@
-"""RD#4709 (FC-015b): d-sorggeneralagent[bot] and d-sorggeminiagent[bot] must be in the
-retry allowlist so they can authorize merge-shepherd requeues."""
+"""FC-021 (#5147): only the owner and Barb may authorize a retry.
+
+RD#4709 once admitted ``d-sorggeneralagent[bot]`` and ``d-sorggeminiagent[bot]``.
+The shared fleet App bots and ``openbotgit`` are now excluded pending their
+Board/Dieter allowlist disposition, so they cannot clear an owner hold.
+"""
 
 from __future__ import annotations
 
@@ -8,29 +12,24 @@ from coordination.merge_shepherd_requeue import _authorized_retry_author
 
 
 @pytest.mark.unit
-def test_d_sorggeneralagent_bot_is_authorized() -> None:
-    assert _authorized_retry_author("d-sorggeneralagent[bot]") is True
+@pytest.mark.parametrize(
+    "login",
+    [
+        "d-sorggeneralagent[bot]",
+        "d-sorggeminiagent[bot]",
+        "d-sorggeneralagent",
+        "d-sorggeminiagent",
+        "openbotgit[bot]",
+    ],
+)
+def test_shared_bots_are_not_authorized(login: str) -> None:
+    assert _authorized_retry_author(login) is False
 
 
 @pytest.mark.unit
-def test_d_sorggeminiagent_bot_is_authorized() -> None:
-    assert _authorized_retry_author("d-sorggeminiagent[bot]") is True
-
-
-@pytest.mark.unit
-def test_d_sorggeneralagent_without_bot_suffix_is_authorized() -> None:
-    assert _authorized_retry_author("d-sorggeneralagent") is True
-
-
-@pytest.mark.unit
-def test_d_sorggeminiagent_without_bot_suffix_is_authorized() -> None:
-    assert _authorized_retry_author("d-sorggeminiagent") is True
-
-
-@pytest.mark.unit
-def test_openbotgit_bot_still_authorized_not_removed() -> None:
-    """openbotgit is preserved; RD#4709 flags its removal as an open question only."""
-    assert _authorized_retry_author("openbotgit[bot]") is True
+@pytest.mark.parametrize("login", ["dieterolson", "openbot-barb", "openbot-barb[bot]"])
+def test_owner_and_barb_are_authorized(login: str) -> None:
+    assert _authorized_retry_author(login) is True
 
 
 @pytest.mark.unit

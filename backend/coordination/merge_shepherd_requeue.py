@@ -54,13 +54,12 @@ _DETERMINISTIC_MARKERS = (
     "snapshot mismatch",
 )
 # Exact GitHub logins. A fragment such as "barb" inside another login is not authority.
+# Shared fleet App bots and ``openbotgit`` are excluded pending their Board/Dieter
+# allowlist disposition: they must not clear an explicit owner hold (#5147).
 _AUTHORIZED_RETRY_LOGINS = frozenset(
     {
         "dieterolson",
         "openbot-barb",
-        "openbotgit",  # OPEN QUESTION (RD#4709): remove openbotgit once confirmed unused?
-        "d-sorggeneralagent",
-        "d-sorggeminiagent",
     }
 )
 _RETRY_AUTHORIZED = re.compile(r"\b(?:retry|requeue) authorized\b", re.IGNORECASE)
@@ -745,8 +744,9 @@ def _authorized_retry_author(login: str) -> bool:
     """True when ``login`` is exactly the owner or Barb.
 
     Pre: ``login`` may be empty.
-    Post: only ``dieterolson``, ``openbot-barb``, and ``openbotgit`` match, after a trailing
-    ``[bot]`` suffix. A different login that contains one of those names does not match.
+    Post: only ``dieterolson`` and ``openbot-barb`` match, after a trailing ``[bot]``
+    suffix. A different login that contains one of those names does not match, and
+    shared fleet App bots cannot clear an owner hold (#5147).
     """
     normalized = _text(login).casefold().removesuffix("[bot]").strip()
     return normalized in _AUTHORIZED_RETRY_LOGINS

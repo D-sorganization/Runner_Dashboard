@@ -437,7 +437,13 @@ def _login_provider(login: str) -> str:
 
 
 def _independent(reviewer: str, author: str) -> bool:
-    reviewer_family, author_family = _provider_family(reviewer), _provider_family(author)
+    """Whether ``reviewer`` names a vendor family independent of ``author``'s.
+
+    Post: false when either side is unattributable (``""`` or the shared ``fleet``
+    App family), so a fleet bot can veto but never approve as independent (#5147).
+    """
+    reviewer_family = _strip_unattributable(_provider_family(reviewer))
+    author_family = _strip_unattributable(_provider_family(author))
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
