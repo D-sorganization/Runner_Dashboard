@@ -167,6 +167,7 @@ def _gh_api(
     *,
     method: str | None = None,
     fields: Sequence[str] = (),
+    typed_fields: Sequence[str] = (),
     jq: str | None = None,
 ) -> str:
     cmd = [real_gh, "api", path]
@@ -174,6 +175,8 @@ def _gh_api(
         cmd += ["-X", method]
     for field in fields:
         cmd += ["-f", field]
+    for field in typed_fields:
+        cmd += ["-F", field]
     if jq is not None:
         cmd += ["--jq", jq]
     return gh_stdout(cmd, run=run, env=env)
@@ -285,9 +288,11 @@ def _claim_github_slot(
         message = f"wip-gate-reservation\n{json.dumps(payload)}"
         if takeover is not None:
             slot, expected = takeover
-            # Parent the new reservation on the expired commit so the default fast-forward-only
+            # Parent the new reservation on the expired commit so the fast-forward-only
             # PATCH succeeds only while the ref still points at what we read. A host that took the
             # slot over in between wrote a sibling commit, so our update is refused, never applied.
+            # ``force=false`` is sent explicitly (typed, not the server default) so the
+            # compare-and-swap contract cannot silently degrade to a forced overwrite (#5113).
             commit = _gh_api(
                 real_gh,
                 run,
@@ -305,6 +310,7 @@ def _claim_github_slot(
                     f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}",
                     method="PATCH",
                     fields=[f"sha={commit}"],
+                    typed_fields=["force=false"],
                 )
             except subprocess.SubprocessError:
                 # Not provably reclaimable: leave the ref untouched, never re-target it, and let the

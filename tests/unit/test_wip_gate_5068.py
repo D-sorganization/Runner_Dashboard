@@ -281,7 +281,7 @@ class _FakeGitHubServer:
             for i in it:
                 if cmd[i] == "-X" and i + 1 < len(cmd):
                     method = cmd[i + 1]
-                elif cmd[i] == "-f" and i + 1 < len(cmd):
+                elif cmd[i] in ("-f", "-F") and i + 1 < len(cmd):
                     key, _, value = cmd[i + 1].partition("=")
                     fields[key] = value
             if path.endswith("/commits/HEAD"):
@@ -322,7 +322,7 @@ class _FakeGitHubServer:
                     current = self.refs.get(name)
                     if current is None:
                         return done("", 404, "HTTP 404 Not Found")
-                    if not self._descends_from(new, current):
+                    if fields.get("force", "false") != "true" and not self._descends_from(new, current):
                         return done("", 422, "Update is not a fast forward")
                     self.refs[name] = new
                 return done("")
@@ -491,6 +491,39 @@ def test_guard_expired_slot_takeover_never_removes_newer_owners_reservation(
     assert server.refs["refs/wip-gate-reservations/slot-0"] == newer_sha
     assert server.deletes == []
     assert "refs/wip-gate-reservations/slot-1" in server.refs
+
+
+def test_guard_expired_slot_takeover_patch_sends_explicit_force_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CAS acceptance (#5113): the takeover PATCH must pin ``force=false`` explicitly.
+
+    The fast-forward compare-and-swap only protects a newer owner's reservation while
+    GitHub refuses non-fast-forward updates. Relying on the server default is silent:
+    a future edit adding ``force=true`` (or a default change) would overwrite the newer
+    owner without any test noticing. The fake honours ``force`` like GitHub, so this
+    test binds the interval guarantee to the explicit typed field the guard sends.
+    """
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    base_run = server.runner(0)
+    seen: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        seen.append(cmd)
+        return base_run(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    assert ok, err
+    patches = [cmd for cmd in seen if "PATCH" in cmd and any("/git/refs/" in tok for tok in cmd)]
+    assert len(patches) == 1, patches
+    patch = patches[0]
+    assert "force=false" in patch, patch
+    assert "force=true" not in patch, patch
+    force_idx = patch.index("force=false")
+    assert patch[force_idx - 1] == "-F", patch
 
 
 def test_guard_multihost_takeover_of_expired_slot_only_one_wins(monkeypatch: pytest.MonkeyPatch) -> None:
