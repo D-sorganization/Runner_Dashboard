@@ -66,6 +66,22 @@ def test_apply_fleet_app_token_never_falls_back_to_personal_gh_token(gh_app: Any
 
 
 @pytest.mark.unit
+def test_apply_fleet_app_token_preserves_inherited_installation_token(gh_app: Any) -> None:
+    """A workflow-minted ``ghs_`` token is used as-is, not discarded for a re-mint.
+
+    Regression (run 48726466914): merge-shepherd.yml mints a fleet App token via
+    create-github-app-token, but the node fleet-gh wrapper scrubbed it and re-minted
+    via the runner's env file; when that refresh failed every repo scan failed with
+    ``gh_app_credential: required App token refresh failed`` and main went red.
+    """
+    inherited = {"PATH": "/bin", "GH_TOKEN": _FAKE_GHS, "GITHUB_TOKEN": _FAKE_GHP}
+    with patch.object(gh_app, "mint_fleet_app_token", side_effect=gh_app.FleetGhMintError(_MINT_ERR)):
+        env = gh_app.apply_fleet_app_token(dict(inherited))
+    assert env["GH_TOKEN"] == _FAKE_GHS
+    assert env["GITHUB_TOKEN"] == _FAKE_GHS
+
+
+@pytest.mark.unit
 def test_gh_shim_exits_nonzero_on_mint_failure(gh_app: Any) -> None:
     with patch.object(gh_app, "mint_fleet_app_token", side_effect=gh_app.FleetGhMintError(_MINT_ERR)):
         proc = subprocess.run(

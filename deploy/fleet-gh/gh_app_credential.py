@@ -94,8 +94,22 @@ def mint_fleet_app_token(base_env: Mapping[str, str] | None = None) -> str:
 
 
 def apply_fleet_app_token(env: dict[str, str]) -> dict[str, str]:
-    """Scrub inherited tokens and set only the fleet App installation token."""
+    """Scrub inherited tokens and set only the fleet App installation token.
+
+    Pre: ``env`` may carry a fresh GitHub App installation token (``ghs_...``),
+    e.g. minted by ``actions/create-github-app-token`` for a workflow step.
+    Post: that token is kept verbatim under both token keys and no re-mint is
+    attempted; any other inherited token is scrubbed and a fresh fleet App
+    token is minted, failing closed when minting fails. Preserving ``ghs_``
+    keeps CI on the token the workflow scoped for it instead of depending on
+    the node's env-file refresh, whose failure reddened main (run 48726466914).
+    """
+    existing = (env.get("GH_TOKEN") or env.get("GITHUB_TOKEN") or "").strip()
     cleaned = scrub_personal_github_tokens(env)
+    if existing.startswith("ghs_"):
+        cleaned["GH_TOKEN"] = existing
+        cleaned["GITHUB_TOKEN"] = existing
+        return cleaned
     token = mint_fleet_app_token(cleaned)
     cleaned["GH_TOKEN"] = token
     cleaned["GITHUB_TOKEN"] = token
