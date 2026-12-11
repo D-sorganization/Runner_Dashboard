@@ -16,7 +16,8 @@ param(
     [ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]
     [string]$ReasoningEffort = "medium",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [int]$MaxWallTimeSec = 900,
+    [int]$MaxWallTimeSec = 3600,
+    [int]$InactivityGuardSec = 1200,
     [int]$MaxModelSteps = 0
 )
 $ErrorActionPreference = 'Stop'
@@ -106,6 +107,7 @@ $promptLines = @(
     "- One issue -> one non-draft PR targeting main, zero human reviewer requests. Never self-approve or self-arm a head you changed.",
     "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick #14276, RD#2657/#2880, or another session's worktree).",
     "- No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: muse`"; RD exact-head review binds the author model from these trailers.",
     "",
     "OPERATOR FOCUS:",
     $Focus
@@ -116,8 +118,22 @@ Set-Content -Path $promptFile -Value ($promptLines -join "`r`n") -Encoding UTF8
 
 $watchdogFile = Join-Path $dir 'watchdog.ps1'
 $watchdogLines = @(
-    'param([int]$Seconds, [string]$Sid, [int]$ParentPid)',
-    'Start-Sleep -Seconds $Seconds',
+    'param([int]$Seconds, [string]$Sid, [int]$ParentPid, [string]$LogFile, [int]$InactivitySec)',
+    # #5098: poll instead of sleeping blindly to the 60m wall cap. A lane whose
+    # log grows (or whose tree burns CPU) is actively coding and survives; only
+    # zero log growth + idle CPU for $InactivitySec (20m) trips the tree-kill.
+    '$deadline = (Get-Date).AddSeconds($Seconds)',
+    '$lastSize = -1; $lastCpu = -1.0; $idleSince = Get-Date',
+    'while ((Get-Date) -lt $deadline) {',
+    '    Start-Sleep -Seconds 30',
+    '    $size = 0',
+    '    if (Test-Path -LiteralPath $LogFile) { $size = (Get-Item -LiteralPath $LogFile).Length }',
+    '    $cpu = 0.0',
+    '    $ids = @($ParentPid) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $ParentPid" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { [int]$_.ProcessId })',
+    '    foreach ($id in $ids) { $pr = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($pr -and $pr.CPU) { $cpu += $pr.CPU } }',
+    '    if ($size -ne $lastSize -or $cpu -ne $lastCpu) { $lastSize = $size; $lastCpu = $cpu; $idleSince = Get-Date }',
+    '    elseif ($InactivitySec -gt 0 -and ((Get-Date) - $idleSince).TotalSeconds -ge $InactivitySec) { break }',
+    '}',
     # #5098: Stop-Process on muse* left grandchildren (git, pytest, node helpers)
     # holding the runner's stdout pipe open. Collect the roots, then taskkill /T
     # so the whole tree dies with the wall-time cap. The watchdog excludes itself
@@ -155,7 +171,7 @@ $runnerLines = @(
     "if ($MaxModelSteps -gt 0) { `$museArgs += @('--max-model-steps', '$MaxModelSteps') }",
     "`$watchdog = `$null",
     "if ($MaxWallTimeSec -gt 0) {",
-    "    `$watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', '$watchdogFile', '-Seconds', '$MaxWallTimeSec', '-Sid', '$sid', '-ParentPid', `$PID) -PassThru -WindowStyle Hidden",
+    "    `$watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', '$watchdogFile', '-Seconds', '$MaxWallTimeSec', '-Sid', '$sid', '-ParentPid', `$PID, '-LogFile', '$logFile', '-InactivitySec', '$InactivityGuardSec') -PassThru -WindowStyle Hidden",
     "}",
     "`$rc = 0",
     "try {",

@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [string]$PrintTimeout = "20m",
+    [string]$PrintTimeout = "60m",
+    [int]$InactivityGuardSec = 1200,
     [int]$MaxConcurrent = 0,
     [switch]$ValidateConfig
 )
@@ -96,7 +97,7 @@ $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 # The transport fence below cannot stop the agent from invoking the interop
 # pipe by hand, which is the audited hang vector; the prompt must forbid it.
 $wslRule = "WSL EXECUTION RULE: This session runs inside WSL. Use native Linux tools (gh, git, python3) only. NEVER invoke powershell.exe or cmd.exe from this session: a powershell.exe -Command `"gh ...`" call hangs forever on the WSL-to-Windows pipe. Convert Windows paths with wslpath instead."
-[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $wslRule + "`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
+[System.IO.File]::WriteAllText($PromptFile, (("TERSE OUTPUT CONTRACT: No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.`n" + $wslRule + "`nEvery commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: agy`"; RD exact-head review binds the author model from these trailers.`n" + $Focus) -replace "`r`n", "`n"), $utf8NoBom)
 
 $wslWorkDir = Convert-ToWslPath $WorkDir
 $wslPromptFile = Convert-ToWslPath $PromptFile
@@ -187,6 +188,7 @@ $meta = [ordered]@{
     status = 'running'
     log_path = $LogFile
     prompt_path = $PromptFile
+    inactivity_guard_sec = $InactivityGuardSec
 }
 $meta | ConvertTo-Json -Depth 5 | Set-Content -Path $StateFile -Encoding UTF8
 $meta | ConvertTo-Json -Depth 5 | Set-Content -Path $MetaFile -Encoding UTF8

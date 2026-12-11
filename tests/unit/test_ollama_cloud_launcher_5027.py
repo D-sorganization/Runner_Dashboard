@@ -131,12 +131,12 @@ def test_launcher_writes_inventory_compatible_state() -> None:
 
 
 def test_launcher_uses_classifier_guarded_approval_mode() -> None:
-    """#4967: no bare --yolo, and one-shot lanes cannot schedule or message other sessions."""
+    """#5098 supersedes #4967 here: --yolo restored for the unattended Ollama
+    lane, while the excluded persistent / cross-session tools still apply."""
     text = _text()
-    assert '[string]$ApprovalMode = "auto"' in text
-    assert "--approval-mode '$ApprovalMode'" in text
+    assert '[string]$ApprovalMode = "yolo"' in text
+    assert "--yolo --exclude-tools 'cron_create,loop_wakeup,send_message'" in text
     assert "--exclude-tools 'cron_create,loop_wakeup,send_message'" in text
-    assert "--yolo" not in text
 
 
 def test_launcher_verifies_fleet_app_identity_before_running() -> None:

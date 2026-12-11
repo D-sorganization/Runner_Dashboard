@@ -111,13 +111,13 @@ def test_agy_launcher_parses_as_powershell() -> None:
 def test_ollama_launcher_ships_raised_wall_time_default() -> None:
     """Dec 8 evidence: 5 of 27 sessions aborted at exactly the 15m wall-time default (exit 55)."""
     text = _ollama_text()
-    assert '[string]$MaxWallTime = "30m"' in text, "wall-time default must be raised to 30m"
+    assert '[string]$MaxWallTime = "60m"' in text, "wall-time default must be raised to 60m (#5098)"
     assert '"15m"' not in text, "the 15m default that aborted lanes must be gone"
 
 
 def test_ollama_launcher_ships_raised_turn_default() -> None:
     """Turn-cap aborts (exit 53) must not cut half-finished lane work at 60 turns."""
     text = _ollama_text()
-    assert "[int]$MaxSessionTurns = 90" in text, "turn default must be raised to 90"
+    assert "[int]$MaxSessionTurns = 160" in text, "turn default must be raised to 160 (#5098)"
     assert "--max-session-turns $MaxSessionTurns" in text, "the flag must stay param-overridable"
     assert "--max-wall-time '$MaxWallTime'" in text, "the wall-time flag must stay param-overridable"

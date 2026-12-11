@@ -10,11 +10,20 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "mimo-v2.6-flash",
     [ValidateSet("plan", "default", "auto-edit", "auto", "yolo")]
-    [string]$ApprovalMode = "auto",
+    [string]$ApprovalMode = "yolo",
     [string]$WorkDir = "C:\Users\diete\Repositories\Runner_Dashboard",
-    [string]$MaxWallTime = "30m",
-    [int]$MaxSessionTurns = 90
+    [string]$MaxWallTime = "60m",
+    [int]$MaxSessionTurns = 160,
+    [int]$InactivityGuardSec = 1200
 )
+
+# #5098: watchdog wall seconds derived from $MaxWallTime (60m default).
+$wallSecs = 3600
+if ($MaxWallTime -match '^(\d+)([smh])?$') {
+    $val = [int]$Matches[1]
+    $unit = if ($Matches[2]) { $Matches[2] } else { 's' }
+    $wallSecs = switch ($unit) { 'h' { $val * 3600 } 'm' { $val * 60 } default { $val } }
+}
 $ErrorActionPreference = 'Stop'
 
 # Cost guardrail: block expensive Ollama Cloud models (Dec 8 17:44 PT directive)
@@ -85,6 +94,7 @@ $promptLines = @(
     "- One issue -> one non-draft PR targeting main, zero human reviewer requests. Never self-approve or self-arm a head you changed.",
     "- Never touch held PRs/issues (do-not-merge, needs-owner, needs-canonical-model, Sidekick #14276, RD#2657/#2880, or another session's worktree).",
     "- Clean up your temporary worktree after pushing your PR branch.",
+    "- Every commit message must end with the trailer lines `"Model: $Model`" and `"Agent-Id: ollama-cloud`"; RD exact-head review binds the author model from these trailers.",
     ""
 )
 $promptLines += @(
@@ -96,11 +106,34 @@ $logFile = Join-Path $dir 'session.log'
 Set-Content -Path $promptFile -Value ($promptLines -join "`r`n") -Encoding UTF8
 
 $runner = Join-Path $dir 'runner.ps1'
+# #5098 inactivity watchdog: poll log growth + tree CPU; on 20m idle or the
+# 60m wall cap, taskkill /T the runner's child tree so no orphan holds stdout.
+$watchdogFile = Join-Path $dir 'watchdog.ps1'
+$watchdogLines = @(
+    'param([int]$Seconds, [string]$Sid, [int]$ParentPid, [string]$LogFile, [int]$InactivitySec)',
+    '$deadline = (Get-Date).AddSeconds($Seconds)',
+    '$lastSize = -1; $lastCpu = -1.0; $idleSince = Get-Date',
+    'while ((Get-Date) -lt $deadline) {',
+    '    Start-Sleep -Seconds 30',
+    '    $size = 0',
+    '    if (Test-Path -LiteralPath $LogFile) { $size = (Get-Item -LiteralPath $LogFile).Length }',
+    '    $cpu = 0.0',
+    '    $ids = @($ParentPid) + @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $ParentPid" -ErrorAction SilentlyContinue | Where-Object { $_.ProcessId -ne $PID } | ForEach-Object { [int]$_.ProcessId })',
+    '    foreach ($id in $ids) { $pr = Get-Process -Id $id -ErrorAction SilentlyContinue; if ($pr -and $pr.CPU) { $cpu += $pr.CPU } }',
+    '    if ($size -ne $lastSize -or $cpu -ne $lastCpu) { $lastSize = $size; $lastCpu = $cpu; $idleSince = Get-Date }',
+    '    elseif ($InactivitySec -gt 0 -and ((Get-Date) - $idleSince).TotalSeconds -ge $InactivitySec) { break }',
+    '}',
+    "`$targets = Get-CimInstance Win32_Process -Filter `"ParentProcessId = `$ParentPid`" -ErrorAction SilentlyContinue | Where-Object { `$_.ProcessId -ne `$PID }",
+    "foreach (`$proc in `$targets) { & taskkill.exe /PID `$proc.ProcessId /T /F 2>&1 | Out-Null; Stop-Process -Id `$proc.ProcessId -Force -ErrorAction SilentlyContinue }"
+)
+Set-Content -Path $watchdogFile -Value ($watchdogLines -join "`r`n") -Encoding UTF8
+
 # Ollama Cloud speaks the OpenAI wire protocol, so the lane runs qwen.cmd with
-# --auth-type openai against https://ollama.com/v1. Permission guardrails (#4967):
-# 'auto' lets the CLI classifier block risky shell actions instead of blanket
-# auto-approval; the excluded tools survive every approval mode, so a one-shot lane
-# can never schedule wake-ups, outlive its session, or message other sessions.
+# --auth-type openai against https://ollama.com/v1. #5098 restores --yolo for
+# this unattended lane (reversing the #4967 removal here only); the excluded
+# tools survive every approval mode, so a one-shot lane can never schedule
+# wake-ups, outlive its session, or message other sessions. The identity
+# preflight in the runner still fails closed (exit 5) before the lane starts.
 $runnerLines = @(
     "param([string]`$RdSessionId)",
     "Set-Location -LiteralPath '$dir'",
@@ -126,20 +159,25 @@ $runnerLines = @(
     ". '$RedactScript'",
     "`$idOut = (& cmd.exe /c 'gh api user 2>&1' | Out-String)",
     "if (`$idOut -notmatch 'Resource not accessible by integration') { Set-Content -LiteralPath '$logFile' -Value ('IDENTITY_PREFLIGHT_FAILED at ' + (Get-Date -Format o)); exit 5 }",
+    "`$watchdog = `$null",
+    "if ($wallSecs -gt 0) {",
+    "    `$watchdog = Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoProfile', '-WindowStyle', 'Hidden', '-File', '$watchdogFile', '-Seconds', '$wallSecs', '-Sid', '$sid', '-ParentPid', `$PID, '-LogFile', '$logFile', '-InactivitySec', '$InactivityGuardSec') -PassThru -WindowStyle Hidden",
+    "}",
     "`$rc = 0",
     "try {",
     "    `$nodeCmd = Get-Command 'node.exe' -ErrorAction SilentlyContinue",
     "    `$qwenEntry = Join-Path `$env:APPDATA 'npm\node_modules\@qwen-code\qwen-code\cli-entry.js'",
     "    if (`$nodeCmd -and (Test-Path -LiteralPath `$qwenEntry)) {",
-    "        Get-Content -LiteralPath '$promptFile' -Raw | & `$nodeCmd.Source `$qwenEntry --auth-type openai --approval-mode '$ApprovalMode' --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
+    "        Get-Content -LiteralPath '$promptFile' -Raw | & `$nodeCmd.Source `$qwenEntry --auth-type openai --yolo --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "    } else {",
-    "        Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai --approval-mode '$ApprovalMode' --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
+    "        Get-Content -LiteralPath '$promptFile' -Raw | & '$qwenExe' --auth-type openai --yolo --exclude-tools 'cron_create,loop_wakeup,send_message' --output-format stream-json --model '$Model' --max-wall-time '$MaxWallTime' --max-session-turns $MaxSessionTurns --append-system-prompt 'No narration between tool calls. Final answer <= 5 lines, last line STAFF_RESULT: <ok|blocked|failed> pr=<n> head=<sha> note=<...>.' -p 2>&1 | ForEach-Object { Protect-RdSecrets ([string]`$_) } | Out-File -LiteralPath '$logFile' -Append -Encoding utf8",
     "    }",
     "    `$rc = `$LASTEXITCODE",
     "} catch {",
     "    Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXCEPTION ' + (Protect-RdSecrets `$_.Exception.Message))",
     "    `$rc = 1",
     "} finally {",
+    "    if (`$watchdog -and -not `$watchdog.HasExited) { try { Stop-Process -Id `$watchdog.Id -Force -ErrorAction SilentlyContinue } catch {} }",
     "    `$stoppedUtc = (Get-Date).ToUniversalTime().ToString('o')",
     "    Add-Content -LiteralPath '$logFile' -Value ('RD_SESSION_EXIT code=' + `$rc + ' at ' + `$stoppedUtc)",
     "    foreach (`$jf in @('state.json', 'meta.json')) {",
@@ -180,6 +218,7 @@ $meta = [ordered]@{
     pid_created_at = $createdUtc
     started_at = (Get-Date).ToUniversalTime().ToString('o')
     work_dir = $WorkDir
+    inactivity_guard_sec = $InactivityGuardSec
 }
 Set-Content -Path (Join-Path $dir 'state.json') -Value ($meta | ConvertTo-Json -Depth 4) -Encoding UTF8
 Set-Content -Path (Join-Path $dir 'meta.json') -Value ($meta | ConvertTo-Json -Depth 4) -Encoding UTF8

@@ -76,9 +76,9 @@ def test_launcher_resolves_muse_binary_and_caps_wall_time() -> None:
     text = _text()
     assert "Get-Command muse" in text, "PATH resolution must be tried"
     assert ".local" in text and "provider-runtimes" in text, "fleet install locations must be probed"
-    assert "[int]$MaxWallTimeSec = 900" in text
+    assert "[int]$MaxWallTimeSec = 3600" in text  # #5098: 60m wall cap
     assert "watchdog.ps1" in text and "'-Seconds', '$MaxWallTimeSec'" in text, "the wall-time watchdog must stay wired"
-    assert "Start-Sleep -Seconds $Seconds" in text
+    assert "while ((Get-Date) -lt $deadline)" in text, "watchdog polls to the deadline (#5098 inactivity guard)"
     assert "Name LIKE 'muse%'" in text, "the watchdog must target muse* processes"
 
 
