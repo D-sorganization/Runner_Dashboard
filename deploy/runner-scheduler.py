@@ -19,8 +19,30 @@ from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
-if str(_SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(_SCRIPT_DIR))
+_SCHEDULER_SIBLING_MODULES = ("runner_target_contract", "runner_scheduler_host_pressure")
+
+
+def _scheduler_sibling_dir() -> Path:
+    """First directory holding both modules the scheduler imports from its own dir.
+
+    An installed copy normally has them beside it, but an interrupted install or
+    a release directory can hold only the entry point. Fall back to the deployed
+    dashboard tree so the unit does not die with ModuleNotFoundError (#5128).
+    """
+    runner_root = Path(os.environ.get("RUNNER_ROOT", str(Path.home() / "actions-runners")))
+    candidates = [_SCRIPT_DIR, runner_root / "dashboard" / "deploy"]
+    override = os.environ.get("RUNNER_DASHBOARD_DEPLOY_DIR", "").strip()
+    if override:
+        candidates.insert(1, Path(override))
+    for candidate in candidates:
+        if all((candidate / f"{name}.py").is_file() for name in _SCHEDULER_SIBLING_MODULES):
+            return candidate
+    return _SCRIPT_DIR
+
+
+_SIBLING_DIR = _scheduler_sibling_dir()
+if str(_SIBLING_DIR) not in sys.path:
+    sys.path.insert(0, str(_SIBLING_DIR))
 import runner_target_contract as target_contract  # noqa: E402
 from runner_scheduler_host_pressure import apply_host_pressure_guard, validate_host_pressure  # noqa: E402
 

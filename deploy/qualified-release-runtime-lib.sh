@@ -37,6 +37,8 @@ verify_root_owned_scheduler_runtime() {
     [[ -z "$(find "${QUALIFIED_SCHEDULER_RELEASE}" -type l -print -quit)" ]] \
         || fail "scheduler runtime contains a symlink"
     verify_root_authority_file "${QUALIFIED_SCHEDULER_BIN}"
+    verify_root_authority_file "${QUALIFIED_SCHEDULER_RELEASE}/runner_target_contract.py"
+    verify_root_authority_file "${QUALIFIED_SCHEDULER_RELEASE}/runner_scheduler_host_pressure.py"
     local resolved_python
     resolved_python="$(readlink -f "${QUALIFIED_SCHEDULER_RUNTIME}/bin/python")"
     [[ "${resolved_python}" == "${QUALIFIED_SCHEDULER_RUNTIME}/bin/python" ]] \
@@ -56,6 +58,11 @@ install_root_owned_scheduler_runtime() {
     "${SCHEDULER_PYTHON}" -m venv --copies --without-pip "${candidate}/runtime"
     install -o root -g root -m 0555 "${STAGE_DIR}/deploy/runner-scheduler.py" \
         "${candidate}/runner-scheduler.py"
+    # runner-scheduler imports these siblings from its own directory (#5128).
+    install -o root -g root -m 0444 "${STAGE_DIR}/deploy/runner_target_contract.py" \
+        "${candidate}/runner_target_contract.py"
+    install -o root -g root -m 0444 "${STAGE_DIR}/deploy/runner_scheduler_host_pressure.py" \
+        "${candidate}/runner_scheduler_host_pressure.py"
     chown -hR root:root "${candidate}"
     find "${candidate}" -type d -exec chmod 0555 {} +
     find "${candidate}" -type f -exec chmod 0444 {} +
@@ -65,6 +72,11 @@ install_root_owned_scheduler_runtime() {
         verify_root_owned_scheduler_runtime
         cmp -s "${candidate}/runner-scheduler.py" "${QUALIFIED_SCHEDULER_BIN}" \
             || fail "existing release-specific scheduler differs from the signed artifact"
+        cmp -s "${candidate}/runner_target_contract.py" "${QUALIFIED_SCHEDULER_RELEASE}/runner_target_contract.py" \
+            || fail "existing release-specific scheduler sibling differs from the signed artifact"
+        cmp -s "${candidate}/runner_scheduler_host_pressure.py" \
+            "${QUALIFIED_SCHEDULER_RELEASE}/runner_scheduler_host_pressure.py" \
+            || fail "existing release-specific scheduler sibling differs from the signed artifact"
         rm -rf -- "${candidate}"
     else
         mv -- "${candidate}" "${QUALIFIED_SCHEDULER_RELEASE}"

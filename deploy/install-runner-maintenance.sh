@@ -30,6 +30,11 @@ fi
 sudo install -m 0755 "${SCRIPT_DIR}/runner-scheduler.py" /usr/local/bin/runner-scheduler
 sudo install -m 0755 "${SCRIPT_DIR}/runner_scheduler_host_pressure.py" /usr/local/bin/runner_scheduler_host_pressure.py
 sudo install -m 0644 "${SCRIPT_DIR}/runner_target_contract.py" /usr/local/bin/runner_target_contract.py
+# Fail closed if the standalone copy cannot import its siblings (#5128).
+if ! "${SCHEDULER_PYTHON}" /usr/local/bin/runner-scheduler --help > /dev/null; then
+    echo "runner-scheduler cannot import its sibling modules from /usr/local/bin" >&2
+    exit 1
+fi
 sudo install -m 0755 "${SCRIPT_DIR}/runner-corruption-scan.sh" /usr/local/bin/runner-corruption-scan
 # Fleet memory policy (RM #2071): drop page cache above THRESH% so WSL returns
 # memory to Windows even while CI keeps the VM busy. Script is /usr/local/sbin
