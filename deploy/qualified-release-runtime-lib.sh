@@ -86,7 +86,11 @@ install_root_owned_scheduler_runtime() {
         done
         rm -rf -- "${candidate}"
     else
+        # rename(2) needs write permission on the moved directory to update its
+        # ".." entry; root bypasses this, an unprivileged harness does not.
+        chmod u+w "${candidate}"
         mv -- "${candidate}" "${QUALIFIED_SCHEDULER_RELEASE}"
+        chmod 0555 "${QUALIFIED_SCHEDULER_RELEASE}"
     fi
     verify_root_owned_scheduler_runtime
 }
