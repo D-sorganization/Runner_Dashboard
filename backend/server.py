@@ -3179,23 +3179,47 @@ async def _startup_background() -> None:
         _runner_audit_router.set_org(ORG)
         return
 
-    if os.environ.get("DASHBOARD_LEADER") == "1":
-        _runner_audit_router.start_audit_loop()
-        _linear_sync_router.start_sync_loop()  # issue #236
-        _staff_schedule_router.start_scheduler()  # issue #1196, #1293
-        return
+    _start_leader_tasks_if_elected()
 
+
+_LEADER_ROLE = "hub"
+
+
+def _start_leader_background_tasks() -> None:
+    """Start the hub-only loops; callers must already hold leadership."""
+    _runner_audit_router.start_audit_loop()
+    _linear_sync_router.start_sync_loop()  # issue #236
+    _staff_schedule_router.start_scheduler()  # issue #1196, #1293
+
+
+def _start_leader_tasks_if_elected() -> None:
+    """Run leader election and start the leader loops only on the hub (#5138).
+
+    ``DASHBOARD_LEADER=1`` is an explicit operator opt-in on any role. Without
+    it, a non-hub role returns before touching the leader lock: those loops
+    shell out to ``check_agent_claim`` and the ``gh`` wrapper (``pwsh
+    mint-gh-token.ps1``), which wedged small nodes so ``/api/health`` timed out.
+    Postcondition for a non-hub role without the opt-in: no lock is acquired
+    and no leader task is scheduled.
+    """
+    if os.environ.get("DASHBOARD_LEADER") == "1":
+        _start_leader_background_tasks()
+        return
+    if MACHINE_ROLE != _LEADER_ROLE:
+        log.info(
+            "MACHINE_ROLE=%s: skipping leader election and leader-only background tasks "
+            "(set DASHBOARD_LEADER=1 to opt in)",
+            MACHINE_ROLE,
+        )
+        return
     try:
-        if _acquire_leader_lock():
-            log.info("Starting leader background tasks")
-            _runner_audit_router.start_audit_loop()
-            _linear_sync_router.start_sync_loop()  # issue #236
-            _staff_schedule_router.start_scheduler()  # issue #1196, #1293
+        elected = _acquire_leader_lock()
     except ImportError:
         log.warning("fcntl not available on this platform, running without file lock")
-        _runner_audit_router.start_audit_loop()
-        _linear_sync_router.start_sync_loop()  # issue #236
-        _staff_schedule_router.start_scheduler()  # issue #1196
+        elected = True
+    if elected:
+        log.info("Starting leader background tasks")
+        _start_leader_background_tasks()
 
 
 @app.on_event("shutdown")
