@@ -84,6 +84,28 @@ def test_stale_installed_scheduler_is_refreshed_from_repo(prefix: _Prefix) -> No
     assert installed.read_bytes() == (DEPLOY / "runner-scheduler.py").read_bytes()
 
 
+def test_scheduler_sibling_modules_are_installed_and_resolve_standalone(prefix: _Prefix, tmp_path: Path) -> None:
+    """An old host keeps only /usr/local/bin/runner-scheduler; it imports two siblings (#5128)."""
+    _provision(prefix)
+
+    result = prefix.run()
+
+    assert result.returncode == 0, result.stderr
+    for module in ("runner_target_contract.py", "runner_scheduler_host_pressure.py"):
+        assert (prefix.bin / module).read_bytes() == (DEPLOY / module).read_bytes()
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    invocation = subprocess.run(
+        [sys.executable, str(prefix.bin / "runner-scheduler"), "--help"],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert invocation.returncode == 0, invocation.stderr
+
+
 def test_current_scheduler_is_left_untouched(prefix: _Prefix) -> None:
     installed = _provision(prefix, (DEPLOY / "runner-scheduler.py").read_text(encoding="utf-8"))
     before = installed.stat().st_mtime_ns
