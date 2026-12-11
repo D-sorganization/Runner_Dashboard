@@ -107,32 +107,50 @@ install_root_owned_scheduler_runtime
 """
 
 
-def test_qualified_release_bundles_the_scheduler_siblings(tmp_path: Path) -> None:
+def _run_install_harness(tmp_path: Path) -> subprocess.CompletedProcess[str]:
     assert BASH
     stage = tmp_path / "stage" / "deploy"
-    stage.mkdir(parents=True)
+    stage.mkdir(parents=True, exist_ok=True)
     (stage / "runner-scheduler.py").write_bytes(SCHEDULER.read_bytes())
     for module in SIBLING_MODULES:
         (stage / module).write_bytes((DEPLOY / module).read_bytes())
     fake_python = tmp_path / "fake-python"
     fake_python.write_text(_FAKE_PYTHON, encoding="utf-8", newline="\n")
     fake_python.chmod(0o755)
-    releases = tmp_path / "releases"
 
     script = (
         _HARNESS.replace("@RUNTIME_LIBRARY@", as_bash_path(RUNTIME_LIBRARY))
         .replace("@FAKE_PYTHON@", as_bash_path(fake_python))
         .replace("@TRANSACTION_DIR@", as_bash_path(tmp_path / "transaction"))
-        .replace("@RELEASES@", as_bash_path(releases))
+        .replace("@RELEASES@", as_bash_path(tmp_path / "releases"))
         .replace("@STAGE@", as_bash_path(tmp_path / "stage"))
     )
-    result = subprocess.run([BASH, "-c", script], capture_output=True, text=True, check=False, timeout=120)
+    return subprocess.run([BASH, "-c", script], capture_output=True, text=True, check=False, timeout=120)
+
+
+def test_qualified_release_bundles_the_scheduler_siblings(tmp_path: Path) -> None:
+    result = _run_install_harness(tmp_path)
     assert result.returncode == 0, result.stderr
 
-    release = releases / "1.0-abc1234"
+    release = tmp_path / "releases" / "1.0-abc1234"
     assert (release / "runner-scheduler.py").is_file()
     for module in SIBLING_MODULES:
         assert (release / module).is_file(), module
 
     invocation = _invoke_scheduler(release / "runner-scheduler.py", tmp_path)
     assert invocation.returncode == 0, invocation.stderr
+
+
+def test_qualified_release_reinstall_cleans_up_readonly_candidate(tmp_path: Path) -> None:
+    """A matching existing release is reused; its readonly candidate must be removable."""
+    first = _run_install_harness(tmp_path)
+    assert first.returncode == 0, first.stderr
+
+    second = _run_install_harness(tmp_path)
+
+    assert second.returncode == 0, second.stderr
+    assert not (tmp_path / "transaction" / "scheduler-release").exists()
+    release = tmp_path / "releases" / "1.0-abc1234"
+    assert (release / "runner-scheduler.py").is_file()
+    for module in SIBLING_MODULES:
+        assert (release / module).is_file(), module

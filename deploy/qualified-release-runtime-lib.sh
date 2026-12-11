@@ -84,6 +84,10 @@ install_root_owned_scheduler_runtime() {
             cmp -s "${candidate}/${module}" "${QUALIFIED_SCHEDULER_RELEASE}/${module}" \
                 || fail "existing release-specific scheduler differs from the signed artifact"
         done
+        # The candidate tree was locked to 0555/0444 above; unlinking its
+        # entries needs write permission on the containing directories,
+        # which root bypasses but an unprivileged caller does not.
+        chmod -R u+w "${candidate}"
         rm -rf -- "${candidate}"
     else
         # rename(2) needs write permission on the moved directory to update its
