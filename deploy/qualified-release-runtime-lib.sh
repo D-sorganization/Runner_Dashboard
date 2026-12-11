@@ -20,6 +20,11 @@ verify_root_only_tree() {
 # /usr/bin/python3 exists, because it only selects and never seeds the runtime.
 QUALIFIED_PYTHON_SELECTOR="/usr/local/lib/runner-dashboard/root_python_selector.py"
 
+# Siblings runner-scheduler imports from its own directory (#5128). They are
+# installed beside the executable so the release dir resolves them without the
+# repository root on PYTHONPATH.
+QUALIFIED_SCHEDULER_MODULES=(runner_target_contract.py runner_scheduler_host_pressure.py)
+
 # Preflight (before any mutation): choose the root-owned Python 3.12 that seeds
 # the scheduler venv. Fails closed; never falls back to 3.14 or a user runtime.
 select_root_scheduler_python() {
@@ -37,6 +42,12 @@ verify_root_owned_scheduler_runtime() {
     [[ -z "$(find "${QUALIFIED_SCHEDULER_RELEASE}" -type l -print -quit)" ]] \
         || fail "scheduler runtime contains a symlink"
     verify_root_authority_file "${QUALIFIED_SCHEDULER_BIN}"
+    local module
+    for module in "${QUALIFIED_SCHEDULER_MODULES[@]}"; do
+        [[ -f "${QUALIFIED_SCHEDULER_RELEASE}/${module}" ]] \
+            || fail "release-specific scheduler module is absent: ${module}"
+        verify_root_authority_file "${QUALIFIED_SCHEDULER_RELEASE}/${module}"
+    done
     local resolved_python
     resolved_python="$(readlink -f "${QUALIFIED_SCHEDULER_RUNTIME}/bin/python")"
     [[ "${resolved_python}" == "${QUALIFIED_SCHEDULER_RUNTIME}/bin/python" ]] \
@@ -50,12 +61,16 @@ verify_root_owned_scheduler_runtime() {
 
 install_root_owned_scheduler_runtime() {
     local candidate="${TRANSACTION_DIR}/scheduler-release"
+    local module
     [[ -n "${SCHEDULER_PYTHON:-}" ]] || fail "scheduler interpreter was not selected during preflight"
     install -d -o root -g root -m 0755 "${QUALIFIED_RELEASE_ROOT}"
     install -d -o root -g root -m 0700 "${candidate}"
     "${SCHEDULER_PYTHON}" -m venv --copies --without-pip "${candidate}/runtime"
     install -o root -g root -m 0555 "${STAGE_DIR}/deploy/runner-scheduler.py" \
         "${candidate}/runner-scheduler.py"
+    for module in "${QUALIFIED_SCHEDULER_MODULES[@]}"; do
+        install -o root -g root -m 0444 "${STAGE_DIR}/deploy/${module}" "${candidate}/${module}"
+    done
     chown -hR root:root "${candidate}"
     find "${candidate}" -type d -exec chmod 0555 {} +
     find "${candidate}" -type f -exec chmod 0444 {} +
@@ -65,6 +80,10 @@ install_root_owned_scheduler_runtime() {
         verify_root_owned_scheduler_runtime
         cmp -s "${candidate}/runner-scheduler.py" "${QUALIFIED_SCHEDULER_BIN}" \
             || fail "existing release-specific scheduler differs from the signed artifact"
+        for module in "${QUALIFIED_SCHEDULER_MODULES[@]}"; do
+            cmp -s "${candidate}/${module}" "${QUALIFIED_SCHEDULER_RELEASE}/${module}" \
+                || fail "existing release-specific scheduler differs from the signed artifact"
+        done
         rm -rf -- "${candidate}"
     else
         mv -- "${candidate}" "${QUALIFIED_SCHEDULER_RELEASE}"

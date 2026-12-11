@@ -140,7 +140,8 @@ stage = Path(sys.argv[1])
 required = (
     "VERSION", "deployment.json", "FILES.txt", "requirements.lock.txt",
     "backend/wheels", "deploy/install-dashboard-artifact.sh",
-    "deploy/runner-scheduler.py",
+    "deploy/runner-scheduler.py", "deploy/runner_target_contract.py",
+    "deploy/runner_scheduler_host_pressure.py",
 )
 for relative in required:
     if not (stage / relative).exists():
