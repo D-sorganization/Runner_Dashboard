@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -74,3 +76,45 @@ def test_invalid_kind_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("RUNNER_DASHBOARD_STATE_DIR", str(tmp_path))
     with pytest.raises(ValueError, match="kind"):
         pdm.set_marker("claude", "quota_exhausted", until=1.0, now=0.0)
+
+
+def test_concurrent_set_marker_loses_no_update(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two sessions marking different providers at once must both survive.
+
+    The barrier forces both read-modify-write cycles to read the same pre-write
+    state before either writes, which is exactly the interleaving a shared RD
+    state file sees when two lanes report a down provider simultaneously.
+    """
+    monkeypatch.setenv("RUNNER_DASHBOARD_STATE_DIR", str(tmp_path))
+    real_load = pdm._load_raw
+    barrier = threading.Barrier(2, timeout=5.0)
+    calls = itertools.count()
+    calls_lock = threading.Lock()
+
+    def synchronized_load():
+        with calls_lock:
+            index = next(calls)
+        if index < 2:
+            try:
+                barrier.wait()
+            except threading.BrokenBarrierError:
+                pass
+        return real_load()
+
+    monkeypatch.setattr(pdm, "_load_raw", synchronized_load)
+    errors: list[BaseException] = []
+
+    def mark(provider: str) -> None:
+        try:
+            pdm.set_marker(provider, "provider_down", until=10_000.0, now=1.0)
+        except BaseException as exc:  # noqa: BLE001 - re-raised by the assertion below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=mark, args=(provider,)) for provider in ("codex", "claude")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=15)
+
+    assert errors == []
+    assert {m["provider"] for m in pdm.list_active_markers(now=2.0)} == {"codex", "claude"}
