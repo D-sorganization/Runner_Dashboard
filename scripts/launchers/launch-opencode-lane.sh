@@ -4,11 +4,18 @@
 # lane-exit-codes.ps1. Never self-arms PRs.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 EXIT_OK=0
 EXIT_LAUNCHER_ERROR=1
 EXIT_IDENTITY_PREFLIGHT_FAILED=4
 EXIT_CREDENTIAL_MISSING=5
 EXIT_CONFIG_INVALID=6
+EXIT_PROVIDER_DOWN=7
+
+# Shared provider-down marker gate (#4564): never spawn on a marked-down provider.
+LANE_EXIT_PROVIDER_DOWN="$EXIT_PROVIDER_DOWN"
+. "$SCRIPT_DIR/lane-provider-state.sh"
 
 LANE="" FOCUS="" MODEL="opencode/big-pickle" VALIDATE=0
 TARGET_REPO="D-sorganization/Runner_Dashboard"
@@ -45,6 +52,10 @@ if [ "$VALIDATE" -eq 1 ]; then
 fi
 
 [ -n "$LANE" ] && [ -n "$FOCUS" ] || { echo "--lane and --focus required" >&2; exit "$EXIT_LAUNCHER_ERROR"; }
+
+# Provider-down gate (#4564): after config validation, before any session or
+# child process exists. A marker prints PROVIDER_DOWN and exits 7.
+stop_lane_if_provider_down 'opencode'
 
 # Identity preflight: fleet App must get HTTP 403 from `gh api user`.
 # `gh api user` exits non-zero on the expected 403, so capture output with
