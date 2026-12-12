@@ -8,14 +8,18 @@ slot ref created on GitHub itself -- ref creation is atomic server-side, so two 
 last slot cannot both win. ``GH_WIP_GATE_RESERVATION_DIR`` selects a local single-host directory instead
 (tests/dev only; it cannot enforce the cap across hosts). Reservations expire after
 ``_RESERVATION_TTL_SECONDS`` and are counted as active until then; an expired slot ref is reclaimed
-by a fast-forward ref update (compare-and-swap), never deleted, so a host that took the slot over in
-between is never overwritten.
+by creating a deterministic generation ref (``slot-<n>-g-<expired-sha[:12]>``), never by
+updating or deleting the expired ref in place: a live probe on 2026-12-11 (#5113) proved
+GitHub's REST ref update accepts non-fast-forward writes even with ``force=false``, while
+ref creation is atomic server-side -- so two hosts racing one expired slot derive the
+same generation name and exactly one create wins.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -36,6 +40,14 @@ _RESERVATION_TTL_SECONDS = 180.0
 _RESERVATION_DIR_ENV = "GH_WIP_GATE_RESERVATION_DIR"
 _RESERVATION_REPO_ENV = "GH_WIP_GATE_RESERVATION_REPO"
 _SLOT_REF_PREFIX = "refs/wip-gate-reservations/slot-"
+_SLOT_RE = re.compile(r"slot-(\d+)")
+
+
+def generation_ref(base_ref: str, expected_sha: str) -> str:
+    """Deterministic takeover ref for ``base_ref`` at ``expected_sha`` (see module docstring)."""
+    return f"{base_ref}-g-{expected_sha[:12]}"
+
+
 _THREAD_LOCKS: dict[str, threading.Lock] = {}
 _THREAD_LOCKS_GUARD = threading.Lock()
 
@@ -197,10 +209,15 @@ def _github_reservations(
 ) -> tuple[list[tuple[int, PrRecord]], list[tuple[int, str]], set[int]]:
     """Live reservations, expired reservations eligible for takeover, and every occupied slot.
 
-    Expired refs are never deleted. A delete by ref name cannot be made atomic with another
-    host re-creating the same slot, so expiry is reclaimed by a fast-forward ref update
-    (compare-and-swap) in ``_claim_github_slot``: a ref that moved in between makes the update
-    fail instead of removing the newer owner's reservation.
+    Expired refs are never deleted or updated in place. A delete or update by ref name
+    cannot be made atomic with another host reclaiming the same slot (a live probe on
+    2026-12-11 proved the REST ref update accepts non-fast-forward writes even with
+    ``force=false``, #5113), so expiry is reclaimed in ``_claim_github_slot`` by creating
+    a deterministic generation ref: hosts that read the same expired sha race one
+    atomic create and exactly one wins. A slot with any live ref is never eligible for
+    takeover. An expired ref whose generation successor already exists in the listing
+    was superseded by that takeover and is skipped, so a second expiry reclaims via the
+    newest generation instead of re-creating an existing generation ref forever.
     """
     listed = _gh_api(
         real_gh,
@@ -209,16 +226,25 @@ def _github_reservations(
         f"repos/{auth_repo}/git/matching-refs/wip-gate-reservations/slot",
         jq=".[] | [.ref, .object.sha] | @tsv",
     )
-    live: list[tuple[int, PrRecord]] = []
-    expired: list[tuple[int, str]] = []
-    occupied: set[int] = set()
+    listed_refs: set[str] = set()
+    entries: list[tuple[str, str, int]] = []
     for line in listed.splitlines():
         ref, _, sha = line.partition("\t")
-        try:
-            slot = int(ref.rsplit("-", 1)[-1])
-        except ValueError:
+        match = _SLOT_RE.search(ref)
+        if match is None:
             continue
+        listed_refs.add(ref.strip())
+        entries.append((ref.strip(), sha.strip(), int(match.group(1))))
+    live: list[tuple[int, PrRecord]] = []
+    expired_by_slot: dict[int, list[str]] = {}
+    live_slots: set[int] = set()
+    occupied: set[int] = set()
+    for _ref, sha, slot in entries:
         occupied.add(slot)
+        # A ref whose generation successor already exists was superseded by that
+        # takeover; never re-select it (its generation create would 422 forever).
+        if generation_ref(f"{_SLOT_REF_PREFIX}{slot}", sha) in listed_refs:
+            continue
         message = _gh_api(real_gh, run, env, f"repos/{auth_repo}/git/commits/{sha.strip()}", jq=".message")
         payload: dict[str, object] | None = None
         for candidate in reversed(message.splitlines()):
@@ -239,9 +265,11 @@ def _github_reservations(
         except (KeyError, TypeError, ValueError):
             continue
         if expires <= at:
-            expired.append((slot, sha.strip()))
+            expired_by_slot.setdefault(slot, []).append(sha.strip())
             continue
+        live_slots.add(slot)
         live.append((slot, PrRecord(repo=repo, number=0, author="", created_at=created, activated_at=min(created, at))))
+    expired = [(slot, min(shas)) for slot, shas in sorted(expired_by_slot.items()) if slot not in live_slots]
     return live, expired, occupied
 
 
@@ -264,7 +292,7 @@ def _claim_github_slot(
     identity: str,
     at: datetime,
 ) -> Admission:
-    """Claim a fleet slot by atomic ref creation or a fast-forward takeover; only a confirmed ref write authorizes."""
+    """Claim a fleet slot by atomic ref creation or a generation-ref takeover; only a confirmed create authorizes."""
     verdict = Admission(False, "reservation_unavailable", 0, 0)
     attempted: set[int] = set()
     for _attempt in range(FLEET_ACTIVE_CAP + 1):
@@ -288,11 +316,10 @@ def _claim_github_slot(
         message = f"wip-gate-reservation\n{json.dumps(payload)}"
         if takeover is not None:
             slot, expected = takeover
-            # Parent the new reservation on the expired commit so the fast-forward-only
-            # PATCH succeeds only while the ref still points at what we read. A host that took the
-            # slot over in between wrote a sibling commit, so our update is refused, never applied.
-            # ``force=false`` is sent explicitly (typed, not the server default) so the
-            # compare-and-swap contract cannot silently degrade to a forced overwrite (#5113).
+            # Create (never update) a deterministic generation ref named from the expired
+            # sha we read. Ref creation is atomic server-side: a host that took the slot
+            # over in between derived the same name, so our create is refused (422) and
+            # its reservation stands; it can never be overwritten by this host (#5113).
             commit = _gh_api(
                 real_gh,
                 run,
@@ -307,14 +334,13 @@ def _claim_github_slot(
                     real_gh,
                     run,
                     env,
-                    f"repos/{auth_repo}/git/refs/wip-gate-reservations/slot-{slot}",
-                    method="PATCH",
-                    fields=[f"sha={commit}"],
-                    typed_fields=["force=false"],
+                    f"repos/{auth_repo}/git/refs",
+                    method="POST",
+                    fields=[f"ref={generation_ref(f'{_SLOT_REF_PREFIX}{slot}', expected)}", f"sha={commit}"],
                 )
             except subprocess.SubprocessError:
-                # Not provably reclaimable: leave the ref untouched, never re-target it, and let the
-                # next listing decide (a free slot may still be usable).
+                # Not provably reclaimable: leave every ref untouched, never re-target one,
+                # and let the next listing decide (a free slot may still be usable).
                 attempted.add(slot)
                 continue
             return verdict

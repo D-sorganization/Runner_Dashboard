@@ -1,0 +1,264 @@
+"""Live two-worker WIP-gate receipt harness (#5113): contention, kill/reacquire, cleanup.
+
+The mock guard tests in ``test_wip_gate_5068.py`` prove the compare-and-swap contract
+against a fake server. The Board reopened #5113 because mocks do not replace a live
+contention and kill/reacquire receipt against the real GitHub ref store. These tests
+pin the harness contract (fail-closed preconditions, exactly one create winner,
+CAS refusal after an interleaving move, CAS reacquire after the winner dies, and
+cleanup scoped to the harness's own ref prefix) with an injected fake runner, so CI
+never touches the network. The live run itself is opt-in (``WIP_GATE_LIVE_RECEIPT=1``).
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from staff.wip_gate_live_receipt import (
+    REF_PREFIX,
+    CreateOutcome,
+    LiveReceiptRefused,
+    run_receipt,
+    slot_ref,
+)
+
+pytestmark = pytest.mark.unit
+
+ORG = "D-sorganization"
+REPO = f"{ORG}/Runner_Dashboard"
+T0 = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
+
+
+class _FakeGitHub:
+    """Minimal authoritative ref store speaking the ``gh api`` shapes the harness uses."""
+
+    def __init__(self) -> None:
+        self.refs: dict[str, str] = {}
+        self.commits: dict[str, str] = {}
+        self.parents: dict[str, str | None] = {}
+        self.deletes: list[str] = []
+        self.lock = threading.Lock()
+        self.counter = 0
+
+    def _descends(self, sha: str, ancestor: str) -> bool:
+        seen: set[str] = set()
+        cur: str | None = sha
+        while cur is not None and cur not in seen:
+            if cur == ancestor:
+                return True
+            seen.add(cur)
+            cur = self.parents.get(cur)
+        return False
+
+    def runner(self, cmd: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        def done(out: str, rc: int = 0, err: str = "") -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(cmd, rc, out, err)
+
+        if len(cmd) < 3 or cmd[1] != "api":
+            return done("", 1, "unexpected")
+        path = cmd[2]
+        fields: dict[str, str] = {}
+        method = "GET"
+        for i, tok in enumerate(cmd):
+            if tok == "-X" and i + 1 < len(cmd):
+                method = cmd[i + 1]
+            elif tok in ("-f", "-F") and i + 1 < len(cmd):
+                k, _, v = cmd[i + 1].partition("=")
+                fields[k] = v
+        if path.endswith("/commits/HEAD"):
+            return done("headsha\ttreesha\n")
+        if path.endswith("/git/commits") and method == "POST":
+            with self.lock:
+                self.counter += 1
+                sha = f"commit{self.counter}"
+                self.commits[sha] = fields.get("message", "")
+                self.parents[sha] = fields.get("parents[]")
+            return done(sha + "\n")
+        if "/git/ref/" in path and method == "GET":
+            name = "refs/" + path.rsplit("/git/ref/", 1)[-1]
+            with self.lock:
+                sha = self.refs.get(name)
+            return done("", 404, "HTTP 404") if sha is None else done(sha + "\n")
+        if path.endswith("/git/refs") and method == "POST":
+            with self.lock:
+                ref = fields.get("ref", "")
+                if ref in self.refs:
+                    return done("", 422, "Reference already exists")
+                self.refs[ref] = fields.get("sha", "")
+            return done(ref + "\n")
+        if "/git/refs/" in path and method == "PATCH":
+            name = "refs/" + path.rsplit("/git/refs/", 1)[-1]
+            new = fields.get("sha", "")
+            with self.lock:
+                current = self.refs.get(name)
+                if current is None:
+                    return done("", 404, "HTTP 404")
+                if fields.get("force", "false") != "true" and not self._descends(new, current):
+                    return done("", 422, "Update is not a fast forward")
+                self.refs[name] = new
+            return done("")
+        if "/git/refs/" in path and method == "DELETE":
+            name = "refs/" + path.rsplit("/git/refs/", 1)[-1]
+            with self.lock:
+                self.deletes.append(name)
+                self.refs.pop(name, None)
+            return done("")
+        return done("", 1, f"unexpected {method} {path}")
+
+
+def _fake_contention(server: _FakeGitHub, winner: str = "host-a"):
+    """Two workers race ``create`` on slot-0; the named worker wins, the other gets 422."""
+
+    def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
+        outcomes = []
+        for worker in ("host-a", "host-b"):
+            cmd = ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas[worker]}"]
+            done = run(cmd, capture_output=True, text=True, env=dict(env))
+            outcomes.append(
+                CreateOutcome(
+                    worker=worker,
+                    hostname=worker,
+                    pid=100 + len(outcomes),
+                    rc=done.returncode,
+                    sha=shas[worker] if done.returncode == 0 else "",
+                    killed=worker == winner,
+                )
+            )
+        return outcomes
+
+    return contend
+
+
+def _run(server: _FakeGitHub, **kw: object):  # type: ignore[no-untyped-def]
+    return run_receipt(
+        repo=REPO,
+        run_id="receipt-test-1",
+        gh="gh",
+        env={},
+        run=server.runner,
+        contention=_fake_contention(server),
+        now=T0,
+        enable_live=True,
+        **kw,  # type: ignore[arg-type]
+    )
+
+
+def test_receipt_passes_contention_kill_reacquire_and_scoped_cleanup() -> None:
+    server = _FakeGitHub()
+    bystander = "refs/wip-gate-reservations/slot-0"
+    server.refs[bystander] = "bystander-sha"
+    receipt = _run(server)
+    assert receipt.ok, receipt.to_dict()
+    phases = {e["phase"]: e["result"] for e in receipt.events}
+    assert phases["contention"] == "one_winner"
+    assert phases["kill_winner"] == "winner_terminated"
+    assert phases["interval_create"] == "refused_after_interleave"
+    assert phases["reacquire"] == "generation_create"
+    assert phases["cleanup"] == "own_refs_deleted"
+    # Cleanup deletes only this run's refs; the fleet slot namespace is untouched.
+    assert set(server.deletes) >= {slot_ref("receipt-test-1", 0), slot_ref("receipt-test-1", 1)}
+    assert all(d.startswith(REF_PREFIX) for d in server.deletes)
+    assert server.refs == {bystander: "bystander-sha"}
+    assert all(ref.startswith(REF_PREFIX) for ref in server.deletes)
+    # Payloads carry the expired short-TTL marker: the dead winner's slot is reacquirable.
+    winner_msgs = [m for m in server.commits.values() if "receipt-test-1" in m]
+    assert winner_msgs
+    for msg in winner_msgs:
+        payload = json.loads(msg.splitlines()[-1])
+        assert datetime.fromisoformat(payload["expires_at"]) <= T0
+
+
+def test_receipt_refuses_without_live_enablement_and_writes_nothing() -> None:
+    server = _FakeGitHub()
+    with pytest.raises(LiveReceiptRefused, match="disabled"):
+        run_receipt(repo=REPO, run_id="receipt-test-1", gh="gh", env={}, run=server.runner, now=T0, enable_live=False)
+    assert server.refs == {} and server.deletes == []
+
+
+def test_receipt_refuses_when_run_ref_preexists() -> None:
+    server = _FakeGitHub()
+    server.refs[slot_ref("receipt-test-1", 0)] = "someone-else"
+    with pytest.raises(LiveReceiptRefused, match="pre-exists"):
+        _run(server)
+    assert server.refs[slot_ref("receipt-test-1", 0)] == "someone-else"
+    assert server.deletes == []
+
+
+@pytest.mark.parametrize("run_id", ["", "UPPER", "has space", "../escape", "x"])
+def test_receipt_refuses_invalid_run_id(run_id: str) -> None:
+    server = _FakeGitHub()
+    with pytest.raises(LiveReceiptRefused, match="run_id"):
+        run_receipt(repo=REPO, run_id=run_id, gh="gh", env={}, run=server.runner, now=T0, enable_live=True)
+    assert server.refs == {}
+
+
+def test_receipt_fails_when_contention_has_no_single_winner() -> None:
+    server = _FakeGitHub()
+
+    def both_lose(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
+        return [CreateOutcome(worker=w, hostname=w, pid=1, rc=422, sha="") for w in ("host-a", "host-b")]
+
+    receipt = run_receipt(
+        repo=REPO,
+        run_id="receipt-test-1",
+        gh="gh",
+        env={},
+        run=server.runner,
+        contention=both_lose,
+        now=T0,
+        enable_live=True,
+    )
+    assert not receipt.ok
+    assert {e["phase"]: e["result"] for e in receipt.events}["contention"] == "failed"
+    assert server.refs == {}
+
+
+def test_receipt_accepts_gh_wrapped_422_loser() -> None:
+    """Real ``gh`` exits 1 and carries ``422`` in stderr; that loser still proves atomicity."""
+    server = _FakeGitHub()
+
+    def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
+        run(
+            ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas['host-a']}"],
+            capture_output=True,
+            text=True,
+            env=dict(env),
+        )
+        return [
+            CreateOutcome(worker="host-a", hostname="h", pid=1, rc=0, sha=shas["host-a"], killed=True),
+            CreateOutcome(
+                worker="host-b", hostname="h", pid=2, rc=1, sha="", detail="HTTP 422 Reference already exists"
+            ),
+        ]
+
+    receipt = run_receipt(
+        repo=REPO,
+        run_id="receipt-test-1",
+        gh="gh",
+        env={},
+        run=server.runner,
+        contention=contend,
+        now=T0,
+        enable_live=True,
+    )
+    assert receipt.ok, receipt.to_dict()
+
+
+def test_slot_ref_is_scoped_under_receipt_prefix() -> None:
+    assert slot_ref("abc-123", 0) == f"{REF_PREFIX}abc-123/slot-0"
+    with pytest.raises(LiveReceiptRefused, match="slot"):
+        slot_ref("abc-123", -1)
+
+
+def test_main_refuses_without_env_flag(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff.wip_gate_live_receipt import main
+
+    monkeypatch.delenv("WIP_GATE_LIVE_RECEIPT", raising=False)
+    out = tmp_path / "receipt.json"
+    code = main(["--repo", REPO, "--run-id", "receipt-test-1", "--receipt-out", str(out)])
+    assert code == 2
+    assert not out.exists()

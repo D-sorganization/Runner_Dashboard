@@ -1,0 +1,479 @@
+"""Live two-worker receipt for the fleet WIP-gate atomicity contract (#5113).
+
+Mock tests prove the compare-and-swap contract against a fake GitHub server; they do
+not replace a live contention receipt. This harness exercises the same GitHub ref
+primitives the guard relies on (atomic ref create, fast-forward CAS update with an
+explicit ``force=false``, ref delete) against the real ref store, in a namespace
+scoped to one run (``refs/wip-gate-live-receipt/<run-id>/``) that never touches the
+fleet reservation slots. Takeover uses deterministic generation refs because a live
+probe on 2026-12-11 proved GitHub's REST ref update accepts non-fast-forward writes
+even with ``force=false`` -- an in-place PATCH is not a compare-and-swap:
+
+1. contention -- two worker processes race to create the same slot ref; exactly one
+   may win, the loser must be refused server-side (422 already exists);
+2. kill/reacquire -- the winning worker is terminated while holding the ref; the ref
+   survives it, and a reacquirer reclaims the slot by creating its generation ref;
+3. interval -- an interleaver creates the generation ref between our read and our
+   create; the stale create must be refused instead of overwriting its commit;
+4. cleanup -- only this run's refs are deleted, and deletion is verified.
+
+Fail-closed by design: without ``WIP_GATE_LIVE_RECEIPT=1`` the CLI refuses to run and
+writes nothing; a pre-existing run ref aborts before any write; any unexpected error
+still attempts scoped cleanup and reports ``ok=false``. Enforcement stays advisory:
+this harness neither wires the gate into the installed wrapper nor enables it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+from staff.gh_wip_gate_guard import generation_ref  # noqa: E402
+
+logger = logging.getLogger(__name__)
+
+REF_PREFIX = "refs/wip-gate-live-receipt/"
+LIVE_ENV = "WIP_GATE_LIVE_RECEIPT"
+_WORKERS = ("host-a", "host-b")
+_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_TIMEOUT = 120
+
+
+class LiveReceiptRefused(RuntimeError):
+    """Precondition refusal raised before any live write."""
+
+
+@dataclass(frozen=True)
+class CreateOutcome:
+    """One worker's ref-create attempt, as reported back to the parent."""
+
+    worker: str
+    hostname: str
+    pid: int
+    rc: int
+    sha: str
+    killed: bool = False
+    detail: str = ""
+
+
+# A contention callable races two workers to create ``ref`` from ``shas`` and reports
+# both outcomes. The default implementation spawns real worker processes; tests inject
+# a fake backed by an in-process ref store.
+Contention = Callable[..., list[CreateOutcome]]
+Runner = Callable[..., subprocess.CompletedProcess[str]]
+
+
+@dataclass
+class Receipt:
+    """Ordered phase events plus the verdict; ``ok`` is true only if every phase passed."""
+
+    repo: str
+    run_id: str
+    started_at: str
+    ok: bool = False
+    error: str = ""
+    events: list[dict[str, object]] = field(default_factory=list)
+
+    def event(self, phase: str, result: str, **detail: object) -> None:
+        self.events.append({"phase": phase, "result": result, "at": datetime.now(UTC).isoformat(), "detail": detail})
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "repo": self.repo,
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "ok": self.ok,
+            "error": self.error,
+            "enforcement": "advisory",
+            "events": self.events,
+        }
+
+
+def slot_ref(run_id: str, slot: int) -> str:
+    """Ref for one harness slot, scoped under ``REF_PREFIX``; invalid inputs refuse."""
+    if not _RUN_ID_RE.match(run_id or ""):
+        raise LiveReceiptRefused(f"invalid run_id {run_id!r}")
+    if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
+        raise LiveReceiptRefused(f"invalid slot {slot!r}")
+    return f"{REF_PREFIX}{run_id}/slot-{slot}"
+
+
+def _api(
+    gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    repo: str,
+    path: str,
+    *,
+    method: str,
+    fields: list[str] | None = None,
+    typed: list[str] | None = None,
+    jq: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [gh, "api", f"repos/{repo}/{path}", "-X", method]
+    for f in fields or []:
+        cmd += ["-f", f]
+    for f in typed or []:
+        cmd += ["-F", f]
+    if jq is not None:
+        cmd += ["--jq", jq]
+    return run(cmd, capture_output=True, text=True, timeout=_TIMEOUT, env=dict(env) if env else None)
+
+
+def _ref_sha(gh: str, run: Runner, env: Mapping[str, str], repo: str, ref: str) -> str | None:
+    """Current sha for ``ref``; ``None`` on 404; any other failure refuses (fail closed)."""
+    short = ref.removeprefix("refs/")
+    done = _api(gh, run, env, repo, f"git/ref/{short}", method="GET", jq=".object.sha")
+    if done.returncode == 404 or "404" in (done.stderr or ""):
+        return None
+    if done.returncode != 0:
+        raise LiveReceiptRefused(f"cannot read ref {ref} (rc={done.returncode})")
+    return done.stdout.strip()
+
+
+def _head(gh: str, run: Runner, env: Mapping[str, str], repo: str) -> tuple[str, str]:
+    done = _api(gh, run, env, repo, "commits/HEAD", method="GET", jq="[.sha, .commit.tree.sha] | @tsv")
+    if done.returncode != 0:
+        raise LiveReceiptRefused(f"cannot read HEAD of {repo} (rc={done.returncode})")
+    head, _, tree = done.stdout.strip().partition("\t")
+    if not head.strip() or not tree.strip():
+        raise LiveReceiptRefused(f"cannot parse HEAD of {repo}")
+    return head.strip(), tree.strip()
+
+
+def _message(*, repo: str, run_id: str, worker: str, at: datetime) -> str:
+    # ``expires_at`` is already past: the holder is modelled as dead/expired, which is
+    # exactly the state a reacquirer must reclaim by CAS after the kill.
+    payload = {
+        "repo": repo,
+        "run_id": run_id,
+        "worker": worker,
+        "created_at": at.isoformat(),
+        "expires_at": (at - timedelta(seconds=1)).isoformat(),
+        "nonce": uuid.uuid4().hex,
+    }
+    return f"wip-gate-live-receipt\n{json.dumps(payload)}"
+
+
+def _commit(
+    gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    repo: str,
+    *,
+    message: str,
+    tree: str,
+    parent: str,
+) -> str:
+    done = _api(
+        gh,
+        run,
+        env,
+        repo,
+        "git/commits",
+        method="POST",
+        jq=".sha",
+        fields=[f"message={message}", f"tree={tree}", f"parents[]={parent}"],
+    )
+    if done.returncode != 0:
+        raise LiveReceiptRefused(f"commit create refused (rc={done.returncode})")
+    return done.stdout.strip()
+
+
+def _http_status(done: subprocess.CompletedProcess[str]) -> int:
+    """HTTP status a ``gh api`` call reports: its exit code, else the status in stderr."""
+    if done.returncode == 0:
+        return 0
+    match = re.search(r"\b(4\d\d|5\d\d)\b", done.stderr or "")
+    return int(match.group(1)) if match else done.returncode
+
+
+def _is_ref_race(outcome: CreateOutcome) -> bool:
+    """True when a create lost the server-side race (real ``gh`` exits 1, stderr carries 422)."""
+    detail = (outcome.detail or "").lower()
+    return outcome.rc in (409, 422) or "409" in detail or "422" in detail or "already exists" in detail
+
+
+def _wait_for(path: Path, *, timeout: float = 120.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if path.exists():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _worker_create(args: argparse.Namespace) -> int:
+    """Worker mode: wait at the barrier, create the ref once, report, then hold if winner."""
+    if not _wait_for(Path(args.barrier)):
+        return 3
+    env = dict(os.environ)
+    done = _api(
+        args.gh,
+        subprocess.run,
+        env,
+        args.repo,
+        "git/refs",
+        method="POST",
+        fields=[f"ref={args.ref}", f"sha={args.sha}"],
+    )
+    outcome = {
+        "worker": args.worker,
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "rc": done.returncode,
+        "sha": args.sha if done.returncode == 0 else "",
+        "detail": (done.stderr or "").strip()[:200],
+    }
+    Path(args.out).write_text(json.dumps(outcome), encoding="utf-8")
+    if done.returncode == 0:  # winner holds (so the parent can kill it) until released
+        _wait_for(Path(args.release), timeout=300.0)
+    return 0
+
+
+def _process_contention(
+    *, repo: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
+) -> list[CreateOutcome]:  # noqa: ARG001
+    """Race two real worker processes; kill the winner once its create has landed."""
+    import tempfile
+
+    backend = str(Path(__file__).resolve().parents[1])
+    child_env = {**os.environ, **dict(env), "PYTHONPATH": backend}
+    outcomes: list[CreateOutcome] = []
+    with tempfile.TemporaryDirectory(prefix="wip-live-receipt-") as td:
+        root = Path(td)
+        barrier, release = root / "go", root / "release"
+        procs: dict[str, subprocess.Popen[bytes]] = {}
+        for worker in _WORKERS:
+            cmd = [
+                sys.executable,
+                "-m",
+                "staff.wip_gate_live_receipt",
+                "--worker-create",
+                "--gh",
+                gh,
+                "--repo",
+                repo,
+                "--ref",
+                ref,
+                "--sha",
+                shas[worker],
+                "--worker",
+                worker,
+                "--barrier",
+                str(barrier),
+                "--release",
+                str(release),
+                "--out",
+                str(root / f"{worker}.json"),
+            ]
+            procs[worker] = subprocess.Popen(cmd, env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        barrier.touch()
+        for worker in _WORKERS:
+            out_path = root / f"{worker}.json"
+            _wait_for(out_path)
+            try:
+                data = json.loads(out_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                data = {"worker": worker, "hostname": "", "pid": 0, "rc": -1, "sha": ""}
+            outcomes.append(
+                CreateOutcome(
+                    worker=worker,
+                    hostname=str(data.get("hostname", "")),
+                    pid=int(data.get("pid") or 0),
+                    rc=int(data.get("rc", -1)),
+                    sha=str(data.get("sha", "")),
+                    detail=str(data.get("detail", "")),
+                )
+            )
+        killed: set[str] = set()
+        for outcome in outcomes:
+            proc = procs[outcome.worker]
+            if outcome.rc == 0 and proc.poll() is None:
+                proc.terminate()
+                killed.add(outcome.worker)
+        release.touch()
+        for proc in procs.values():
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        return [CreateOutcome(**{**o.__dict__, "killed": o.worker in killed}) for o in outcomes]
+
+
+def _cleanup(gh: str, run: Runner, env: Mapping[str, str], repo: str, receipt: Receipt, refs: list[str]) -> bool:
+    """Delete only ``refs`` (already scoped by ``slot_ref``) and verify each is gone."""
+    ok = True
+    for ref in refs:
+        if _ref_sha(gh, run, env, repo, ref) is None:
+            continue
+        done = _api(gh, run, env, repo, f"git/refs/{ref.removeprefix('refs/')}", method="DELETE")
+        if done.returncode != 0:
+            ok = False
+        elif _ref_sha(gh, run, env, repo, ref) is not None:
+            ok = False
+    receipt.event("cleanup", "own_refs_deleted" if ok else "failed", refs=refs)
+    return ok
+
+
+def run_receipt(
+    *,
+    repo: str,
+    run_id: str,
+    gh: str = "gh",
+    env: Mapping[str, str] | None = None,
+    run: Runner = subprocess.run,
+    contention: Contention | None = None,
+    now: datetime | None = None,
+    enable_live: bool = False,
+) -> Receipt:
+    """Run contention, kill/reacquire, interval-CAS, and scoped cleanup; fail closed."""
+    if not enable_live:
+        raise LiveReceiptRefused(f"live receipt disabled: set {LIVE_ENV}=1 to run it")
+    if not _REPO_RE.match(repo or ""):
+        raise LiveReceiptRefused(f"invalid repo {repo!r}")
+    ref0, ref1 = slot_ref(run_id, 0), slot_ref(run_id, 1)  # validates run_id
+    at = now or datetime.now(UTC)
+    if at.tzinfo is None:
+        at = at.replace(tzinfo=UTC)
+    call_env: Mapping[str, str] = env if env is not None else os.environ
+    for ref in (ref0, ref1):
+        if _ref_sha(gh, run, call_env, repo, ref) is not None:
+            raise LiveReceiptRefused(f"run ref {ref} pre-exists; refusing to touch it")
+    receipt = Receipt(repo=repo, run_id=run_id, started_at=at.isoformat())
+    owned_refs: list[str] = [ref0, ref1]
+    race: Contention = contention or (lambda **kw: _process_contention(gh=gh, **kw))
+    try:
+        receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, owned_refs)
+    except Exception as exc:  # fail closed: report, attempt scoped cleanup, never raise mid-run
+        receipt.error = f"{type(exc).__name__}: {exc}"
+        receipt.event("error", "failed", error=receipt.error)
+        _cleanup(gh, run, call_env, repo, receipt, owned_refs)
+        receipt.ok = False
+    return receipt
+
+
+def _run_phases(gh, run, env, repo, run_id, at, race, receipt, refs) -> bool:  # type: ignore[no-untyped-def]
+    ref0, ref1 = refs
+    head, tree = _head(gh, run, env, repo)
+    shas = {
+        w: _commit(
+            gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker=w, at=at), tree=tree, parent=head
+        )
+        for w in _WORKERS
+    }
+    outcomes = race(repo=repo, ref=ref0, shas=shas, run=run, env=env)
+    winners = [o for o in outcomes if o.rc == 0]
+    losers = [o for o in outcomes if o.rc != 0]
+    passed = (
+        len(winners) == 1 and len(losers) == 1 and _is_ref_race(losers[0]) and winners[0].sha == shas[winners[0].worker]
+    )
+    receipt.event("contention", "one_winner" if passed else "failed", outcomes=[o.__dict__ for o in outcomes])
+    if not passed:
+        _cleanup(gh, run, env, repo, receipt, refs)
+        return False
+    winner = winners[0]
+    receipt.event(
+        "kill_winner",
+        "winner_terminated" if winner.killed else "failed",
+        worker=winner.worker,
+        pid=winner.pid,
+        hostname=winner.hostname,
+    )
+    passed = passed and winner.killed and _ref_sha(gh, run, env, repo, ref0) == winner.sha
+    # Interval: on slot-1, an interleaver creates the generation ref for the expired
+    # base after our read; our stale create of the same generation must be refused.
+    own: list[str] = refs  # shared with run_receipt so exception cleanup sees generation refs too
+    base = _commit(
+        gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-a", at=at), tree=tree, parent=head
+    )
+    created = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={ref1}", f"sha={base}"])
+    gen1 = generation_ref(ref1, base)
+    own.append(gen1)
+    interleaver = _commit(
+        gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-b", at=at), tree=tree, parent=base
+    )
+    _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={interleaver}"])
+    stale = _commit(
+        gh,
+        run,
+        env,
+        repo,
+        message=_message(repo=repo, run_id=run_id, worker="reacquirer", at=at),
+        tree=tree,
+        parent=base,
+    )
+    refused = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={stale}"])
+    interval_ok = (
+        created.returncode == 0 and _http_status(refused) == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
+    )
+    receipt.event("interval_create", "refused_after_interleave" if interval_ok else "failed", rc=_http_status(refused))
+    passed = passed and interval_ok
+    # Reacquire: create the dead winner's slot-0 generation ref, parented on its commit.
+    gen0 = generation_ref(ref0, winner.sha)
+    own.append(gen0)
+    reacquire = _commit(
+        gh,
+        run,
+        env,
+        repo,
+        message=_message(repo=repo, run_id=run_id, worker="reacquirer", at=at),
+        tree=tree,
+        parent=winner.sha,
+    )
+    took = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen0}", f"sha={reacquire}"])
+    reacquire_ok = took.returncode == 0 and _ref_sha(gh, run, env, repo, gen0) == reacquire
+    receipt.event("reacquire", "generation_create" if reacquire_ok else "failed", rc=took.returncode)
+    passed = passed and reacquire_ok
+    passed = _cleanup(gh, run, env, repo, receipt, own) and passed
+    return passed
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI: refuse (exit 2) unless ``WIP_GATE_LIVE_RECEIPT=1``; write the JSON receipt."""
+    parser = argparse.ArgumentParser(description="Live WIP-gate two-worker receipt (#5113)")
+    parser.add_argument("--repo", default="D-sorganization/Runner_Dashboard")
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--gh", default="gh")
+    parser.add_argument("--receipt-out", default="")
+    parser.add_argument("--worker-create", action="store_true")
+    parser.add_argument("--worker", default="")
+    parser.add_argument("--ref", default="")
+    parser.add_argument("--sha", default="")
+    parser.add_argument("--barrier", default="")
+    parser.add_argument("--release", default="")
+    parser.add_argument("--out", default="")
+    args = parser.parse_args(argv)
+    if args.worker_create:
+        return _worker_create(args)
+    if os.environ.get(LIVE_ENV, "").strip() != "1":
+        logger.error("refusing: live receipt disabled (set %s=1)", LIVE_ENV)
+        return 2
+    run_id = args.run_id or f"receipt-{datetime.now(UTC):%Y%m%d}-{uuid.uuid4().hex[:8]}"
+    try:
+        receipt = run_receipt(repo=args.repo, run_id=run_id, gh=args.gh, enable_live=True)
+    except LiveReceiptRefused as exc:
+        logger.error("refusing: %s", exc)
+        return 2
+    body = json.dumps(receipt.to_dict(), indent=2, sort_keys=True)
+    if args.receipt_out:
+        Path(args.receipt_out).write_text(body + "\n", encoding="utf-8")
+    sys.stdout.write(body + "\n")
+    return 0 if receipt.ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
