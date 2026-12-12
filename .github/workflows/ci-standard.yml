@@ -41,9 +41,12 @@ on:
         type: string
 
 # Least-privilege default token (#3303): jobs without a job-level block
-# inherit read-only contents; jobs needing more declare it explicitly.
+# inherit read-only contents and PR metadata; jobs needing more declare it
+# explicitly. pull-requests read is required by the reusable pr-guard caller
+# contract (tests/test_pr_workflow_guard_contract.py).
 permissions:
   contents: read
+  pull-requests: read
 
 # PR and superseded main-push runs cancel in progress. merge_group is never
 # concurrency-cancelled; superseded queue entries use merge_queue_cancel_safety.

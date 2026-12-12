@@ -1347,14 +1347,16 @@ def test_ci_standard_top_level_permissions_are_least_privilege() -> None:
     """Issue #3303 (ci-standard slice): every job is token-scoped.
 
     Precondition: ``ci-standard.yml`` parses to a ``jobs`` mapping.
-    Postcondition: the workflow declares top-level ``contents: read`` so jobs
-    without a job-level block inherit read-only contents instead of the
-    permissive default token, and the jobs that read PR files, check runs, or
-    call a reusable guard declare exactly those read scopes at job level.
-    Jobs that already declare elevated scopes keep them unchanged.
+    Postcondition: the workflow declares top-level read-only ``contents`` and
+    ``pull-requests`` (the latter required by the reusable pr-guard caller
+    contract) so jobs without a job-level block inherit a read-only token
+    instead of the permissive default, and the jobs that read PR files, check
+    runs, or call a reusable guard declare exactly those read scopes at job
+    level. Jobs that already declare elevated scopes keep them unchanged.
     """
     workflow = _load_workflow(_WORKFLOWS_DIR / "ci-standard.yml")
-    assert workflow.get("permissions") == {"contents": "read"}, (
+    top_level_permissions = {"contents": "read", "pull-requests": "read"}
+    assert workflow.get("permissions") == top_level_permissions, (
         "ci-standard.yml must declare top-level least-privilege permissions"
     )
     jobs = workflow["jobs"]
@@ -1366,4 +1368,4 @@ def test_ci_standard_top_level_permissions_are_least_privilege() -> None:
         "pull-requests": "read",
     }
     for job_name, job in jobs.items():
-        assert "permissions" in job or workflow["permissions"] == {"contents": "read"}, job_name
+        assert "permissions" in job or workflow["permissions"] == top_level_permissions, job_name
