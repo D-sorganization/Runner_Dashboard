@@ -40,6 +40,11 @@ on:
         required: false
         type: string
 
+# Least-privilege default token (#3303): jobs without a job-level block
+# inherit read-only contents; jobs needing more declare it explicitly.
+permissions:
+  contents: read
+
 # PR and superseded main-push runs cancel in progress. merge_group is never
 # concurrency-cancelled; superseded queue entries use merge_queue_cancel_safety.
 # Main-push shares one group (not per-SHA) so the fleet is not flooded after #2491.
@@ -53,6 +58,9 @@ jobs:
       github.event_name == 'pull_request' &&
       (!github.event.pull_request ||
       github.event.pull_request.head.repo.full_name == github.repository)
+    permissions:
+      contents: read
+      pull-requests: read
     uses: ./.github/workflows/reusable-pr-freshness-guard.yml
 
   push-hygiene:
@@ -229,6 +237,9 @@ jobs:
   # event; a failed `changes` job fails both (tests/test_workflow_hygiene.py).
   changes:
     name: Decide CI tier
+    permissions:
+      contents: read
+      pull-requests: read
     needs: [pick-runner]
     # Fork PRs run on a hosted runner, never the fleet (RM#1989).
     runs-on: ubuntu-latest
@@ -1152,6 +1163,10 @@ jobs:
   #
   # `if: always()` is load-bearing for the same reason.
   quality-gate:
+    permissions:
+      contents: read
+      checks: read
+      pull-requests: read
     needs:
       [
         pick-runner,
