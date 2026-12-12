@@ -19,6 +19,7 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -31,7 +32,10 @@ HELPER = LAUNCHERS_DIR / "lane-provider-state.sh"
 STATE_FILE = "provider-down-markers.json"
 
 BASH = shutil.which("bash")
-needs_bash = pytest.mark.skipif(BASH is None, reason="bash not available on this host")
+needs_bash = pytest.mark.skipif(
+    BASH is None or sys.platform.startswith("win"),
+    reason="POSIX bash with /usr/bin in PATH required (Git Bash on Windows lacks python3 there)",
+)
 
 
 def _read(path: Path) -> str:
@@ -59,7 +63,11 @@ def test_launcher_sources_the_gate_after_validate_config_and_before_spawn() -> N
     assert spawn != -1 and gate < spawn, "the gate must run before opencode is spawned"
 
 
-NOW = time.time()
+def _fresh_until(seconds: float) -> float:
+    # Stamp markers at run time, never at import/collection time: the full
+    # suite runs far longer than the marker horizon, so a frozen NOW would
+    # let an "active" marker expire before the test executes (#5153).
+    return time.time() + seconds
 
 
 def _marker(provider: str, *, until: float, kind: str = "provider_down") -> dict[str, object]:
@@ -114,7 +122,7 @@ def _run(
 @pytest.mark.parametrize("kind", ["provider_down", "rate_limited"])
 def test_active_marker_blocks_before_spawn(tmp_path: Path, kind: str) -> None:
     state = tmp_path / "state"
-    _write_state(state, [_marker("opencode", until=NOW + 600, kind=kind)])
+    _write_state(state, [_marker("opencode", until=_fresh_until(600), kind=kind)])
     result, sentinel = _run(tmp_path, state_dir=state)
     assert result.returncode == 7, result.stderr
     assert f"PROVIDER_DOWN provider=opencode kind={kind}" in result.stdout
@@ -122,9 +130,22 @@ def test_active_marker_blocks_before_spawn(tmp_path: Path, kind: str) -> None:
 
 
 @needs_bash
+def test_active_marker_uses_fresh_clock_at_run_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression (#5153 eviction): NOW was frozen at collection/import time, so in a
+    # long suite the "active" marker (NOW + 600) expired before execution and the
+    # gate correctly failed open. Fresh markers must be stamped at run time.
+    monkeypatch.setattr(sys.modules[__name__], "NOW", time.time() - 3600.0, raising=False)
+    state = tmp_path / "state"
+    _write_state(state, [_marker("opencode", until=_fresh_until(600))])
+    result, sentinel = _run(tmp_path, state_dir=state)
+    assert result.returncode == 7, result.stderr
+    assert not sentinel.exists()
+
+
+@needs_bash
 def test_expired_marker_does_not_block(tmp_path: Path) -> None:
     state = tmp_path / "state"
-    _write_state(state, [_marker("opencode", until=NOW - 1)])
+    _write_state(state, [_marker("opencode", until=_fresh_until(-1))])
     result, sentinel = _run(tmp_path, state_dir=state)
     assert result.returncode == 0, result.stderr
     assert sentinel.exists(), "an expired marker must fail open"
@@ -133,7 +154,7 @@ def test_expired_marker_does_not_block(tmp_path: Path) -> None:
 @needs_bash
 def test_other_provider_marker_does_not_block(tmp_path: Path) -> None:
     state = tmp_path / "state"
-    _write_state(state, [_marker("codex", until=NOW + 600)])
+    _write_state(state, [_marker("codex", until=_fresh_until(600))])
     result, sentinel = _run(tmp_path, state_dir=state)
     assert result.returncode == 0, result.stderr
     assert sentinel.exists()
@@ -142,7 +163,7 @@ def test_other_provider_marker_does_not_block(tmp_path: Path) -> None:
 @needs_bash
 def test_provider_match_is_case_insensitive(tmp_path: Path) -> None:
     state = tmp_path / "state"
-    _write_state(state, [_marker("OPENCODE", until=NOW + 600)])
+    _write_state(state, [_marker("OPENCODE", until=_fresh_until(600))])
     result, sentinel = _run(tmp_path, state_dir=state)
     assert result.returncode == 7, result.stderr
     assert not sentinel.exists()
@@ -170,7 +191,7 @@ def test_state_dir_wins_over_config_dir(tmp_path: Path) -> None:
     state = tmp_path / "state"
     config = tmp_path / "config"
     state.mkdir()
-    _write_state(config, [_marker("opencode", until=NOW + 600)])
+    _write_state(config, [_marker("opencode", until=_fresh_until(600))])
     result, sentinel = _run(tmp_path, state_dir=state, config_dir=config)
     assert result.returncode == 0, result.stderr
     assert sentinel.exists(), "RUNNER_DASHBOARD_STATE_DIR must take precedence over CONFIG_DIR"
@@ -179,7 +200,7 @@ def test_state_dir_wins_over_config_dir(tmp_path: Path) -> None:
 @needs_bash
 def test_config_dir_is_used_when_state_dir_unset(tmp_path: Path) -> None:
     config = tmp_path / "config"
-    _write_state(config, [_marker("opencode", until=NOW + 600)])
+    _write_state(config, [_marker("opencode", until=_fresh_until(600))])
     result, sentinel = _run(tmp_path, config_dir=config)
     assert result.returncode == 7, result.stderr
     assert not sentinel.exists()
