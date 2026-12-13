@@ -166,8 +166,9 @@ def test_agents_md_aligned_with_fleet_standards_v1_2_0() -> None:
     text = AGENTS_MD.read_text(encoding="utf-8")
 
     # 1. Agent identity: Fleet App bot identity only (retires personal-token approval)
-    assert "Fleet App bot identity only (owner ruling 2026-10-28, retires the prior personal-token clause)." in text
-    assert "The owner's personal token (`ghp_`, `github_pat_`, `gho_`) is not an approved agent identity." in text
+    assert "Fleet App bot identity only; use the Windows `gh` wrapper." in text
+    assert "`gho_`) are not agent identities." in text
+    assert "never impersonate the owner." in text
     assert "The owner's personal token is an approved identity." not in text
 
     # 2. PR queue consolidation: disabled by owner
@@ -180,10 +181,6 @@ def test_agents_md_aligned_with_fleet_standards_v1_2_0() -> None:
     assert "python scripts/automerge_guard.py <owner>/<repo> <pr> --arm`; never pass a merge-method flag" in text
 
     # 4. PR lifecycle & lane PRs updates
-    assert (
-        "6. **PR size and stacking.** Prefer small, cohesive PRs; do not split a cohesive fix only to hit a line count."
-        in text
-    )
-    assert "7. **Issue closure evidence.** Include `Closes #<issue>` on a real newline in PR descriptions" in text
-    assert "Cap: three non-draft open PRs per agent per repo." in text
-
+    assert "Open one non-draft PR targeting `main`; never stack PRs." in text
+    assert "Include `Closes #<issue>` on its own line." in text
+    assert "Cap: three ready PRs per agent/repo." in text
