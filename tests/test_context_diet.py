@@ -184,3 +184,18 @@ def test_agents_md_aligned_with_fleet_standards_v1_2_0() -> None:
     assert "Open one non-draft PR targeting `main`; never stack PRs." in text
     assert "Include `Closes #<issue>` on its own line." in text
     assert "Cap: three ready PRs per agent/repo." in text
+
+    # 5. No fleet-managed block may be emptied to a bare heading (PR 5155 review)
+    blocks = re.findall(
+        r"<!-- BEGIN FLEET-MANAGED: ([^\s]+) -->(.*?)<!-- END FLEET-MANAGED: \1 -->",
+        text,
+        re.DOTALL,
+    )
+    assert blocks, "Expected fleet-managed blocks in AGENTS.md"
+    for tag, body in blocks:
+        non_heading = [line.strip() for line in body.splitlines() if line.strip() and not line.strip().startswith("#")]
+        assert non_heading, f"Fleet-managed block {tag!r} in AGENTS.md has an empty body"
+
+    assert "`docs/development/DEVELOPMENT_LOG.md` is a state table:" in text
+    assert "`tier:strong` is reserved for frontier agents" in text
+    assert "Stay surgical: every changed line traces to the request." in text
