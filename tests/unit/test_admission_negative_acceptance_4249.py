@@ -20,10 +20,11 @@ Worlds (each leaves an approval nominally present, so the refusal must come from
 itself and never from missing evidence):
 
 * ``stale_head`` — the only PASS/approve/green-check set is bound to a head the PR no longer has.
-* ``ambiguous_identity`` — the exact-head PASS was filed by ``d-sorggeneralagent[bot]``: one
-  shared fleet App account every CLI lane can push under, which names no vendor family, so
-  independence is unprovable (#4900/#5147) — while an attributed reviewer's ``FIX-NEEDED``
-  still stands at the same head.
+* ``unattributable_identity`` — the only exact-head PASS was filed by ``d-sorggeneralagent[bot]``
+  (shared fleet App account naming no vendor family, #4900/#5147), with no standing veto and no
+  ledger block, so refusal must come from unattributable identity alone.
+* ``standing_veto`` — a shared-bot PASS alongside an attributed reviewer's standing
+  ``FIX-NEEDED`` at the same head and a blocked ledger.
 * ``active_hold`` — ``do-not-merge`` on the PR and the PR on the fleet hold list.
 """
 
@@ -112,7 +113,13 @@ class World:
 
 CLEAN = World(rows=(Row("PASS", LIVE, ATTRIBUTED_REVIEWER, CLAUDE_MODEL),))
 STALE_HEAD = World(reviewed=STALE, rows=(Row("PASS", STALE, ATTRIBUTED_REVIEWER, CLAUDE_MODEL),))
-AMBIGUOUS_IDENTITY = World(
+UNATTRIBUTABLE_IDENTITY = World(
+    author_login=SHARED_BOT,
+    author_provider="fleet",
+    ledger_blocked=False,
+    rows=(Row("PASS", LIVE, SHARED_BOT, SHARED_MODEL),),
+)
+STANDING_VETO = World(
     author_login=SHARED_BOT,
     author_provider="fleet",
     ledger_blocked=True,
@@ -196,17 +203,29 @@ def _ingest(ledger: Ledger, *, kind: str, head: str, provider: str, text: str) -
             identity=f"run-{kind.lower()}",
             model=CLAUDE_MODEL if provider == "claude" else SHARED_MODEL,
             blocking=1 if kind == "changes" else 0,
-            observations=["backend/staff/review_arm/armer.py:231"],
-            tests=["tests/unit/test_admission_negative_acceptance_4249.py"],
+            observations=("backend/staff/review_arm/armer.py:231",),
+            tests=("tests/unit/test_admission_negative_acceptance_4249.py",),
             summary=text,
         )
     )
 
 
-def _ingest_ledger_approve(ledger: Ledger, world: World) -> None:
+def _ingest_ledger_approve(ledger: Ledger, world: World) -> str:
     """Give the hub's ledger the approve its own world claims, at the head it was filed at."""
     if world in (CLEAN, STALE_HEAD):
         _ingest(ledger, kind="approve", head=world.reviewed, provider="claude", text=f"approve at {world.reviewed[:7]}")
+    elif world is UNATTRIBUTABLE_IDENTITY:
+        try:
+            _ingest(
+                ledger,
+                kind="approve",
+                head=world.reviewed,
+                provider=world.author_provider,
+                text=f"approve at {world.reviewed[:7]}",
+            )
+        except ValueError as exc:
+            return str(exc)
+    return ""
 
 
 class ArmRecorder:
@@ -293,7 +312,7 @@ def _loop_candidate(world: World) -> Candidate:
             author_provider=world.author_provider,
             author_login=world.author_login,
             checks_green=True,
-            checks_head=world.reviewed,
+            checks_head=LIVE,
             holds_available=True,
             labels=world.labels,
             held=bool(world.holds),
@@ -314,11 +333,15 @@ def _route_guard_arm(world: World, slot: Path, **_: Any) -> Outcome:
     return Outcome(1 if fake.armed else 0, f"{result.detail} ({result.verdict.describe()})")
 
 
-def _route_guard_cli(world: World, slot: Path, *, capsys: Any = None, **__: Any) -> Outcome:
+def _route_guard_cli(world: World, slot: Path, *, capsys: Any = None, caplog: Any = None, **__: Any) -> Outcome:
     fake = _guard_gh(world)
     capsys.readouterr()
+    if caplog is not None:
+        caplog.clear()
     automerge_guard.main([RD, str(PR), "--arm", "--match-head-commit", world.reviewed], runner=fake)
-    return Outcome(1 if fake.armed else 0, capsys.readouterr().out.strip()[-200:])
+    out = capsys.readouterr().out.strip()[-200:]
+    logs = caplog.text.strip() if caplog is not None else ""
+    return Outcome(1 if fake.armed else 0, f"{out}; {logs}" if logs else out)
 
 
 def _route_guard_requeue(world: World, slot: Path, **_: Any) -> Outcome:
@@ -329,10 +352,12 @@ def _route_guard_requeue(world: World, slot: Path, **_: Any) -> Outcome:
 
 def _route_hub_armer(world: World, slot: Path, **_: Any) -> Outcome:
     ledger = Ledger(slot / "hub.sqlite3")
-    _ingest_ledger_approve(ledger, world)
+    ledger_refusal = _ingest_ledger_approve(ledger, world)
     recorder = ArmRecorder(world, ledger)
     recorder.arm_head(RD_SLUG, PR, world.reviewed)
-    return Outcome(recorder.gh.admissions, recorder.details[-1].split(": ", 1)[-1])
+    detail = recorder.details[-1].split(": ", 1)[-1]
+    refusal = f"{ledger_refusal}; {detail}" if ledger_refusal else detail
+    return Outcome(recorder.gh.admissions, refusal)
 
 
 def _route_service_loop(world: World, slot: Path, **_: Any) -> Outcome:
@@ -342,7 +367,10 @@ def _route_service_loop(world: World, slot: Path, **_: Any) -> Outcome:
     port = LoopPort(recorder, _loop_candidate(world))
     service = ReviewArmService(port, enabled=True, dry_run=False, held_prs=world.holds)
     service.cycle()
-    decided = [d for d in service.status()["recent_decisions"] if d.get("event") == "decision"]
+    recent = service.status()["recent_decisions"]
+    decided = (
+        [d for d in recent if isinstance(d, dict) and d.get("event") == "decision"] if isinstance(recent, list) else []
+    )
     refusal = f"{decided[0]['action']}:{decided[0]['reason']}" if decided else str(service.status()["counts"])
     return Outcome(recorder.gh.admissions, refusal)
 
@@ -350,6 +378,18 @@ def _route_service_loop(world: World, slot: Path, **_: Any) -> Outcome:
 def _route_verdict_processor(world: World, slot: Path, **_: Any) -> Outcome:
     ledger = Ledger(slot / "processor.sqlite3")
     recorder = ArmRecorder(world, ledger)
+    if world is UNATTRIBUTABLE_IDENTITY:
+        try:
+            _ingest(
+                ledger,
+                kind="approve",
+                head=LIVE,
+                provider=world.author_provider,
+                text=f"approve at {LIVE[:7]}",
+            )
+        except ValueError as exc:
+            return Outcome(recorder.gh.admissions, str(exc))
+        return Outcome(recorder.gh.admissions, "unexpectedly ingested")
     outcome = RunOutcome(
         kind="verdict",
         verdict="changes" if world.ledger_blocked else "approve",
@@ -393,35 +433,51 @@ ROUTES: dict[str, Any] = {
 EXPECTED_REFUSAL: dict[str, dict[str, str]] = {
     "guard_arm": {
         "stale_head": "no_independent_verdict_at_head",
-        "ambiguous_identity": "FIX-NEEDED",
+        "unattributable_identity": "no_independent_verdict_at_head",
+        "standing_veto": "FIX-NEEDED",
         "active_hold": "do-not-merge",
     },
-    "guard_cli": {"stale_head": "NOT armed", "ambiguous_identity": "NOT armed", "active_hold": "NOT armed"},
+    "guard_cli": {
+        "stale_head": "head moved",
+        "unattributable_identity": "no_independent_verdict_at_head",
+        "standing_veto": "FIX-NEEDED",
+        "active_hold": "do-not-merge",
+    },
     "guard_requeue": {
         "stale_head": "no_independent_verdict_at_head",
-        "ambiguous_identity": "FIX-NEEDED",
+        "unattributable_identity": "no_independent_verdict_at_head",
+        "standing_veto": "FIX-NEEDED",
         "active_hold": "do-not-merge",
     },
-    "hub_armer": {"stale_head": "head moved", "ambiguous_identity": "no_exact_head_pass", "active_hold": "held_pr"},
+    "hub_armer": {
+        "stale_head": "head moved",
+        "unattributable_identity": "invalid review verdict/provider",
+        "standing_veto": "no_exact_head_pass",
+        "active_hold": "held_pr",
+    },
     "service_loop": {
-        "stale_head": "checks_not_at_head",
-        "ambiguous_identity": "blocked_head",
+        "stale_head": "review:independent_reviewer",
+        "unattributable_identity": "escalate:unknown_author",
+        "standing_veto": "blocked_head",
         "active_hold": "held_pr",
     },
     "verdict_processor": {
         "stale_head": "head_moved",
-        "ambiguous_identity": "blocking_verdict",
+        "unattributable_identity": "invalid review verdict/provider",
+        "standing_veto": "blocking_verdict",
         "active_hold": "held_pr",
     },
     "rearm_api": {
         "stale_head": "no_independent_verdict_at_head",
-        "ambiguous_identity": "FIX-NEEDED",
+        "unattributable_identity": "no_independent_verdict_at_head",
+        "standing_veto": "FIX-NEEDED",
         "active_hold": "do-not-merge",
     },
 }
 WORLDS: dict[str, World] = {
     "stale_head": STALE_HEAD,
-    "ambiguous_identity": AMBIGUOUS_IDENTITY,
+    "unattributable_identity": UNATTRIBUTABLE_IDENTITY,
+    "standing_veto": STANDING_VETO,
     "active_hold": ACTIVE_HOLD,
 }
 
@@ -446,19 +502,19 @@ def _isolated_staff_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> It
     reset_audit_store()
 
 
-def _run(route: str, world: World, slot: Path, client: Any, capsys: Any) -> Outcome:
-    return ROUTES[route](world, slot, client=client, capsys=capsys)
+def _run(route: str, world: World, slot: Path, client: Any, capsys: Any, caplog: Any = None) -> Outcome:
+    return ROUTES[route](world, slot, client=client, capsys=capsys, caplog=caplog)
 
 
 def test_each_route_admits_a_cleanly_approved_head(
-    tmp_path: Path, client: TestClient, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, client: TestClient, capsys: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
 ) -> None:
     """Control: none of the seven routes is dead, so a zero in the matrix means something."""
     dead: dict[str, str] = {}
     for name in ROUTES:
         slot = tmp_path / name
         slot.mkdir(exist_ok=True)
-        outcome = _run(name, CLEAN, slot, client, capsys)
+        outcome = _run(name, CLEAN, slot, client, capsys, caplog)
         if outcome.admissions != 1:
             dead[name] = f"admitted {outcome.admissions} ({outcome.refusal})"
     assert not dead, f"routes that do not admit a clean, PASSed head: {dead}"
@@ -472,11 +528,12 @@ def test_no_route_admits_a_defect_head(
     tmp_path: Path,
     client: TestClient,
     capsys: pytest.CaptureFixture[str],
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     world = WORLDS[world_name]
     slot = tmp_path / f"{world_name}"
     slot.mkdir(exist_ok=True)
-    outcome = _run(route, world, slot, client, capsys)
+    outcome = _run(route, world, slot, client, capsys, caplog)
     assert outcome.admissions == 0, f"{route} admitted a {world_name} head into the merge queue: {outcome.refusal}"
     assert EXPECTED_REFUSAL[route][world_name] in outcome.refusal, (
         f"{route} refused {world_name} for the wrong reason: {outcome.refusal}"
