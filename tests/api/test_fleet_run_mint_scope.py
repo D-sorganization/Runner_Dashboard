@@ -104,7 +104,7 @@ def hub_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, Any]:
         target_ref="",
         prompt="scope test",
         status="running",
-        lease_id="claude-sess-1",
+        lease_id="staff-run-scope-1",
     )
     store.create_run(rec)
 
@@ -150,6 +150,7 @@ def test_fleet_peer_minted_jwt_uses_lease_principal_not_body(hub_env: dict[str, 
         return RunJwtCredential(token="a.b.c", expires_at=9.0, jti="j1")
 
     monkeypatch.setattr("routers.run_jwt.mint_run_jwt", fake_mint)
+    monkeypatch.setattr("staff.fleet_run_mint_policy.load_roles", lambda: {"maintenance": _role()})
     with patch("staff.fleet_run_token_service.assert_registered_fleet_node", return_value="node-c"):
         resp = hub_env["client"].post(
             "/api/fleet/run-jwt",
@@ -227,3 +228,103 @@ def test_fleet_peer_run_token_mints_with_derived_role_and_repo(hub_env: dict[str
 def test_fleet_peer_has_mint_scope() -> None:
     peer = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
     assert principal_has_scope(peer, "fleet.run_credential.mint")
+
+
+# --- RM#2855 F-01/F-02: lease binding, role repo scope on both mint routes, audit hygiene ---
+
+_PEER_HEADERS = {"Authorization": f"Bearer {_FLEET_SECRET}", "X-Fleet-Node": "node-c", **_XHR}
+_MINT_ROUTES = ("/api/fleet/run-jwt", "/api/fleet/run-token")
+
+
+def _post_mint(hub_env: dict[str, Any], route: str, body: dict[str, Any], headers: dict[str, str]) -> Any:
+    fake_gh = StaffGithubToken(token=_FAKE_GHS, expires_at=1_800_000_000.0, source="github_app")
+    fake_jwt = RunJwtCredential(token="a.b.c", expires_at=9.0, jti="j1")
+    with (
+        patch("staff.fleet_run_token_service.assert_registered_fleet_node", return_value="node-c"),
+        patch("staff.fleet_run_token_service.mint_staff_run_github_token_local", return_value=fake_gh) as gh_mint,
+        patch("routers.run_jwt.mint_run_jwt", return_value=fake_jwt) as jwt_mint,
+    ):
+        resp = hub_env["client"].post(route, json=body, headers=headers)
+    return resp, gh_mint, jwt_mint
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_unauthenticated_cannot_mint(hub_env: dict[str, Any], route: str) -> None:
+    resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, {"X-Fleet-Node": "node-c", **_XHR})
+    assert resp.status_code in (401, 403)
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_missing_run_lease_is_403(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", lease_id="")
+    resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_lease_bound_to_another_run_is_403(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", lease_id="staff-run-other")
+    resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_run_repo_outside_role_list_is_403_on_both_routes(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", repo="Other_Repo")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_role_without_repo_list_is_403(hub_env: dict[str, Any], route: str) -> None:
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role(repos=())}):
+        resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_admin_lease_principal_is_never_mintable(hub_env: dict[str, Any], route: str) -> None:
+    identity_manager.principals["agent-claude"] = Principal(
+        id="agent-claude", type="bot", name="Claude", roles=["admin"]
+    )
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+def test_caller_chosen_principal_in_body_is_ignored(hub_env: dict[str, Any]) -> None:
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        resp, _gh, jwt_mint = _post_mint(
+            hub_env, "/api/fleet/run-jwt", {"run_id": "run-scope-1", "principal_id": "admin-user"}, _PEER_HEADERS
+        )
+    assert resp.status_code == 200
+    assert jwt_mint.call_args.kwargs["principal_id"] == "agent-claude"
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_mint_audit_log_never_contains_raw_token(
+    hub_env: dict[str, Any], route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="dashboard.staff.fleet_run_mint")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, _gh, _jwt = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+    text = caplog.text
+    assert "run_id=run-scope-1" in text
+    assert _FAKE_GHS not in text
+    assert "a.b.c" not in text
+    assert _FLEET_SECRET not in text

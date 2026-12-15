@@ -12,13 +12,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException
 from identity import Principal, identity_manager, require_fleet_peer
 from pydantic import BaseModel, Field
 from routers.fleet_run_token import require_fleet_run_token_caller
-from staff.fleet_run_mint_policy import (
-    assert_mint_caller_bound_to_run,
-    audit_mint,
-    lease_principal_id_for_run,
-    load_active_run_for_mint,
-    principal_mint_scope_denied,
-)
+from staff.fleet_run_mint_policy import audit_mint, authorize_run_mint
 from staff.run_jwt_service import mint_run_jwt
 
 router = APIRouter(tags=["fleet"])
@@ -47,19 +41,12 @@ async def post_run_jwt(
     """Mint a short-lived, run-scoped JWT for a staff run executing on a spoke node."""
     if dashboard_config.MACHINE_ROLE != "hub":
         raise HTTPException(status_code=404, detail="run-jwt minting is only available on the fleet hub")
-    rec = load_active_run_for_mint(body.run_id)
-    lease_principal = lease_principal_id_for_run(rec)
-    assert_mint_caller_bound_to_run(caller, run_id=rec.id, role=rec.role, lease_principal=lease_principal)
-    target = identity_manager.get_principal(lease_principal)
-    if target is None:
-        raise HTTPException(status_code=422, detail=f"unknown principal {lease_principal!r}")
-    if principal_mint_scope_denied(target):
-        raise HTTPException(status_code=403, detail="principal cannot receive run JWT")
+    grant = authorize_run_mint(caller, body.run_id)
     cred = mint_run_jwt(
         identity_manager,
-        run_id=rec.id,
-        principal_id=lease_principal,
+        run_id=grant.run_id,
+        principal_id=grant.lease_principal,
         caller_node=fleet_node or "",
     )
-    audit_mint(kind="jwt", run_id=rec.id, principal_id=lease_principal, caller_id=caller.id)
+    audit_mint(kind="jwt", run_id=grant.run_id, principal_id=grant.lease_principal, caller_id=caller.id)
     return RunJwtResponse(token=cred.token, expires_at=cred.expires_at, jti=cred.jti)

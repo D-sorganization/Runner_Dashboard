@@ -11,12 +11,8 @@ from identity import Principal, _resolve_principal_optional, auth_header, princi
 from pydantic import BaseModel, Field
 from staff.fleet_run_mint_policy import (
     FLEET_RUN_CREDENTIAL_MINT_SCOPE,
-    assert_mint_caller_bound_to_run,
     audit_mint,
-    lease_principal_id_for_run,
-    load_active_run_for_mint,
-    repositories_for_run_mint,
-    role_spec_for_run,
+    authorize_run_mint,
 )
 from staff.fleet_run_token_service import mint_fleet_run_github_token
 
@@ -73,16 +69,12 @@ async def post_fleet_run_token(
     """Mint a short-lived GitHub App token for a staff run executing on a spoke node."""
     if dashboard_config.MACHINE_ROLE != "hub":
         raise HTTPException(status_code=404, detail="run-token minting is only available on the fleet hub")
-    rec = load_active_run_for_mint(body.run_id)
-    lease_principal = lease_principal_id_for_run(rec)
-    assert_mint_caller_bound_to_run(caller, run_id=rec.id, role=rec.role, lease_principal=lease_principal)
-    role = role_spec_for_run(rec)
-    repositories = repositories_for_run_mint(role, rec.repo)
+    grant = authorize_run_mint(caller, body.run_id)
     cred = mint_fleet_run_github_token(
-        run_id=rec.id,
-        role_name=role.name,
-        repositories=repositories,
+        run_id=grant.run_id,
+        role_name=grant.role.name,
+        repositories=grant.repositories,
         caller_node=fleet_node or "",
     )
-    audit_mint(kind="github", run_id=rec.id, principal_id=lease_principal, caller_id=caller.id)
+    audit_mint(kind="github", run_id=grant.run_id, principal_id=grant.lease_principal, caller_id=caller.id)
     return FleetRunTokenResponse(token=cred.token, expires_at=cred.expires_at)
