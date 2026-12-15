@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 
 from fastapi import HTTPException
-from identity import Principal, principal_has_scope
+from identity import Principal, identity_manager, principal_has_scope
 from staff.adapters import ADAPTERS
+from staff.dispatch_self_claim import expected_staff_session
+from staff.fleet_run_token_service import assert_repositories_allowed_for_role
 from staff.store import ACTIVE_STATUSES, RunRecord
 from staff.tokens import is_active_run_principal
 
@@ -55,11 +58,56 @@ def role_spec_for_run(rec: RunRecord) -> RoleSpec:
 
 
 def repositories_for_run_mint(role: RoleSpec, repo: str) -> list[str]:
-    """Primary repository slug list derived from the run record (fail closed when empty)."""
+    """Primary repository slug list derived from the run record (fail closed when empty).
+
+    Post: the single returned repository is inside ``role.repos`` (403 otherwise).
+    """
     raw = str(repo or "").strip()
     if not raw:
         raise HTTPException(status_code=403, detail="run has no repository scope")
+    assert_repositories_allowed_for_role(role, [raw])
     return [raw]
+
+
+def assert_run_lease_bound(rec: RunRecord) -> None:
+    """The run must hold its own RM lease session (``staff-<run_id>``); missing or foreign -> 403."""
+    if not rec.lease_id or rec.lease_id != expected_staff_session(rec.id):
+        raise HTTPException(status_code=403, detail="run not found or not authorized")
+
+
+def assert_lease_principal_mintable(lease_principal: str) -> None:
+    """The credential subject must exist and never be admin / wildcard (fail closed, 403)."""
+    target = identity_manager.get_principal(lease_principal)
+    if target is None or principal_mint_scope_denied(target):
+        raise HTTPException(status_code=403, detail="principal cannot receive run credentials")
+
+
+@dataclass(frozen=True)
+class RunMintGrant:
+    """Server-derived mint subject; nothing here is caller-chosen."""
+
+    run_id: str
+    lease_principal: str
+    role: RoleSpec
+    repositories: list[str]
+
+
+def authorize_run_mint(caller: Principal, run_id: str) -> RunMintGrant:
+    """Single policy gate for ``/api/fleet/run-token`` and ``/api/fleet/run-jwt`` (RM#2855 F-01/F-02).
+
+    Pre: ``caller`` already holds ``fleet.run_credential.mint``.
+    Post: the run is active and lease-bound, the caller is bound to it, the lease
+    principal is mintable, and the repository is inside the role's repo list.
+    Every denial is an HTTP 403 raised before any credential is minted.
+    """
+    rec = load_active_run_for_mint(run_id)
+    assert_run_lease_bound(rec)
+    lease_principal = lease_principal_id_for_run(rec)
+    assert_mint_caller_bound_to_run(caller, run_id=rec.id, role=rec.role, lease_principal=lease_principal)
+    assert_lease_principal_mintable(lease_principal)
+    role = role_spec_for_run(rec)
+    repositories = repositories_for_run_mint(role, rec.repo)
+    return RunMintGrant(run_id=rec.id, lease_principal=lease_principal, role=role, repositories=repositories)
 
 
 def assert_mint_caller_bound_to_run(

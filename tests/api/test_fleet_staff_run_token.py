@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 import pytest
 from fastapi.testclient import TestClient
+from identity import Principal
 from server import app
 from staff.github_run_env import StaffGithubToken, mint_staff_run_github_token
 from staff.roles import RoleSpec
@@ -17,6 +18,15 @@ _FAKE_GHS = "ghs_" + "H" * 40 + "_hubmint"
 _FAKE_GHP = "ghp_" + "Y" * 36
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
 _FLEET_SECRET = "fleet-hub-secret-for-tests"  # pragma: allowlist secret
+
+
+@pytest.fixture(autouse=True)
+def _mintable_lease_principal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The run's lease principal resolves to a non-admin bot (RM#2855 mint gate)."""
+    from staff import fleet_run_mint_policy
+
+    bot = Principal(id="agent-claude", type="bot", name="Claude", roles=["bot"])
+    monkeypatch.setattr(fleet_run_mint_policy.identity_manager, "get_principal", lambda _pid: bot)
 
 
 @pytest.fixture
@@ -46,6 +56,7 @@ def _active_rec(run_id: str, *, repo: str = "Runner_Dashboard", role: str = "mai
         target_ref="",
         prompt="t",
         status="running",
+        lease_id=f"staff-{run_id}",
     )
 
 
@@ -96,7 +107,7 @@ def test_fleet_run_token_rejects_unregistered_node_header(client: TestClient, mo
     ):
         with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": role}):
             with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": role}):
-                with patch("routers.fleet_run_token.load_active_run_for_mint", return_value=_active_rec("run-1")):
+                with patch("staff.fleet_run_mint_policy.load_active_run_for_mint", return_value=_active_rec("run-1")):
                     resp = client.post(
                         "/api/fleet/run-token",
                         json={"run_id": "run-1"},
@@ -116,7 +127,7 @@ def test_fleet_run_token_rejects_repo_outside_role_scope(client: TestClient, mon
         with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": role}):
             with patch("staff.fleet_run_token_service.assert_registered_fleet_node", return_value="node-c"):
                 with patch(
-                    "routers.fleet_run_token.load_active_run_for_mint",
+                    "staff.fleet_run_mint_policy.load_active_run_for_mint",
                     return_value=_active_rec("run-1", repo="Other_Repo"),
                 ):
                     resp = client.post(
@@ -140,7 +151,7 @@ def test_fleet_run_token_mints_on_hub(client: TestClient, monkeypatch: pytest.Mo
             with patch("staff.fleet_run_token_service.assert_registered_fleet_node", return_value="node-c"):
                 with patch("staff.fleet_run_token_service.mint_staff_run_github_token_local", return_value=fake) as mint:
                     with patch(
-                        "routers.fleet_run_token.load_active_run_for_mint",
+                        "staff.fleet_run_mint_policy.load_active_run_for_mint",
                         return_value=_active_rec("run-node-c-1"),
                     ):
                         resp = client.post(
@@ -174,7 +185,7 @@ def test_fleet_run_token_scopes_installation_token_to_bare_repo_name(
                     with patch("staff.github_run_env.mint_installation_access_token") as mint:
                         mint.return_value = InstallationToken(token=_FAKE_GHS, expires_at=1_800_000_000.0)
                         with patch(
-                            "routers.fleet_run_token.load_active_run_for_mint",
+                            "staff.fleet_run_mint_policy.load_active_run_for_mint",
                             return_value=_active_rec("run-node-c-scope"),
                         ):
                             resp = client.post(
@@ -201,7 +212,7 @@ def test_fleet_run_token_rejects_empty_repository_scope_without_minting(
             with patch("staff.fleet_run_token_service.assert_registered_fleet_node", return_value="node-c"):
                 with patch("staff.fleet_run_token_service.mint_staff_run_github_token_local") as mint:
                     with patch(
-                        "routers.fleet_run_token.load_active_run_for_mint",
+                        "staff.fleet_run_mint_policy.load_active_run_for_mint",
                         return_value=_active_rec("run-node-c-empty-scope"),
                     ):
                         resp = client.post(
