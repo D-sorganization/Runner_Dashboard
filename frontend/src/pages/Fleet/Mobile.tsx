@@ -6,6 +6,7 @@ import { useVisibilityInterval } from "../../hooks/useVisibilityInterval";
 import { machineTelemetry } from "../../lib/fleetTelemetry";
 import { KpiHeader } from "./KpiHeader";
 import { FleetCapacityTiles } from "./FleetCapacityTiles";
+import type { CliInventorySummary } from "./fleetCapacity";
 import { RunnerCard } from "./RunnerCard";
 import { StatusPill } from "./StatusPill";
 import type { MachineNode } from "./FleetMachinesSection";
@@ -52,6 +53,7 @@ function toFleetNode(node: FleetNodesEntry): FleetNode {
 export function FleetMobile() {
   const [data, setData] = useState<Record<string, FleetNode>>({});
   const [rawNodes, setRawNodes] = useState<Array<MachineNode & { system?: Record<string, unknown> }>>([]);
+  const [cliInventory, setCliInventory] = useState<CliInventorySummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterStatus>("all");
@@ -73,6 +75,7 @@ export function FleetMobile() {
       }
       setData(byName);
       setRawNodes(nodeList);
+      setCliInventory(json?.cli_inventory ?? null);
       setError(null);
     } catch (e) {
       setError((e instanceof Error ? e.message : String(e)) || "Failed to load fleet data");
@@ -180,7 +183,7 @@ export function FleetMobile() {
       <PullToRefresh onRefresh={handleRefresh} disabled={refreshing}>
         {rawNodes.length > 0 && (
           <div style={{ marginBottom: "12px" }}>
-            <FleetCapacityTiles nodes={rawNodes} activityAvailable={false} loading={loading} />
+            <FleetCapacityTiles nodes={rawNodes} cliInventory={cliInventory} loading={loading} />
           </div>
         )}
         <div

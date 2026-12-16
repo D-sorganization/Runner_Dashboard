@@ -1,19 +1,23 @@
 /**
  * Pure fleet capacity extraction, honest unknown-state handling, and room ranking (#5163).
  *
- * Live CLI session definition: activity sessions with status in
- * {"live", "idle", "blocked"} (matching backend/activity_sessions.py),
- * excluding stale/ended/uncaptured rows and excluding GitHub Actions runner jobs.
+ * Live CLI sessions come from the fleet CLI inventory snapshot (`cli_inventory` on
+ * `/api/fleet/nodes`), showing the snapshot age and degrading to Unknown when missing,
+ * incomplete, or stale — never reporting a false zero.
  */
 import { canonicalMachineName, offlineReasonLabel } from "../../lib/fleetMachines";
 import type { HostHealthGaugeData } from "../HostHealthGauge";
 import type { IoPressureSnapshot, MachineNode } from "./FleetMachinesSection";
 
-export interface ActivitySessionRow {
-  source?: string;
-  session_id?: string;
-  node?: string;
-  status?: string;
+export interface CliInventorySummary {
+  available?: boolean;
+  complete?: boolean;
+  stale?: boolean;
+  checked_at?: string | null;
+  age_seconds?: number | null;
+  by_host?: Record<string, number>;
+  host_caps?: Record<string, number>;
+  reason?: string | null;
 }
 
 export interface RunnerRow {
@@ -42,6 +46,8 @@ export interface HostCapacityTile {
   ioPressurePercent: number | null;
   gpu: GpuTelemetryState;
   cliSessions: number | null;
+  cliAgeSec: number | null;
+  cliDetail: string;
   runners: {
     busy: number | null;
     online: number | null;
@@ -52,9 +58,10 @@ export interface HostCapacityTile {
   hostHealth: HostHealthGaugeData | null;
 }
 
-const LIVE_CLI_STATUSES = new Set(["live", "idle", "blocked"]);
-const EXCLUDED_CLI_SOURCES = new Set(["runner", "github_runner", "actions_runner"]);
+export const IO_WARN_THRESHOLD = 20;
+export const IO_DANGER_THRESHOLD = 50;
 const STALE_READING_SECONDS = 120;
+const STALE_CLI_INVENTORY_SECONDS = 1800;
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -65,22 +72,62 @@ function displayHostName(raw: string): string {
   return canonical.replace(/-Runner$/i, "");
 }
 
-export function countLiveCliSessionsByHost(
-  sessions: readonly ActivitySessionRow[],
-): Record<string, number> {
-  const counts: Record<string, number> = {};
-  for (const row of sessions) {
-    if (!row || typeof row !== "object") continue;
-    const status = String(row.status || "").toLowerCase();
-    if (!LIVE_CLI_STATUSES.has(status)) continue;
-    const source = String(row.source || "").toLowerCase();
-    if (EXCLUDED_CLI_SOURCES.has(source)) continue;
-    const rawNode = String(row.node || "").trim();
-    if (!rawNode) continue;
-    const host = displayHostName(rawNode);
-    counts[host] = (counts[host] || 0) + 1;
+export function resolveCliInventory(
+  cliInventory: CliInventorySummary | null | undefined,
+  nowMs: number = Date.now(),
+): {
+  usable: boolean;
+  ageSec: number | null;
+  byHost: Record<string, number>;
+  detail: string;
+} {
+  if (!cliInventory || cliInventory.available === false) {
+    return { usable: false, ageSec: null, byHost: {}, detail: "CLI inventory unavailable" };
   }
-  return counts;
+  const parsedChecked =
+    typeof cliInventory.checked_at === "string" && cliInventory.checked_at
+      ? Date.parse(cliInventory.checked_at)
+      : Number.NaN;
+  const ageSec = Number.isFinite(parsedChecked)
+    ? Math.max(0, Math.round((nowMs - parsedChecked) / 1000))
+    : finiteNumber(cliInventory.age_seconds);
+
+  if (cliInventory.complete !== true) {
+    return { usable: false, ageSec, byHost: {}, detail: "CLI inventory incomplete" };
+  }
+  const isStale =
+    cliInventory.stale === true || ageSec === null || ageSec > STALE_CLI_INVENTORY_SECONDS;
+  if (isStale) {
+    return {
+      usable: false,
+      ageSec,
+      byHost: {},
+      detail: ageSec !== null ? `CLI inventory stale (${formatAgeShort(ageSec)})` : "CLI inventory stale",
+    };
+  }
+  const byHost: Record<string, number> = {};
+  if (cliInventory.by_host && typeof cliInventory.by_host === "object") {
+    for (const [rawHost, rawCount] of Object.entries(cliInventory.by_host)) {
+      const count = finiteNumber(rawCount);
+      if (count !== null) {
+        byHost[displayHostName(rawHost)] = Math.max(0, Math.round(count));
+      }
+    }
+  }
+  return {
+    usable: true,
+    ageSec,
+    byHost,
+    detail: `CLI inventory checked ${formatAgeShort(ageSec)}`,
+  };
+}
+
+export function formatAgeShort(ageSec: number | null): string {
+  if (ageSec === null) return "age unknown";
+  if (ageSec < 60) return `${ageSec}s ago`;
+  const mins = Math.floor(ageSec / 60);
+  if (mins < 60) return `${mins}m ago`;
+  return `${Math.floor(mins / 60)}h ago`;
 }
 
 export function resolveGpuState(system: Record<string, unknown> | undefined): GpuTelemetryState {
@@ -164,8 +211,7 @@ export function formatReadingAge(ageSec: number | null, online: boolean): string
 export function extractHostCapacity(
   node: MachineNode & { system?: Record<string, unknown> },
   runners: readonly RunnerRow[],
-  cliSessionsByHost: Record<string, number>,
-  cliSessionsAvailable: boolean,
+  cliInventory: CliInventorySummary | null | undefined,
   nowMs: number = Date.now(),
 ): HostCapacityTile {
   const name = displayHostName(node.name);
@@ -178,19 +224,26 @@ export function extractHostCapacity(
 
   const hostHealth = (sys.host_health && typeof sys.host_health === "object"
     ? sys.host_health
-    : null) as (HostHealthGaugeData & { cpu_percent?: number | null; memory_percent?: number | null }) | null;
+    : null) as (HostHealthGaugeData & {
+    cpu_percent?: number | null;
+    memory_percent?: number | null;
+    metrics_source?: string;
+  }) | null;
 
   const hmc = sys.host_metrics_cache as Record<string, unknown> | undefined;
   const memObj = sys.memory as Record<string, unknown> | undefined;
   const cpuObj = sys.cpu as Record<string, unknown> | undefined;
   const isNativeLinux = memObj?.source === "linux";
-  const wslCacheMissing =
+  const wslCacheUntrusted =
     !isNativeLinux &&
-    hmc?.status === "unknown" &&
     hostHealth?.cpu_percent == null &&
-    hostHealth?.memory_percent == null;
+    hostHealth?.memory_percent == null &&
+    (hmc?.status === "unknown" ||
+      hmc?.status === "stale" ||
+      memObj?.source === "unknown" ||
+      cpuObj?.host_source === "unknown");
 
-  const trustLoad = online && !stale && !wslCacheMissing;
+  const trustLoad = online && !stale && !wslCacheUntrusted;
   const cpuPercent = trustLoad
     ? (finiteNumber(hostHealth?.cpu_percent) ??
       finiteNumber(cpuObj?.percent_1m_avg) ??
@@ -217,20 +270,46 @@ export function extractHostCapacity(
     finiteNumber(runnerCapObj?.max_runners) ??
     (hostRunners.length > 0 ? hostRunners.length : null);
 
-  const cliSessions = online && cliSessionsAvailable ? (cliSessionsByHost[name] ?? 0) : null;
+  const cliResolved = resolveCliInventory(cliInventory, nowMs);
+  const hasHostInCli = Object.prototype.hasOwnProperty.call(cliResolved.byHost, name);
+  const cliSessions = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[name] : null;
+  const cliAgeSec = cliResolved.usable ? cliResolved.ageSec : null;
+  const cliDetail = !online
+    ? "Host offline"
+    : cliResolved.usable && !hasHostInCli
+      ? "Host missing from CLI inventory"
+      : cliResolved.detail;
+
+  const staleNativeCacheHealth =
+    isNativeLinux &&
+    hostHealth?.metrics_source === "cache" &&
+    hostHealth.cpu_percent == null &&
+    hostHealth.memory_percent == null &&
+    (cpuPercent !== null || memoryPercent !== null);
 
   let healthLevel: CapacityHealthLevel;
   if (!online) {
     healthLevel = "offline";
   } else if (stale) {
     healthLevel = "unknown";
-  } else if (hostHealth?.level === "green" || hostHealth?.level === "amber" || hostHealth?.level === "red") {
+  } else if (
+    !staleNativeCacheHealth &&
+    (hostHealth?.level === "green" || hostHealth?.level === "amber" || hostHealth?.level === "red")
+  ) {
     healthLevel = hostHealth.level;
   } else if (cpuPercent === null && memoryPercent === null) {
     healthLevel = "unknown";
   } else {
     const peak = Math.max(cpuPercent ?? 0, memoryPercent ?? 0);
     healthLevel = peak >= 90 ? "red" : peak >= 75 ? "amber" : "green";
+  }
+
+  if (online && !stale && ioPressurePercent !== null) {
+    if (ioPressurePercent >= IO_DANGER_THRESHOLD) {
+      healthLevel = "red";
+    } else if (ioPressurePercent >= IO_WARN_THRESHOLD && (healthLevel === "green" || healthLevel === "unknown")) {
+      healthLevel = "amber";
+    }
   }
 
   let headroomScore: number | null = null;
@@ -248,7 +327,7 @@ export function extractHostCapacity(
           ? "CPU unknown"
           : "Memory unknown";
     limitingFactor =
-      ioPressurePercent !== null && ioPressurePercent >= 25
+      ioPressurePercent !== null && ioPressurePercent >= IO_WARN_THRESHOLD
         ? `IO ${Math.round(ioPressurePercent)}% · ${missingLabel}`
         : missingLabel;
   } else {
@@ -291,6 +370,8 @@ export function extractHostCapacity(
     ioPressurePercent,
     gpu,
     cliSessions,
+    cliAgeSec,
+    cliDetail,
     runners: {
       busy: busyRunners,
       online: onlineRunners,

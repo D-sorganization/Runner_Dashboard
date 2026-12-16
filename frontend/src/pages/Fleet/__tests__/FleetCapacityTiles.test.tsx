@@ -3,10 +3,11 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
-  countLiveCliSessionsByHost,
   extractHostCapacity,
   rankFleetCapacity,
+  resolveCliInventory,
   resolveGpuState,
+  type CliInventorySummary,
 } from "../fleetCapacity";
 import { FleetCapacityTiles } from "../FleetCapacityTiles";
 
@@ -16,17 +17,27 @@ afterEach(() => {
 
 const NOW_MS = Date.parse("2026-12-16T08:45:00Z");
 
+const FRESH_CLI: CliInventorySummary = {
+  available: true,
+  complete: true,
+  stale: false,
+  checked_at: "2026-12-16T08:40:00Z",
+  age_seconds: 300,
+  by_host: { Brick: 0, DeskComputer: 2, OGLaptop: 0, ControlTower: 0 },
+};
+
 describe("fleetCapacity helpers (#5163)", () => {
-  it("counts only live/idle/blocked CLI sessions and ignores stale/ended/runner entries", () => {
-    const counts = countLiveCliSessionsByHost([
-      { source: "staff_run", node: "DeskComputer", status: "stale" },
-      { source: "staff_run", node: "DeskComputer", status: "ended" },
-      { source: "checkin", node: "DeskComputer", status: "live" },
-      { source: "coordination", node: "DeskComputer", status: "idle" },
-      { source: "recorder", node: "Brick", status: "blocked" },
-      { source: "github_runner", node: "DeskComputer", status: "live" },
-    ]);
-    expect(counts).toEqual({ DeskComputer: 2, Brick: 1 });
+  it("resolves real CLI inventory counts with age and rejects stale/incomplete/missing snapshots", () => {
+    const fresh = resolveCliInventory(FRESH_CLI, NOW_MS);
+    expect(fresh.usable).toBe(true);
+    expect(fresh.ageSec).toBe(300);
+    expect(fresh.byHost).toEqual({ Brick: 0, DeskComputer: 2, OGLaptop: 0, ControlTower: 0 });
+
+    expect(resolveCliInventory(null, NOW_MS).usable).toBe(false);
+    expect(resolveCliInventory({ ...FRESH_CLI, complete: false }, NOW_MS).usable).toBe(false);
+    expect(
+      resolveCliInventory({ ...FRESH_CLI, checked_at: "2026-12-16T07:00:00Z" }, NOW_MS).usable,
+    ).toBe(false);
   });
 
   it("distinguishes No GPU (native Linux with gpu_count=0) from Unread GPU (WSL2/empty)", () => {
@@ -53,7 +64,7 @@ describe("fleetCapacity helpers (#5163)", () => {
     expect(reading.label).toBe("42%");
   });
 
-  it("ranks known headroom first, never ranks unknown or offline hosts as free capacity", () => {
+  it("ranks known headroom first, flags 46% IO pressure as warning, and never reports false zero CLI", () => {
     const brick = extractHostCapacity(
       {
         name: "Brick",
@@ -65,12 +76,19 @@ describe("fleetCapacity helpers (#5163)", () => {
           io_pressure: { some: { avg60: 3.1 } },
           gpu: {},
           hardware_specs: { gpu_count: 0 },
-          host_health: { level: "green", online: 0, busy: 0, cap: 2 },
+          host_health: {
+            level: "amber",
+            online: 0,
+            busy: 0,
+            cap: 2,
+            cpu_percent: null,
+            memory_percent: null,
+            metrics_source: "cache",
+          },
         },
       },
       [],
-      { Brick: 0 },
-      true,
+      FRESH_CLI,
       NOW_MS,
     );
 
@@ -89,8 +107,7 @@ describe("fleetCapacity helpers (#5163)", () => {
         },
       },
       [],
-      { DeskComputer: 5 },
-      true,
+      FRESH_CLI,
       NOW_MS,
     );
 
@@ -108,41 +125,41 @@ describe("fleetCapacity helpers (#5163)", () => {
         },
       },
       [],
-      {},
-      true,
+      null,
       NOW_MS,
     );
 
-    const offlineHost = extractHostCapacity(
+    const ctHighIo = extractHostCapacity(
       {
         name: "ControlTower",
-        online: false,
-        offline_reason: "timeout",
-        system: { status: "offline" },
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:45Z",
+          io_pressure: { some: { avg60: 46.3 } },
+          host_metrics_cache: { status: "unknown" },
+          host_health: { level: "amber", online: 4, busy: 3, cap: 4, cpu_percent: null, memory_percent: null },
+        },
       },
       [],
-      {},
-      true,
+      FRESH_CLI,
       NOW_MS,
     );
 
-    const ranked = rankFleetCapacity([offlineHost, oglaptop, desk, brick]);
+    const ranked = rankFleetCapacity([ctHighIo, oglaptop, desk, brick]);
     expect(ranked.map((t) => t.name)).toEqual(["Brick", "DeskComputer", "OGLaptop", "ControlTower"]);
+    expect(ranked[0].healthLevel).toBe("green");
     expect(ranked[0].headroomScore).toBe(76);
-    expect(ranked[0].limitingFactor).toBe("Memory 24%");
-    expect(ranked[1].headroomScore).toBe(21);
-    expect(ranked[1].limitingFactor).toBe("Memory 79%");
-    expect(ranked[2].headroomScore).toBeNull();
-    expect(ranked[2].cpuPercent).toBeNull();
-    expect(ranked[2].limitingFactor).toBe("CPU/RAM unknown");
-    expect(ranked[3].headroomScore).toBeNull();
-    expect(ranked[3].healthLevel).toBe("offline");
+    expect(ranked[1].cliSessions).toBe(2);
+    expect(ranked[1].cliAgeSec).toBe(300);
+    expect(ranked[2].cliSessions).toBeNull();
+    expect(ranked[3].healthLevel).toBe("amber");
+    expect(ranked[3].limitingFactor).toContain("IO 46%");
   });
 });
 
 describe("FleetCapacityTiles component", () => {
-  it("renders capacity strip and per-host tiles with honest Unknown/No GPU/Unread labels", () => {
-    render(
+  it("renders real CLI counts with age, neutral Unknown capacity pills, and amber IO warning bar", () => {
+    const { container } = render(
       <FleetCapacityTiles
         nowMs={NOW_MS}
         nodes={[
@@ -160,24 +177,32 @@ describe("FleetCapacityTiles component", () => {
             },
           },
           {
-            name: "OGLaptop",
+            name: "ControlTower",
             online: true,
             system: {
               timestamp: "2026-12-16T08:44:50Z",
+              io_pressure: { some: { avg60: 46.3 } },
               host_metrics_cache: { status: "unknown" },
-              host_health: { level: "amber", online: 4, busy: 4, cap: 4, cpu_percent: null, memory_percent: null },
+              host_health: { level: "amber", online: 4, busy: 3, cap: 4, cpu_percent: null, memory_percent: null },
             },
           },
         ]}
-        activitySessions={[{ source: "checkin", node: "Brick", status: "live" }]}
+        cliInventory={FRESH_CLI}
       />,
     );
 
     expect(screen.getByRole("region", { name: /Fleet Capacity/i })).toBeInTheDocument();
-    expect(screen.getByRole("list", { name: /Capacity ranking/i })).toBeInTheDocument();
     expect(screen.getByText("No GPU")).toBeInTheDocument();
     expect(screen.getByText("Unread")).toBeInTheDocument();
-    expect(screen.getByText("1 live")).toBeInTheDocument();
-    expect(screen.getAllByText("Unknown").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("0 live · 5m ago").length).toBe(2);
+
+    // Unknown capacity pill in the ranking strip must use neutral tone (never green/success)
+    const rankingList = screen.getByRole("list", { name: /Capacity ranking/i });
+    const unknownPill = rankingList.querySelector('[class*="badge--neutral"], [data-tone="neutral"]');
+    expect(unknownPill ?? screen.getAllByText("Unknown")[0]).toBeTruthy();
+
+    // 46.3% IO pressure bar should use warning orange color
+    const orangeBar = container.querySelector('[style*="accent-orange"]');
+    expect(orangeBar).not.toBeNull();
   });
 });

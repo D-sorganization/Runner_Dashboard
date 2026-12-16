@@ -53,3 +53,82 @@ def test_wsl_host_stays_unknown_amber_when_cache_missing(monkeypatch: pytest.Mon
 def test_unknown_cpu_and_memory_never_report_green() -> None:
     assert host_health._pick_level(None, None, busy=0, online=2, desired=2) == "amber"
     assert host_health._pick_level(None, None, busy=4, online=4, desired=4) == "red"
+
+
+def test_read_cli_inventory_summary_fresh_stale_incomplete_and_missing(tmp_path: Path) -> None:
+    import json
+    from datetime import UTC, datetime
+
+    now = datetime(2026, 12, 16, 9, 5, 0, tzinfo=UTC)
+    missing = host_health.read_cli_inventory_summary(snapshot_path=tmp_path / "missing.json", now=now)
+    assert missing["available"] is False
+    assert missing["reason"] == "snapshot_missing"
+
+    snap = tmp_path / "fleet-cli-inventory-last.json"
+    snap.write_text(
+        json.dumps(
+            {
+                "checked_at": "2026-12-16T09:00:00+00:00",
+                "complete": True,
+                "by_host": {"DeskComputer": 2, "Brick": 0},
+                "host_caps": {"DeskComputer": 12, "Brick": 4},
+                "active": [{"session_id": "secret-work", "focus": "do-not-leak"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    fresh = host_health.read_cli_inventory_summary(snapshot_path=snap, now=now)
+    assert fresh["available"] is True
+    assert fresh["complete"] is True
+    assert fresh["stale"] is False
+    assert fresh["age_seconds"] == 300
+    assert fresh["by_host"] == {"DeskComputer": 2, "Brick": 0}
+    assert "active" not in fresh
+
+    stale = host_health.read_cli_inventory_summary(snapshot_path=snap, stale_after_s=120, now=now)
+    assert stale["stale"] is True
+    assert stale["reason"] == "snapshot_stale"
+
+    snap.write_text(
+        json.dumps({"checked_at": "2026-12-16T09:00:00+00:00", "complete": False, "by_host": {"DeskComputer": 2}}),
+        encoding="utf-8",
+    )
+    incomplete = host_health.read_cli_inventory_summary(snapshot_path=snap, now=now)
+    assert incomplete["complete"] is False
+    assert incomplete["reason"] == "snapshot_incomplete"
+
+
+def test_compact_fleet_node_preserves_capacity_fields_and_drops_heavy_blocks() -> None:
+    from routers.orchestration_node_routes import _compact_fleet_node
+
+    node = {
+        "name": "Brick",
+        "online": True,
+        "last_seen": "2026-12-16T09:00:00Z",
+        "offline_reason": None,
+        "system": {
+            "hostname": "Brick",
+            "timestamp": "2026-12-16T09:00:00Z",
+            "uptime_seconds": 1000,
+            "cpu": {"percent": 14.9},
+            "memory": {"percent": 24.1, "source": "linux"},
+            "io_pressure": {"some": {"avg60": 1.48}},
+            "gpu": {},
+            "hardware_specs": {"gpu_count": 0, "cpu_model": "x86_64"},
+            "host_health": {"level": "green", "busy": 0, "online": 0, "cap": 2},
+            "host_metrics_cache": {"status": "unknown"},
+            "runner_capacity": {"max_runners": 2, "schedules": []},
+            "disk": {"path": "/", "total_gb": 233.2},
+            "network": {"bytes_sent": 123},
+            "runner_processes": [{"runner_num": 1}],
+        },
+    }
+    compact = _compact_fleet_node(node)
+    sys_block = compact["system"]
+    assert sys_block["io_pressure"] == {"some": {"avg60": 1.48}}
+    assert sys_block["hardware_specs"] == {"gpu_count": 0}
+    assert sys_block["host_health"]["level"] == "green"
+    assert sys_block["runner_capacity"] == {"max_runners": 2}
+    assert "disk" not in sys_block
+    assert "network" not in sys_block
+    assert "runner_processes" not in sys_block

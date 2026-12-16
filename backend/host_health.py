@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+import json
+import os
+from datetime import UTC, datetime, time
+from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +14,116 @@ from host_metrics import get_host_metrics_provider, normalize_host_key
 HealthLevel = Literal["green", "amber", "red"]
 
 _DEFAULT_CAPS = {"huba": 6, "nodeb": 6, "nodea": 8}
+_DEFAULT_CLI_INVENTORY_STALE_S = 1800.0
+_DEFAULT_CLI_INVENTORY_PATHS = (
+    Path("/mnt/c/Users/diete/OpenBot/Shared/fleet-cli-inventory-last.json"),
+    Path(r"C:\Users\diete\OpenBot\Shared\fleet-cli-inventory-last.json"),
+)
+
+
+def _resolve_cli_inventory_path() -> Path | None:
+    override = os.environ.get("FLEET_CLI_INVENTORY_SNAPSHOT", "").strip()
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.is_file() else None
+    for candidate in _DEFAULT_CLI_INVENTORY_PATHS:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def read_cli_inventory_summary(
+    *,
+    snapshot_path: Path | None = None,
+    stale_after_s: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read non-PII per-host CLI session counts and freshness from fleet-cli-inventory-last.json."""
+    path = snapshot_path if snapshot_path is not None else _resolve_cli_inventory_path()
+    if path is None or not path.is_file():
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_missing",
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_unreadable",
+        }
+    if not isinstance(payload, dict):
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_invalid",
+        }
+    checked_at_raw = payload.get("checked_at")
+    checked_dt = _parse_iso_utc(checked_at_raw)
+    ref_now = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    age_seconds = max(0, round((ref_now - checked_dt).total_seconds())) if checked_dt is not None else None
+    max_age = (
+        stale_after_s
+        if stale_after_s is not None
+        else float(os.environ.get("FLEET_CLI_INVENTORY_STALE_S", str(_DEFAULT_CLI_INVENTORY_STALE_S)))
+    )
+    complete = payload.get("complete") is True
+    stale = age_seconds is None or age_seconds > max_age
+    raw_by_host_val = payload.get("by_host")
+    raw_by_host: dict[str, Any] = raw_by_host_val if isinstance(raw_by_host_val, dict) else {}
+    by_host = {
+        str(k): int(v) for k, v in raw_by_host.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    raw_caps_val = payload.get("host_caps")
+    raw_caps: dict[str, Any] = raw_caps_val if isinstance(raw_caps_val, dict) else {}
+    host_caps = {str(k): int(v) for k, v in raw_caps.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    reason = None
+    if not complete:
+        reason = "snapshot_incomplete"
+    elif stale:
+        reason = "snapshot_stale"
+    return {
+        "available": True,
+        "complete": complete,
+        "stale": stale,
+        "checked_at": checked_at_raw if isinstance(checked_at_raw, str) else None,
+        "age_seconds": age_seconds,
+        "by_host": by_host,
+        "host_caps": host_caps,
+        "reason": reason,
+    }
 
 
 def _default_cap(host: str) -> int:

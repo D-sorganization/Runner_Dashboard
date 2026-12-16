@@ -28,7 +28,7 @@ interface OverviewState {
   system: Record<string, any>;
   stats: Record<string, any>;
   queue: Record<string, any>;
-  machinesData: { nodes: any[] };
+  machinesData: { nodes: any[]; cli_inventory?: any };
   watchdog: Record<string, any>;
   deployment: Record<string, any>;
   runnerAudit: { violations?: any[]; last_checked?: string | null; error?: string | null };
@@ -61,9 +61,12 @@ function normalizeObjectPayload(payload: unknown): Record<string, any> {
   return payload && typeof payload === "object" ? (payload as Record<string, any>) : {};
 }
 
-function normalizeNodesPayload(payload: unknown): { nodes: any[] } {
+function normalizeNodesPayload(payload: unknown): { nodes: any[]; cli_inventory?: any } {
   const obj = normalizeObjectPayload(payload);
-  return Array.isArray(obj.nodes) ? { nodes: obj.nodes } : { nodes: [] };
+  return {
+    nodes: Array.isArray(obj.nodes) ? obj.nodes : [],
+    cli_inventory: obj.cli_inventory ?? null,
+  };
 }
 
 function telemetryAlert(
@@ -135,8 +138,6 @@ export function OverviewPage(): React.ReactElement {
   const navigate = useNavigate();
   const [state, setState] = useState<OverviewState>(EMPTY_STATE);
   const [githubStatus, setGithubStatus] = useState<Record<string, any>>({});
-  const [liveSessions, setLiveSessions] = useState<any[]>([]);
-  const [liveSessionsAvailable, setLiveSessionsAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -198,20 +199,6 @@ export function OverviewPage(): React.ReactElement {
       { key: "github", url: "/api/github/status" },
       { key: "driftInfo", url: "/api/deployment/git-drift" },
     ];
-
-    // Best-effort live CLI sessions fetch for capacity tiles (#5163);
-    // kept orthogonal so missing/403 activity scope degrades to "Unknown" without failing overview.
-    getJson("/api/v1/activity/sessions?status=live&limit=500", signal)
-      .then((payload) => {
-        if (signal?.aborted) return;
-        setLiveSessions(normalizeArrayPayload(payload, "items"));
-        setLiveSessionsAvailable(true);
-      })
-      .catch(() => {
-        if (signal?.aborted) return;
-        setLiveSessions([]);
-        setLiveSessionsAvailable(false);
-      });
 
     Promise.allSettled(
       endpoints.map((ep) =>
@@ -438,8 +425,7 @@ export function OverviewPage(): React.ReactElement {
       <FleetCapacityTiles
         nodes={state.machinesData?.nodes || []}
         runners={state.runners}
-        activitySessions={liveSessions}
-        activityAvailable={liveSessionsAvailable}
+        cliInventory={state.machinesData?.cli_inventory ?? null}
         loading={loading}
       />
 

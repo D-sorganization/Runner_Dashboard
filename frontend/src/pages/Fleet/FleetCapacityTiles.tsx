@@ -1,12 +1,14 @@
 import React, { useMemo } from "react";
 import { Badge } from "../../primitives/Badge";
 import {
-  countLiveCliSessionsByHost,
   extractHostCapacity,
+  formatAgeShort,
   formatReadingAge,
+  IO_DANGER_THRESHOLD,
+  IO_WARN_THRESHOLD,
   rankFleetCapacity,
-  type ActivitySessionRow,
   type CapacityHealthLevel,
+  type CliInventorySummary,
   type HostCapacityTile,
   type RunnerRow,
 } from "./fleetCapacity";
@@ -15,8 +17,7 @@ import type { MachineNode } from "./FleetMachinesSection";
 export interface FleetCapacityTilesProps {
   nodes: Array<MachineNode & { system?: Record<string, unknown> }>;
   runners?: RunnerRow[];
-  activitySessions?: ActivitySessionRow[];
-  activityAvailable?: boolean;
+  cliInventory?: CliInventorySummary | null;
   loading?: boolean;
   nowMs?: number;
 }
@@ -29,8 +30,13 @@ const HEALTH_TONE: Record<CapacityHealthLevel, "success" | "warning" | "danger" 
   offline: "danger",
 };
 
-function barColor(pct: number | null): string {
+function barColor(pct: number | null, kind: "default" | "io" = "default"): string {
   if (pct === null) return "var(--text-muted, #8b949e)";
+  if (kind === "io") {
+    if (pct >= IO_DANGER_THRESHOLD) return "var(--accent-red, #f85149)";
+    if (pct >= IO_WARN_THRESHOLD) return "var(--accent-orange, #d29922)";
+    return "var(--accent-green, #3fb950)";
+  }
   if (pct >= 85) return "var(--accent-red, #f85149)";
   if (pct >= 65) return "var(--accent-orange, #d29922)";
   return "var(--accent-green, #3fb950)";
@@ -42,12 +48,14 @@ function MetricBarRow({
   percent,
   title,
   muted = false,
+  kind = "default",
 }: {
   label: string;
   valueText: string;
   percent: number | null;
   title?: string;
   muted?: boolean;
+  kind?: "default" | "io";
 }) {
   const widthPct = percent === null ? 0 : Math.max(0, Math.min(100, percent));
   return (
@@ -90,7 +98,7 @@ function MetricBarRow({
               width: `${widthPct}%`,
               height: "100%",
               borderRadius: 999,
-              background: barColor(percent),
+              background: barColor(percent, kind),
               transition: "width 0.25s ease",
             }}
           />
@@ -107,7 +115,10 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
     tile.runners.busy !== null && tile.runners.online !== null
       ? `${tile.runners.busy}/${tile.runners.online}${tile.runners.cap !== null ? ` (cap ${tile.runners.cap})` : ""}`
       : "Unknown";
-  const cliText = tile.cliSessions !== null ? `${tile.cliSessions} live` : "Unknown";
+  const cliText =
+    tile.cliSessions !== null
+      ? `${tile.cliSessions} live${tile.cliAgeSec !== null ? ` · ${formatAgeShort(tile.cliAgeSec)}` : ""}`
+      : "Unknown";
 
   return (
     <article
@@ -198,6 +209,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           }
           percent={tile.ioPressurePercent}
           muted={tile.ioPressurePercent === null}
+          kind="io"
         />
         <MetricBarRow
           label="GPU"
@@ -224,9 +236,18 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
             {runnerText}
           </strong>
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
           <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
-          <strong style={{ color: "var(--text-primary, #c9d1d9)", fontVariantNumeric: "tabular-nums" }}>
+          <strong
+            style={{
+              color:
+                tile.cliSessions === null
+                  ? "var(--text-muted, #8b949e)"
+                  : "var(--text-primary, #c9d1d9)",
+              fontWeight: tile.cliSessions === null ? 500 : 600,
+              fontVariantNumeric: "tabular-nums",
+            }}
+          >
             {cliText}
           </strong>
         </div>
@@ -256,18 +277,16 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
 export const FleetCapacityTiles: React.FC<FleetCapacityTilesProps> = ({
   nodes,
   runners = [],
-  activitySessions = [],
-  activityAvailable = true,
+  cliInventory = null,
   loading = false,
   nowMs,
 }) => {
   const rankedTiles = useMemo(() => {
-    const cliByHost = countLiveCliSessionsByHost(activitySessions);
     const extracted = nodes.map((node) =>
-      extractHostCapacity(node, runners, cliByHost, activityAvailable, nowMs),
+      extractHostCapacity(node, runners, cliInventory, nowMs),
     );
     return rankFleetCapacity(extracted);
-  }, [nodes, runners, activitySessions, activityAvailable, nowMs]);
+  }, [nodes, runners, cliInventory, nowMs]);
 
   if (loading && rankedTiles.length === 0) {
     return null;
@@ -335,7 +354,16 @@ export const FleetCapacityTiles: React.FC<FleetCapacityTilesProps> = ({
             <strong style={{ color: "var(--text-primary, #c9d1d9)" }}>
               #{idx + 1} {tile.name}
             </strong>
-            <Badge tone={HEALTH_TONE[tile.healthLevel]} size="sm">
+            <Badge
+              tone={
+                tile.headroomScore !== null
+                  ? HEALTH_TONE[tile.healthLevel]
+                  : tile.online
+                    ? "neutral"
+                    : "danger"
+              }
+              size="sm"
+            >
               {tile.headroomScore !== null ? `${tile.headroomScore}% room` : tile.online ? "Unknown" : "Offline"}
             </Badge>
             <span style={{ color: "var(--text-muted, #8b949e)" }}>{tile.limitingFactor}</span>
