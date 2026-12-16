@@ -24,6 +24,7 @@ from staff.adapter_policies import (
     READ_ONLY_RUN_PROVIDERS,
     READ_ONLY_RUN_SHELL_ALLOW,
     READ_ONLY_RUN_SHELL_DENY,
+    SCOPED_SHELL_FAIL_CLOSED_ROLES,
     SCOPED_SHELL_ROLES,
     UNATTENDED_SHELL_ALLOW,
     UNATTENDED_SHELL_DENY,
@@ -176,6 +177,10 @@ class ProviderAdapter:
         if read_only and self.provider_id not in READ_ONLY_RUN_PROVIDERS:
             raise UnattendedUnsupportedError(
                 f"provider {self.provider_id!r} has no code-read-only unattended mode (#1659)"
+            )
+        if role in SCOPED_SHELL_FAIL_CLOSED_ROLES and not read_only and "--allowedTools" not in self.argv:
+            raise UnattendedUnsupportedError(
+                f"provider {self.provider_id!r} cannot apply the scoped {role} shell allowlist; refusing to fall open"
             )
         chosen_model = model or self.default_model or default_model_for_provider(self.provider_id) or ""
         if chosen_model and self.models and chosen_model not in self.models and chosen_model != "m":

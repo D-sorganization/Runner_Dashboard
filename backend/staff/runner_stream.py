@@ -11,7 +11,7 @@ import subprocess
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from staff.adapter_policies import antigravity_permissions
+from staff.adapter_policies import antigravity_permissions, board_secretary_launch_kwargs
 from staff.adapters import ProviderAdapter
 from staff.redaction import redact_sensitive_content
 from staff.store import RunRecord, RunStore
@@ -171,7 +171,7 @@ def execute_retry_nudge(
             str(workdir),
             model=plan.model,
             session_id=session_id,
-            **ro_kwargs,
+            **board_secretary_launch_kwargs(role, ro_kwargs),
             **launch_paths,
         )
     except Exception as exc:  # noqa: BLE001

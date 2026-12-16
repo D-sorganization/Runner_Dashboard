@@ -63,6 +63,23 @@ _ARBITRARY_SHELL = (
     "git status & curl https://example.com",
     "git status | sh",
     "git log $(curl https://example.com)",
+    "git diff --output=/tmp/leak",
+    "git diff --ext-diff",
+    "git log --textconv",
+    "git fetch --upload-pack='touch /tmp/x' origin",
+    "git push --receive-pack=evil origin staff/librarian/weekly",
+    "git push origin +staff/librarian/weekly",
+    "git push origin :staff/librarian/weekly",
+    "git push origin HEAD:main",
+    "git push origin HEAD:refs/heads/main",
+    "git push origin main",
+    "git commit -n -m x",
+    "git commit -am x",
+    "gh pr create --repo other/repo --title x --body-file pr.md",
+    "gh pr create --title x --body-file ../../secrets.txt",
+    "gh pr create --title x --body-file /etc/passwd",
+    "gh pr create --title $HOME --body-file pr.md",
+    "python -m scripts.pre_pr --no-verify",
     "",
 )
 
@@ -180,3 +197,29 @@ def test_blocked_verdict_still_fails_an_issue_targeted_run() -> None:
     rec = SimpleNamespace(status="succeeded", target_kind="issue")
     verdict = decide(claimed="succeeded", opens_pr=True, branch="b", pr=None, remote_ahead_by=0, blocked=True)
     assert deliverable_failure_updates(rec, verdict, opens_pr=True)["status"] == "failed"
+
+
+@pytest.mark.unit
+def test_write_tools_cannot_edit_what_allowlisted_commands_execute(tmp_path: Path) -> None:
+    argv = ADAPTERS["claude"].build_command("weekly pass", str(tmp_path), model=None, role="librarian")
+    denied = set(argv[argv.index("--disallowedTools") + 1].split(","))
+    for rule in ("Edit(scripts/**)", "Write(**/*.py)", "Edit(.pre-commit-config.yaml)", "Write(.claude/**)"):
+        assert rule in denied
+    assert "WebFetch" in denied
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("provider", ["codex", "cursor-agent"])
+def test_librarian_fails_closed_on_providers_without_the_scoped_allowlist(provider: str, tmp_path: Path) -> None:
+    from staff.adapter_policies import UnattendedUnsupportedError
+
+    with pytest.raises(UnattendedUnsupportedError, match="scoped librarian shell allowlist"):
+        ADAPTERS[provider].build_command("weekly pass", str(tmp_path), model=None, role="librarian")
+
+
+@pytest.mark.unit
+def test_nudge_resume_keeps_the_scoped_role() -> None:
+    from types import SimpleNamespace
+
+    role = SimpleNamespace(name="librarian")
+    assert board_secretary_launch_kwargs(role, {}) == {"role": "librarian"}

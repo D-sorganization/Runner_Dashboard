@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 # ── Read-only chat turns (#1484) ────────────────────────────────────────────
@@ -275,58 +275,91 @@ def board_secretary_archive_command_allowed(command: str) -> bool:
 # ── Librarian scoped curation shell (Alexandria PR 2) ───────────────────────
 # Librarian keeps host_shell false. Its weekly pass may only validate the library
 # inventory, branch and push with git, open or inspect PRs with ``gh pr``, and run
-# ``pre_pr``. Every other command, curl included, is refused.
-LIBRARIAN_SHELL_PREFIXES: tuple[str, ...] = (
-    "python -m scripts.board.validate_library_inventory",
-    "python3 -m scripts.board.validate_library_inventory",
-    "python -m scripts.pre_pr",
-    "python3 -m scripts.pre_pr",
-    "git status",
-    "git diff",
-    "git log",
-    "git show",
-    "git rev-parse",
-    "git fetch",
-    "git checkout -b",
-    "git switch -c",
-    "git add",
-    "git commit",
-    "git push",
-    "gh pr create",
-    "gh pr view",
-    "gh pr list",
-    "gh pr checks",
-)
-_LIBRARIAN_REFUSED_TOKENS = frozenset(
-    {"--force", "-f", "--force-with-lease", "--no-verify", "--admin", "--mirror", "--delete", "-d", "-D", "--hard"}
-)
-_LIBRARIAN_PREFIX_TOKENS: tuple[tuple[str, ...], ...] = tuple(tuple(p.split()) for p in LIBRARIAN_SHELL_PREFIXES)
+# ``pre_pr``. Each subcommand lists the options it may take; anything else
+# (``--output``, ``--ext-diff``, ``--upload-pack``, ``--no-verify``, ``-f``,
+# ``--repo``, abbreviations, combined short flags) is refused, as is curl.
+_LIBRARIAN_OPTIONS: Mapping[tuple[str, ...], frozenset[str]] = {
+    ("python", "-m", "scripts.board.validate_library_inventory"): frozenset({"--inventory"}),
+    ("python3", "-m", "scripts.board.validate_library_inventory"): frozenset({"--inventory"}),
+    ("python", "-m", "scripts.pre_pr"): frozenset(),
+    ("python3", "-m", "scripts.pre_pr"): frozenset(),
+    ("git", "status"): frozenset({"--short", "--porcelain", "-s", "-b"}),
+    ("git", "diff"): frozenset({"--stat", "--name-only", "--name-status", "--cached", "--staged"}),
+    ("git", "log"): frozenset({"--oneline", "--stat", "-n"}),
+    ("git", "show"): frozenset({"--stat", "--name-only"}),
+    ("git", "rev-parse"): frozenset({"--abbrev-ref", "--short", "--show-toplevel"}),
+    ("git", "fetch"): frozenset(),
+    ("git", "checkout", "-b"): frozenset(),
+    ("git", "switch", "-c"): frozenset(),
+    ("git", "add"): frozenset(),
+    ("git", "commit"): frozenset({"-m", "--message"}),
+    ("git", "push"): frozenset({"-u", "--set-upstream"}),
+    ("gh", "pr", "create"): frozenset({"--base", "--head", "--title", "--body-file", "-B", "-H", "-t", "-F"}),
+    ("gh", "pr", "view"): frozenset({"--json", "--comments"}),
+    ("gh", "pr", "list"): frozenset({"--author", "--state", "--limit", "--head", "--base", "--json", "-A", "-s", "-L"}),
+    ("gh", "pr", "checks"): frozenset(),
+}
+LIBRARIAN_SHELL_PREFIXES: tuple[str, ...] = tuple(" ".join(prefix) for prefix in _LIBRARIAN_OPTIONS)
 # The shared unattended tools minus outbound web access: Librarian curates local files.
 _CLAUDE_LIBRARIAN_TOOLS: tuple[str, ...] = tuple(
     tool for tool in _CLAUDE_UNATTENDED_TOOLS if tool not in ("WebFetch", "WebSearch")
 )
+# Files whose edit would change what an allow-listed command executes (validators,
+# hooks, git and Claude config). Write tools are denied there.
+_LIBRARIAN_PROTECTED_PATHS: tuple[str, ...] = (
+    "scripts/**",
+    "**/*.py",
+    "**/*.pth",
+    ".git/**",
+    ".githooks/**",
+    ".claude/**",
+    ".staff/**",
+    ".pre-commit-config.yaml",
+    "pyproject.toml",
+    "setup.cfg",
+)
+
+
+def _librarian_ref_ok(token: str, *, push: bool) -> bool:
+    """``origin`` or a plain branch; a push may not force (``+``), delete (``:``) or target main."""
+    if push and (token.startswith(("+", ":")) or token.rsplit(":", 1)[-1].removeprefix("refs/heads/") == "main"):
+        return False
+    return token == "origin" or (not token.startswith("/") and ".." not in token)
+
+
+def _inside_worktree(path: str) -> bool:
+    """A relative path with no ``..`` and no drive, on POSIX and Windows hosts alike."""
+    win = PureWindowsPath(path)
+    return not (path.startswith(("/", "\\")) or win.drive or ".." in win.parts)
 
 
 def librarian_command_allowed(command: str) -> bool:
     """True only for one Librarian curation command.
 
-    Pre: ``command`` is the raw Bash tool string. Post: shell control operators,
-    force/no-verify/delete flags, a push to ``main`` and any command whose leading
-    tokens are not exactly a :data:`LIBRARIAN_SHELL_PREFIXES` entry return False.
+    Pre: ``command`` is the raw Bash tool string. Post: True only when the leading
+    tokens are exactly a :data:`LIBRARIAN_SHELL_PREFIXES` entry, every option is in
+    that subcommand's allowlist, there is no shell syntax or ``$`` expansion, git
+    fetch/push refs are plain branches (no force, delete, or push to ``main``), and
+    a ``gh pr create`` body file stays inside the worktree.
     """
     text = command.strip()
-    if not text or shell_control_operator_present(text):
+    if not text or "$" in text or shell_control_operator_present(text):
         return False
     try:
         parts = shlex.split(text, posix=True)
     except ValueError:
         return False
-    if not any(tuple(parts[: len(prefix)]) == prefix for prefix in _LIBRARIAN_PREFIX_TOKENS):
+    prefix = next((pre for pre in _LIBRARIAN_OPTIONS if tuple(parts[: len(pre)]) == pre), None)
+    if prefix is None:
         return False
-    if any(token in _LIBRARIAN_REFUSED_TOKENS for token in parts):
+    rest = parts[len(prefix) :]
+    if any(arg.startswith("-") and arg.split("=", 1)[0] not in _LIBRARIAN_OPTIONS[prefix] for arg in rest):
         return False
-    if parts[:2] == ["git", "push"]:
-        return not any(token == "main" or token.endswith(":main") for token in parts[2:])
+    if prefix[0] == "git" and prefix[1] in ("fetch", "push"):
+        return all(_librarian_ref_ok(arg, push=prefix[1] == "push") for arg in rest if not arg.startswith("-"))
+    if prefix == ("gh", "pr", "create"):
+        files = [rest[i + 1] for i, arg in enumerate(rest[:-1]) if arg in ("--body-file", "-F")]
+        return all(_inside_worktree(f) for f in files)
     return True
 
 
@@ -334,16 +367,20 @@ def claude_librarian_tools() -> tuple[str, str]:
     """Claude allow/deny for librarian: scoped curation prefixes, no bare shell or web.
 
     Post: no ``Bash``, ``Bash(git:*)``, ``Bash(gh:*)``, ``Bash(python:*)`` or
-    ``Bash(curl:*)`` allow rule; curl and wget are denied outright. The settings
-    hook applies :func:`librarian_command_allowed` to what the prefixes admit.
+    ``Bash(curl:*)`` allow rule; curl and wget are denied outright, and write tools
+    are denied on :data:`_LIBRARIAN_PROTECTED_PATHS`. The settings hook applies
+    :func:`librarian_command_allowed` to what the prefixes admit.
     """
     _allowed, shared_denied = claude_unattended_tools()
     allowed = [*_CLAUDE_LIBRARIAN_TOOLS, *(f"Bash({prefix}:*)" for prefix in LIBRARIAN_SHELL_PREFIXES)]
-    denied = [*shared_denied.split(","), "Bash(curl:*)", "Bash(wget:*)", "WebFetch", "WebSearch"]
+    protected = [f"{tool}({path})" for tool in CLAUDE_WRITE_TOOLS for path in _LIBRARIAN_PROTECTED_PATHS]
+    denied = [*shared_denied.split(","), "Bash(curl:*)", "Bash(wget:*)", "WebFetch", "WebSearch", *protected]
     return ",".join(allowed), ",".join(denied)
 
 
 # Roles whose unattended Claude launch swaps the shared shell list for a scoped one.
+# A fail-closed role refuses a provider that cannot apply the scoped list and hook.
+SCOPED_SHELL_FAIL_CLOSED_ROLES = frozenset({"librarian"})
 SCOPED_SHELL_ROLES: Mapping[str, Callable[[], tuple[str, str]]] = {
     "board-secretary": claude_board_secretary_tools,
     "librarian": claude_librarian_tools,
