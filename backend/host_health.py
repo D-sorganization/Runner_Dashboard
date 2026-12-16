@@ -78,11 +78,19 @@ def _active_schedule_window(capacity: dict[str, Any], *, at: datetime | None = N
     }
 
 
+def _is_native_linux_system(system: dict[str, Any]) -> bool:
+    """Return True when ``system`` reports native Linux host metrics (not WSL2)."""
+    mem = system.get("memory")
+    return isinstance(mem, dict) and mem.get("source") == "linux"
+
+
 def _pick_level(cpu: float | None, mem: float | None, busy: int, online: int, desired: int) -> HealthLevel:
     cpu_v = cpu if cpu is not None else 0.0
     mem_v = mem if mem is not None else 0.0
     if cpu_v >= 90 or mem_v >= 92 or (desired > 0 and online >= desired and busy >= online):
         return "red"
+    if cpu is None and mem is None:
+        return "amber"
     if cpu_v >= 75 or mem_v >= 85 or (busy > 0 and online > 0 and busy / max(online, 1) >= 0.8):
         return "amber"
     return "green"
@@ -107,9 +115,15 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
     override = state.get("target_override") if isinstance(state, dict) else None
     metrics = get_host_metrics_provider().read_cached(host)
     cache_untrusted = isinstance(metrics, dict) and metrics.get("source") == "cache" and metrics.get("status") != "ok"
-    if cache_untrusted:
+    native_fallback = cache_untrusted and _is_native_linux_system(system)
+    if cache_untrusted and not native_fallback:
         cpu = None
         mem = None
+        metrics_source = "cache"
+    elif native_fallback:
+        cpu = _metric_percent(system, "cpu")
+        mem = _metric_percent(system, "memory")
+        metrics_source = "system"
     else:
         cpu = _metric_percent(metrics or system, "cpu")
         mem = _metric_percent(metrics or system, "memory")
@@ -117,7 +131,12 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
             mem = _metric_percent(system, "memory")
         if cpu is None and isinstance(system.get("cpu"), dict):
             cpu = _metric_percent(system, "cpu")
-    if cache_untrusted:
+        metrics_source = (
+            "cache"
+            if isinstance(metrics, dict) and metrics.get("source") == "cache"
+            else ("cache" if metrics else "system")
+        )
+    if cache_untrusted and not native_fallback:
         level: HealthLevel = "amber"
     else:
         level = _pick_level(cpu, mem, busy, online, desired)
@@ -131,9 +150,7 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
         "cap": cap,
         "cpu_percent": cpu,
         "memory_percent": mem,
-        "metrics_source": "cache"
-        if isinstance(metrics, dict) and metrics.get("source") == "cache"
-        else ("cache" if metrics else "system"),
+        "metrics_source": metrics_source,
         "schedule_window": _active_schedule_window(capacity or {}),
         "target_override": override,
         "suggested_action": _suggested_action(level, desired, cap, until_hint),

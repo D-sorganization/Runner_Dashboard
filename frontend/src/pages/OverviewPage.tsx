@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   FleetStatusBanner,
+  FleetCapacityTiles,
   FleetMachinesSection,
   FleetRunnersSection,
   FleetAlertsSection,
@@ -134,6 +135,8 @@ export function OverviewPage(): React.ReactElement {
   const navigate = useNavigate();
   const [state, setState] = useState<OverviewState>(EMPTY_STATE);
   const [githubStatus, setGithubStatus] = useState<Record<string, any>>({});
+  const [liveSessions, setLiveSessions] = useState<any[]>([]);
+  const [liveSessionsAvailable, setLiveSessionsAvailable] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -195,6 +198,20 @@ export function OverviewPage(): React.ReactElement {
       { key: "github", url: "/api/github/status" },
       { key: "driftInfo", url: "/api/deployment/git-drift" },
     ];
+
+    // Best-effort live CLI sessions fetch for capacity tiles (#5163);
+    // kept orthogonal so missing/403 activity scope degrades to "Unknown" without failing overview.
+    getJson("/api/v1/activity/sessions?status=live&limit=500", signal)
+      .then((payload) => {
+        if (signal?.aborted) return;
+        setLiveSessions(normalizeArrayPayload(payload, "items"));
+        setLiveSessionsAvailable(true);
+      })
+      .catch(() => {
+        if (signal?.aborted) return;
+        setLiveSessions([]);
+        setLiveSessionsAvailable(false);
+      });
 
     Promise.allSettled(
       endpoints.map((ep) =>
@@ -415,6 +432,15 @@ export function OverviewPage(): React.ReactElement {
         driftInfo={state.driftInfo}
         onRetry={() => refresh()}
         onOpenDeployment={() => navigate(tabIdToPath("operations") + "#deploy")}
+      />
+
+      {/* 1b. Fleet Capacity Tiles: per-computer CPU/GPU/IO/CLI/runner room ranking (#5163) */}
+      <FleetCapacityTiles
+        nodes={state.machinesData?.nodes || []}
+        runners={state.runners}
+        activitySessions={liveSessions}
+        activityAvailable={liveSessionsAvailable}
+        loading={loading}
       />
 
       {/* 2. Machines Section: single unified machines table with expandable telemetry */}
