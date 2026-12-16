@@ -75,22 +75,26 @@ def _compact_fleet_node(node: dict[str, Any]) -> dict[str, Any]:
         "memory": system.get("memory") or {},
         "io_pressure": system.get("io_pressure"),
         "gpu": system.get("gpu") or {},
-        "hardware_specs": {"gpu_count": hw.get("gpu_count")} if "gpu_count" in hw else {},
         "host_health": system.get("host_health"),
         "host_metrics_cache": system.get("host_metrics_cache"),
-        "runner_capacity": {"max_runners": rc.get("max_runners")} if "max_runners" in rc else {},
     }
+    if "gpu_count" in hw:
+        compact_system["hardware_specs"] = {"gpu_count": hw.get("gpu_count")}
+    if "max_runners" in rc:
+        compact_system["runner_capacity"] = {"max_runners": rc.get("max_runners")}
     if system.get("status") is not None:
         compact_system["status"] = system.get("status")
     if system.get("offline") is not None:
         compact_system["offline"] = system.get("offline")
-    return {
+    compact_node: dict[str, Any] = {
         "name": node.get("name"),
         "online": node.get("online"),
         "last_seen": node.get("last_seen"),
-        "offline_reason": node.get("offline_reason"),
         "system": compact_system,
     }
+    if node.get("offline_reason") is not None:
+        compact_node["offline_reason"] = node.get("offline_reason")
+    return compact_node
 
 
 def _compact_fleet_nodes_payload(payload: dict[str, Any]) -> dict[str, Any]:

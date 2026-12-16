@@ -15,10 +15,28 @@ HealthLevel = Literal["green", "amber", "red"]
 
 _DEFAULT_CAPS = {"huba": 6, "nodeb": 6, "nodea": 8}
 _DEFAULT_CLI_INVENTORY_STALE_S = 1800.0
-_DEFAULT_CLI_INVENTORY_PATHS = (
-    Path("/mnt/c/Users/diete/OpenBot/Shared/fleet-cli-inventory-last.json"),
-    Path(r"C:\Users\diete\OpenBot\Shared\fleet-cli-inventory-last.json"),
-)
+_CLI_INVENTORY_FILENAME = "fleet-cli-inventory-last.json"
+
+
+def _candidate_cli_inventory_paths() -> list[Path]:
+    """Derive candidate CLI inventory paths from env vars and home directories."""
+    candidates: list[Path] = []
+    shared_dir = os.environ.get("OPENBOT_SHARED_DIR", "").strip()
+    if shared_dir:
+        candidates.append(Path(shared_dir) / _CLI_INVENTORY_FILENAME)
+    candidates.append(Path.home() / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        candidates.append(Path(userprofile) / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+    wsl_users = Path("/mnt/c/Users")
+    if wsl_users.is_dir():
+        try:
+            for entry in sorted(wsl_users.iterdir()):
+                if entry.is_dir():
+                    candidates.append(entry / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+        except OSError:
+            pass
+    return candidates
 
 
 def _resolve_cli_inventory_path() -> Path | None:
@@ -26,7 +44,7 @@ def _resolve_cli_inventory_path() -> Path | None:
     if override:
         candidate = Path(override)
         return candidate if candidate.is_file() else None
-    for candidate in _DEFAULT_CLI_INVENTORY_PATHS:
+    for candidate in _candidate_cli_inventory_paths():
         if candidate.is_file():
             return candidate
     return None
