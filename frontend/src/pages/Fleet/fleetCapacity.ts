@@ -271,8 +271,10 @@ export function extractHostCapacity(
     (hostRunners.length > 0 ? hostRunners.length : null);
 
   const cliResolved = resolveCliInventory(cliInventory, nowMs);
-  const hasHostInCli = Object.prototype.hasOwnProperty.call(cliResolved.byHost, name);
-  const cliSessions = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[name] : null;
+  const nameLower = name.toLowerCase();
+  const matchedCliKey = Object.keys(cliResolved.byHost).find((k) => k.toLowerCase() === nameLower);
+  const hasHostInCli = matchedCliKey !== undefined;
+  const cliSessions = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[matchedCliKey] : null;
   const cliAgeSec = cliResolved.usable ? cliResolved.ageSec : null;
   const cliDetail = !online
     ? "Host offline"

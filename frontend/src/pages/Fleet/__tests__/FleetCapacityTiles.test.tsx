@@ -23,7 +23,7 @@ const FRESH_CLI: CliInventorySummary = {
   stale: false,
   checked_at: "2026-12-16T08:40:00Z",
   age_seconds: 300,
-  by_host: { Brick: 0, DeskComputer: 2, OGLaptop: 0, ControlTower: 0 },
+  by_host: { "node-c": 0, "HUB-A": 2, "node-b": 0, "node-a": 0 },
 };
 
 describe("fleetCapacity helpers (#5163)", () => {
@@ -31,7 +31,7 @@ describe("fleetCapacity helpers (#5163)", () => {
     const fresh = resolveCliInventory(FRESH_CLI, NOW_MS);
     expect(fresh.usable).toBe(true);
     expect(fresh.ageSec).toBe(300);
-    expect(fresh.byHost).toEqual({ Brick: 0, DeskComputer: 2, OGLaptop: 0, ControlTower: 0 });
+    expect(fresh.byHost).toEqual({ "node-c": 0, "HUB-A": 2, "node-b": 0, "node-a": 0 });
 
     expect(resolveCliInventory(null, NOW_MS).usable).toBe(false);
     expect(resolveCliInventory({ ...FRESH_CLI, complete: false }, NOW_MS).usable).toBe(false);
@@ -65,9 +65,9 @@ describe("fleetCapacity helpers (#5163)", () => {
   });
 
   it("ranks known headroom first, flags 46% IO pressure as warning, and never reports false zero CLI", () => {
-    const brick = extractHostCapacity(
+    const nodeC = extractHostCapacity(
       {
-        name: "Brick",
+        name: "node-c",
         online: true,
         system: {
           timestamp: "2026-12-16T08:44:45Z",
@@ -92,9 +92,9 @@ describe("fleetCapacity helpers (#5163)", () => {
       NOW_MS,
     );
 
-    const desk = extractHostCapacity(
+    const hubA = extractHostCapacity(
       {
-        name: "DeskComputer",
+        name: "hub-a",
         online: true,
         system: {
           timestamp: "2026-12-16T08:44:45Z",
@@ -111,9 +111,9 @@ describe("fleetCapacity helpers (#5163)", () => {
       NOW_MS,
     );
 
-    const oglaptop = extractHostCapacity(
+    const nodeB = extractHostCapacity(
       {
-        name: "OGLaptop",
+        name: "node-b",
         online: true,
         system: {
           timestamp: "2026-12-16T08:44:45Z",
@@ -129,9 +129,9 @@ describe("fleetCapacity helpers (#5163)", () => {
       NOW_MS,
     );
 
-    const ctHighIo = extractHostCapacity(
+    const nodeAHighIo = extractHostCapacity(
       {
-        name: "ControlTower",
+        name: "node-a",
         online: true,
         system: {
           timestamp: "2026-12-16T08:44:45Z",
@@ -145,8 +145,8 @@ describe("fleetCapacity helpers (#5163)", () => {
       NOW_MS,
     );
 
-    const ranked = rankFleetCapacity([ctHighIo, oglaptop, desk, brick]);
-    expect(ranked.map((t) => t.name)).toEqual(["Brick", "DeskComputer", "OGLaptop", "ControlTower"]);
+    const ranked = rankFleetCapacity([nodeAHighIo, nodeB, hubA, nodeC]);
+    expect(ranked.map((t) => t.name)).toEqual(["node-c", "hub-a", "node-b", "node-a"]);
     expect(ranked[0].healthLevel).toBe("green");
     expect(ranked[0].headroomScore).toBe(76);
     expect(ranked[1].cliSessions).toBe(2);
@@ -164,7 +164,7 @@ describe("FleetCapacityTiles component", () => {
         nowMs={NOW_MS}
         nodes={[
           {
-            name: "Brick",
+            name: "node-c",
             online: true,
             system: {
               timestamp: "2026-12-16T08:44:50Z",
@@ -177,7 +177,7 @@ describe("FleetCapacityTiles component", () => {
             },
           },
           {
-            name: "ControlTower",
+            name: "node-a",
             online: true,
             system: {
               timestamp: "2026-12-16T08:44:50Z",

@@ -26,7 +26,7 @@ def test_native_linux_falls_back_to_system_metrics_when_cache_missing(monkeypatc
         "runner_capacity": {"max_runners": 2, "state": {"desired": 0, "online": 0, "busy": 0}},
     }
 
-    gauge = host_health.build_host_health_gauge("Brick", system)
+    gauge = host_health.build_host_health_gauge("node-c", system)
 
     assert gauge["cpu_percent"] == pytest.approx(20.6)
     assert gauge["memory_percent"] == pytest.approx(23.8)
@@ -42,7 +42,7 @@ def test_wsl_host_stays_unknown_amber_when_cache_missing(monkeypatch: pytest.Mon
         "runner_capacity": {"max_runners": 4, "state": {"desired": 4, "online": 4, "busy": 1}},
     }
 
-    gauge = host_health.build_host_health_gauge("OGLaptop", system)
+    gauge = host_health.build_host_health_gauge("node-b", system)
 
     assert gauge["cpu_percent"] is None
     assert gauge["memory_percent"] is None
@@ -70,8 +70,8 @@ def test_read_cli_inventory_summary_fresh_stale_incomplete_and_missing(tmp_path:
             {
                 "checked_at": "2026-12-16T09:00:00+00:00",
                 "complete": True,
-                "by_host": {"DeskComputer": 2, "Brick": 0},
-                "host_caps": {"DeskComputer": 12, "Brick": 4},
+                "by_host": {"hub-a": 2, "node-c": 0},
+                "host_caps": {"hub-a": 12, "node-c": 4},
                 "active": [{"session_id": "secret-work", "focus": "do-not-leak"}],
             }
         ),
@@ -82,7 +82,7 @@ def test_read_cli_inventory_summary_fresh_stale_incomplete_and_missing(tmp_path:
     assert fresh["complete"] is True
     assert fresh["stale"] is False
     assert fresh["age_seconds"] == 300
-    assert fresh["by_host"] == {"DeskComputer": 2, "Brick": 0}
+    assert fresh["by_host"] == {"hub-a": 2, "node-c": 0}
     assert "active" not in fresh
 
     stale = host_health.read_cli_inventory_summary(snapshot_path=snap, stale_after_s=120, now=now)
@@ -90,7 +90,7 @@ def test_read_cli_inventory_summary_fresh_stale_incomplete_and_missing(tmp_path:
     assert stale["reason"] == "snapshot_stale"
 
     snap.write_text(
-        json.dumps({"checked_at": "2026-12-16T09:00:00+00:00", "complete": False, "by_host": {"DeskComputer": 2}}),
+        json.dumps({"checked_at": "2026-12-16T09:00:00+00:00", "complete": False, "by_host": {"hub-a": 2}}),
         encoding="utf-8",
     )
     incomplete = host_health.read_cli_inventory_summary(snapshot_path=snap, now=now)
@@ -102,12 +102,12 @@ def test_compact_fleet_node_preserves_capacity_fields_and_drops_heavy_blocks() -
     from routers.orchestration_node_routes import _compact_fleet_node
 
     node = {
-        "name": "Brick",
+        "name": "node-c",
         "online": True,
         "last_seen": "2026-12-16T09:00:00Z",
         "offline_reason": None,
         "system": {
-            "hostname": "Brick",
+            "hostname": "node-c",
             "timestamp": "2026-12-16T09:00:00Z",
             "uptime_seconds": 1000,
             "cpu": {"percent": 14.9},
