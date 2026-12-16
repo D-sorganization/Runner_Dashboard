@@ -7,6 +7,7 @@ Contains the shared shell allow/deny lists, permission bypass constants, and pol
 from __future__ import annotations
 
 import json
+import re
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PureWindowsPath
@@ -320,11 +321,29 @@ _LIBRARIAN_PROTECTED_PATHS: tuple[str, ...] = (
 )
 
 
-def _librarian_ref_ok(token: str, *, push: bool) -> bool:
-    """``origin`` or a plain branch; a push may not force (``+``), delete (``:``) or target main."""
-    if push and (token.startswith(("+", ":")) or token.rsplit(":", 1)[-1].removeprefix("refs/heads/") == "main"):
-        return False
-    return token == "origin" or (not token.startswith("/") and ".." not in token)
+# Librarian runs branch as ``staff/librarian-<issue>-<hex>`` (runner_planning); its git
+# writes may only name such a branch on ``origin``, never main, a refspec, or a glob.
+_LIBRARIAN_BRANCH = re.compile(r"staff/librarian[-/][A-Za-z0-9._/-]+")
+# Characters a shell may still expand after shlex parsing: brace, glob, tilde, escape.
+_LIBRARIAN_EXPANSION_CHARS = frozenset("${}*?[]~\\")
+
+
+def _librarian_branch(token: str) -> bool:
+    return _LIBRARIAN_BRANCH.fullmatch(token) is not None and ".." not in token
+
+
+def _librarian_positionals_ok(prefix: tuple[str, ...], positional: list[str]) -> bool:
+    """Ref shapes for git writes: ``origin`` then one Librarian branch (or ``main`` for fetch)."""
+    sub = prefix[1]
+    if sub == "fetch":
+        return positional[:1] == ["origin"] and all(ref == "main" for ref in positional[1:2]) and len(positional) <= 2
+    if sub == "push":
+        branch = positional[1].removeprefix("HEAD:") if len(positional) == 2 else ""
+        return positional[:1] == ["origin"] and _librarian_branch(branch)
+    if sub in ("checkout", "switch"):
+        start_ok = positional[1:] in ([], ["origin/main"])
+        return 1 <= len(positional) <= 2 and _librarian_branch(positional[0]) and start_ok
+    return True
 
 
 def _inside_worktree(path: str) -> bool:
@@ -338,12 +357,12 @@ def librarian_command_allowed(command: str) -> bool:
 
     Pre: ``command`` is the raw Bash tool string. Post: True only when the leading
     tokens are exactly a :data:`LIBRARIAN_SHELL_PREFIXES` entry, every option is in
-    that subcommand's allowlist, there is no shell syntax or ``$`` expansion, git
-    fetch/push refs are plain branches (no force, delete, or push to ``main``), and
+    that subcommand's allowlist, there is no shell syntax or expansion character, git
+    writes name only ``origin`` and a ``staff/librarian`` branch (never ``main``), and
     a ``gh pr create`` body file stays inside the worktree.
     """
     text = command.strip()
-    if not text or "$" in text or shell_control_operator_present(text):
+    if not text or _LIBRARIAN_EXPANSION_CHARS & set(text) or shell_control_operator_present(text):
         return False
     try:
         parts = shlex.split(text, posix=True)
@@ -353,13 +372,14 @@ def librarian_command_allowed(command: str) -> bool:
     if prefix is None:
         return False
     rest = parts[len(prefix) :]
-    if any(arg.startswith("-") and arg.split("=", 1)[0] not in _LIBRARIAN_OPTIONS[prefix] for arg in rest):
+    # Options match exactly: ``--opt=value`` and combined short flags are refused.
+    if any(arg.startswith("-") and arg not in _LIBRARIAN_OPTIONS[prefix] for arg in rest):
         return False
-    if prefix[0] == "git" and prefix[1] in ("fetch", "push"):
-        return all(_librarian_ref_ok(arg, push=prefix[1] == "push") for arg in rest if not arg.startswith("-"))
+    if prefix[0] == "git" and not _librarian_positionals_ok(prefix, [a for a in rest if not a.startswith("-")]):
+        return False
     if prefix == ("gh", "pr", "create"):
-        files = [rest[i + 1] for i, arg in enumerate(rest[:-1]) if arg in ("--body-file", "-F")]
-        return all(_inside_worktree(f) for f in files)
+        flags = [i for i, arg in enumerate(rest) if arg in ("--body-file", "-F")]
+        return all(i + 1 < len(rest) and _inside_worktree(rest[i + 1]) for i in flags)
     return True
 
 
