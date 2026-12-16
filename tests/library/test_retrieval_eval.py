@@ -37,8 +37,7 @@ def test_frozen_set_digest_is_pinned() -> None:
 
 def _write(tmp_path: Path, queries: list[dict[str, object]]) -> Path:
     path = tmp_path / "set.jsonl"
-    path.write_text("".join(json.dumps(q) + "
-" for q in queries), encoding="utf-8")
+    path.write_text("".join(json.dumps(q) + chr(10) for q in queries), encoding="utf-8")
     return path
 
 
@@ -58,8 +57,7 @@ def test_malformed_query_is_refused(tmp_path: Path, bad: dict[str, object]) -> N
 
 
 def test_empty_or_non_json_set_is_refused(tmp_path: Path) -> None:
-    for body in ("", "not json
-"):
+    for body in ("", "not json"):
         path = tmp_path / "set.jsonl"
         path.write_text(body, encoding="utf-8")
         with pytest.raises(ev.EvalSetError):
