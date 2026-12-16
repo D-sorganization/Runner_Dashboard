@@ -155,6 +155,58 @@ describe("fleetCapacity helpers (#5163)", () => {
     expect(ranked[3].healthLevel).toBe("amber");
     expect(ranked[3].limitingFactor).toContain("IO 46%");
   });
+
+  it("treats stale GPU and runner telemetry as unknown instead of numeric", () => {
+    const staleTile = extractHostCapacity(
+      {
+        name: "hub-a",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:35:00Z", // 10m old (> STALE_READING_SECONDS)
+          cpu: { percent: 25.0 },
+          memory: { percent: 40.0, source: "windows-host" },
+          io_pressure: { some: { avg60: 2.0 } },
+          gpu: { gpus: [{ name: "Example GPU", utilization_percent: 42 }] },
+          host_health: { level: "green", online: 4, busy: 1, cap: 4, cpu_percent: 25.0, memory_percent: 40.0 },
+        },
+      },
+      [{ name: "r1", machine: "hub-a", status: "online", busy: true }],
+      FRESH_CLI,
+      NOW_MS,
+    );
+
+    expect(staleTile.stale).toBe(true);
+    expect(staleTile.cpuPercent).toBeNull();
+    expect(staleTile.memoryPercent).toBeNull();
+    expect(staleTile.gpu.kind).toBe("unread");
+    expect(staleTile.gpu.percent).toBeNull();
+    expect(staleTile.gpu.label).toBe("Unread");
+    expect(staleTile.runners.busy).toBeNull();
+    expect(staleTile.runners.online).toBeNull();
+    expect(staleTile.runners.cap).toBeNull();
+    expect(staleTile.healthLevel).toBe("unknown");
+  });
+
+  it("keeps runner counts unknown (not false 0/0) when host_health and runners list are absent", () => {
+    const compactOnline = extractHostCapacity(
+      {
+        name: "node-b",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 30.0 },
+          memory: { percent: 45.0, source: "windows-host" },
+        },
+      },
+      [],
+      FRESH_CLI,
+      NOW_MS,
+    );
+
+    expect(compactOnline.runners.busy).toBeNull();
+    expect(compactOnline.runners.online).toBeNull();
+    expect(compactOnline.runners.cap).toBeNull();
+  });
 });
 
 describe("FleetCapacityTiles component", () => {

@@ -253,22 +253,28 @@ export function extractHostCapacity(
     ? (finiteNumber(hostHealth?.memory_percent) ?? finiteNumber(memObj?.percent))
     : null;
   const ioPressurePercent = online && !stale ? extractIoPressure(sys.io_pressure as IoPressureSnapshot | number | null) : null;
-  const gpu = online
-    ? resolveGpuState(sys)
-    : { kind: "unread" as const, percent: null, label: "Unread" as const, detail: "Host offline" };
+  const gpu = !online
+    ? { kind: "unread" as const, percent: null, label: "Unread" as const, detail: "Host offline" }
+    : stale
+      ? { kind: "unread" as const, percent: null, label: "Unread" as const, detail: "Host telemetry stale" }
+      : resolveGpuState(sys);
 
   const hostRunners = runners.filter((r) => canonicalMachineName(r.machine || "") === name);
   const runnerCapObj = sys.runner_capacity as Record<string, unknown> | undefined;
-  const busyRunners =
-    finiteNumber(hostHealth?.busy) ??
-    (hostRunners.length > 0 ? hostRunners.filter((r) => r.status === "online" && r.busy).length : online ? 0 : null);
-  const onlineRunners =
-    finiteNumber(hostHealth?.online) ??
-    (hostRunners.length > 0 ? hostRunners.filter((r) => r.status === "online").length : online ? 0 : null);
-  const capRunners =
-    finiteNumber(hostHealth?.cap) ??
-    finiteNumber(runnerCapObj?.max_runners) ??
-    (hostRunners.length > 0 ? hostRunners.length : null);
+  const freshRunners = online && !stale;
+  const busyRunners = freshRunners
+    ? (finiteNumber(hostHealth?.busy) ??
+      (hostRunners.length > 0 ? hostRunners.filter((r) => r.status === "online" && r.busy).length : null))
+    : null;
+  const onlineRunners = freshRunners
+    ? (finiteNumber(hostHealth?.online) ??
+      (hostRunners.length > 0 ? hostRunners.filter((r) => r.status === "online").length : null))
+    : null;
+  const capRunners = freshRunners
+    ? (finiteNumber(hostHealth?.cap) ??
+      finiteNumber(runnerCapObj?.max_runners) ??
+      (hostRunners.length > 0 ? hostRunners.length : null))
+    : null;
 
   const cliResolved = resolveCliInventory(cliInventory, nowMs);
   const nameLower = name.toLowerCase();
