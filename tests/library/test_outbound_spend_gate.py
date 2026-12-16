@@ -32,11 +32,11 @@ def test_public_payload_passes_through_unchanged() -> None:
 
 @pytest.mark.parametrize("level", [Level.INTERNAL, Level.SENSITIVE])
 def test_non_public_item_refuses_whole_payload_without_echo(level: Level) -> None:
-    secret = "enterprise-secret-passage-text"
-    items = [fence.OutboundItem("ok", Level.PUBLIC), fence.OutboundItem(secret, level)]
+    private_text = "enterprise-private-passage-text"
+    items = [fence.OutboundItem("ok", Level.PUBLIC), fence.OutboundItem(private_text, level)]
     with pytest.raises(fence.OutboundFenceViolation) as err:
         fence.require_public_payload(items)
-    assert secret not in str(err.value)
+    assert private_text not in str(err.value)
     assert "index 1" in str(err.value)
 
 
@@ -145,3 +145,32 @@ def test_authorize_checks_fence_before_reserving(tmp_path: Path) -> None:
     )
     assert texts == ("x",) and reservation.estimate_cents == 5
     assert gate.committed_cents() == 5
+
+
+def test_billing_verification_is_per_sku(tmp_path: Path) -> None:
+    other = "discoveryengine.grounding"
+    gate = _gate(tmp_path, allowed_skus=frozenset({SKU, other}), canary_max_calls=1)
+    gate.reserve(SKU, 1, now=START)
+    gate.verify_billing_export([sg.BillingRow(sku=other, credit_id=CREDIT, uncovered_cents=0)])
+    with pytest.raises(sg.SpendRefused, match="canary"):
+        gate.reserve(SKU, 1, now=START)
+    gate.reserve(other, 1, now=START)
+
+
+def test_concurrent_reservations_never_exceed_budget(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    _gate(tmp_path, canary_max_calls=100)
+
+    def attempt(_: int) -> bool:
+        try:
+            _gate(tmp_path, canary_max_calls=100).reserve(SKU, 100, now=START)
+        except sg.SpendRefused:
+            return False
+        return True
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(attempt, range(24)))
+
+    assert sum(results) == 10
+    assert _gate(tmp_path, canary_max_calls=100).committed_cents() == 1_000

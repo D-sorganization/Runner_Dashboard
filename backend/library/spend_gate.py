@@ -2,7 +2,7 @@
 
 Billing exports lag real spend, so every paid call must first reserve its
 estimated cost against the credit budget in a local SQLite ledger. Until a
-billing-export check confirms the expected SKUs bill to the expected credit
+billing-export check confirms a SKU bills to the expected credit
 with zero uncovered cost, only a bounded number of canary calls is allowed. A
 bad export halts the gate permanently for that ledger.
 """
@@ -10,8 +10,8 @@ bad export halts the gate permanently for that ledger.
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Sequence
-from contextlib import closing
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -29,8 +29,12 @@ _SCHEMA = (
     )""",
     """CREATE TABLE IF NOT EXISTS spend_gate_state (
         project_id TEXT PRIMARY KEY,
-        billing_verified INTEGER NOT NULL DEFAULT 0,
         halted INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE IF NOT EXISTS spend_verified_skus (
+        project_id TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        PRIMARY KEY(project_id, sku)
     )""",
 )
 
@@ -72,24 +76,43 @@ class Reservation:
 
 
 class SpendGate:
-    """Ledger-backed reservation gate for one isolated credit project."""
+    """Ledger-backed reservation gate for one isolated credit project.
+
+    Every check-then-write runs inside one ``BEGIN IMMEDIATE`` transaction, so
+    concurrent reservers serialise on the write lock and can never jointly
+    overrun the budget or the canary cap.
+    """
 
     def __init__(self, db_path: Path, policy: CreditPolicy) -> None:
         self._db = db_path
         self._policy = policy
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             for statement in _SCHEMA:
                 conn.execute(statement)
             conn.execute("INSERT OR IGNORE INTO spend_gate_state(project_id) VALUES (?)", (policy.project_id,))
 
-    def _connect(self) -> sqlite3.Connection:
-        return sqlite3.connect(self._db, isolation_level="IMMEDIATE")
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self._db, isolation_level=None, timeout=30.0)) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            conn.execute("COMMIT")
 
-    def _state(self, conn: sqlite3.Connection) -> tuple[bool, bool]:
+    def _halted(self, conn: sqlite3.Connection) -> bool:
         row = conn.execute(
-            "SELECT billing_verified, halted FROM spend_gate_state WHERE project_id = ?", (self._policy.project_id,)
+            "SELECT halted FROM spend_gate_state WHERE project_id = ?", (self._policy.project_id,)
         ).fetchone()
-        return bool(row[0]), bool(row[1])
+        return bool(row[0])
+
+    def _sku_verified(self, conn: sqlite3.Connection, sku: str) -> bool:
+        row = conn.execute(
+            "SELECT 1 FROM spend_verified_skus WHERE project_id = ? AND sku = ?", (self._policy.project_id, sku)
+        ).fetchone()
+        return row is not None
 
     def _committed(self, conn: sqlite3.Connection) -> int:
         row = conn.execute(
@@ -101,7 +124,7 @@ class SpendGate:
 
     def committed_cents(self) -> int:
         """Settled actuals plus open estimates for this project."""
-        with closing(self._connect()) as conn:
+        with self._write() as conn:
             return self._committed(conn)
 
     def reserve(self, sku: str, estimate_cents: int, *, now: datetime) -> Reservation:
@@ -109,9 +132,8 @@ class SpendGate:
         if isinstance(estimate_cents, bool) or not isinstance(estimate_cents, int) or estimate_cents < 1:
             raise ValueError("estimate_cents must be a positive integer")
         policy = self._policy
-        with closing(self._connect()) as conn, conn:
-            verified, halted = self._state(conn)
-            if halted:
+        with self._write() as conn:
+            if self._halted(conn):
                 raise SpendRefused("spend gate is halted by a failed billing-export check")
             if now < policy.not_before:
                 raise SpendRefused("paid calls are not allowed before the policy start time")
@@ -120,9 +142,9 @@ class SpendGate:
             if self._committed(conn) + estimate_cents > policy.budget_cents:
                 raise SpendRefused("reservation would exceed the credit budget")
             calls = conn.execute(
-                "SELECT COUNT(*) FROM spend_reservations WHERE project_id = ?", (policy.project_id,)
+                "SELECT COUNT(*) FROM spend_reservations WHERE project_id = ? AND sku = ?", (policy.project_id, sku)
             ).fetchone()[0]
-            if not verified and calls >= policy.canary_max_calls:
+            if calls >= policy.canary_max_calls and not self._sku_verified(conn, sku):
                 raise SpendRefused("canary call cap reached; verify the billing export before batch runs")
             cursor = conn.execute(
                 "INSERT INTO spend_reservations(project_id, sku, estimate_cents, reserved_at) VALUES (?, ?, ?, ?)",
@@ -134,7 +156,7 @@ class SpendGate:
         """Replace an open reservation's estimate with the billed amount, exactly once."""
         if isinstance(actual_cents, bool) or not isinstance(actual_cents, int) or actual_cents < 0:
             raise ValueError("actual_cents must be a non-negative integer")
-        with closing(self._connect()) as conn, conn:
+        with self._write() as conn:
             cursor = conn.execute(
                 "UPDATE spend_reservations SET actual_cents = ? "
                 "WHERE id = ? AND project_id = ? AND actual_cents IS NULL",
@@ -144,18 +166,25 @@ class SpendGate:
                 raise ValueError("reservation is unknown or already settled")
 
     def verify_billing_export(self, rows: Sequence[BillingRow]) -> None:
-        """Unlock batch runs iff every row bills an allowed SKU to the credit with no uncovered cost.
+        """Unlock batch runs for exactly the SKUs seen billing cleanly to the credit.
 
-        Any mismatch halts the gate (fail closed) and raises ``SpendRefused``.
+        Any row with a foreign SKU, a foreign credit id or uncovered cost halts
+        the gate (fail closed) and raises ``SpendRefused``. SKUs absent from the
+        export stay canary-bounded.
         """
         policy = self._policy
         ok = bool(rows) and all(
             row.sku in policy.allowed_skus and row.credit_id == policy.credit_id and row.uncovered_cents == 0
             for row in rows
         )
-        column = "billing_verified" if ok else "halted"
-        with closing(self._connect()) as conn, conn:
-            conn.execute(f"UPDATE spend_gate_state SET {column} = 1 WHERE project_id = ?", (policy.project_id,))
+        with self._write() as conn:
+            if ok:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO spend_verified_skus(project_id, sku) VALUES (?, ?)",
+                    [(policy.project_id, sku) for sku in sorted({row.sku for row in rows})],
+                )
+            else:
+                conn.execute("UPDATE spend_gate_state SET halted = 1 WHERE project_id = ?", (policy.project_id,))
         if not ok:
             raise SpendRefused("billing export failed verification; spend gate halted")
 

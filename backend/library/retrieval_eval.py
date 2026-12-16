@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 CORPORA = ("alexandria", "upstreamdrift", "affinedrift")
-FROZEN_EVAL_SHA256 = "438df0685d359549b10da3ac993a429dc0694d1acc7393dce122d94612cb9781"
+FROZEN_EVAL_SHA256 = "438df0685d359549b10da3ac993a429dc0694d1acc7393dce122d94612cb9781"  # pragma: allowlist secret
 
 
 class EvalSetError(ValueError):
