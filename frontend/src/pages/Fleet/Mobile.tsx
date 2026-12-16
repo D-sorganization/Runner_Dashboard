@@ -5,8 +5,11 @@ import { useHaptic } from "../../hooks/useHaptic";
 import { useVisibilityInterval } from "../../hooks/useVisibilityInterval";
 import { machineTelemetry } from "../../lib/fleetTelemetry";
 import { KpiHeader } from "./KpiHeader";
+import { FleetCapacityTiles } from "./FleetCapacityTiles";
+import type { CliInventorySummary } from "./fleetCapacity";
 import { RunnerCard } from "./RunnerCard";
 import { StatusPill } from "./StatusPill";
+import type { MachineNode } from "./FleetMachinesSection";
 
 interface FleetNode {
   status?: string;
@@ -49,6 +52,8 @@ function toFleetNode(node: FleetNodesEntry): FleetNode {
 
 export function FleetMobile() {
   const [data, setData] = useState<Record<string, FleetNode>>({});
+  const [rawNodes, setRawNodes] = useState<Array<MachineNode & { system?: Record<string, unknown> }>>([]);
+  const [cliInventory, setCliInventory] = useState<CliInventorySummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterStatus>("all");
@@ -64,10 +69,13 @@ export function FleetMobile() {
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const json = await resp.json();
       const byName: Record<string, FleetNode> = {};
-      for (const node of Array.isArray(json?.nodes) ? json.nodes : []) {
+      const nodeList = Array.isArray(json?.nodes) ? json.nodes : [];
+      for (const node of nodeList) {
         if (node?.name) byName[node.name] = toFleetNode(node);
       }
       setData(byName);
+      setRawNodes(nodeList);
+      setCliInventory(json?.cli_inventory ?? null);
       setError(null);
     } catch (e) {
       setError((e instanceof Error ? e.message : String(e)) || "Failed to load fleet data");
@@ -173,6 +181,11 @@ export function FleetMobile() {
         </div>
       )}
       <PullToRefresh onRefresh={handleRefresh} disabled={refreshing}>
+        {rawNodes.length > 0 && (
+          <div style={{ marginBottom: "12px" }}>
+            <FleetCapacityTiles nodes={rawNodes} cliInventory={cliInventory} loading={loading} />
+          </div>
+        )}
         <div
           className="fleet-list"
           style={{ touchAction: "pan-y", WebkitOverflowScrolling: "touch" }}
