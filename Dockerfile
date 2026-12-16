@@ -24,6 +24,7 @@ WORKDIR /app
 RUN OPENSSL_DEBIAN_SECURITY_VERSION='3.5.10-1~deb13u1' \
     && CURL_DEBIAN_SECURITY_VERSION='8.14.1-2+deb13u7' \
     && LIBC_DEBIAN_SECURITY_VERSION='2.41-12+deb13u6' \
+    && SHADOW_DEBIAN_SECURITY_VERSION='1:4.17.5-0+deb13u1' \
     && apt-get update && apt-get install -y --no-install-recommends \
     curl="${CURL_DEBIAN_SECURITY_VERSION}" \
     git \
@@ -36,8 +37,10 @@ RUN OPENSSL_DEBIAN_SECURITY_VERSION='3.5.10-1~deb13u1' \
     libpcre2-8-0='10.46-1~deb13u3' \
     libsqlite3-0='3.46.1-7+deb13u2' \
     libssl3t64="${OPENSSL_DEBIAN_SECURITY_VERSION}" \
+    login.defs="${SHADOW_DEBIAN_SECURITY_VERSION}" \
     openssl="${OPENSSL_DEBIAN_SECURITY_VERSION}" \
     openssl-provider-legacy="${OPENSSL_DEBIAN_SECURITY_VERSION}" \
+    passwd="${SHADOW_DEBIAN_SECURITY_VERSION}" \
     zlib1g='1:1.3.dfsg+really1.3.1-1+deb13u1' \
     libzstd1='1.5.7+dfsg-1+deb13u1' \
     && rm -rf /var/lib/apt/lists/*
