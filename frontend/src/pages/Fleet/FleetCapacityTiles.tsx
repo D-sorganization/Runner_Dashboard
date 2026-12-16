@@ -237,7 +237,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           </strong>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
-          <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
+          <span style={{ color: "var(--text-muted, #8b949e)" }}>Fleet CLI lanes</span>
           <strong
             style={{
               color:

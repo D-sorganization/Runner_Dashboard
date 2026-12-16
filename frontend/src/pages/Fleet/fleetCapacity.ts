@@ -118,7 +118,7 @@ export function resolveCliInventory(
     usable: true,
     ageSec,
     byHost,
-    detail: `CLI inventory checked ${formatAgeShort(ageSec)}`,
+    detail: `Active fleet-managed CLI lanes checked ${formatAgeShort(ageSec)} (includes idle/blocked live processes; excludes ad-hoc manual terminals)`,
   };
 }
 
