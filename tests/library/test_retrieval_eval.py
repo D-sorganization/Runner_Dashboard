@@ -19,7 +19,7 @@ from tests.library.conftest import make_text_pdf
 
 pytestmark = pytest.mark.unit
 
-EVAL_SET = Path(__file__).parent / "fixtures" / "retrieval_eval_v1.json"
+EVAL_SET = Path(__file__).parent / "fixtures" / "retrieval_eval_v1.jsonl"
 
 
 def test_frozen_set_has_150_queries_across_three_corpora() -> None:
@@ -36,8 +36,9 @@ def test_frozen_set_digest_is_pinned() -> None:
 
 
 def _write(tmp_path: Path, queries: list[dict[str, object]]) -> Path:
-    path = tmp_path / "set.json"
-    path.write_text(json.dumps({"version": 1, "queries": queries}), encoding="utf-8")
+    path = tmp_path / "set.jsonl"
+    path.write_text("".join(json.dumps(q) + "
+" for q in queries), encoding="utf-8")
     return path
 
 
@@ -54,6 +55,15 @@ def _write(tmp_path: Path, queries: list[dict[str, object]]) -> Path:
 def test_malformed_query_is_refused(tmp_path: Path, bad: dict[str, object]) -> None:
     with pytest.raises(ev.EvalSetError):
         ev.load_eval_set(_write(tmp_path, [bad]))
+
+
+def test_empty_or_non_json_set_is_refused(tmp_path: Path) -> None:
+    for body in ("", "not json
+"):
+        path = tmp_path / "set.jsonl"
+        path.write_text(body, encoding="utf-8")
+        with pytest.raises(ev.EvalSetError):
+            ev.load_eval_set(path)
 
 
 def test_duplicate_ids_are_refused(tmp_path: Path) -> None:

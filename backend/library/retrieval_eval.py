@@ -47,12 +47,14 @@ def _parse_query(raw: object) -> EvalQuery:
 
 
 def load_eval_set(path: Path) -> tuple[EvalQuery, ...]:
-    """Load and validate an eval set; ids must be unique."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    raw = data.get("queries") if isinstance(data, dict) else None
-    if not isinstance(raw, list) or not raw:
-        raise EvalSetError("eval set must contain a non-empty 'queries' list")
-    queries = tuple(_parse_query(item) for item in raw)
+    """Load and validate a JSON Lines eval set (one query object per line); ids must be unique."""
+    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    if not lines:
+        raise EvalSetError("eval set must contain at least one query")
+    try:
+        queries = tuple(_parse_query(json.loads(line)) for line in lines)
+    except json.JSONDecodeError as exc:
+        raise EvalSetError(f"eval set line is not valid JSON: {exc.msg}") from None
     if len({q.id for q in queries}) != len(queries):
         raise EvalSetError("query ids must be unique")
     return queries
