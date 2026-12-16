@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -224,15 +224,16 @@ def claude_board_secretary_tools() -> tuple[str, str]:
 
 
 def board_secretary_launch_kwargs(role: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """Pass ``role`` into ``build_command`` only for board-secretary.
+    """Pass ``role`` into ``build_command`` only for a scoped-shell role.
 
-    Pre: ``kwargs`` is the existing launch mapping. Post: other roles are unchanged
-    so older ``build_command`` signatures keep working (#4656).
+    Pre: ``kwargs`` is the existing launch mapping. Post: board-secretary (#4656) and
+    librarian (Alexandria PR 2) gain ``role``; other roles are unchanged so older
+    ``build_command`` signatures keep working.
     """
     merged = dict(kwargs)
     name = str(getattr(role, "name", role) or "")
-    if name == "board-secretary":
-        merged["role"] = "board-secretary"
+    if name in SCOPED_SHELL_ROLES:
+        merged["role"] = name
     return merged
 
 
@@ -269,6 +270,84 @@ def board_secretary_archive_command_allowed(command: str) -> bool:
             for path in positional
         )
     return False
+
+
+# ── Librarian scoped curation shell (Alexandria PR 2) ───────────────────────
+# Librarian keeps host_shell false. Its weekly pass may only validate the library
+# inventory, branch and push with git, open or inspect PRs with ``gh pr``, and run
+# ``pre_pr``. Every other command, curl included, is refused.
+LIBRARIAN_SHELL_PREFIXES: tuple[str, ...] = (
+    "python -m scripts.board.validate_library_inventory",
+    "python3 -m scripts.board.validate_library_inventory",
+    "python -m scripts.pre_pr",
+    "python3 -m scripts.pre_pr",
+    "git status",
+    "git diff",
+    "git log",
+    "git show",
+    "git rev-parse",
+    "git fetch",
+    "git checkout -b",
+    "git switch -c",
+    "git add",
+    "git commit",
+    "git push",
+    "gh pr create",
+    "gh pr view",
+    "gh pr list",
+    "gh pr checks",
+)
+_LIBRARIAN_REFUSED_TOKENS = frozenset(
+    {"--force", "-f", "--force-with-lease", "--no-verify", "--admin", "--mirror", "--delete", "-d", "-D", "--hard"}
+)
+_LIBRARIAN_PREFIX_TOKENS: tuple[tuple[str, ...], ...] = tuple(tuple(p.split()) for p in LIBRARIAN_SHELL_PREFIXES)
+# The shared unattended tools minus outbound web access: Librarian curates local files.
+_CLAUDE_LIBRARIAN_TOOLS: tuple[str, ...] = tuple(
+    tool for tool in _CLAUDE_UNATTENDED_TOOLS if tool not in ("WebFetch", "WebSearch")
+)
+
+
+def librarian_command_allowed(command: str) -> bool:
+    """True only for one Librarian curation command.
+
+    Pre: ``command`` is the raw Bash tool string. Post: shell control operators,
+    force/no-verify/delete flags, a push to ``main`` and any command whose leading
+    tokens are not exactly a :data:`LIBRARIAN_SHELL_PREFIXES` entry return False.
+    """
+    text = command.strip()
+    if not text or shell_control_operator_present(text):
+        return False
+    try:
+        parts = shlex.split(text, posix=True)
+    except ValueError:
+        return False
+    if not any(tuple(parts[: len(prefix)]) == prefix for prefix in _LIBRARIAN_PREFIX_TOKENS):
+        return False
+    if any(token in _LIBRARIAN_REFUSED_TOKENS for token in parts):
+        return False
+    if parts[:2] == ["git", "push"]:
+        return not any(token == "main" or token.endswith(":main") for token in parts[2:])
+    return True
+
+
+def claude_librarian_tools() -> tuple[str, str]:
+    """Claude allow/deny for librarian: scoped curation prefixes, no bare shell or web.
+
+    Post: no ``Bash``, ``Bash(git:*)``, ``Bash(gh:*)``, ``Bash(python:*)`` or
+    ``Bash(curl:*)`` allow rule; curl and wget are denied outright. The settings
+    hook applies :func:`librarian_command_allowed` to what the prefixes admit.
+    """
+    _allowed, shared_denied = claude_unattended_tools()
+    allowed = [*_CLAUDE_LIBRARIAN_TOOLS, *(f"Bash({prefix}:*)" for prefix in LIBRARIAN_SHELL_PREFIXES)]
+    denied = [*shared_denied.split(","), "Bash(curl:*)", "Bash(wget:*)", "WebFetch", "WebSearch"]
+    return ",".join(allowed), ",".join(denied)
+
+
+# Roles whose unattended Claude launch swaps the shared shell list for a scoped one.
+SCOPED_SHELL_ROLES: Mapping[str, Callable[[], tuple[str, str]]] = {
+    "board-secretary": claude_board_secretary_tools,
+    "librarian": claude_librarian_tools,
+}
 
 
 # ── Code-read-only unattended runs (#1659) ──────────────────────────────────

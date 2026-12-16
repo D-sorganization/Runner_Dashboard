@@ -20,6 +20,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import staff.persona_fallback_lease as _fl  # noqa: E402
+from staff.adapter_policies import LIBRARIAN_SHELL_PREFIXES  # noqa: E402
 from staff.barb_continuity import BarbContinuityStore  # noqa: E402
 from staff.provider_failover_config import FailoverStep  # noqa: E402
 from staff.role_capsule import RoleCapsuleStore  # noqa: E402
@@ -96,6 +97,9 @@ def librarian_role_data() -> dict[str, Any]:
             "lesson_ttl_days_max": 90,
             "conflict_action": "quarantine",
             "gap_report": "weekly",
+            # host_shell stays False: the unattended pass may run only these command
+            # prefixes (Alexandria PR 2, enforced by staff.adapter_policies).
+            "shell_allowlist": list(LIBRARIAN_SHELL_PREFIXES),
         },
         "budget": {"usd_per_run": 2.0, "usd_per_day": 2.0},
         "permissions": perms,
