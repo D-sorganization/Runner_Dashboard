@@ -548,29 +548,74 @@ def enrich_open_pr_nodes(
     fetch_checks: Callable[[int], Sequence[Mapping[str, Any]]],
     fetch_suite_page: Callable[[str, str], Mapping[str, Any]],
     fetch_run_page: Callable[[str, str], Mapping[str, Any]] | None = None,
+    check_page_budget: Any | None = None,
+    max_run_pages_per_pr: int | None = None,
+    max_suite_pages_per_pr: int | None = None,
 ) -> list[Any]:
     """Attach per-PR removal checks and follow every check page before eligibility.
 
     Pre: ``fetch_checks(pr_number)`` returns removal events for that PR.
     ``fetch_suite_page(oid, cursor)`` returns one later check-suite page.
     ``fetch_run_page(suite_id, cursor)``, when given, returns one later check-run
-    page of that suite (#4817).
+    page of that suite (#4817). ``check_page_budget`` (a
+    :class:`~coordination.merge_shepherd_scan_budget.CheckPageBudget`)
+    caps total enrichment pages for the scan; the per-PR caps bound one
+    PR's share. All three are optional so existing callers keep the
+    per-suite caps alone (#4251).
     Post: a PR with no queue removal is unchanged. A removal's unread suite or
-    run page stays ``hasNextPage`` so eligibility fails closed.
+    run page stays ``hasNextPage`` so eligibility fails closed. A spent
+    budget issues no further page requests.
     """
+    from coordination.merge_shepherd_scan_budget import (  # noqa: PLC0415
+        DEFAULT_CHECK_PAGES_PER_PR,
+        CheckPageBudget,
+    )
+
+    def admit(per_pr: Any, kind: str) -> bool:
+        total_run_spent = check_page_budget is not None and check_page_budget.run_exhausted
+        total_suite_spent = check_page_budget is not None and check_page_budget.suite_exhausted
+        if kind == "run" and (per_pr.run_exhausted or total_run_spent):
+            return False
+        if kind == "suite" and (per_pr.suite_exhausted or total_suite_spent):
+            return False
+        if kind == "run":
+            per_pr.admit_run()
+            if check_page_budget is not None:
+                check_page_budget.admit_run()
+        else:
+            per_pr.admit_suite()
+            if check_page_budget is not None:
+                check_page_budget.admit_suite()
+        return True
+
     enriched: list[Any] = []
     for node in nodes:
         if not isinstance(node, Mapping) or not _node_has_queue_removal(node):
             enriched.append(node)
             continue
+        bounded = (
+            check_page_budget is not None or max_run_pages_per_pr is not None or max_suite_pages_per_pr is not None
+        )
+        per_pr_default = DEFAULT_CHECK_PAGES_PER_PR if bounded else 10**9
+        per_pr = CheckPageBudget(
+            max_run_pages=max_run_pages_per_pr if max_run_pages_per_pr is not None else per_pr_default,
+            max_suite_pages=max_suite_pages_per_pr if max_suite_pages_per_pr is not None else per_pr_default,
+        )
         merged = attach_removal_checks(node, fetch_checks(int(node["number"])))
         timeline = dict(merged.get("timelineItems") or {})
         events: list[Any] = []
+
+        def admit_suite_page(bound: Any = per_pr) -> bool:
+            return admit(bound, "suite")
+
+        def admit_run_page(bound: Any = per_pr) -> bool:
+            return admit(bound, "run")
+
         for event in timeline.get("nodes") or []:
             if isinstance(event, Mapping):
-                completed = complete_check_suites(event, fetch_suite_page)
+                completed = complete_check_suites(event, fetch_suite_page, admit_page=admit_suite_page)
                 if fetch_run_page is not None:
-                    completed = complete_check_runs(completed, fetch_run_page)
+                    completed = complete_check_runs(completed, fetch_run_page, admit_page=admit_run_page)
                 events.append(completed)
             else:
                 events.append(event)

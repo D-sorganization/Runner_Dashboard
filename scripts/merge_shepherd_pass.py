@@ -71,8 +71,10 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     utc_stamp,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
+    DEFAULT_CHECK_PAGES_PER_PR,
     DEFAULT_SCAN_MAX_PAGES,
     DEFAULT_SCAN_MAX_PRS,
+    CheckPageBudget,
     ScanBudgetState,
     sort_oldest_first,
 )
@@ -372,7 +374,6 @@ def _read_open_pr_pages(
     ladder: Sequence[int] = OPEN_PR_PAGE_LADDER,
     scan_max_pages: int = DEFAULT_SCAN_MAX_PAGES,
     scan_max_prs: int = DEFAULT_SCAN_MAX_PRS,
-    scan_resume_after: str | None = None,
 ) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
     """Walk a repo's open-PR connection, slimming the page when GitHub still objects.
 
@@ -386,9 +387,11 @@ def _read_open_pr_pages(
     no PR is skipped, and the slimmer size then sticks for the rest of the walk. An
     exhausted ladder, a lost cursor or a walk past the cap raises: the repo keeps its
     ``fetch_error`` scan-ledger row instead of planning arms on half a snapshot.
-    Spending the scan budget raises ``open_prs_scan_budget_exhausted`` naming the
-    resume cursor (``resume_after=``) a later scan passes as ``scan_resume_after``
-    to continue after the last examined page.
+    Spending the scan budget — including a mid-page truncation on the
+    final page — raises ``open_prs_scan_budget_exhausted`` before any
+    page is returned, so no eligibility decision uses partial data.
+    Production resumption is deliberately not offered: the next pass
+    rescans oldest-first within the same bound.
     """
     if not ladder:
         raise ValueError("ladder must name at least one page size")
@@ -396,9 +399,9 @@ def _read_open_pr_pages(
     pages: list[Mapping[str, Any]] = []
     first_repo: Mapping[str, Any] = {}
     page_size = ladder[0]
-    after: str | None = scan_resume_after
+    after: str | None = None
     for _request in range(max(1, state.max_pages * len(ladder))):
-        query = open_pr_page_query(page_size) if (pages or after) else open_pr_snapshot_query(page_size)
+        query = open_pr_page_query(page_size) if pages else open_pr_snapshot_query(page_size)
         try:
             repo = _repository(
                 query,
@@ -432,16 +435,11 @@ def _read_open_pr_pages(
         has_next, cursor = connection_has_next_page(block)
         raw_nodes = block.get("nodes") or []
         admitted = state.admit_page(raw_nodes, end_cursor=cursor, has_next=has_next)
+        if state.exhausted:
+            if len(admitted) < len(raw_nodes) or state.prs_seen >= state.max_prs:
+                raise OSError(f"open_prs_scan_budget_exhausted:pages={state.pages_read}:prs={state.prs_seen}")
+            raise OSError(f"open_prs_pagination_exceeded_pages:{state.pages_read}:prs={state.prs_seen}")
         pages.append({**block, "nodes": admitted})
-        truncated = len(admitted) < len(raw_nodes)
-        if state.exhausted or truncated:
-            resume = state.resume_cursor() or cursor
-            if state.prs_seen >= state.max_prs or truncated:
-                raise OSError(
-                    f"open_prs_scan_budget_exhausted:resume_after={resume}"
-                    f":pages={state.pages_read}:prs={state.prs_seen}"
-                )
-            raise OSError(f"open_prs_pagination_exceeded_pages:{len(pages)}:resume_after={resume}:prs={state.prs_seen}")
         if not has_next:
             return pages, first_repo
         if not cursor:
@@ -588,6 +586,9 @@ def _graphql(
         fetch_checks=fetch_checks,
         fetch_suite_page=fetch_suite_page,
         fetch_run_page=fetch_run_page,
+        check_page_budget=CheckPageBudget(),
+        max_run_pages_per_pr=DEFAULT_CHECK_PAGES_PER_PR,
+        max_suite_pages_per_pr=DEFAULT_CHECK_PAGES_PER_PR,
     )
     ledger.add_seconds(clock() - started)
     report = ledger.as_dict()

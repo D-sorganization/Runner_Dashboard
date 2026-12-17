@@ -24,13 +24,17 @@ for _sub in ("backend", "scripts"):
 import merge_shepherd_pass as msp  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
     OPEN_PR_PAGE_SIZE,
+    enrich_open_pr_nodes,  # noqa: E402
     graphql_nodes,
     open_pr_page_query,
     open_pr_snapshot_query,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
+    DEFAULT_CHECK_RUN_PAGES_PER_SCAN,
+    DEFAULT_CHECK_SUITE_PAGES_PER_SCAN,
     DEFAULT_SCAN_MAX_PAGES,
     DEFAULT_SCAN_MAX_PRS,
+    CheckPageBudget,
     ScanBudgetState,
     sort_oldest_first,
 )
@@ -56,18 +60,78 @@ def test_budget_rejects_non_positive_caps(kwargs: Any) -> None:
         ScanBudgetState(**kwargs)
 
 
-def test_budget_stops_mid_page_and_reports_resume_cursor() -> None:
+def test_budget_stops_mid_page_and_reports_last_admitted_cursor() -> None:
     state = _budget()
     page1 = [{"number": i} for i in range(25)]
-    admitted = state.admit_page(page1, end_cursor="c1", has_next=True)
+    admitted = state.admit_page(page1, end_cursor="c1", has_next=True, node_cursors=[f"p1-{i}" for i in range(25)])
     assert len(admitted) == 25
     assert state.exhausted is False
-    admitted2 = state.admit_page([{"number": 100 + i} for i in range(25)], end_cursor="c2", has_next=True)
+    admitted2 = state.admit_page(
+        [{"number": 100 + i} for i in range(25)],
+        end_cursor="c2",
+        has_next=True,
+        node_cursors=[f"p2-{i}" for i in range(25)],
+    )
     assert [n["number"] for n in admitted2] == [100, 101, 102, 103, 104]
     assert state.exhausted is True
-    assert state.resume_cursor() == "c2"
+    # Exact resume: cursor of last ADMITTED node (104 -> p2-4), not page end c2,
+    # which would silently skip 105..124.
+    assert state.resume_cursor() == "p2-4"
     assert state.pages_read == 2
     assert state.prs_seen == 30
+
+
+def test_budget_final_page_mid_page_truncation_is_exhausted() -> None:
+    state = ScanBudgetState(max_pages=20, max_prs=30)
+    state.admit_page(
+        [{"number": i} for i in range(25)], end_cursor="c1", has_next=True, node_cursors=[f"a{i}" for i in range(25)]
+    )
+    admitted = state.admit_page(
+        [{"number": 100 + i} for i in range(25)],
+        end_cursor=None,
+        has_next=False,
+        node_cursors=[f"b{i}" for i in range(25)],
+    )
+    assert len(admitted) == 5
+    assert state.exhausted is True
+    assert state.resume_cursor() == "b4"
+
+
+def test_resumed_walk_zero_lost_zero_duplicate_incl_final_page() -> None:
+    # Pages: 25 (has_next) + 25 final (has_next=False). Cap 30 splits page 2.
+    pages: list[tuple[list[dict[str, Any]], list[str], str | None, bool]] = [
+        ([{"number": i} for i in range(1, 26)], [f"n{i}" for i in range(1, 26)], "c1", True),
+        ([{"number": i} for i in range(26, 51)], [f"n{i}" for i in range(26, 51)], None, False),
+    ]
+
+    def serve(after: str | None) -> tuple[list[dict[str, Any]], list[str], str | None, bool]:
+        flat = [(int(n["number"]), cur) for nodes, curs, _, _ in pages for n, cur in zip(nodes, curs, strict=True)]
+        start = 0 if after is None else next(i for i, (_, c) in enumerate(flat) if c == after) + 1
+        remaining = flat[start:]
+        nodes, curs = [n for n, _ in remaining[:25]], [c for _, c in remaining[:25]]
+        has_next = len(remaining) > 25
+        return [{"number": n} for n in nodes], curs, (curs[-1] if has_next else None), has_next
+
+    seen: list[int] = []
+    after: str | None = None
+    for _segment in range(4):
+        state = ScanBudgetState(max_pages=20, max_prs=30, start_cursor=after)
+        while True:
+            nodes, curs, end, has_next = serve(after)
+            admitted = state.admit_page(nodes, end_cursor=end, has_next=has_next, node_cursors=curs)
+            seen.extend(int(n["number"]) for n in admitted)
+            if state.exhausted:
+                after = state.resume_cursor()
+                break
+            if not has_next:
+                break
+            after = end
+        else:  # pragma: no cover
+            raise AssertionError("unbounded")
+        if not state.exhausted:
+            break
+    assert seen == list(range(1, 51))
+    assert len(seen) == len(set(seen)) == 50
 
 
 def test_budget_exhausted_by_page_cap_even_under_pr_cap() -> None:
@@ -158,14 +222,16 @@ def _prs(start: int, count: int) -> list[dict[str, Any]]:
     ]
 
 
-def test_walk_fails_closed_with_resume_cursor_when_pr_budget_spent() -> None:
+def test_walk_fails_closed_with_no_partial_pages_when_pr_budget_spent() -> None:
+    # No resumption in production: exhausting the budget raises before any
+    # page is returned, so no eligibility decision can use partial data.
     stub = _stub(
         {
             (25, None): [_snapshot(_prs(1, 25), has_next=True, cursor="c1")],
             (25, "c1"): [_page_payload(_prs(26, 25), has_next=True, cursor="c2")],
         }
     )
-    with pytest.raises(OSError, match=r"scan_budget_exhausted.*resume_after=c2.*prs=30"):
+    with pytest.raises(OSError, match=r"scan_budget_exhausted.*prs=30"):
         msp._read_open_pr_pages(
             "D-sorganization",
             "UpstreamDrift",
@@ -177,17 +243,22 @@ def test_walk_fails_closed_with_resume_cursor_when_pr_budget_spent() -> None:
     assert stub.seen == [(25, None), (25, "c1")]
 
 
-def test_walk_resumes_from_cursor_on_first_request() -> None:
-    stub = _stub({(25, "c2"): [_page_payload(_prs(51, 2), has_next=False, cursor=None)]})
-    pages, _first = msp._read_open_pr_pages(
-        "D-sorganization",
-        "UpstreamDrift",
-        runner=stub,
-        sleep=lambda s: None,
-        scan_resume_after="c2",
+def test_walk_fails_closed_on_final_page_mid_page_truncation() -> None:
+    stub = _stub(
+        {
+            (25, None): [_snapshot(_prs(1, 25), has_next=True, cursor="c1")],
+            (25, "c1"): [_page_payload(_prs(26, 25), has_next=False, cursor=None)],
+        }
     )
-    assert stub.seen == [(25, "c2")]
-    assert [n["number"] for n in pages[0]["nodes"]] == [51, 52]
+    with pytest.raises(OSError, match=r"scan_budget_exhausted.*prs=30"):
+        msp._read_open_pr_pages(
+            "D-sorganization",
+            "UpstreamDrift",
+            runner=stub,
+            sleep=lambda s: None,
+            scan_max_prs=30,
+            scan_max_pages=20,
+        )
 
 
 def test_graphql_returns_oldest_first_across_pages() -> None:
@@ -210,3 +281,120 @@ def test_graphql_returns_oldest_first_across_pages() -> None:
     payload = msp._graphql("D-sorganization", "UpstreamDrift", runner=stub, sleep=lambda s: None)
     nodes, _, _ = graphql_nodes(payload)
     assert [n["number"] for n in nodes] == [3, 1, 2]
+
+
+# ------------------------------------------------------------- check-run pages
+
+
+def _removal_node(number: int, *, total_runs: int = 60) -> dict[str, Any]:
+    """One PR node whose removal suite carries ``total_runs`` runs (3 pages of 20)."""
+    runs = [{"name": f"run-{i}", "conclusion": "SUCCESS"} for i in range(20)]
+    return {
+        "number": number,
+        "timelineItems": {
+            "nodes": [
+                {
+                    "createdAt": "2026-12-01T00:00:00Z",
+                    "reason": "QUEUE",
+                    "beforeCommit": {
+                        "oid": f"oid-{number}",
+                        "checkSuites": {
+                            "pageInfo": {"hasNextPage": False, "endCursor": None},
+                            "nodes": [
+                                {
+                                    "id": f"suite-{number}",
+                                    "conclusion": "SUCCESS",
+                                    "workflowRun": {"event": "merge_group", "databaseId": number},
+                                    "checkRuns": {
+                                        "totalCount": total_runs,
+                                        "pageInfo": {"hasNextPage": True, "endCursor": f"r{number}-0"},
+                                        "nodes": runs,
+                                    },
+                                }
+                            ],
+                        },
+                    },
+                }
+            ]
+        },
+    }
+
+
+def _run_page_fetcher(calls: list[tuple[str, str]]) -> Any:
+    def fetch(suite_id: str, cursor: str) -> dict[str, Any]:
+        calls.append((suite_id, cursor))
+        number = int(suite_id.rsplit("-", 1)[1])
+        step = int(cursor.rsplit("-", 1)[1])  # 0 -> page 2, 1 -> page 3 (final)
+        start = 20 * (step + 1)
+        count = min(20, 60 - start)
+        has_next = start + count < 60
+        return {
+            "totalCount": 60,
+            "pageInfo": {"hasNextPage": has_next, "endCursor": (f"r{number}-{step + 1}" if has_next else None)},
+            "nodes": [{"name": f"run-{i}", "conclusion": "SUCCESS"} for i in range(start, start + count)],
+        }
+
+    return fetch
+
+
+def _enriched_runs(node: Any) -> tuple[int, bool]:
+    suite = node["timelineItems"]["nodes"][0]["beforeCommit"]["checkSuites"]["nodes"][0]
+    return len(suite["checkRuns"]["nodes"]), bool(suite["checkRuns"]["pageInfo"]["hasNextPage"])
+
+
+def test_check_page_replay_full_coverage_within_default_budget() -> None:
+    # Representative UD-shaped workload: 12 PRs, each one merge-group suite
+    # needing 2 extra run pages (60 runs). 24 run pages <= default cap.
+    assert DEFAULT_CHECK_RUN_PAGES_PER_SCAN >= 24
+    assert DEFAULT_CHECK_SUITE_PAGES_PER_SCAN >= 1
+    calls: list[tuple[str, str]] = []
+    nodes = [_removal_node(n) for n in range(1, 13)]
+    enriched = enrich_open_pr_nodes(
+        nodes,
+        fetch_checks=lambda pr: [],  # snapshot removal already carries suites below
+        fetch_suite_page=lambda oid, cur: {},
+        fetch_run_page=_run_page_fetcher(calls),
+        check_page_budget=CheckPageBudget(),
+        max_run_pages_per_pr=10,
+        max_suite_pages_per_pr=10,
+    )
+    # fetch_checks returned no detail events, so attach_removal_checks keeps
+    # snapshot suites; run paging must still complete every suite.
+    assert len(calls) == 24
+    for node in enriched:
+        count, has_next = _enriched_runs(node)
+        assert count == 60
+        assert has_next is False
+
+
+def test_check_page_budget_spent_fails_closed_per_pr_without_extra_requests() -> None:
+    calls: list[tuple[str, str]] = []
+    nodes = [_removal_node(n) for n in range(1, 13)]
+    enriched = enrich_open_pr_nodes(
+        nodes,
+        fetch_checks=lambda pr: [],
+        fetch_suite_page=lambda oid, cur: {},
+        fetch_run_page=_run_page_fetcher(calls),
+        check_page_budget=CheckPageBudget(max_run_pages=10, max_suite_pages=10),
+        max_run_pages_per_pr=10,
+        max_suite_pages_per_pr=10,
+    )
+    assert len(calls) == 10  # budget spent: no further GraphQL pages issued
+    complete = [_enriched_runs(n) for n in enriched]
+    assert complete[:5] == [(60, False)] * 5
+    assert all(has_next for _, has_next in complete[5:])  # truncated -> fail closed
+
+
+def test_check_page_per_pr_cap_bounds_a_single_pr() -> None:
+    calls: list[tuple[str, str]] = []
+    enriched = enrich_open_pr_nodes(
+        [_removal_node(1)],
+        fetch_checks=lambda pr: [],
+        fetch_suite_page=lambda oid, cur: {},
+        fetch_run_page=_run_page_fetcher(calls),
+        check_page_budget=CheckPageBudget(max_run_pages=100, max_suite_pages=100),
+        max_run_pages_per_pr=1,
+        max_suite_pages_per_pr=10,
+    )
+    assert len(calls) == 1
+    assert _enriched_runs(enriched[0]) == (40, True)

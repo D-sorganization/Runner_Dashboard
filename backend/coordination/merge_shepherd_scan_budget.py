@@ -9,10 +9,22 @@ closed having planned nothing.
 
 Post: one repo scan admits at most ``max_pages`` successful pages and
 ``max_prs`` PR nodes, in deterministic oldest-first order. Spending either
-cap while the connection still has a next page leaves ``exhausted`` set with
-a resume cursor (the last examined page's ``endCursor``); the caller fails
-closed on that scan rather than planning arms from a partial snapshot, and
-the cursor names where a resumed scan continues.
+cap — including a mid-page truncation on the connection's final page —
+leaves ``exhausted`` set. The production walk does not resume: it raises
+on exhaustion before returning any page, so no eligibility decision is
+ever made on a partial snapshot, and the next pass rescans oldest-first.
+``resume_cursor`` is the exact continuation point a caller *with*
+per-node edge cursors could resume from (the last admitted node's
+cursor, never the fetched page's end cursor, which would skip nodes
+the budget never admitted).
+
+The same bound covers check-run/check-suite enrichment (the 19:04Z
+failure was ``repo_scan_budget_exhausted`` while reading a check-run
+page): :class:`CheckPageBudget` caps the total enrichment pages one
+repo scan may issue, and the enricher adds a per-PR cap on top of the
+existing per-suite caps. A spent budget stops issuing pages and leaves
+the affected suites truncated, so those PRs fail closed individually
+instead of the repo scan dying on its time window.
 """
 
 from __future__ import annotations
@@ -28,6 +40,16 @@ DEFAULT_SCAN_MAX_PAGES = 20
 #: 61-PR backlog with headroom while bounding per-PR enrichment work.
 DEFAULT_SCAN_MAX_PRS = 100
 
+#: Extra check-run pages one repo scan may issue across all PRs. Sized so
+#: the representative workload (a dozen merge-group suites needing two
+#: extra pages each) completes, while a pathological backlog stops
+#: issuing pages long before the per-repo time window expires.
+DEFAULT_CHECK_RUN_PAGES_PER_SCAN = 60
+#: Extra check-suite pages one repo scan may issue across all PRs.
+DEFAULT_CHECK_SUITE_PAGES_PER_SCAN = 60
+#: Extra check pages (suite + run) one PR's enrichment may issue.
+DEFAULT_CHECK_PAGES_PER_PR = 10
+
 
 def _check_cap(name: str, value: Any) -> int:
     """Pre: ``value`` is a positive int cap. Post: the validated int."""
@@ -38,13 +60,15 @@ def _check_cap(name: str, value: Any) -> int:
 
 @dataclass
 class ScanBudgetState:
-    """Pages/PRs one repo scan has admitted, and where to resume from.
+    """Pages/PRs one repo scan has admitted, and the exact resume cursor.
 
-    Pre: ``max_pages`` and ``max_prs`` are positive ints.
+    Pre: ``max_pages`` and ``max_prs`` are positive ints; ``start_cursor``
+    is the cursor the scan started after (``None`` at the connection head).
     Post: a page admitted past either cap is truncated to the remaining PR
-    budget, ``exhausted`` is set only when the connection still has more
-    pages beyond what was admitted, and :meth:`resume_cursor` is the last
-    examined page's end cursor.
+    budget and sets ``exhausted`` — on any page, final included. When
+    ``node_cursors`` are supplied, :meth:`resume_cursor` is the last
+    *admitted* node's cursor; without them it is the previous page's end
+    cursor (a page restart, which re-reads the truncated page).
     """
 
     max_pages: int = DEFAULT_SCAN_MAX_PAGES
@@ -52,13 +76,18 @@ class ScanBudgetState:
     pages_read: int = 0
     prs_seen: int = 0
     exhausted: bool = False
+    start_cursor: str | None = None
     _resume_cursor: str | None = None
+    _prev_end_cursor: str | None = None
 
     def __post_init__(self) -> None:
         self.max_pages = _check_cap("max_pages", self.max_pages)
         self.max_prs = _check_cap("max_prs", self.max_prs)
         if self.pages_read < 0 or self.prs_seen < 0:
             raise ValueError("pages_read and prs_seen must be >= 0")
+        if self.start_cursor is not None and not isinstance(self.start_cursor, str):
+            raise ValueError("start_cursor must be a string or None")
+        self._prev_end_cursor = self.start_cursor
 
     def admit_page(
         self,
@@ -66,27 +95,84 @@ class ScanBudgetState:
         *,
         end_cursor: str | None,
         has_next: bool,
+        node_cursors: Sequence[str | None] | None = None,
     ) -> list[Mapping[str, Any]]:
         """Admit one fetched page's nodes up to the remaining PR budget.
 
-        Pre: ``nodes`` are one connection page in scan order.
-        Post: at most the remaining PR budget is returned; when the budget
-        stops the scan with ``has_next`` still true, ``exhausted`` is set and
-        ``end_cursor`` becomes the resume cursor.
+        Pre: ``nodes`` are one connection page in scan order;
+        ``node_cursors``, when given, parallels ``nodes`` (edge cursor per
+        node). Post: at most the remaining PR budget is returned; when the
+        budget stops the scan — mid-page truncation on any page, or a cap
+        spent with ``has_next`` still true — ``exhausted`` is set and the
+        resume cursor names the last admitted node.
         """
+        if node_cursors is not None and len(node_cursors) != len(nodes):
+            raise ValueError("node_cursors must parallel nodes")
         remaining = max(0, self.max_prs - self.prs_seen)
-        admitted = [node for node in nodes[:remaining] if isinstance(node, Mapping)]
+        admitted_positions = [i for i, node in enumerate(nodes[:remaining]) if isinstance(node, Mapping)]
+        admitted = [nodes[i] for i in admitted_positions]
         self.pages_read += 1
         self.prs_seen += len(admitted)
         truncated = len(admitted) < len(nodes)
-        if has_next and (truncated or self.pages_read >= self.max_pages or self.prs_seen >= self.max_prs):
+        if truncated or (has_next and (self.pages_read >= self.max_pages or self.prs_seen >= self.max_prs)):
             self.exhausted = True
-            self._resume_cursor = end_cursor
+            if truncated and admitted_positions and node_cursors is not None:
+                self._resume_cursor = node_cursors[admitted_positions[-1]]
+            elif truncated:
+                self._resume_cursor = self._prev_end_cursor
+            else:
+                self._resume_cursor = end_cursor
+        self._prev_end_cursor = end_cursor
         return admitted
 
     def resume_cursor(self) -> str | None:
-        """The cursor a resumed scan continues after, or ``None`` when complete."""
+        """The cursor an exact resumed scan continues after, or ``None`` when complete."""
         return self._resume_cursor if self.exhausted else None
+
+
+@dataclass
+class CheckPageBudget:
+    """Total check-suite/run enrichment pages one repo scan (or PR) may issue.
+
+    Pre: both caps are positive ints. Post: :meth:`admit_run` /
+    :meth:`admit_suite` charge one page and return True while budget
+    remains; once spent they return False and charge nothing, so the
+    caller stops paging and leaves the connection truncated
+    (fail-closed for that PR, never a repo-wide time-window death).
+    """
+
+    max_run_pages: int = DEFAULT_CHECK_RUN_PAGES_PER_SCAN
+    max_suite_pages: int = DEFAULT_CHECK_SUITE_PAGES_PER_SCAN
+    run_pages_used: int = 0
+    suite_pages_used: int = 0
+
+    def __post_init__(self) -> None:
+        self.max_run_pages = _check_cap("max_run_pages", self.max_run_pages)
+        self.max_suite_pages = _check_cap("max_suite_pages", self.max_suite_pages)
+        if self.run_pages_used < 0 or self.suite_pages_used < 0:
+            raise ValueError("check page counters must be >= 0")
+
+    @property
+    def run_exhausted(self) -> bool:
+        return self.run_pages_used >= self.max_run_pages
+
+    @property
+    def suite_exhausted(self) -> bool:
+        return self.suite_pages_used >= self.max_suite_pages
+
+    def admit_run(self) -> bool:
+        """Charge one check-run page. Post: False with no charge when spent."""
+        if self.run_exhausted:
+            return False
+        self.run_pages_used += 1
+        return True
+
+    def admit_suite(self) -> bool:
+        """Charge one check-suite page. Post: False with no charge when spent."""
+        if self.suite_exhausted:
+            return False
+        self.suite_pages_used += 1
+        return True
 
 
 def sort_oldest_first(nodes: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:

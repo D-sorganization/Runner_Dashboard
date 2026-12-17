@@ -310,13 +310,16 @@ def append_check_suite_page(connection: Mapping[str, Any], page: Mapping[str, An
 def complete_check_suites(
     event: Mapping[str, Any],
     fetch_page: Callable[[str, str], Mapping[str, Any]],
+    admit_page: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Follow ``checkSuites`` pages until the connection ends or the page cap.
 
     Pre: ``fetch_page(oid, end_cursor)`` returns one check-suite connection.
-    Post: a missing cursor, a missing oid, a page with no ``pageInfo``, or
-    ``MAX_CHECK_SUITE_PAGES`` extra pages leaves ``hasNextPage`` set so the
-    removal fails closed.
+    ``admit_page``, when given, charges one page against the caller's
+    budget and must return True for the fetch to be issued.
+    Post: a missing cursor, a missing oid, a page with no ``pageInfo``,
+    ``MAX_CHECK_SUITE_PAGES`` extra pages, or a refused budget charge
+    leaves ``hasNextPage`` set so the removal fails closed.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -335,6 +338,8 @@ def complete_check_suites(
             break
         cursor = _text(info.get("endCursor"))
         if not oid or not cursor:
+            break
+        if admit_page is not None and not admit_page():
             break
         page = fetch_page(oid, cursor)
         if not isinstance(page, Mapping) or not isinstance(page.get("pageInfo"), Mapping):
@@ -386,15 +391,18 @@ def append_check_run_page(connection: Mapping[str, Any], page: Mapping[str, Any]
 def complete_check_runs(
     event: Mapping[str, Any],
     fetch_page: Callable[[str, str], Mapping[str, Any]],
+    admit_page: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
     """Follow ``checkRuns`` pages for every explicit merge-group suite.
 
     Pre: ``fetch_page(suite_id, end_cursor)`` returns one check-run connection
-    for the global CheckSuite id.
+    for the global CheckSuite id. ``admit_page``, when given, charges one
+    page against the caller's budget and must return True for the fetch
+    to be issued.
     Post: a suite with no truncation is returned untouched, so a non-merge-group
-    or already-complete suite costs no request. Missing or repeated cursors
-    and unreadable pages leave the connection incomplete. At most
-    ``MAX_CHECK_RUN_PAGES`` extra fetches per suite.
+    or already-complete suite costs no request. Missing or repeated cursors,
+    unreadable pages, and a refused budget charge leave the connection
+    incomplete. At most ``MAX_CHECK_RUN_PAGES`` extra fetches per suite.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -427,6 +435,8 @@ def complete_check_runs(
             if not suite_id or not cursor or cursor in seen_cursors:
                 break
             seen_cursors.add(cursor)
+            if admit_page is not None and not admit_page():
+                break
             page = fetch_page(suite_id, cursor)
             if not isinstance(page, Mapping):
                 break
