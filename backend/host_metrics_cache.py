@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shutil
 import subprocess
 import time
@@ -212,14 +213,250 @@ def _pressure_io_snapshot(proc_root: Path | None = None) -> dict[str, Any] | Non
     return result or None
 
 
+_AGENT_CLI_NAMES = frozenset(
+    {
+        "claude",
+        "codex",
+        "agy",
+        "antigravity",
+        "gemini",
+        "opencode",
+        "qwen",
+        "cursor-agent",
+    }
+)
+_AGENT_CLI_CMD_RE = re.compile(
+    r"(?:^|[/\\\s\"'])(claude|codex|agy|antigravity|gemini|opencode|qwen|cursor-agent)(?:\.exe|\.cmd|\.ps1|\.js|\.mjs)?(?:$|[\s\"'/\\])",
+    re.IGNORECASE,
+)
+_FLEET_OR_OPENBOT_MARKERS = (
+    "lane-launch",
+    "launch-claude-",
+    "launch-codex-",
+    "launch-agy-",
+    "launch-gemini-",
+    "launch-opencode-",
+    "launch-qwen-",
+    "launch-grok-",
+    "launch-muse-",
+    "launch-subq-",
+    "runner-scheduler",
+    "fleet_lane",
+    "fleet-lane",
+    "openbot.exe",
+    "openbot\\resources",
+    "openbot/resources",
+    "antigravity-acp",
+    "openbot-mcp",
+)
+
+
+def _normalize_proc_name(name: str) -> str:
+    base = name.strip().lower()
+    for suffix in (".exe", ".cmd", ".ps1"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+    return base
+
+
+def _is_agent_cli_process(name: str, cmdline: str) -> bool:
+    norm = _normalize_proc_name(name)
+    if norm in _AGENT_CLI_NAMES:
+        return True
+    if norm in {"node", "nodejs", "python", "python3", "pwsh", "powershell", "cmd", "sh", "bash", "zsh"}:
+        low = cmdline.lower()
+        if any(m in low for m in _FLEET_OR_OPENBOT_MARKERS):
+            return False
+        if "cli.js" in low or "/bin/" in low or "\\bin\\" in low or "\\npm\\" in low or "npx " in low:
+            return bool(_AGENT_CLI_CMD_RE.search(cmdline))
+    return False
+
+
+def _is_fleet_or_openbot_process(name: str, cmdline: str) -> bool:
+    low_name = name.strip().lower()
+    low_cmd = cmdline.lower()
+    if low_name in {"openbot.exe", "openbot", "antigravity-acp.exe", "antigravity-acp"}:
+        return True
+    return any(marker in low_cmd for marker in _FLEET_OR_OPENBOT_MARKERS)
+
+
+def count_manual_cli_sessions_from_procs(procs: list[dict[str, Any]]) -> int:
+    """Count rootmost non-fleet, non-OpenBot agent CLI processes (count-only, zero PII)."""
+    by_pid: dict[int, dict[str, Any]] = {}
+    for proc in procs:
+        try:
+            pid = int(proc["pid"])
+            ppid = int(proc.get("ppid", 0))
+        except (KeyError, TypeError, ValueError):
+            continue
+        by_pid[pid] = {
+            "pid": pid,
+            "ppid": ppid,
+            "name": str(proc.get("name") or ""),
+            "cmdline": str(proc.get("cmdline") or ""),
+        }
+
+    excluded_cache: dict[int, bool] = {}
+    agent_cache: dict[int, bool] = {}
+
+    def is_excluded(pid: int) -> bool:
+        if pid in excluded_cache:
+            return excluded_cache[pid]
+        seen: set[int] = set()
+        curr = pid
+        result = False
+        while curr in by_pid and curr not in seen:
+            seen.add(curr)
+            info = by_pid[curr]
+            if _is_fleet_or_openbot_process(info["name"], info["cmdline"]):
+                result = True
+                break
+            curr = info["ppid"]
+        for s in seen:
+            excluded_cache[s] = result if s == pid else excluded_cache.get(s, False)
+        excluded_cache[pid] = result
+        return result
+
+    def is_agent(pid: int) -> bool:
+        if pid not in agent_cache:
+            info = by_pid[pid]
+            agent_cache[pid] = _is_agent_cli_process(info["name"], info["cmdline"])
+        return agent_cache[pid]
+
+    def has_agent_ancestor(pid: int) -> bool:
+        seen: set[int] = {pid}
+        curr = by_pid[pid]["ppid"]
+        while curr in by_pid and curr not in seen:
+            seen.add(curr)
+            if is_agent(curr):
+                return True
+            curr = by_pid[curr]["ppid"]
+        return False
+
+    count = 0
+    for pid in by_pid:
+        if is_agent(pid) and not is_excluded(pid) and not has_agent_ancestor(pid):
+            count += 1
+    return count
+
+
+def count_manual_cli_sessions_from_proc(proc_root: Path | None = None) -> dict[str, Any]:
+    """Read Linux/WSL /proc strictly in-memory and return count-only manual CLI sessions."""
+    root = proc_root or Path("/proc")
+    if not root.is_dir():
+        return {"manual": None, "status": "unknown", "source": "linux-proc"}
+    procs: list[dict[str, Any]] = []
+    try:
+        for entry in root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            try:
+                stat_text = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen == -1:
+                    continue
+                comm = stat_text[stat_text.find("(") + 1 : rparen]
+                rest = stat_text[rparen + 2 :].split()
+                ppid = int(rest[1]) if len(rest) > 1 else 0
+                raw_cmd = (entry / "cmdline").read_bytes()
+                cmdline = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="ignore").strip()
+            except (OSError, ValueError, IndexError):
+                continue
+            procs.append({"pid": pid, "ppid": ppid, "name": comm, "cmdline": cmdline})
+    except OSError:
+        return {"manual": None, "status": "unknown", "source": "linux-proc"}
+    return {
+        "manual": count_manual_cli_sessions_from_procs(procs),
+        "status": "ok",
+        "source": "linux-proc",
+    }
+
+
+def _parse_windows_gpu_block(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Normalize GPU probe fields from the Windows PowerShell probe (never fake 0)."""
+    source = str(data.get("gpu_source") or "").strip()
+    if not source or source == "none":
+        return None
+    raw_util = data.get("gpu_util_percent")
+    if not isinstance(raw_util, (int, float)) or isinstance(raw_util, bool):
+        return None
+    util = round(max(0.0, min(100.0, float(raw_util))), 1)
+    name = str(data.get("gpu_name") or "").strip()
+    if source == "nvidia-smi":
+        vram_used = data.get("gpu_vram_used_mb")
+        vram_total = data.get("gpu_vram_total_mb")
+        gpu_entry: dict[str, Any] = {
+            "name": name or "NVIDIA GPU",
+            "utilization_percent": util,
+            "gpu_util_percent": util,
+            "kind": "discrete",
+            "source": "nvidia-smi",
+        }
+        if (
+            isinstance(vram_used, (int, float))
+            and not isinstance(vram_used, bool)
+            and isinstance(vram_total, (int, float))
+            and not isinstance(vram_total, bool)
+            and float(vram_total) > 0
+        ):
+            used_f = float(vram_used)
+            total_f = float(vram_total)
+            gpu_entry["vram_used_mb"] = used_f
+            gpu_entry["vram_total_mb"] = total_f
+            gpu_entry["vram_percent"] = round(used_f / total_f * 100.0, 1)
+        return {"status": "ok", "source": "nvidia-smi", "count": 1, "gpus": [gpu_entry]}
+    if source == "windows-gpu-counter":
+        return {
+            "status": "ok",
+            "source": "windows-gpu-counter",
+            "count": 1,
+            "gpus": [
+                {
+                    "name": name or "Integrated GPU",
+                    "utilization_percent": util,
+                    "gpu_util_percent": util,
+                    "kind": "integrated",
+                    "source": "windows-gpu-counter",
+                }
+            ],
+        }
+    return None
+
+
+def detect_linux_drm_gpu_status(*, drm_root: Path | None = None) -> dict[str, Any] | None:
+    """Detect whether a native Linux host has integrated-only DRM graphics vs no GPU."""
+    root = drm_root or Path("/sys/class/drm")
+    if not root.is_dir():
+        return None
+    try:
+        cards = [
+            entry
+            for entry in sorted(root.iterdir())
+            if re.fullmatch(r"card\d+", entry.name) and (entry / "device" / "vendor").is_file()
+        ]
+    except OSError:
+        return None
+    if not cards:
+        return {"status": "none", "source": "linux-drm", "count": 0, "gpus": []}
+    return {
+        "status": "integrated_only",
+        "source": "linux-drm",
+        "count": 0,
+        "gpus": [],
+        "integrated_only": True,
+    }
+
+
 def _windows_host_probe_json() -> dict[str, Any] | None:
-    """One PowerShell fork for live Windows CPU/RAM/vmmem (probe path only)."""
+    """One PowerShell fork for live Windows CPU/RAM/vmmem/GPU/manual-CLI count (probe path only)."""
     from system_utils import _run_windows_powershell_json  # noqa: PLC0415
 
     if "microsoft" not in platform.uname().release.lower():
         return None
 
     command = r"""
+$ProgressPreference = 'SilentlyContinue'
 $cpu = (Get-CimInstance Win32_PerfFormattedData_PerfOS_Processor -Filter "Name='_Total'").PercentProcessorTime
 $os = Get-CimInstance Win32_OperatingSystem
 $total = [double]$os.TotalVisibleMemorySize * 1KB
@@ -227,6 +464,92 @@ $free = [double]$os.FreePhysicalMemory * 1KB
 $used = $total - $free
 $vmmem = Get-Process -Name 'vmmemWSL' -ErrorAction SilentlyContinue | Select-Object -First 1
 $vmmem_gb = if ($vmmem) { [math]::Round($vmmem.WorkingSet64 / 1GB, 2) } else { $null }
+
+$gpu_source = 'none'
+$gpu_name = $null
+$gpu_util = $null
+$gpu_vram_used = $null
+$gpu_vram_total = $null
+if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
+  $nvOut = nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total `
+    --format=csv,noheader,nounits 2>$null
+  $nv = $nvOut | Select-Object -First 1
+  if ($nv -and ($nv -match '^(.+?),\s*([\d.]+),\s*([\d.]+),\s*([\d.]+)$')) {
+    $gpu_source = 'nvidia-smi'
+    $gpu_name = $Matches[1].Trim()
+    $gpu_util = [double]$Matches[2]
+    $gpu_vram_used = [double]$Matches[3]
+    $gpu_vram_total = [double]$Matches[4]
+  }
+} else {
+  $samples = (Get-Counter '\GPU Engine(*)\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples
+  if ($samples) {
+    $byEng = $samples | Group-Object { $_.InstanceName -replace '^pid_\d+_','' }
+    $sums = $byEng | ForEach-Object { ($_.Group | Measure-Object CookedValue -Sum).Sum }
+    $maxUtil = ($sums | Measure-Object -Maximum).Maximum
+    if ($null -ne $maxUtil) {
+      $gpu_source = 'windows-gpu-counter'
+      $gpu_util = [math]::Round([math]::Min(100, [double]$maxUtil), 1)
+      $vc = Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue | Select-Object -First 1
+      $gpu_name = if ($vc -and $vc.Name) { [string]$vc.Name } else { 'Integrated GPU' }
+    }
+  }
+}
+
+$manual_cli = $null
+try {
+  $procs = Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,Name,CommandLine -ErrorAction Stop
+  $byPid = @{}
+  foreach ($p in $procs) { $byPid[[int]$p.ProcessId] = $p }
+  $agentNames = @('claude','codex','agy','antigravity','gemini','opencode','qwen','cursor-agent')
+  $excludeParts = @(
+    'lane-launch', 'launch-claude-', 'launch-codex-', 'launch-agy-', 'launch-gemini-',
+    'launch-opencode-', 'launch-qwen-', 'launch-grok-', 'launch-muse-', 'launch-subq-',
+    'runner-scheduler', 'fleet_lane', 'fleet-lane',
+    'openbot\.exe', 'openbot\\resources', 'antigravity-acp', 'openbot-mcp'
+  )
+  $excludeRx = $excludeParts -join '|'
+  $agentCmdRx = '(?i)(^|[/\\\s"''])(claude|codex|agy|antigravity|gemini|opencode|qwen|cursor-agent)' +
+    '(\.exe|\.cmd|\.ps1|\.js|\.mjs)?($|[\s"''])'
+  function Test-AgentProc($p) {
+    $n = ([string]$p.Name).ToLower() -replace '\.(exe|cmd|ps1)$',''
+    if ($agentNames -contains $n) { return $true }
+    if (@('node','nodejs','python','python3','pwsh','powershell','cmd') -contains $n) {
+      $c = [string]$p.CommandLine
+      $isCliPath = $c -match 'cli\.js|\\npm\\|\\bin\\|/bin/|npx '
+      if ($c -and ($c -notmatch $excludeRx) -and $isCliPath -and ($c -match $agentCmdRx)) { return $true }
+    }
+    return $false
+  }
+  function Test-ExcludedTree($pid0) {
+    $seen = @{}; $cur = $pid0
+    $obNames = @('openbot.exe','openbot','antigravity-acp.exe','antigravity-acp')
+    while ($byPid.ContainsKey($cur) -and -not $seen.ContainsKey($cur)) {
+      $seen[$cur] = $true; $p = $byPid[$cur]
+      $n = ([string]$p.Name).ToLower(); $c = [string]$p.CommandLine
+      if (($obNames -contains $n) -or ($c -and ($c -match $excludeRx))) { return $true }
+      $cur = [int]$p.ParentProcessId
+    }
+    return $false
+  }
+  function Test-AgentAncestor($pid0) {
+    $seen = @{ $pid0 = $true }; $cur = [int]$byPid[$pid0].ParentProcessId
+    while ($byPid.ContainsKey($cur) -and -not $seen.ContainsKey($cur)) {
+      $seen[$cur] = $true
+      if (Test-AgentProc $byPid[$cur]) { return $true }
+      $cur = [int]$byPid[$cur].ParentProcessId
+    }
+    return $false
+  }
+  $cnt = 0
+  foreach ($k in $byPid.Keys) {
+    if ((Test-AgentProc $byPid[$k]) -and -not (Test-ExcludedTree $k) -and -not (Test-AgentAncestor $k)) { $cnt++ }
+  }
+  $manual_cli = $cnt
+} catch {
+  $manual_cli = $null
+}
+
 [pscustomobject]@{
   cpu_percent = [math]::Round([double]$cpu, 1)
   memory_total_gb = [math]::Round($total / 1GB, 1)
@@ -234,13 +557,19 @@ $vmmem_gb = if ($vmmem) { [math]::Round($vmmem.WorkingSet64 / 1GB, 2) } else { $
   memory_available_gb = [math]::Round($free / 1GB, 1)
   memory_percent = [math]::Round(($used / $total) * 100, 1)
   vmmemwsl_working_set_gb = $vmmem_gb
+  gpu_source = $gpu_source
+  gpu_name = $gpu_name
+  gpu_util_percent = $gpu_util
+  gpu_vram_used_mb = $gpu_vram_used
+  gpu_vram_total_mb = $gpu_vram_total
+  manual_cli_sessions = $manual_cli
 } | ConvertTo-Json -Compress
 """
-    data = _run_windows_powershell_json(command, deadline=time.monotonic() + 8.0)
+    data = _run_windows_powershell_json(command, deadline=time.monotonic() + 12.0)
     if not isinstance(data, dict):
         return None
     try:
-        return {
+        result: dict[str, Any] = {
             "cpu_percent": float(data["cpu_percent"]),
             "memory_total_gb": float(data["memory_total_gb"]),
             "memory_used_gb": float(data["memory_used_gb"]),
@@ -252,6 +581,13 @@ $vmmem_gb = if ($vmmem) { [math]::Round($vmmem.WorkingSet64 / 1GB, 2) } else { $
         }
     except (TypeError, ValueError, KeyError):
         return None
+    gpu_block = _parse_windows_gpu_block(data)
+    if gpu_block is not None:
+        result["gpu"] = gpu_block
+    raw_manual = data.get("manual_cli_sessions")
+    if isinstance(raw_manual, (int, float)) and not isinstance(raw_manual, bool) and int(raw_manual) >= 0:
+        result["manual_cli_sessions"] = int(raw_manual)
+    return result
 
 
 def _disk_at(path: str) -> dict[str, Any]:
@@ -296,14 +632,41 @@ def sample_host_metrics(*, proc_root: Path | None = None) -> dict[str, Any]:
         },
         "io_pressure": _pressure_io_snapshot(proc_root),
     }
-    return {
+
+    gpu_block: dict[str, Any] | None = None
+    if isinstance(windows, dict) and isinstance(windows.get("gpu"), dict):
+        gpu_block = windows["gpu"]
+    elif not _expects_windows_host_metrics():
+        gpu_block = detect_linux_drm_gpu_status()
+
+    proc_cli = count_manual_cli_sessions_from_proc(proc_root)
+    win_manual = windows.get("manual_cli_sessions") if isinstance(windows, dict) else None
+    proc_manual = proc_cli.get("manual") if proc_cli.get("status") == "ok" else None
+    if _expects_windows_host_metrics():
+        if isinstance(win_manual, int):
+            total_manual = win_manual + (proc_manual if isinstance(proc_manual, int) else 0)
+            cli_sessions_block: dict[str, Any] = {
+                "manual": total_manual,
+                "status": "ok",
+                "source": "windows-process-tree",
+            }
+        else:
+            cli_sessions_block = {"manual": None, "status": "unknown", "source": "windows-process-tree"}
+    else:
+        cli_sessions_block = proc_cli
+
+    payload: dict[str, Any] = {
         "schema_version": CACHE_SCHEMA_VERSION,
         "sampled_at": datetime.now(UTC).isoformat(),
         "hostname": HOSTNAME or platform.node(),
         "windows": windows,
         "wsl": wsl_block,
         "disk": _disk_snapshots(),
+        "cli_sessions": cli_sessions_block,
     }
+    if gpu_block is not None:
+        payload["gpu"] = gpu_block
+    return payload
 
 
 def cache_meta_for_api(result: CacheReadResult) -> dict[str, Any]:
@@ -354,6 +717,38 @@ def windows_host_from_cache() -> dict[str, float] | None:
         }
     except (TypeError, ValueError, KeyError):
         return None
+
+
+def gpu_from_cache() -> dict[str, Any] | None:
+    """Return fresh cached GPU telemetry from host_metrics.json, or None when stale/missing."""
+    result = read_cache()
+    if not result.is_usable:
+        return None
+    payload = result.payload or {}
+    gpu = payload.get("gpu")
+    if isinstance(gpu, dict) and gpu:
+        return dict(gpu)
+    windows = payload.get("windows")
+    if isinstance(windows, dict) and isinstance(windows.get("gpu"), dict) and windows["gpu"]:
+        return dict(windows["gpu"])
+    return None
+
+
+def cli_sessions_from_cache() -> dict[str, Any] | None:
+    """Return fresh count-only manual CLI session summary from host_metrics.json (no PII)."""
+    result = read_cache()
+    if not result.is_usable:
+        return None
+    payload = result.payload or {}
+    raw = payload.get("cli_sessions")
+    if not isinstance(raw, dict):
+        return None
+    manual = raw.get("manual")
+    status = str(raw.get("status") or "unknown")
+    source = str(raw.get("source") or "cache")
+    if status != "ok" or not isinstance(manual, int) or isinstance(manual, bool) or manual < 0:
+        return {"manual": None, "status": "unknown", "source": source}
+    return {"manual": manual, "status": "ok", "source": source}
 
 
 def metrics_view_for_gauge(result: CacheReadResult) -> dict[str, Any] | None:

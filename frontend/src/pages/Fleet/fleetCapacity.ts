@@ -30,6 +30,7 @@ export interface RunnerRow {
 
 export type GpuTelemetryState =
   | { kind: "reading"; percent: number | null; label: string; detail: string }
+  | { kind: "integrated_only"; percent: null; label: "Integrated only"; detail: string }
   | { kind: "none"; percent: null; label: "No GPU"; detail: string }
   | { kind: "unread"; percent: null; label: "Unread"; detail: string };
 
@@ -46,6 +47,7 @@ export interface HostCapacityTile {
   ioPressurePercent: number | null;
   gpu: GpuTelemetryState;
   cliSessions: number | null;
+  manualCliSessions: number | null;
   cliAgeSec: number | null;
   cliDetail: string;
   runners: {
@@ -130,6 +132,34 @@ export function formatAgeShort(ageSec: number | null): string {
   return `${Math.floor(mins / 60)}h ago`;
 }
 
+function shortGpuName(raw: string): string {
+  const cleaned = raw
+    .replace(/^NVIDIA\s+GeForce\s+/i, "")
+    .replace(/^NVIDIA\s+/i, "")
+    .replace(/\s+Laptop\s+GPU$/i, "")
+    .replace(/^Intel\(R\)\s+/i, "Intel ")
+    .replace(/\(R\)|\(TM\)/gi, "")
+    .replace(/\s+Graphics$/i, "")
+    .trim();
+  return cleaned || raw.trim();
+}
+
+export function formatCliSessionsSummary(
+  fleet: number | null,
+  manual: number | null,
+): string {
+  if (fleet !== null && manual !== null) {
+    return `${fleet} fleet, ${manual} manual`;
+  }
+  if (fleet !== null) {
+    return `${fleet} fleet, manual unknown`;
+  }
+  if (manual !== null) {
+    return `fleet unknown, ${manual} manual`;
+  }
+  return "Unknown";
+}
+
 export function resolveGpuState(system: Record<string, unknown> | undefined): GpuTelemetryState {
   if (!system || typeof system !== "object") {
     return { kind: "unread", percent: null, label: "Unread", detail: "Host telemetry unavailable" };
@@ -138,18 +168,37 @@ export function resolveGpuState(system: Record<string, unknown> | undefined): Gp
   const gpus = Array.isArray(gpu?.gpus) ? (gpu.gpus as Array<Record<string, unknown>>) : [];
   if (gpus.length > 0) {
     const utils = gpus
-      .map((g) => finiteNumber(g.utilization_percent ?? g.utilization ?? g.load_percent))
+      .map((g) => finiteNumber(g.utilization_percent ?? g.gpu_util_percent ?? g.utilization ?? g.load_percent))
       .filter((v): v is number => v !== null);
     const maxUtil = utils.length > 0 ? Math.max(...utils) : null;
-    const names = gpus
-      .map((g) => String(g.name || g.model || "GPU").trim())
-      .filter(Boolean)
-      .join(", ");
+    const rawNames = gpus
+      .map((g) => String(g.name || g.model || "").trim())
+      .filter(Boolean);
+    const primaryShort = rawNames.length > 0 ? shortGpuName(rawNames[0]) : "";
+    const vramPct = finiteNumber(gpus[0]?.vram_percent);
+    const detailParts = [
+      rawNames.join(", ") || `${gpus.length} GPU detected`,
+      vramPct !== null ? `VRAM ${Math.round(vramPct)}%` : null,
+    ].filter(Boolean);
+    const pctText = maxUtil !== null ? `${Math.round(maxUtil)}%` : `${gpus.length} GPU`;
+    const label =
+      primaryShort && primaryShort.toLowerCase() !== "gpu"
+        ? `${primaryShort} · ${pctText}`
+        : pctText;
     return {
       kind: "reading",
       percent: maxUtil,
-      label: maxUtil !== null ? `${Math.round(maxUtil)}%` : `${gpus.length} GPU`,
-      detail: names || `${gpus.length} GPU detected`,
+      label,
+      detail: detailParts.join(" · "),
+    };
+  }
+
+  if (gpu?.status === "integrated_only" || gpu?.integrated_only === true) {
+    return {
+      kind: "integrated_only",
+      percent: null,
+      label: "Integrated only",
+      detail: "Integrated graphics only (no discrete GPU)",
     };
   }
 
@@ -282,11 +331,23 @@ export function extractHostCapacity(
   const hasHostInCli = matchedCliKey !== undefined;
   const cliSessions = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[matchedCliKey] : null;
   const cliAgeSec = cliResolved.usable ? cliResolved.ageSec : null;
-  const cliDetail = !online
+  const rawCliProbe = sys.cli_sessions as Record<string, unknown> | undefined;
+  const rawManual =
+    online && !stale && rawCliProbe?.status === "ok" ? finiteNumber(rawCliProbe.manual) : null;
+  const manualCliSessions = rawManual !== null && rawManual >= 0 ? Math.round(rawManual) : null;
+  const manualNote = !online
+    ? "Host offline"
+    : stale
+      ? "Manual CLI probe stale"
+      : manualCliSessions !== null
+        ? "Manual CLI count from 30s host probe (count-only, no PII)"
+        : "Manual CLI sessions unreadable";
+  const fleetNote = !online
     ? "Host offline"
     : cliResolved.usable && !hasHostInCli
       ? "Host missing from CLI inventory"
       : cliResolved.detail;
+  const cliDetail = !online ? "Host offline" : `${fleetNote} · ${manualNote}`;
 
   const staleNativeCacheHealth =
     isNativeLinux &&
@@ -378,6 +439,7 @@ export function extractHostCapacity(
     ioPressurePercent,
     gpu,
     cliSessions,
+    manualCliSessions,
     cliAgeSec,
     cliDetail,
     runners: {
