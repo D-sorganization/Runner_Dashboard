@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time
+import json
+import os
+from datetime import UTC, datetime, time
+from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -11,6 +14,134 @@ from host_metrics import get_host_metrics_provider, normalize_host_key
 HealthLevel = Literal["green", "amber", "red"]
 
 _DEFAULT_CAPS = {"huba": 6, "nodeb": 6, "nodea": 8}
+_DEFAULT_CLI_INVENTORY_STALE_S = 1800.0
+_CLI_INVENTORY_FILENAME = "fleet-cli-inventory-last.json"
+
+
+def _candidate_cli_inventory_paths() -> list[Path]:
+    """Derive candidate CLI inventory paths from env vars and home directories."""
+    candidates: list[Path] = []
+    shared_dir = os.environ.get("OPENBOT_SHARED_DIR", "").strip()
+    if shared_dir:
+        candidates.append(Path(shared_dir) / _CLI_INVENTORY_FILENAME)
+    candidates.append(Path.home() / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+    userprofile = os.environ.get("USERPROFILE", "").strip()
+    if userprofile:
+        candidates.append(Path(userprofile) / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+    wsl_users = Path("/mnt/c/Users")
+    if wsl_users.is_dir():
+        try:
+            for entry in sorted(wsl_users.iterdir()):
+                if entry.is_dir():
+                    candidates.append(entry / "OpenBot" / "Shared" / _CLI_INVENTORY_FILENAME)
+        except OSError:
+            pass
+    return candidates
+
+
+def _resolve_cli_inventory_path() -> Path | None:
+    override = os.environ.get("FLEET_CLI_INVENTORY_SNAPSHOT", "").strip()
+    if override:
+        candidate = Path(override)
+        return candidate if candidate.is_file() else None
+    for candidate in _candidate_cli_inventory_paths():
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _parse_iso_utc(raw: object) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def read_cli_inventory_summary(
+    *,
+    snapshot_path: Path | None = None,
+    stale_after_s: float | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Read non-PII per-host CLI session counts and freshness from fleet-cli-inventory-last.json."""
+    path = snapshot_path if snapshot_path is not None else _resolve_cli_inventory_path()
+    if path is None or not path.is_file():
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_missing",
+        }
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_unreadable",
+        }
+    if not isinstance(payload, dict):
+        return {
+            "available": False,
+            "complete": False,
+            "stale": True,
+            "checked_at": None,
+            "age_seconds": None,
+            "by_host": {},
+            "host_caps": {},
+            "reason": "snapshot_invalid",
+        }
+    checked_at_raw = payload.get("checked_at")
+    checked_dt = _parse_iso_utc(checked_at_raw)
+    ref_now = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    age_seconds = max(0, round((ref_now - checked_dt).total_seconds())) if checked_dt is not None else None
+    max_age = (
+        stale_after_s
+        if stale_after_s is not None
+        else float(os.environ.get("FLEET_CLI_INVENTORY_STALE_S", str(_DEFAULT_CLI_INVENTORY_STALE_S)))
+    )
+    complete = payload.get("complete") is True
+    stale = age_seconds is None or age_seconds > max_age
+    raw_by_host_val = payload.get("by_host")
+    raw_by_host: dict[str, Any] = raw_by_host_val if isinstance(raw_by_host_val, dict) else {}
+    by_host = {
+        str(k): int(v) for k, v in raw_by_host.items() if isinstance(v, (int, float)) and not isinstance(v, bool)
+    }
+    raw_caps_val = payload.get("host_caps")
+    raw_caps: dict[str, Any] = raw_caps_val if isinstance(raw_caps_val, dict) else {}
+    host_caps = {str(k): int(v) for k, v in raw_caps.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
+    reason = None
+    if not complete:
+        reason = "snapshot_incomplete"
+    elif stale:
+        reason = "snapshot_stale"
+    return {
+        "available": True,
+        "complete": complete,
+        "stale": stale,
+        "checked_at": checked_at_raw if isinstance(checked_at_raw, str) else None,
+        "age_seconds": age_seconds,
+        "by_host": by_host,
+        "host_caps": host_caps,
+        "reason": reason,
+    }
 
 
 def _default_cap(host: str) -> int:
@@ -78,11 +209,19 @@ def _active_schedule_window(capacity: dict[str, Any], *, at: datetime | None = N
     }
 
 
+def _is_native_linux_system(system: dict[str, Any]) -> bool:
+    """Return True when ``system`` reports native Linux host metrics (not WSL2)."""
+    mem = system.get("memory")
+    return isinstance(mem, dict) and mem.get("source") == "linux"
+
+
 def _pick_level(cpu: float | None, mem: float | None, busy: int, online: int, desired: int) -> HealthLevel:
     cpu_v = cpu if cpu is not None else 0.0
     mem_v = mem if mem is not None else 0.0
     if cpu_v >= 90 or mem_v >= 92 or (desired > 0 and online >= desired and busy >= online):
         return "red"
+    if cpu is None and mem is None:
+        return "amber"
     if cpu_v >= 75 or mem_v >= 85 or (busy > 0 and online > 0 and busy / max(online, 1) >= 0.8):
         return "amber"
     return "green"
@@ -107,9 +246,15 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
     override = state.get("target_override") if isinstance(state, dict) else None
     metrics = get_host_metrics_provider().read_cached(host)
     cache_untrusted = isinstance(metrics, dict) and metrics.get("source") == "cache" and metrics.get("status") != "ok"
-    if cache_untrusted:
+    native_fallback = cache_untrusted and _is_native_linux_system(system)
+    if cache_untrusted and not native_fallback:
         cpu = None
         mem = None
+        metrics_source = "cache"
+    elif native_fallback:
+        cpu = _metric_percent(system, "cpu")
+        mem = _metric_percent(system, "memory")
+        metrics_source = "system"
     else:
         cpu = _metric_percent(metrics or system, "cpu")
         mem = _metric_percent(metrics or system, "memory")
@@ -117,7 +262,12 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
             mem = _metric_percent(system, "memory")
         if cpu is None and isinstance(system.get("cpu"), dict):
             cpu = _metric_percent(system, "cpu")
-    if cache_untrusted:
+        metrics_source = (
+            "cache"
+            if isinstance(metrics, dict) and metrics.get("source") == "cache"
+            else ("cache" if metrics else "system")
+        )
+    if cache_untrusted and not native_fallback:
         level: HealthLevel = "amber"
     else:
         level = _pick_level(cpu, mem, busy, online, desired)
@@ -131,9 +281,7 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
         "cap": cap,
         "cpu_percent": cpu,
         "memory_percent": mem,
-        "metrics_source": "cache"
-        if isinstance(metrics, dict) and metrics.get("source") == "cache"
-        else ("cache" if metrics else "system"),
+        "metrics_source": metrics_source,
         "schedule_window": _active_schedule_window(capacity or {}),
         "target_override": override,
         "suggested_action": _suggested_action(level, desired, cap, until_hint),

@@ -214,8 +214,8 @@ export const FleetMachinesSection: React.FC<FleetMachinesSectionProps> = ({
             <tbody>
               {machineList.map((m) => {
                 const isOnline = m.online !== false;
-                const cpuVal = m.system?.cpu?.percent_1m_avg ?? m.system?.cpu?.percent ?? 0;
-                const memVal = m.system?.memory?.percent ?? 0;
+                const cpuVal = m.system?.cpu?.percent_1m_avg ?? m.system?.cpu?.percent ?? null;
+                const memVal = m.system?.memory?.percent ?? null;
                 const ioFormatted = formatIoPressureSummary(m.system?.io_pressure);
                 const isExp = Boolean(expanded[m.name]);
                 const mRunners = runnersByMachine[m.name] || [];
@@ -271,7 +271,8 @@ export const FleetMachinesSection: React.FC<FleetMachinesSectionProps> = ({
                       <td style={{ padding: "8px 10px", color: "var(--text-secondary, #c9d1d9)" }}>
                         {isOnline ? (
                           <span>
-                            CPU {Math.round(cpuVal)}% · RAM {Math.round(memVal)}%
+                            CPU {cpuVal !== null ? `${Math.round(cpuVal)}%` : "Unknown"} · RAM{" "}
+                            {memVal !== null ? `${Math.round(memVal)}%` : "Unknown"}
                             {ioFormatted.compact ? ` · IO ${ioFormatted.compact}` : ""}
                           </span>
                         ) : (

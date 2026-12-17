@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   FleetStatusBanner,
+  FleetCapacityTiles,
   FleetMachinesSection,
   FleetRunnersSection,
   FleetAlertsSection,
@@ -27,7 +28,7 @@ interface OverviewState {
   system: Record<string, any>;
   stats: Record<string, any>;
   queue: Record<string, any>;
-  machinesData: { nodes: any[] };
+  machinesData: { nodes: any[]; cli_inventory?: any };
   watchdog: Record<string, any>;
   deployment: Record<string, any>;
   runnerAudit: { violations?: any[]; last_checked?: string | null; error?: string | null };
@@ -60,9 +61,12 @@ function normalizeObjectPayload(payload: unknown): Record<string, any> {
   return payload && typeof payload === "object" ? (payload as Record<string, any>) : {};
 }
 
-function normalizeNodesPayload(payload: unknown): { nodes: any[] } {
+function normalizeNodesPayload(payload: unknown): { nodes: any[]; cli_inventory?: any } {
   const obj = normalizeObjectPayload(payload);
-  return Array.isArray(obj.nodes) ? { nodes: obj.nodes } : { nodes: [] };
+  return {
+    nodes: Array.isArray(obj.nodes) ? obj.nodes : [],
+    cli_inventory: obj.cli_inventory ?? null,
+  };
 }
 
 function telemetryAlert(
@@ -415,6 +419,14 @@ export function OverviewPage(): React.ReactElement {
         driftInfo={state.driftInfo}
         onRetry={() => refresh()}
         onOpenDeployment={() => navigate(tabIdToPath("operations") + "#deploy")}
+      />
+
+      {/* 1b. Fleet Capacity Tiles: per-computer CPU/GPU/IO/CLI/runner room ranking (#5163) */}
+      <FleetCapacityTiles
+        nodes={state.machinesData?.nodes || []}
+        runners={state.runners}
+        cliInventory={state.machinesData?.cli_inventory ?? null}
+        loading={loading}
       />
 
       {/* 2. Machines Section: single unified machines table with expandable telemetry */}

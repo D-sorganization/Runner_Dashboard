@@ -28,6 +28,7 @@ _EXPAT_DEBIAN_SECURITY_VERSION = "2.9.0-1~deb13u1"
 _ZLIB_DEBIAN_SECURITY_VERSION = "1:1.3.dfsg+really1.3.1-1+deb13u1"
 _ZSTD_DEBIAN_SECURITY_VERSION = "1.5.7+dfsg-1+deb13u1"
 _LIBC_DEBIAN_SECURITY_VERSION = "2.41-12+deb13u6"
+_SHADOW_DEBIAN_SECURITY_VERSION = "1:4.17.5-0+deb13u1"
 
 # ── Issue #391: new hardening directives ─────────────────────────────────────
 # These must appear in both the .service template files AND in the setup.sh
@@ -211,6 +212,19 @@ def test_dockerfile_pins_libc_security_version() -> None:
             f"Dockerfile must pin {package} to patched version {_LIBC_DEBIAN_SECURITY_VERSION}"
         )
     assert "2.41-12+deb13u4" not in content, "Dockerfile contains vulnerable glibc package version 2.41-12+deb13u4"
+
+
+def test_dockerfile_pins_shadow_security_version() -> None:
+    """Image must install Debian's fixed shadow-utils packages (CVE-2026-150246)."""
+    content = _read(_DOCKERFILE)
+    version_arg = "SHADOW_DEBIAN_SECURITY_VERSION"
+    assert f"ARG {version_arg}" not in content
+    assert f"&& {version_arg}='{_SHADOW_DEBIAN_SECURITY_VERSION}'" in content
+    for package in ("login.defs", "passwd"):
+        assert f'{package}="${{{version_arg}}}"' in content, (
+            f"Dockerfile must pin {package} to patched version {_SHADOW_DEBIAN_SECURITY_VERSION}"
+        )
+    assert "1:4.17.4-2" not in content, "Dockerfile contains vulnerable shadow package version 1:4.17.4-2"
 
 
 def test_uv_lock_urllib3_meets_security_baseline() -> None:

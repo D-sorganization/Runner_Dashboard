@@ -60,21 +60,41 @@ async def get_fleet_identity() -> dict[str, Any]:
 
 
 def _compact_fleet_node(node: dict[str, Any]) -> dict[str, Any]:
-    """Keep only the scalar fields the mobile Fleet view reads; drop the
-    embedded `/api/system` and `/api/health` blocks (hardware_specs,
-    workload_capacity, disk, network, gpu, deployment, registry, ...)."""
+    """Keep only the scalar fields the mobile Fleet view and capacity tiles read;
+    drop heavy `/api/system` blocks (disk, network, runner_processes, deployment, registry)."""
     system = node.get("system") or {}
-    return {
+    raw_hw = system.get("hardware_specs")
+    hw: dict[str, Any] = raw_hw if isinstance(raw_hw, dict) else {}
+    raw_rc = system.get("runner_capacity")
+    rc: dict[str, Any] = raw_rc if isinstance(raw_rc, dict) else {}
+    compact_system: dict[str, Any] = {
+        "hostname": system.get("hostname"),
+        "timestamp": system.get("timestamp"),
+        "uptime_seconds": system.get("uptime_seconds"),
+        "cpu": system.get("cpu") or {},
+        "memory": system.get("memory") or {},
+        "io_pressure": system.get("io_pressure"),
+        "gpu": system.get("gpu") or {},
+        "host_health": system.get("host_health"),
+        "host_metrics_cache": system.get("host_metrics_cache"),
+    }
+    if "gpu_count" in hw:
+        compact_system["hardware_specs"] = {"gpu_count": hw.get("gpu_count")}
+    if "max_runners" in rc:
+        compact_system["runner_capacity"] = {"max_runners": rc.get("max_runners")}
+    if system.get("status") is not None:
+        compact_system["status"] = system.get("status")
+    if system.get("offline") is not None:
+        compact_system["offline"] = system.get("offline")
+    compact_node: dict[str, Any] = {
         "name": node.get("name"),
         "online": node.get("online"),
         "last_seen": node.get("last_seen"),
-        "system": {
-            "hostname": system.get("hostname"),
-            "uptime_seconds": system.get("uptime_seconds"),
-            "cpu": system.get("cpu") or {},
-            "memory": system.get("memory") or {},
-        },
+        "system": compact_system,
     }
+    if node.get("offline_reason") is not None:
+        compact_node["offline_reason"] = node.get("offline_reason")
+    return compact_node
 
 
 def _compact_fleet_nodes_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -93,7 +113,11 @@ async def get_fleet_nodes(
     `?fields=compact` trims each node to the handful of scalars the mobile
     Fleet view polls for, cutting payload size for metered connections.
     """
-    payload = await deps.get_fleet_nodes_impl()
+    from host_health import read_cli_inventory_summary  # noqa: PLC0415
+
+    raw_payload = await deps.get_fleet_nodes_impl()
+    payload = dict(raw_payload)
+    payload.setdefault("cli_inventory", read_cli_inventory_summary())
     if fields == "compact":
         return _compact_fleet_nodes_payload(payload)
     return payload
