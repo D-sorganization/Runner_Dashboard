@@ -6,9 +6,9 @@ open or merged with head CI green. The verdict is recorded beside the status and
 kept apart from the classifier, so a GitHub outage can never make a run look failed.
 
 Verdicts: ``verified`` | ``unverified`` (CI pending, or GitHub unreachable) |
-``failed`` (commits were pushed but no PR, PR closed unmerged, head CI red, or CI
-still pending after :data:`PENDING_LIMIT`) | ``no_change`` (the run claimed success but
-pushed no commits to its staff branch on the remote) | ``not_applicable`` (the run
+``failed`` (commits were pushed but no PR, PR closed unmerged, head CI red, or CI still pending after
+:data:`PENDING_LIMIT`) | ``blocked`` (reported a denied step, pushed nothing) | ``no_change`` (the run
+claimed success but pushed no commits to its staff branch on the remote) | ``not_applicable`` (the run
 claimed nothing, its role does not open PRs, or it reported an explicit skip / "no work" result
 with nothing pushed). Red head CI within ``STAFF_VERIFY_CI_GRACE_SECONDS`` (default 1800) of the
 run ending is ``unverified``, not ``failed``: CI starts seconds after the push, so a verdict taken at
@@ -63,6 +63,7 @@ SKIP_MARKERS = ("staff_skip", "skip", "no work", "nothing to do", "no-op", "noop
 # remediation action that legitimately pushes no commit — a CI rerun, a branch update, or an
 # auto-merge re-arm — not a failure to deliver (#3312).
 NO_COMMIT_ACTION_MARKERS = ("rerun", "re-run", "update-branch", "update branch", "re-arm", "rearm")
+BLOCKED_MARKERS = ("blocked", "permission denied")  # STAFF_RESULT reports a denied step (Alexandria PR 2)
 RESULT_PREFIX = "STAFF_RESULT:"
 CI_RED_DETAIL = "head CI is failing"
 RECHECK_BATCH = 20
@@ -108,6 +109,11 @@ def is_skip_result(result_text: str) -> bool:
     return bool(summary) and summary.startswith(SKIP_MARKERS)
 
 
+def is_blocked_result(result_text: str) -> bool:
+    """True when the run's ``STAFF_RESULT:`` summary reports a blocked / permission-denied step."""
+    return _result_summary(result_text).startswith(BLOCKED_MARKERS)
+
+
 def is_no_commit_action_result(result_text: str) -> bool:
     """True when the run's ``STAFF_RESULT:`` summary reports a rerun, branch update, or re-arm (#3312)."""
     summary = _result_summary(result_text)
@@ -123,17 +129,20 @@ def decide(
     remote_ahead_by: int = 1,
     skipped: bool = False,
     ci_grace_active: bool = False,
+    blocked: bool = False,
 ) -> Verdict:
     """The verdict for one run. Pure: every input is a plain value.
 
-    ``skipped``: the run reported an explicit skip. With no PR and nothing pushed that is neutral.
-    ``ci_grace_active``: the run ended within the CI grace window, so red CI is still ``unverified``.
+    ``skipped`` / ``blocked``: the run reported an explicit skip / a denied step. With no PR and nothing
+    pushed that is neutral / ``blocked``. ``ci_grace_active``: red CI within the grace window is ``unverified``.
     """
     if claimed != "succeeded":
         return Verdict("not_applicable", f"run ended {claimed}; nothing claimed to verify")
     if not opens_pr:
         return Verdict("not_applicable", "role does not open pull requests")
     if pr is None:
+        if blocked and (not branch or remote_ahead_by == 0):
+            return Verdict("blocked", "run reported a blocked or permission-denied step; nothing pushed")
         if skipped and (not branch or remote_ahead_by == 0):
             return Verdict("not_applicable", "run reported it skipped (no work requested); nothing pushed")
         if branch and remote_ahead_by == 0:
@@ -267,6 +276,7 @@ def evaluate(
         pr=pr,
         remote_ahead_by=remote_ahead_by,
         skipped=is_skip_result(result_text),
+        blocked=is_blocked_result(result_text),
         ci_grace_active=_age(rec, now) <= (ci_grace() if grace is None else grace),
     )
     if verdict.verification == "unverified" and _age(rec, now) > PENDING_LIMIT:
@@ -283,7 +293,7 @@ def apply_deliverable_failure(
     opens_pr: bool | Callable[[], bool],
 ) -> RunRecord | None:
     """Apply deliverable-failure fields when a succeeded run produced no PR/commits."""
-    if verdict is None or verdict.verification not in ("no_change", "failed"):
+    if verdict is None or verdict.verification not in ("no_change", "failed", "blocked"):
         return rec
     try:
         requires_pr = opens_pr() if callable(opens_pr) else opens_pr
@@ -308,7 +318,7 @@ def deliverable_failure_updates(
     claimed = (execution_status or rec.status or "").strip()
     if claimed != "succeeded" or not opens_pr or rec.target_kind not in ("issue", "pr"):
         return {}
-    if verdict is None or verdict.verification not in ("no_change", "failed"):
+    if verdict is None or verdict.verification not in ("no_change", "failed", "blocked"):
         return {}
     if verdict.ci_red:
         remediation = (
