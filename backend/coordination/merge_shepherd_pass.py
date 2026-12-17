@@ -282,7 +282,8 @@ def _check_page_size(page_size: int) -> None:
 def _connection(alias: str, page_size: int, *, after: bool, selection: str) -> str:
     cursor = ", after: $after" if after else ""
     return (
-        f"    {alias}pullRequests(states: OPEN, first: {page_size}{cursor}) {{\n"
+        f"    {alias}pullRequests(states: OPEN, first: {page_size}{cursor}, "
+        "orderBy: {field: CREATED_AT, direction: ASC}) {\n"
         "      totalCount\n"
         "      pageInfo { hasNextPage endCursor }\n"
         "      nodes {\n"

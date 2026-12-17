@@ -82,7 +82,9 @@ def test_snapshot_pages_the_open_pr_connection() -> None:
 
 def test_snapshot_open_pr_connection_exposes_a_cursor() -> None:
     """A paged connection has to report hasNextPage/endCursor or the driver cannot continue."""
-    block = OPEN_PRS_QUERY.split(f"pullRequests(states: OPEN, first: {OPEN_PR_PAGE_SIZE})", 1)[1]
+    block = OPEN_PRS_QUERY.split(
+        f"pullRequests(states: OPEN, first: {OPEN_PR_PAGE_SIZE}, orderBy: {{field: CREATED_AT, direction: ASC}})", 1
+    )[1]
     block = block.split("nodes {", 1)[0]
     assert re.search(r"pageInfo\s*\{\s*hasNextPage\s+endCursor\s*\}", block), block
 
