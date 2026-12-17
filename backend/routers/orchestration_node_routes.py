@@ -82,6 +82,9 @@ def _compact_fleet_node(node: dict[str, Any]) -> dict[str, Any]:
         compact_system["hardware_specs"] = {"gpu_count": hw.get("gpu_count")}
     if "max_runners" in rc:
         compact_system["runner_capacity"] = {"max_runners": rc.get("max_runners")}
+    raw_cli = system.get("cli_sessions")
+    if isinstance(raw_cli, dict) and raw_cli:
+        compact_system["cli_sessions"] = raw_cli
     if system.get("status") is not None:
         compact_system["status"] = system.get("status")
     if system.get("offline") is not None:

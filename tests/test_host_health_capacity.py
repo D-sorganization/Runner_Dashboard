@@ -117,6 +117,7 @@ def test_compact_fleet_node_preserves_capacity_fields_and_drops_heavy_blocks() -
             "hardware_specs": {"gpu_count": 0, "cpu_model": "x86_64"},
             "host_health": {"level": "green", "busy": 0, "online": 0, "cap": 2},
             "host_metrics_cache": {"status": "unknown"},
+            "cli_sessions": {"manual": 1, "status": "ok", "source": "linux-proc"},
             "runner_capacity": {"max_runners": 2, "schedules": []},
             "disk": {"path": "/", "total_gb": 233.2},
             "network": {"bytes_sent": 123},
@@ -129,6 +130,7 @@ def test_compact_fleet_node_preserves_capacity_fields_and_drops_heavy_blocks() -
     assert sys_block["hardware_specs"] == {"gpu_count": 0}
     assert sys_block["host_health"]["level"] == "green"
     assert sys_block["runner_capacity"] == {"max_runners": 2}
+    assert sys_block["cli_sessions"] == {"manual": 1, "status": "ok", "source": "linux-proc"}
     assert "disk" not in sys_block
     assert "network" not in sys_block
     assert "runner_processes" not in sys_block

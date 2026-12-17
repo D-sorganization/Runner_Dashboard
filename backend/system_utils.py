@@ -1150,7 +1150,24 @@ async def get_system_metrics_snapshot(
         except OSError:
             load_avg = (0.0, 0.0, 0.0)
 
-        gpu_info = get_gpu_info()
+        gpu_info: dict[str, Any] = {}
+        try:
+            from host_metrics_cache import (  # noqa: PLC0415
+                detect_linux_drm_gpu_status,
+                gpu_from_cache,
+            )
+
+            cached_gpu = gpu_from_cache()
+            if isinstance(cached_gpu, dict) and cached_gpu:
+                gpu_info = cached_gpu
+        except Exception:  # noqa: BLE001
+            detect_linux_drm_gpu_status = None  # type: ignore[assignment]
+        if not gpu_info:
+            gpu_info = get_gpu_info()
+        if not gpu_info and not is_wsl and platform.system() == "Linux" and detect_linux_drm_gpu_status is not None:
+            drm_gpu = detect_linux_drm_gpu_status()
+            if drm_gpu is not None:
+                gpu_info = drm_gpu
         hardware_specs = get_local_hardware_specs(gpu_info)
 
         # Storage Pools and Capacity Disk Pressure
@@ -1239,12 +1256,22 @@ async def get_system_metrics_snapshot(
             metrics["fleet_backup_pilot"] = {"enabled": False, "pilot": "node-b"}
 
         try:
-            from host_metrics_cache import cache_meta_for_api, read_cache  # noqa: PLC0415
+            from host_metrics_cache import (  # noqa: PLC0415
+                cache_meta_for_api,
+                cli_sessions_from_cache,
+                count_manual_cli_sessions_from_proc,
+                read_cache,
+            )
 
             cache_meta = cache_meta_for_api(read_cache())
             if host_resources:
                 cache_meta = {**cache_meta, "windows_memory_percent": host_resources.get("memory_percent")}
             metrics["host_metrics_cache"] = cache_meta
+            cli_sessions_block = cli_sessions_from_cache()
+            if cli_sessions_block is None and not is_wsl and platform.system() == "Linux":
+                cli_sessions_block = count_manual_cli_sessions_from_proc()
+            if cli_sessions_block is not None:
+                metrics["cli_sessions"] = cli_sessions_block
         except Exception:  # noqa: BLE001
             metrics["host_metrics_cache"] = {"status": "unknown", "reason": "cache reader unavailable"}
 
