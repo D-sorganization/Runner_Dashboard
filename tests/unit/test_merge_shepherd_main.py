@@ -708,3 +708,33 @@ def test_scan_budget_escalates_after_consecutive_cuts_of_the_same_repo(monkeypat
     with pytest.raises(OSError, match="consecutive_cuts"):
         budget.fetch("D-sorganization", "UpstreamDrift")
     assert calls == ["UpstreamDrift"] * msp.REPO_CONSECUTIVE_CUT_LIMIT
+
+
+def test_scan_budget_base_window_stays_usable_in_the_final_reserve(monkeypatch) -> None:
+    """A repo starting with < REPO_TIMEOUT_SEC of fleet budget left keeps the remainder.
+
+    Regression (#5170 review): capping every window at ``deadline - REPO_TIMEOUT_SEC``
+    gave a repo that started at t=580 of a 660 s budget a deadline already in the
+    past, so the effective fleet budget shrank to 570 s.
+    """
+    clock = [580.0]
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    budget = msp.ScanBudget(660.0)
+    budget.begin_repo("Small")
+    assert budget.repo_deadline == 660.0
+    assert budget.check() == pytest.approx(80.0)
+    budget.begin_repo("Known", open_pr_count=50)
+    assert budget.repo_deadline == 660.0
+
+
+def test_scan_budget_reserve_still_caps_stretched_windows(monkeypatch) -> None:
+    clock = [0.0]
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    budget = msp.ScanBudget(300.0)
+    budget.begin_repo("UpstreamDrift", open_pr_count=50)
+    assert budget.repo_deadline == 300.0 - msp.REPO_TIMEOUT_SEC
+
+
+def test_open_pr_count_rejects_boolean_total_count() -> None:
+    stdout = json.dumps({"data": {"repository": {"pullRequests": {"totalCount": True}}}})
+    assert msp._open_pr_count_from_stdout(stdout) is None

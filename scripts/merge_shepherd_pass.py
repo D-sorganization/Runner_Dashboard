@@ -132,7 +132,7 @@ def _open_pr_count_from_stdout(stdout: str) -> int | None:
     if not isinstance(block, Mapping):
         return None
     total = block.get("totalCount")
-    if isinstance(total, int) and total >= 0:
+    if type(total) is int and total >= 0:  # bool is an int subclass; reject it
         return total
     nodes = block.get("nodes")
     return len(nodes) if isinstance(nodes, list) else None
@@ -279,6 +279,17 @@ class ScanBudget:
             return 2 * REPO_TIMEOUT_SEC
         return float(repo_timeout_for_open_prs(self._open_pr_count))
 
+    def _ceiling(self) -> float:
+        """Latest deadline the current repo may hold.
+
+        Post: never past the fleet deadline. Extensions beyond the base window
+        stop :data:`REPO_TIMEOUT_SEC` short of it (the later-repo reserve), but
+        the repo's own base window is never cut by that reserve, so a repo that
+        starts inside the final reserve still gets the remaining fleet budget.
+        """
+        base_floor = min(self.deadline, self._repo_started + REPO_TIMEOUT_SEC)
+        return max(self.deadline - REPO_TIMEOUT_SEC, base_floor)
+
     def begin_repo(self, name: str, *, open_pr_count: int | None = None) -> None:
         """Start ``name``'s window. Pre: ``open_pr_count`` is None or >= 0."""
         self.repo = name
@@ -289,9 +300,7 @@ class ScanBudget:
         window = (
             float(repo_timeout_for_open_prs(open_pr_count)) if open_pr_count is not None else float(REPO_TIMEOUT_SEC)
         )
-        # Reserve one base window of fleet budget for later repos: no single
-        # repo's window (initial, stretched, or renewed) may consume it all.
-        self.repo_deadline = min(self.deadline - REPO_TIMEOUT_SEC, now + window)
+        self.repo_deadline = min(self._ceiling(), now + window)
 
     def note_open_pr_count(self, open_pr_count: int) -> None:
         """Stretch the current window to the weighted cap for ``open_pr_count``."""
@@ -299,7 +308,7 @@ class ScanBudget:
             raise ValueError("open_pr_count must be >= 0")
         self._open_pr_count = open_pr_count if self._open_pr_count is None else max(self._open_pr_count, open_pr_count)
         desired = self._repo_started + float(repo_timeout_for_open_prs(self._open_pr_count))
-        self.repo_deadline = max(self.repo_deadline, min(self.deadline - REPO_TIMEOUT_SEC, desired))
+        self.repo_deadline = max(self.repo_deadline, min(self._ceiling(), desired))
 
     def check(self) -> float:
         now = time.monotonic()
@@ -312,8 +321,9 @@ class ScanBudget:
     def _renew_repo_deadline(self) -> bool:
         """Renew while under the weighted cap, reserving a base window for later repos.
 
-        Post: the renewed deadline never passes the weighted cap and always
-        leaves at least :data:`REPO_TIMEOUT_SEC` of fleet budget after it, so a
+        Post: the renewed deadline never passes the weighted cap or
+        :meth:`_ceiling`, so it leaves :data:`REPO_TIMEOUT_SEC` of fleet budget
+        after it unless the repo is still inside its own base window; a
         renewal cannot starve every later repo (the old ``now + window`` grant
         could leave only ~10 s). Returns False when no positive, reserved
         extension exists.
@@ -321,7 +331,7 @@ class ScanBudget:
         now = time.monotonic()
         if now - self._repo_started >= self._cap_sec():
             return False
-        renewed = min(self._repo_started + self._cap_sec(), self.deadline - REPO_TIMEOUT_SEC)
+        renewed = min(self._repo_started + self._cap_sec(), self._ceiling())
         if renewed <= now:
             return False
         self.repo_deadline = max(self.repo_deadline, renewed)
