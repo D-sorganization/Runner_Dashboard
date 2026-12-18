@@ -177,6 +177,8 @@ def _run_windows_powershell(
     is clamped to ``min(per_call_timeout, remaining)`` and the loop stops once
     it is exhausted, so the call degrades fast instead of hanging the request.
     """
+    if per_call_timeout <= 0:
+        raise ValueError("per_call_timeout must be > 0")
     if "microsoft" not in platform.uname().release.lower():
         return None
     candidates = get_powershell_candidates()
@@ -1245,10 +1247,10 @@ async def get_system_metrics_snapshot(
             "host_volume": host_vol_metrics,
             "disk_full_cordon": disk_full_cordon,
             "network": {
-                "bytes_sent": net.bytes_sent if net else 0,
-                "bytes_recv": net.bytes_recv if net else 0,
-                "packets_sent": net.packets_sent if net else 0,
-                "packets_recv": net.packets_recv if net else 0,
+                "bytes_sent": net.bytes_sent,
+                "bytes_recv": net.bytes_recv,
+                "packets_sent": net.packets_sent,
+                "packets_recv": net.packets_recv,
             },
             "gpu": gpu_info,
             "hardware_specs": hardware_specs,

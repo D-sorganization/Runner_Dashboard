@@ -254,7 +254,7 @@ describe("fleetCapacity helpers (#5163)", () => {
   });
 
   it("merges probe-reported automated fleet sessions without double-counting inventory lanes", () => {
-    const brickWithSubq = extractHostCapacity(
+    const nodeCWithSubq = extractHostCapacity(
       {
         name: "node-c",
         online: true,
@@ -269,10 +269,10 @@ describe("fleetCapacity helpers (#5163)", () => {
       FRESH_CLI, // node-c has 0 in cli_inventory
       NOW_MS,
     );
-    expect(brickWithSubq.cliSessions).toBe(2);
-    expect(brickWithSubq.manualCliSessions).toBe(0);
+    expect(nodeCWithSubq.cliSessions).toBe(2);
+    expect(nodeCWithSubq.manualCliSessions).toBe(0);
 
-    const deskNoDoubleCount = extractHostCapacity(
+    const hubANoDoubleCount = extractHostCapacity(
       {
         name: "hub-a",
         online: true,
@@ -287,8 +287,8 @@ describe("fleetCapacity helpers (#5163)", () => {
       FRESH_CLI, // hub-a already has 2 in cli_inventory
       NOW_MS,
     );
-    expect(deskNoDoubleCount.cliSessions).toBe(2);
-    expect(deskNoDoubleCount.manualCliSessions).toBe(1);
+    expect(hubANoDoubleCount.cliSessions).toBe(2);
+    expect(hubANoDoubleCount.manualCliSessions).toBe(1);
   });
 });
 

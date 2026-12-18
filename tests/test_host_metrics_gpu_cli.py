@@ -213,7 +213,7 @@ def test_windows_host_probe_preserves_cpu_ram_and_gpu_when_cli_fails(monkeypatch
 
 
 def test_count_cli_sessions_classifies_subq_lane_as_fleet_not_manual() -> None:
-    """Brick subq-lane.sh drain lanes count as automated fleet sessions, never manual (#5177)."""
+    """Linux subq-lane.sh drain lanes count as automated fleet sessions, never manual (#5177)."""
     procs = [
         # Two subq-lane.sh automated drain lanes -> 2 fleet, 0 manual
         {
@@ -252,3 +252,11 @@ def test_count_cli_sessions_classifies_subq_lane_as_fleet_not_manual() -> None:
     counts = host_metrics_cache.count_cli_sessions_from_procs(procs)
     assert counts == {"manual": 1, "fleet": 2}
     assert host_metrics_cache.count_manual_cli_sessions_from_procs(procs) == 1
+
+
+def test_run_windows_powershell_rejects_non_positive_per_call_timeout() -> None:
+    """DbC precondition: per_call_timeout must be strictly positive (#5177)."""
+    import system_utils  # noqa: PLC0415
+
+    with pytest.raises(ValueError, match="per_call_timeout"):
+        system_utils._run_windows_powershell("Write-Output 1", per_call_timeout=0)
