@@ -565,7 +565,9 @@ try {
   manual_cli_sessions = $manual_cli
 } | ConvertTo-Json -Compress
 """
-    data = _run_windows_powershell_json(command, deadline=time.monotonic() + 12.0)
+    # Background probe (30 s cadence, never on a request path): allow a full
+    # 10 s default attempt plus the one #5181 retry within a 20 s deadline.
+    data = _run_windows_powershell_json(command, deadline=time.monotonic() + 20.0)
     if not isinstance(data, dict):
         return None
     try:
@@ -620,9 +622,66 @@ def _disk_snapshots() -> dict[str, Any]:
     return {"primary_path": primary, "by_path": disks}
 
 
+MAX_STALE_WINDOWS_SAMPLE_S = 900.0
+
+
+def _last_good_windows_sample() -> tuple[dict[str, Any] | None, float | None]:
+    """Return the previous cache's windows block and its true age (#5181).
+
+    Age is measured from the sample's original ``sampled_at`` (preserved inside
+    a reused stale block) so repeated failures cannot reset the clock, and a
+    sample older than ``MAX_STALE_WINDOWS_SAMPLE_S`` is not reused.
+    """
+    result = read_cache()
+    payload = result.payload or {}
+    raw = payload.get("windows")
+    if not isinstance(raw, dict):
+        return None, None
+    cpu = raw.get("cpu_percent")
+    mem = raw.get("memory_percent")
+    if not (isinstance(cpu, (int, float)) and isinstance(mem, (int, float))):
+        return None, None
+    windows: dict[str, Any] = dict(raw)
+    original = _parse_sampled_at(windows.get("sampled_at")) or _parse_sampled_at(payload.get("sampled_at"))
+    age = _cache_age_seconds(original) if original is not None else result.age_seconds
+    if age is not None and age > MAX_STALE_WINDOWS_SAMPLE_S:
+        return None, age
+    if original is not None:
+        windows["sampled_at"] = original.isoformat()
+    return windows, age
+
+
+def _powershell_diagnostics_block(windows_stale: bool) -> dict[str, Any]:
+    """Timeout/failure counters from system_utils, zeroed if unavailable."""
+    block: dict[str, Any] = {"timeout_count": 0, "failure_count": 0, "windows_stale": windows_stale}
+    try:
+        from system_utils import get_powershell_diagnostics  # noqa: PLC0415
+
+        diag = get_powershell_diagnostics()
+    except Exception:  # noqa: BLE001 - diagnostics must never break sampling
+        return block
+    block["timeout_count"] = int(diag.get("timeout_count", 0))
+    block["failure_count"] = int(diag.get("failure_count", 0))
+    if "default_timeout_s" in diag:
+        block["default_timeout_s"] = diag["default_timeout_s"]
+    return block
+
+
 def sample_host_metrics(*, proc_root: Path | None = None) -> dict[str, Any]:
     """Collect one probe sample (expensive path; background timer only)."""
     windows = _windows_host_probe_json()
+    windows_stale = windows is None
+    if windows is None:
+        # #5181: a timed-out/failed probe reuses the last good windows sample
+        # marked stale (with its age) instead of overwriting host_metrics.json
+        # with windows:null / null cpu+memory percents.
+        last_good, stale_age = _last_good_windows_sample()
+        if last_good is not None:
+            windows = {
+                **last_good,
+                "stale": True,
+                "stale_age_seconds": round(stale_age, 1) if stale_age is not None else None,
+            }
     wsl_block: dict[str, Any] = {
         "mem_available_gb": _read_proc_mem_available_gb(proc_root),
         "memory_used_gb": _read_proc_wsl_memory_used_gb(proc_root),
@@ -663,6 +722,7 @@ def sample_host_metrics(*, proc_root: Path | None = None) -> dict[str, Any]:
         "wsl": wsl_block,
         "disk": _disk_snapshots(),
         "cli_sessions": cli_sessions_block,
+        "powershell_diagnostics": _powershell_diagnostics_block(windows_stale),
     }
     if gpu_block is not None:
         payload["gpu"] = gpu_block

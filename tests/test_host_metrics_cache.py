@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -85,7 +84,8 @@ def test_cached_provider_unknown_when_missing(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_fresh_cache_without_windows_reports_degraded_on_wsl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Failed Windows probe must not surface as status ok with null CPU/RAM (#4309)."""
     monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
@@ -100,6 +100,40 @@ def test_fresh_cache_without_windows_reports_degraded_on_wsl(
     assert view["status"] == "degraded"
     assert view["cpu"]["percent"] is None
     assert view["memory"]["percent"] is None
+
+
+def test_sample_reuses_last_good_windows_marked_stale_on_probe_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: failed/timed-out Windows probe reuses last good sample, marked stale."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    payload = _fresh_payload()
+    payload["sampled_at"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    hmc.write_cache_atomic(payload)
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    assert sampled["windows"] is not None
+    assert sampled["windows"]["cpu_percent"] == pytest.approx(61.0)
+    assert sampled["windows"]["memory_percent"] == pytest.approx(83.0)
+    assert sampled["windows"]["stale"] is True
+    assert sampled["windows"]["stale_age_seconds"] >= 290
+    diag = sampled["powershell_diagnostics"]
+    assert diag["windows_stale"] is True
+    assert isinstance(diag["timeout_count"], int)
+
+
+def test_sample_without_last_good_keeps_windows_none_but_surfaces_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: no last-good sample -> windows stays None, diagnostics still present."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    assert sampled["windows"] is None
+    assert sampled["powershell_diagnostics"]["windows_stale"] is True
+    assert isinstance(sampled["powershell_diagnostics"]["timeout_count"], int)
 
 
 def test_scheduler_cache_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

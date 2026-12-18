@@ -413,6 +413,91 @@ def test_run_windows_powershell_launches_hidden(monkeypatch) -> None:
     assert "-Command" in args and args[args.index("-Command") + 1] == "Get-Thing"
 
 
+def _mock_wsl_powershell(monkeypatch, fake_run) -> None:
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps.exe"])
+    monkeypatch.setattr(system_utils.subprocess, "run", fake_run)
+
+
+def test_powershell_timeout_configurable_and_validated(monkeypatch) -> None:
+    """#5181: timeout_s honored; bool/NaN/negative/wrong-type fall back to default."""
+    seen: list[float] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return _cp(stdout="ok", returncode=0)
+
+    _mock_wsl_powershell(monkeypatch, fake_run)
+    default = getattr(system_utils, "DEFAULT_POWERSHELL_TIMEOUT_S", 10.0)
+    assert default > 5.0  # safer default under load
+    assert system_utils._run_windows_powershell("x", timeout_s=2.5) == "ok"
+    assert seen[-1] == 2.5
+    for bad in (True, float("nan"), float("inf"), -1.0, 0, "3", object()):
+        assert system_utils._run_windows_powershell("x", timeout_s=bad) == "ok"  # type: ignore[arg-type]
+        assert seen[-1] == default, bad
+    monkeypatch.setenv("RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S", "3.5")
+    assert system_utils._run_windows_powershell("x") == "ok"
+    assert seen[-1] == 3.5
+    monkeypatch.setenv("RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S", "not-a-number")
+    assert system_utils._run_windows_powershell("x") == "ok"
+    assert seen[-1] == default
+
+
+def test_powershell_timeout_retries_once_and_counts(monkeypatch) -> None:
+    """#5181: a timed-out probe retries once, then succeeds; counter surfaces."""
+    calls = {"n": 0}
+
+    def flaky(args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+        return _cp(stdout="ok", returncode=0)
+
+    _mock_wsl_powershell(monkeypatch, flaky)
+    before = system_utils.get_powershell_diagnostics()["timeout_count"]
+    assert system_utils._run_windows_powershell("x", timeout_s=1.0) == "ok"
+    assert calls["n"] == 2
+    assert system_utils.get_powershell_diagnostics()["timeout_count"] == before + 1
+
+
+def test_powershell_all_timeouts_return_none_and_count(monkeypatch) -> None:
+    """#5181: persistent timeouts return None (never hang) after one retry."""
+    calls = {"n": 0}
+
+    def always_timeout(args, **kwargs):
+        calls["n"] += 1
+        raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+
+    _mock_wsl_powershell(monkeypatch, always_timeout)
+    before = system_utils.get_powershell_diagnostics()
+    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert calls["n"] == 2  # initial attempt + exactly one retry
+    after = system_utils.get_powershell_diagnostics()
+    assert after["timeout_count"] == before["timeout_count"] + 2
+    assert after["failure_count"] == before["failure_count"] + 1
+
+
+def test_powershell_oserror_failure_no_retry(monkeypatch) -> None:
+    """#5181: non-timeout failure returns None promptly without retry storm."""
+    calls = {"n": 0}
+
+    def boom(args, **kwargs):
+        calls["n"] += 1
+        raise OSError("missing exe")
+
+    _mock_wsl_powershell(monkeypatch, boom)
+    before = system_utils.get_powershell_diagnostics()
+    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert calls["n"] == 1
+    after = system_utils.get_powershell_diagnostics()
+    assert after["failure_count"] == before["failure_count"] + 1
+    assert after["timeout_count"] == before["timeout_count"]
+
+
 def test_host_snapshot_caches_within_ttl(monkeypatch) -> None:
     """Rapid successive calls must reuse one on-disk cache read within the TTL."""
     monkeypatch.setattr(system_utils, "_host_snapshot_cache", None)
