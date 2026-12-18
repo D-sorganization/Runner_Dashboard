@@ -73,9 +73,10 @@ class FleetArgumentError(ValueError):
 class FleetAPIError(Exception):
     """Non-2xx response (``status`` = HTTP code) or unreachable server (``status`` = 0)."""
 
-    def __init__(self, status: int, body: Any) -> None:
+    def __init__(self, status: int, body: Any, *, retry_after: float | None = None) -> None:
         self.status = status
         self.body = body
+        self.retry_after = retry_after  # seconds from a valid Retry-After header, else None
         super().__init__(f"Fleet API error {status}: {json.dumps(body, default=str)[:500]}")
 
     def to_dict(self) -> dict[str, Any]:
