@@ -86,6 +86,25 @@ PASS_TIMEOUT_SEC = 13 * 60
 #: The per-repo window verdict. A repo cut by it is renewed while its weighted cap allows.
 REPO_BUDGET_EXHAUSTED = "repo_scan_budget_exhausted"
 FLEET_BUDGET_EXHAUSTED = "fleet_scan_budget_exhausted"
+#: Marker on the escalated error after :data:`REPO_CONSECUTIVE_CUT_LIMIT` cuts of one repo.
+CONSECUTIVE_CUTS_MARKER = "consecutive_cuts"
+
+#: Exit codes for :func:`main`. Partial coverage (any repo ``scan_complete`` is
+#: False) returns :data:`EXIT_PARTIAL_COVERAGE` — distinct from hard failure
+#: (:data:`EXIT_HARD_FAILURE`, real errors / arm failures / escalated cuts) and
+#: from the admission-stall alert (:data:`EXIT_ADMISSION_STALL`) — so a partial
+#: sweep is never silently green (exit 0). Precedence in ``main``: hard
+#: failure, then admission stall, then partial coverage.
+EXIT_OK = 0
+EXIT_HARD_FAILURE = 1
+EXIT_ADMISSION_STALL = 2
+EXIT_PARTIAL_COVERAGE = 3
+
+#: Consecutive per-repo budget cuts within one pass before :meth:`ScanBudget.fetch`
+#: escalates. The pass keeps only in-memory cut state plus the scan-history file
+#: of last-complete timestamps (no persisted cut streaks), so cross-pass
+#: repetition is detected by ``scripts/check_merge_shepherd_24h.py`` instead.
+REPO_CONSECUTIVE_CUT_LIMIT = 3
 
 
 def repo_timeout_for_open_prs(open_pr_count: int) -> int:
@@ -253,6 +272,7 @@ class ScanBudget:
         self.repo_deadline = deadline
         self._repo_started = deadline
         self._open_pr_count: int | None = None
+        self._repo_cuts = 0
 
     def _cap_sec(self) -> float:
         if self._open_pr_count is None:
@@ -264,11 +284,14 @@ class ScanBudget:
         self.repo = name
         now = time.monotonic()
         self._repo_started = now
+        self._repo_cuts = 0
         self._open_pr_count = open_pr_count
         window = (
             float(repo_timeout_for_open_prs(open_pr_count)) if open_pr_count is not None else float(REPO_TIMEOUT_SEC)
         )
-        self.repo_deadline = min(self.deadline, now + window)
+        # Reserve one base window of fleet budget for later repos: no single
+        # repo's window (initial, stretched, or renewed) may consume it all.
+        self.repo_deadline = min(self.deadline - REPO_TIMEOUT_SEC, now + window)
 
     def note_open_pr_count(self, open_pr_count: int) -> None:
         """Stretch the current window to the weighted cap for ``open_pr_count``."""
@@ -276,7 +299,7 @@ class ScanBudget:
             raise ValueError("open_pr_count must be >= 0")
         self._open_pr_count = open_pr_count if self._open_pr_count is None else max(self._open_pr_count, open_pr_count)
         desired = self._repo_started + float(repo_timeout_for_open_prs(self._open_pr_count))
-        self.repo_deadline = max(self.repo_deadline, min(self.deadline, desired))
+        self.repo_deadline = max(self.repo_deadline, min(self.deadline - REPO_TIMEOUT_SEC, desired))
 
     def check(self) -> float:
         now = time.monotonic()
@@ -287,14 +310,21 @@ class ScanBudget:
         return min(self.deadline, self.repo_deadline) - now
 
     def _renew_repo_deadline(self) -> bool:
-        """Renew while under the weighted cap and the fleet budget can spare a window."""
+        """Renew while under the weighted cap, reserving a base window for later repos.
+
+        Post: the renewed deadline never passes the weighted cap and always
+        leaves at least :data:`REPO_TIMEOUT_SEC` of fleet budget after it, so a
+        renewal cannot starve every later repo (the old ``now + window`` grant
+        could leave only ~10 s). Returns False when no positive, reserved
+        extension exists.
+        """
         now = time.monotonic()
         if now - self._repo_started >= self._cap_sec():
             return False
-        if self.deadline - now < REPO_TIMEOUT_SEC:
+        renewed = min(self._repo_started + self._cap_sec(), self.deadline - REPO_TIMEOUT_SEC)
+        if renewed <= now:
             return False
-        cap_deadline = self._repo_started + self._cap_sec()
-        self.repo_deadline = min(self.deadline, max(cap_deadline, now + REPO_TIMEOUT_SEC))
+        self.repo_deadline = max(self.repo_deadline, renewed)
         return True
 
     def run(self, cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -319,7 +349,14 @@ class ScanBudget:
                 payload = _graphql(owner, name, runner=self.run, sleep=self.sleep)
                 self.check()
             except OSError as exc:
-                if str(exc) != REPO_BUDGET_EXHAUSTED or not self._renew_repo_deadline():
+                if str(exc) != REPO_BUDGET_EXHAUSTED:
+                    raise
+                self._repo_cuts += 1
+                if self._repo_cuts >= REPO_CONSECUTIVE_CUT_LIMIT:
+                    raise OSError(
+                        f"{REPO_BUDGET_EXHAUSTED}: {CONSECUTIVE_CUTS_MARKER} {self._repo_cuts} for {owner}/{name}"
+                    ) from exc
+                if not self._renew_repo_deadline():
                     raise
                 log.warning(
                     "merge shepherd renewing %s/%s scan budget after its per-repo window expired",
@@ -327,6 +364,7 @@ class ScanBudget:
                     name,
                 )
                 continue
+            self._repo_cuts = 0
             return payload
 
 
@@ -1066,22 +1104,36 @@ def main(argv: Sequence[str] | None = None) -> int:
     disarm_failed = any(not ex.get("disarmed") for ex in executed_disarms)
     fatal_errors = [e for e in summary.errors if not _is_budget_exhaustion_error(str(e))]
     budget_errors = [e for e in summary.errors if _is_budget_exhaustion_error(str(e))]
-    if budget_errors:
-        # Partial coverage stays visible in the payload; it fails the pass only
-        # when no repo was fully scanned. Real errors/arm failures below stay fatal.
+    escalated_errors = [e for e in budget_errors if CONSECUTIVE_CUTS_MARKER in str(e)]
+    incomplete_repos = [
+        str(row.get("repo"))
+        for row in payload.get("scan_ledger") or ()
+        if isinstance(row, Mapping) and row.get("scan_complete") is False
+    ]
+    if escalated_errors:
         log.warning(
-            "merge shepherd budget-partial scan: %s (completed=%d, fatal=%d)",
+            "merge shepherd escalating after %d consecutive cuts of the same repo: %s",
+            REPO_CONSECUTIVE_CUT_LIMIT,
+            escalated_errors,
+        )
+    if budget_errors or incomplete_repos:
+        # Partial coverage is never silently green: any repo whose scan did
+        # not complete (budget cut, unreadable, or otherwise) exits
+        # EXIT_PARTIAL_COVERAGE below, distinct from hard failure.
+        log.warning(
+            "merge shepherd partial coverage: incomplete=%s budget_errors=%s (completed=%d, fatal=%d)",
+            incomplete_repos,
             budget_errors,
             len(summary.completed_scans),
             len(fatal_errors),
         )
-    if fatal_errors or disarm_failed:
-        return 1
-    if budget_errors and not summary.completed_scans:
-        return 1
+    if fatal_errors or disarm_failed or escalated_errors:
+        return EXIT_HARD_FAILURE
     if alert:
-        return 2
-    return 1 if arm_failed else 0
+        return EXIT_ADMISSION_STALL
+    if incomplete_repos or budget_errors:
+        return EXIT_PARTIAL_COVERAGE
+    return EXIT_HARD_FAILURE if arm_failed else EXIT_OK
 
 
 if __name__ == "__main__":

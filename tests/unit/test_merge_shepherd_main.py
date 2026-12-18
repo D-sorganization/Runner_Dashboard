@@ -195,14 +195,15 @@ def _run_main_with_gh_failures(
     return code, json.loads(capsys.readouterr().out), step_summary.read_text(encoding="utf-8")
 
 
-def test_main_exits_zero_and_reports_repo_the_token_cannot_read(
+def test_main_exits_partial_and_reports_repo_the_token_cannot_read(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     code, payload, step_summary = _run_main_with_gh_failures(
         monkeypatch, capsys, tmp_path, {"Tools_Private": _REAL_ACCESS_DENIED_STDERR}
     )
 
-    assert code == 0
+    # An unscanned repo is partial coverage, never silently green.
+    assert code == msp.EXIT_PARTIAL_COVERAGE == 3
     assert payload["errors"] == []
     assert [row["repo"] for row in payload["inaccessible_repos"]] == ["D-sorganization/Tools_Private"]
     assert len(payload["repos"]) == 6
@@ -230,7 +231,8 @@ def test_main_posts_one_heartbeat_to_the_hub_independent_of_the_pilot_snapshot(
 
     monkeypatch.setattr(isa18_mod, "default_controller", _no_local_controller)
     code, _, _ = _run_main_with_gh_failures(monkeypatch, capsys, tmp_path, failures)
-    assert code == 0
+    # Unreadable UpstreamDrift is partial coverage (3); a full sweep is 0.
+    assert code == (0 if pilot_snapshot_available else msp.EXIT_PARTIAL_COVERAGE)
     events = [str(row["event"]) for row in posted]
     assert events.count("heartbeat") == 1
     assert events[0] == "heartbeat"  # recorded before any repository scan
@@ -475,8 +477,9 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
-    # Budget-partial only: other repos scanned and nothing armed wrongly -> exit 0.
-    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 0
+    # Budget-partial only: other repos scanned, but partial coverage is never
+    # silently green -> distinct EXIT_PARTIAL_COVERAGE (3), not 0 or hard-failure 1.
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_PARTIAL_COVERAGE == 3
     rows = {row["repo"].split("/")[1]: row for row in json.loads(capsys.readouterr().out)["scan_ledger"]}
     assert rows["UpstreamDrift"]["scan_complete"] is False
     assert rows["UpstreamDrift"]["reason"] == "repo_scan_budget_exhausted"
@@ -637,7 +640,7 @@ def test_scan_budget_renews_beyond_one_window_for_a_large_repo(monkeypatch) -> N
     assert calls == ["UpstreamDrift"] * 3
 
 
-def test_main_exits_zero_when_only_a_budget_partial_scan_failed(monkeypatch, tmp_path, capsys) -> None:
+def test_main_exits_partial_when_only_a_budget_partial_scan_failed(monkeypatch, tmp_path, capsys) -> None:
     import subprocess
 
     clock = [0.0]
@@ -654,10 +657,54 @@ def test_main_exits_zero_when_only_a_budget_partial_scan_failed(monkeypatch, tmp
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
-    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 0
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_PARTIAL_COVERAGE == 3
     payload = json.loads(capsys.readouterr().out)
     assert payload["coverage_status"] == "partial"
     assert any("repo_scan_budget_exhausted" in e for e in payload["errors"])
     rows = {row["repo"].split("/")[1]: row for row in payload["scan_ledger"]}
     assert rows["UpstreamDrift"]["scan_complete"] is False
     assert rows["AffineDrift"]["scan_complete"] is True
+
+
+def test_scan_budget_renewal_never_starves_later_repos(monkeypatch) -> None:
+    """Renewal with ~100 s of fleet budget left must reserve a full base window.
+
+    Regression: the old renewal granted ``now + REPO_TIMEOUT_SEC`` beyond the
+    weighted cap, leaving only ~10 s of fleet budget for every later repo.
+    """
+    clock = [0.0]
+    calls: list[str] = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        if len(calls) == 1:
+            clock[0] = msp.REPO_TIMEOUT_SEC
+            raise OSError("repo_scan_budget_exhausted")
+        return {"repository": {"pullRequests": {"nodes": []}}}
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+    fleet_deadline = msp.REPO_TIMEOUT_SEC + 100.0
+    budget = msp.ScanBudget(fleet_deadline)
+    assert budget.fetch("D-sorganization", "UpstreamDrift") == {"repository": {"pullRequests": {"nodes": []}}}
+    assert calls == ["UpstreamDrift", "UpstreamDrift"]
+    assert budget.deadline - budget.repo_deadline >= msp.REPO_TIMEOUT_SEC
+    assert budget.repo_deadline <= budget._repo_started + budget._cap_sec()
+
+
+def test_scan_budget_escalates_after_consecutive_cuts_of_the_same_repo(monkeypatch) -> None:
+    clock = [0.0]
+    calls: list[str] = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        clock[0] += msp.REPO_TIMEOUT_SEC
+        raise OSError("repo_scan_budget_exhausted")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+    budget = msp.ScanBudget(10_000.0)
+    budget.begin_repo("UpstreamDrift", open_pr_count=50)
+    with pytest.raises(OSError, match="consecutive_cuts"):
+        budget.fetch("D-sorganization", "UpstreamDrift")
+    assert calls == ["UpstreamDrift"] * msp.REPO_CONSECUTIVE_CUT_LIMIT
