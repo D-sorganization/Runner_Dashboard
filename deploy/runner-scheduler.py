@@ -14,9 +14,12 @@ import subprocess
 import sys
 import time as time_module
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, time, tzinfo
+from datetime import datetime, time, timezone, tzinfo
 from pathlib import Path
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 _SCRIPT_DIR = Path(__file__).resolve().parent
 if str(_SCRIPT_DIR) not in sys.path:

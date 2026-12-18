@@ -17,9 +17,12 @@ import logging
 import smtplib
 import subprocess
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from email.message import EmailMessage
 from pathlib import Path
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 log = logging.getLogger("hub_sentinel_alerts")
 
