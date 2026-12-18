@@ -22,6 +22,29 @@ log = logging.getLogger("dashboard.github_app_auth")
 
 _GITHUB_API_BASE = "https://api.github.com"
 
+# Repositories renamed in the D-sorganization org, keyed by the old bare name.
+# A stale local config or run record may still carry the old name; minting an
+# installation token scoped to it is rejected by GitHub with HTTP 422 (#5180).
+RENAMED_REPOS: dict[str, str] = {"ICR-Operations": "Work_ICR_Operations"}
+
+
+def canonical_repo_name(repository: str) -> str:
+    """Return ``repository`` with a renamed bare name replaced by its new name.
+
+    Pre: ``repository`` is non-empty after stripping whitespace (``ValueError``
+    otherwise). An ``owner/name`` value keeps its owner prefix.
+    Post: the bare segment is the current repository name.
+    """
+    raw = str(repository).strip()
+    if not raw:
+        raise ValueError("repository name is required")
+    owner, separator, bare = raw.rpartition("/")
+    mapped = RENAMED_REPOS.get(bare)
+    if mapped is None:
+        lowered = {old.lower(): new for old, new in RENAMED_REPOS.items()}
+        mapped = lowered.get(bare.lower(), bare)
+    return f"{owner}/{mapped}" if separator else mapped
+
 
 def github_app_auth_configured() -> bool:
     return bool(
@@ -225,7 +248,7 @@ def mint_installation_access_token(
     with httpx.Client(timeout=timeout_cfg) as client:
         payload: dict[str, Any] = {}
         if repositories:
-            payload["repositories"] = list(repositories)
+            payload["repositories"] = [canonical_repo_name(repo) for repo in repositories]
         if mint_permissions:
             granted = fetch_installation_permissions(client=client, timeout=timeout)
             mint_permissions = permissions_payload_for_mint(mint_permissions, granted)
