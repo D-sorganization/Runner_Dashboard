@@ -254,6 +254,50 @@ def test_count_cli_sessions_classifies_subq_lane_as_fleet_not_manual() -> None:
     assert host_metrics_cache.count_manual_cli_sessions_from_procs(procs) == 1
 
 
+def test_windows_host_probe_returns_none_when_cpu_ram_probe_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A raising CPU/RAM sub-probe must degrade to None, not crash the whole sample (#5177 hardening)."""
+
+    def _boom() -> None:
+        raise RuntimeError("powershell unavailable")
+
+    monkeypatch.setattr(host_metrics_cache, "_expects_windows_host_metrics", lambda: True)
+    monkeypatch.setattr(host_metrics_cache, "_windows_cpu_ram_probe_json", _boom)
+    monkeypatch.setattr(host_metrics_cache, "_windows_gpu_probe_json", _boom)
+    monkeypatch.setattr(host_metrics_cache, "_windows_cli_probe_json", _boom)
+
+    assert host_metrics_cache._windows_host_probe_json() is None
+
+
+def test_windows_host_probe_preserves_cpu_ram_when_gpu_and_cli_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raising (not just None-returning) GPU/CLI probes must not blank CPU/RAM (#5177 hardening)."""
+
+    def _boom() -> None:
+        raise RuntimeError("probe timed out")
+
+    monkeypatch.setattr(host_metrics_cache, "_expects_windows_host_metrics", lambda: True)
+    monkeypatch.setattr(
+        host_metrics_cache,
+        "_windows_cpu_ram_probe_json",
+        lambda: {
+            "cpu_percent": 11.0,
+            "memory_total_gb": 63.7,
+            "memory_used_gb": 20.0,
+            "memory_available_gb": 43.7,
+            "memory_percent": 31.4,
+            "vmmemwsl_working_set_gb": None,
+        },
+    )
+    monkeypatch.setattr(host_metrics_cache, "_windows_gpu_probe_json", _boom)
+    monkeypatch.setattr(host_metrics_cache, "_windows_cli_probe_json", _boom)
+
+    result = host_metrics_cache._windows_host_probe_json()
+    assert result is not None
+    assert result["cpu_percent"] == pytest.approx(11.0)
+    assert result["memory_percent"] == pytest.approx(31.4)
+    assert "gpu" not in result
+    assert "manual_cli_sessions" not in result
+
+
 def test_run_windows_powershell_rejects_non_positive_per_call_timeout() -> None:
     """DbC precondition: per_call_timeout must be strictly positive (#5177)."""
     import system_utils  # noqa: PLC0415

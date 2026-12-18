@@ -632,7 +632,11 @@ def _windows_host_probe_json() -> dict[str, Any] | None:
     if not _expects_windows_host_metrics():
         return None
 
-    data = _windows_cpu_ram_probe_json()
+    try:
+        data = _windows_cpu_ram_probe_json()
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Windows CPU/RAM probe failed: %s", exc)
+        return None
     if not isinstance(data, dict):
         return None
     try:
