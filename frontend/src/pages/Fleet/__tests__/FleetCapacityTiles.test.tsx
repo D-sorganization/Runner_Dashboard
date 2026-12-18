@@ -252,6 +252,44 @@ describe("fleetCapacity helpers (#5163)", () => {
     );
     expect(stale.manualCliSessions).toBeNull();
   });
+
+  it("merges probe-reported automated fleet sessions without double-counting inventory lanes", () => {
+    const brickWithSubq = extractHostCapacity(
+      {
+        name: "node-c",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 25.0 },
+          memory: { percent: 30.0, source: "linux" },
+          cli_sessions: { manual: 0, fleet: 2, status: "ok", source: "linux-proc" },
+        },
+      },
+      [],
+      FRESH_CLI, // node-c has 0 in cli_inventory
+      NOW_MS,
+    );
+    expect(brickWithSubq.cliSessions).toBe(2);
+    expect(brickWithSubq.manualCliSessions).toBe(0);
+
+    const deskNoDoubleCount = extractHostCapacity(
+      {
+        name: "hub-a",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 25.0 },
+          memory: { percent: 30.0, source: "windows-host" },
+          cli_sessions: { manual: 1, fleet: 1, status: "ok", source: "windows-process-tree" },
+        },
+      },
+      [],
+      FRESH_CLI, // hub-a already has 2 in cli_inventory
+      NOW_MS,
+    );
+    expect(deskNoDoubleCount.cliSessions).toBe(2);
+    expect(deskNoDoubleCount.manualCliSessions).toBe(1);
+  });
 });
 
 describe("FleetCapacityTiles component", () => {

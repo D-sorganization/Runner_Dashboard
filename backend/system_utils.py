@@ -162,15 +162,20 @@ def get_powershell_candidates() -> list[str]:
     return candidates
 
 
-def _run_windows_powershell(command: str, *, deadline: float | None = None) -> str | None:
+def _run_windows_powershell(
+    command: str,
+    *,
+    deadline: float | None = None,
+    per_call_timeout: float = 5.0,
+) -> str | None:
     """Run a PowerShell command on the Windows host and return its stdout.
 
     ``deadline`` is an optional ``time.monotonic()`` wall-clock budget for the
     whole call. Without it, a fully-failing probe iterates every PowerShell
     candidate at 5 s each (~10 s observed cold), which on its own can blow the
     15 s endpoint budget. With a deadline, each candidate's subprocess timeout
-    is clamped to the remaining budget and the loop stops once it is exhausted,
-    so the call degrades fast instead of hanging the request.
+    is clamped to ``min(per_call_timeout, remaining)`` and the loop stops once
+    it is exhausted, so the call degrades fast instead of hanging the request.
     """
     if "microsoft" not in platform.uname().release.lower():
         return None
@@ -180,9 +185,9 @@ def _run_windows_powershell(command: str, *, deadline: float | None = None) -> s
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            timeout = min(5.0, remaining)
+            timeout = min(per_call_timeout, remaining)
         else:
-            timeout = 5.0
+            timeout = per_call_timeout
         try:
             result = subprocess.run(
                 # -WindowStyle Hidden / -NonInteractive: when the dashboard runs
@@ -210,9 +215,14 @@ def _run_windows_powershell(command: str, *, deadline: float | None = None) -> s
     return None
 
 
-def _run_windows_powershell_json(command: str, *, deadline: float | None = None) -> Any:
+def _run_windows_powershell_json(
+    command: str,
+    *,
+    deadline: float | None = None,
+    per_call_timeout: float = 5.0,
+) -> Any:
     """Run a PowerShell command on the Windows host and parse its stdout as JSON."""
-    raw = _run_windows_powershell(command, deadline=deadline)
+    raw = _run_windows_powershell(command, deadline=deadline, per_call_timeout=per_call_timeout)
     if not raw:
         return None
     try:
@@ -1235,10 +1245,10 @@ async def get_system_metrics_snapshot(
             "host_volume": host_vol_metrics,
             "disk_full_cordon": disk_full_cordon,
             "network": {
-                "bytes_sent": net.bytes_sent,
-                "bytes_recv": net.bytes_recv,
-                "packets_sent": net.packets_sent,
-                "packets_recv": net.packets_recv,
+                "bytes_sent": net.bytes_sent if net else 0,
+                "bytes_recv": net.bytes_recv if net else 0,
+                "packets_sent": net.packets_sent if net else 0,
+                "packets_recv": net.packets_recv if net else 0,
             },
             "gpu": gpu_info,
             "hardware_specs": hardware_specs,
