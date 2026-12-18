@@ -1,6 +1,6 @@
-"""Regression (#5182): deploy scripts must import on Python 3.10.
+﻿"""Regression (#5182): deploy scripts must import on Python 3.10.
 
-datetime.UTC was added in 3.11; DeskComputer WSL runs 3.10.12, so any
+datetime.UTC was added in 3.11; a 3.10 host runs, so any
 ``from datetime import UTC`` in deploy/*.py dies with ImportError there.
 The supported spelling is ``timezone.utc``.
 """
