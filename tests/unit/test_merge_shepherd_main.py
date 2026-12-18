@@ -475,7 +475,8 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
-    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 1
+    # Budget-partial only: other repos scanned and nothing armed wrongly -> exit 0.
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 0
     rows = {row["repo"].split("/")[1]: row for row in json.loads(capsys.readouterr().out)["scan_ledger"]}
     assert rows["UpstreamDrift"]["scan_complete"] is False
     assert rows["UpstreamDrift"]["reason"] == "repo_scan_budget_exhausted"
@@ -579,3 +580,84 @@ def test_last_complete_pass_survives_a_later_failed_scan(monkeypatch, tmp_path, 
     failed = next(row for row in rows if row["repo"] == previous["repo"])
     assert failed["scan_complete"] is False
     assert failed["last_complete_pass_utc"] == previous["last_complete_pass_utc"]
+
+
+def test_repo_timeout_scales_with_open_pr_count_and_stays_inside_scan_budget() -> None:
+    assert msp.repo_timeout_for_open_prs(0) == msp.REPO_TIMEOUT_SEC
+    assert msp.repo_timeout_for_open_prs(10) == msp.REPO_TIMEOUT_SEC
+    assert msp.repo_timeout_for_open_prs(50) > msp.repo_timeout_for_open_prs(10)
+    assert msp.repo_timeout_for_open_prs(50) == 250
+    assert msp.repo_timeout_for_open_prs(10_000) == msp.REPO_MAX_TIMEOUT_SEC
+    assert msp.REPO_MAX_TIMEOUT_SEC < msp.SCAN_TIMEOUT_SEC < msp.PASS_TIMEOUT_SEC < 18 * 60
+    with pytest.raises(ValueError, match="open_pr_count"):
+        msp.repo_timeout_for_open_prs(-1)
+
+
+def test_scan_budget_window_grows_when_run_reveals_open_pr_count(monkeypatch) -> None:
+    import subprocess
+
+    clock = [100.0]
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    stdout = json.dumps(
+        {
+            "data": {
+                "repository": {
+                    "pullRequests": {
+                        "totalCount": 50,
+                        "nodes": [{}],
+                        "pageInfo": {"hasNextPage": True, "endCursor": "c"},
+                    }
+                }
+            }
+        }
+    )
+    monkeypatch.setattr(msp, "_run_command", lambda cmd, timeout: subprocess.CompletedProcess(cmd, 0, stdout, ""))
+    budget = msp.ScanBudget(100.0 + msp.SCAN_TIMEOUT_SEC)
+    budget.begin_repo("UpstreamDrift")
+    budget.run(["gh", "api", "graphql"])
+    assert budget.repo_deadline == 100.0 + msp.repo_timeout_for_open_prs(50)
+
+
+def test_scan_budget_renews_beyond_one_window_for_a_large_repo(monkeypatch) -> None:
+    clock = [0.0]
+    calls: list[str] = []
+
+    def graphql(owner, name, *, runner, sleep):
+        calls.append(name)
+        if len(calls) <= 2:
+            clock[0] += msp.REPO_TIMEOUT_SEC
+            raise OSError("repo_scan_budget_exhausted")
+        return {"repository": {"pullRequests": {"nodes": []}}}
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "_graphql", graphql)
+    budget = msp.ScanBudget(660.0)
+    budget.begin_repo("UpstreamDrift", open_pr_count=50)
+    assert budget.fetch("D-sorganization", "UpstreamDrift") == {"repository": {"pullRequests": {"nodes": []}}}
+    assert calls == ["UpstreamDrift"] * 3
+
+
+def test_main_exits_zero_when_only_a_budget_partial_scan_failed(monkeypatch, tmp_path, capsys) -> None:
+    import subprocess
+
+    clock = [0.0]
+
+    def run(cmd, *, timeout, **kwargs):
+        if "name=UpstreamDrift" in cmd:
+            clock[0] += timeout
+            raise OSError("GitHub command timed out")
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
+    monkeypatch.setattr(msp, "_run_command", run)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["coverage_status"] == "partial"
+    assert any("repo_scan_budget_exhausted" in e for e in payload["errors"])
+    rows = {row["repo"].split("/")[1]: row for row in payload["scan_ledger"]}
+    assert rows["UpstreamDrift"]["scan_complete"] is False
+    assert rows["AffineDrift"]["scan_complete"] is True

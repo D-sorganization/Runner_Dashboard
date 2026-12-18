@@ -77,11 +77,51 @@ log = logging.getLogger("merge_shepherd_pass")
 
 REQUEST_TIMEOUT_SEC = 55
 REPO_TIMEOUT_SEC = 90
+REPO_SEC_PER_OPEN_PR = 4
+REPO_PR_BASELINE = 10
+REPO_MAX_TIMEOUT_SEC = 300
 SCAN_TIMEOUT_SEC = 11 * 60
 PASS_TIMEOUT_SEC = 13 * 60
 
-#: The per-repo window verdict. A repo cut by it is retried once when the fleet budget allows.
+#: The per-repo window verdict. A repo cut by it is renewed while its weighted cap allows.
 REPO_BUDGET_EXHAUSTED = "repo_scan_budget_exhausted"
+FLEET_BUDGET_EXHAUSTED = "fleet_scan_budget_exhausted"
+
+
+def repo_timeout_for_open_prs(open_pr_count: int) -> int:
+    """Per-repo scan window scaled by open-PR count.
+
+    Pre: ``open_pr_count >= 0``.
+    Post: between ``REPO_TIMEOUT_SEC`` and ``REPO_MAX_TIMEOUT_SEC``, monotonic in the
+    count, and always below :data:`SCAN_TIMEOUT_SEC` (< :data:`PASS_TIMEOUT_SEC` <
+    the 18-minute workflow timeout). UpstreamDrift (~50 PRs) gets 250 s, not 90 s.
+    """
+    if open_pr_count < 0:
+        raise ValueError("open_pr_count must be >= 0")
+    weighted = REPO_TIMEOUT_SEC + REPO_SEC_PER_OPEN_PR * max(0, open_pr_count - REPO_PR_BASELINE)
+    return min(REPO_MAX_TIMEOUT_SEC, weighted)
+
+
+def _open_pr_count_from_stdout(stdout: str) -> int | None:
+    """Best-effort open-PR count from one GraphQL page (``totalCount`` or node count)."""
+    try:
+        data = json.loads(stdout or "{}")
+    except ValueError:
+        return None
+    repo = (data.get("data") or {}).get("repository") if isinstance(data, dict) else None
+    block = repo.get("pullRequests") if isinstance(repo, Mapping) else None
+    if not isinstance(block, Mapping):
+        return None
+    total = block.get("totalCount")
+    if isinstance(total, int) and total >= 0:
+        return total
+    nodes = block.get("nodes")
+    return len(nodes) if isinstance(nodes, list) else None
+
+
+def _is_budget_exhaustion_error(message: str) -> bool:
+    """True for scan-budget verdicts only — real fetch/auth errors stay fatal."""
+    return REPO_BUDGET_EXHAUSTED in message or FLEET_BUDGET_EXHAUSTED in message
 
 
 def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -200,44 +240,70 @@ def _run_guard_command(cmd: Sequence[str], *, deadline: float) -> subprocess.Com
 class ScanBudget:
     """Share one deadline across all pages, enrichment and retries for a repo.
 
-    A repo cut by its own window is retried once when the fleet deadline still leaves
-    two windows: run 48751229943 lost Gasification_Model and UpstreamDrift at 90 s each
-    with ~370 s of the fleet budget unused, so the fixed split was starving big repos
-    while the pass stayed well inside :data:`SCAN_TIMEOUT_SEC`.
+    The window scales with the repo's open-PR count (:func:`repo_timeout_for_open_prs`):
+    the first page reveals the count, and the deadline stretches to the weighted cap.
+    A repo cut by its own window is renewed while elapsed time is under that cap and
+    the fleet deadline still leaves a window for a later repo. Unknown counts keep
+    the legacy cap of two base windows (one renewal).
     """
 
     def __init__(self, deadline: float) -> None:
         self.deadline = deadline
         self.repo = ""
         self.repo_deadline = deadline
-        self._repo_renewed = False
+        self._repo_started = deadline
+        self._open_pr_count: int | None = None
+
+    def _cap_sec(self) -> float:
+        if self._open_pr_count is None:
+            return 2 * REPO_TIMEOUT_SEC
+        return float(repo_timeout_for_open_prs(self._open_pr_count))
+
+    def begin_repo(self, name: str, *, open_pr_count: int | None = None) -> None:
+        """Start ``name``'s window. Pre: ``open_pr_count`` is None or >= 0."""
+        self.repo = name
+        now = time.monotonic()
+        self._repo_started = now
+        self._open_pr_count = open_pr_count
+        window = (
+            float(repo_timeout_for_open_prs(open_pr_count)) if open_pr_count is not None else float(REPO_TIMEOUT_SEC)
+        )
+        self.repo_deadline = min(self.deadline, now + window)
+
+    def note_open_pr_count(self, open_pr_count: int) -> None:
+        """Stretch the current window to the weighted cap for ``open_pr_count``."""
+        if open_pr_count < 0:
+            raise ValueError("open_pr_count must be >= 0")
+        self._open_pr_count = open_pr_count if self._open_pr_count is None else max(self._open_pr_count, open_pr_count)
+        desired = self._repo_started + float(repo_timeout_for_open_prs(self._open_pr_count))
+        self.repo_deadline = max(self.repo_deadline, min(self.deadline, desired))
 
     def check(self) -> float:
         now = time.monotonic()
         if now >= self.deadline:
-            raise OSError("fleet_scan_budget_exhausted")
+            raise OSError(FLEET_BUDGET_EXHAUSTED)
         if now >= self.repo_deadline:
             raise OSError(REPO_BUDGET_EXHAUSTED)
         return min(self.deadline, self.repo_deadline) - now
 
     def _renew_repo_deadline(self) -> bool:
-        """Grant one fresh per-repo window when the fleet budget can spare two.
-
-        Post: True only for a repo not yet renewed whose remaining fleet time still
-        holds two per-repo windows - this retry and at least one later repo. The
-        renewed deadline never passes the fleet deadline.
-        """
-        if self._repo_renewed:
-            return False
+        """Renew while under the weighted cap and the fleet budget can spare a window."""
         now = time.monotonic()
-        if self.deadline - now < 2 * REPO_TIMEOUT_SEC:
+        if now - self._repo_started >= self._cap_sec():
             return False
-        self._repo_renewed = True
-        self.repo_deadline = min(self.deadline, now + REPO_TIMEOUT_SEC)
+        if self.deadline - now < REPO_TIMEOUT_SEC:
+            return False
+        cap_deadline = self._repo_started + self._cap_sec()
+        self.repo_deadline = min(self.deadline, max(cap_deadline, now + REPO_TIMEOUT_SEC))
         return True
 
     def run(self, cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
-        return _run_command(cmd, timeout=min(REQUEST_TIMEOUT_SEC, self.check()))
+        proc = _run_command(cmd, timeout=min(REQUEST_TIMEOUT_SEC, self.check()))
+        if proc.returncode == 0:
+            count = _open_pr_count_from_stdout(proc.stdout or "")
+            if count is not None and self.repo:
+                self.note_open_pr_count(count)
+        return proc
 
     def sleep(self, seconds: float) -> None:
         remaining = min(self.deadline, self.repo_deadline) - time.monotonic()
@@ -246,9 +312,7 @@ class ScanBudget:
 
     def fetch(self, owner: str, name: str) -> Mapping[str, Any]:
         if self.repo != name:
-            self.repo = name
-            self._repo_renewed = False
-            self.repo_deadline = time.monotonic() + REPO_TIMEOUT_SEC
+            self.begin_repo(name)
         while True:
             try:
                 self.check()
@@ -1000,7 +1064,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(payload, indent=2, sort_keys=True))
     arm_failed = any(not ex.get("armed") for ex in executed)
     disarm_failed = any(not ex.get("disarmed") for ex in executed_disarms)
-    if summary.errors or disarm_failed:
+    fatal_errors = [e for e in summary.errors if not _is_budget_exhaustion_error(str(e))]
+    budget_errors = [e for e in summary.errors if _is_budget_exhaustion_error(str(e))]
+    if budget_errors:
+        # Partial coverage stays visible in the payload; it fails the pass only
+        # when no repo was fully scanned. Real errors/arm failures below stay fatal.
+        log.warning(
+            "merge shepherd budget-partial scan: %s (completed=%d, fatal=%d)",
+            budget_errors,
+            len(summary.completed_scans),
+            len(fatal_errors),
+        )
+    if fatal_errors or disarm_failed:
+        return 1
+    if budget_errors and not summary.completed_scans:
         return 1
     if alert:
         return 2
