@@ -141,3 +141,31 @@ def test_scheduler_cache_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     hmc.write_cache_atomic(_fresh_payload())
     assert hmc.scheduler_cached_disk_free_gb("/mnt/c") == pytest.approx(120.0)
     assert hmc.scheduler_cached_memory_psi_avg60() == pytest.approx(5.0)
+
+
+def test_stale_windows_sample_reports_degraded_gauge_and_skips_host_gpu_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: 14-min-old sample + failed probe must report degraded gauge and skip stale host/GPU."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    monkeypatch.setattr(hmc, "_expects_windows_host_metrics", lambda: True)
+    payload = _fresh_payload(windows_memory_percent=30.0)
+    payload["windows"]["cpu_percent"] = 12.0
+    payload["windows"]["gpu"] = {"vendor": "nvidia", "utilization_gpu_percent": 15.0}
+    payload["sampled_at"] = (datetime.now(UTC) - timedelta(minutes=14)).isoformat()
+    hmc.write_cache_atomic(payload)
+
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    hmc.write_cache_atomic(sampled)
+
+    result = hmc.read_cache()
+    assert result.is_usable
+    view = hmc.metrics_view_for_gauge(result)
+    assert view is not None
+    assert view["status"] == "degraded"
+    assert view["cpu"]["percent"] is None
+    assert view["memory"]["percent"] is None
+    assert hmc.windows_host_from_cache() is None
+    assert hmc.gpu_from_cache() is None

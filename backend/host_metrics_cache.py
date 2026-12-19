@@ -753,6 +753,8 @@ def _expects_windows_host_metrics() -> bool:
 def _windows_metrics_complete(block: object) -> bool:
     if not isinstance(block, dict):
         return False
+    if block.get("stale"):
+        return False
     cpu = block.get("cpu_percent")
     mem = block.get("memory_percent")
     return isinstance(cpu, (int, float)) and isinstance(mem, (int, float))
@@ -765,7 +767,7 @@ def windows_host_from_cache() -> dict[str, float] | None:
         return None
     payload = result.payload or {}
     windows = payload.get("windows")
-    if not isinstance(windows, dict):
+    if not isinstance(windows, dict) or windows.get("stale"):
         return None
     try:
         return {
@@ -785,11 +787,12 @@ def gpu_from_cache() -> dict[str, Any] | None:
     if not result.is_usable:
         return None
     payload = result.payload or {}
-    gpu = payload.get("gpu")
-    if isinstance(gpu, dict) and gpu:
-        return dict(gpu)
     windows = payload.get("windows")
-    if isinstance(windows, dict) and isinstance(windows.get("gpu"), dict) and windows["gpu"]:
+    windows_stale = isinstance(windows, dict) and bool(windows.get("stale"))
+    gpu = payload.get("gpu")
+    if isinstance(gpu, dict) and gpu and not windows_stale:
+        return dict(gpu)
+    if not windows_stale and isinstance(windows, dict) and isinstance(windows.get("gpu"), dict) and windows["gpu"]:
         return dict(windows["gpu"])
     return None
 
