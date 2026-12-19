@@ -12,6 +12,7 @@ if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
 from queue_job_diagnostic_bridge import (  # noqa: E402
+    assess_public_heavy_provisioning,
     build_wait_reason_classification,
     jobs_for_classification,
     policy_provisioning_snapshot,
@@ -64,6 +65,69 @@ def test_policy_provisioning_snapshot_reads_public_heavy_config() -> None:
     assert snap["group_label"] == "d-sorg-fleet-public-heavy"
     assert snap["online_runners_with_label"] == 0
     assert snap["workflow_jobs"]
+
+
+def test_assess_recomputes_verdict_ignoring_forged_fields() -> None:
+    runners = [
+        {
+            "status": "online",
+            "labels": [{"name": "d-sorg-fleet"}],
+            "online_runners_with_label": 42,
+            "provisioning_verdict": "provisioned",
+        }
+    ]
+    jobs = [{"labels": ["d-sorg-fleet-public-heavy"], "wait_reason": "waiting"}]
+    verdict = assess_public_heavy_provisioning(runners, jobs)
+    assert verdict["online_runners_with_label"] == 0
+    assert verdict["queued_jobs_requiring_label"] == 1
+    assert verdict["provisioning_verdict"] == "starved"
+    assert verdict["meets_issue_criterion"] is False
+
+
+def test_assess_provisioned_when_online_runner_carries_label() -> None:
+    runners = [{"status": "online", "labels": ["self-hosted", "d-sorg-fleet-public-heavy"]}]
+    verdict = assess_public_heavy_provisioning(runners, [])
+    assert verdict["online_runners_with_label"] == 1
+    assert verdict["provisioning_verdict"] == "provisioned"
+    assert verdict["meets_issue_criterion"] is True
+
+
+def test_assess_awaiting_demand_when_no_jobs_queued() -> None:
+    verdict = assess_public_heavy_provisioning([], [{"labels": ["d-sorg-fleet"]}])
+    assert verdict["provisioning_verdict"] == "awaiting_demand"
+    assert verdict["queued_jobs_requiring_label"] == 0
+
+
+@pytest.mark.parametrize(
+    "runners",
+    [
+        "not-a-list",
+        [42],
+        [{"status": 1, "labels": []}],
+        [{"status": "online", "labels": "d-sorg-fleet-public-heavy"}],
+        [{"status": "online", "labels": [True]}],
+        [{"status": "online", "labels": [{"name": 3.5}]}],
+        [{"status": "online", "labels": [float("nan")]}],
+        [{"status": "online", "labels": [float("inf")]}],
+    ],
+)
+def test_assess_rejects_invalid_runner_inventory(runners: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        assess_public_heavy_provisioning(runners, [])  # type: ignore[arg-type]
+
+
+def test_assess_rejects_invalid_queued_jobs() -> None:
+    with pytest.raises((TypeError, ValueError)):
+        assess_public_heavy_provisioning([], [{"labels": [1]}])
+
+
+def test_snapshot_exposes_recomputed_provisioning_verdict() -> None:
+    snap = policy_provisioning_snapshot([])
+    assert snap["provisioning_verdict"] == "unprovisioned"
+    assert snap["meets_issue_criterion"] is False
+    ready = policy_provisioning_snapshot([{"status": "online", "labels": [{"name": "d-sorg-fleet-public-heavy"}]}])
+    assert ready["provisioning_verdict"] == "provisioned"
+    assert ready["meets_issue_criterion"] is True
 
 
 def test_incomplete_runner_groups_skips_access_check() -> None:
