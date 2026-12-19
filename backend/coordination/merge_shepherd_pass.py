@@ -67,6 +67,10 @@ from coordination.merge_shepherd_requeue import (
     evidence_from_node,
     stale_hold_label_present,
 )
+from coordination.merge_shepherd_scan_budget import (
+    DEFAULT_CHECK_PAGES_PER_PR,
+    CheckPageBudget,
+)
 from coordination.subq_snap_shadow import observe_pr as observe_subq_snap
 from priorities.directives import get_directives
 
@@ -143,7 +147,10 @@ SCAN_SCANNED = "scanned"
 SCAN_RETRIED_OK = "retried_ok"
 SCAN_UNREADABLE_ACCESS = "unreadable_access"
 SCAN_FETCH_ERROR = "fetch_error"
-SCAN_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK, SCAN_UNREADABLE_ACCESS, SCAN_FETCH_ERROR})
+SCAN_BUDGET_EXHAUSTED = "scan_budget_exhausted"
+SCAN_OUTCOMES: frozenset[str] = frozenset(
+    {SCAN_SCANNED, SCAN_RETRIED_OK, SCAN_UNREADABLE_ACCESS, SCAN_FETCH_ERROR, SCAN_BUDGET_EXHAUSTED}
+)
 #: Outcomes that mean the pass actually saw that repo's queue.
 _SCANNED_OUTCOMES: frozenset[str] = frozenset({SCAN_SCANNED, SCAN_RETRIED_OK})
 #: ``coverage_status`` values (#4779). ``partial`` is the fail-closed answer: an empty or
@@ -482,6 +489,7 @@ class CheckRetrievalProfile:
     removal_checks: int = 0
     suite_pages: dict[str, int] = field(default_factory=dict)
     run_pages: dict[str, int] = field(default_factory=dict)
+    budget_skipped_prs: list[int] = field(default_factory=list)
     seconds: float = 0.0
 
     def record(self, kind: str, key: str = "") -> None:
@@ -501,6 +509,12 @@ class CheckRetrievalProfile:
         buckets = self.suite_pages if kind == "suite_page" else self.run_pages
         ident = key.strip()
         buckets[ident] = buckets.get(ident, 0) + 1
+
+    def record_budget_skip(self, pr_number: int) -> None:
+        """Record a PR whose check-page enrichment was cut by a page budget."""
+        if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+            raise ValueError(f"pr_number must be a positive int, got {pr_number!r}")
+        self.budget_skipped_prs.append(pr_number)
 
     def add_seconds(self, seconds: float) -> None:
         """Charge wall-clock the walk consumed. Pre: a finite, non-negative span."""
@@ -533,6 +547,7 @@ class CheckRetrievalProfile:
             "run_walks": len(self.run_pages),
             "suite_walks_at_cap": sum(1 for n in self.suite_pages.values() if n >= MAX_CHECK_SUITE_PAGES),
             "run_walks_at_cap": sum(1 for n in self.run_pages.values() if n >= MAX_CHECK_RUN_PAGES),
+            "budget_skipped_prs": sorted(set(self.budget_skipped_prs)),
         }
 
 
@@ -548,35 +563,34 @@ def enrich_open_pr_nodes(
     fetch_checks: Callable[[int], Sequence[Mapping[str, Any]]],
     fetch_suite_page: Callable[[str, str], Mapping[str, Any]],
     fetch_run_page: Callable[[str, str], Mapping[str, Any]] | None = None,
-    check_page_budget: Any | None = None,
+    check_page_budget: CheckPageBudget | None = None,
     max_run_pages_per_pr: int | None = None,
     max_suite_pages_per_pr: int | None = None,
+    on_budget_skip: Callable[[int], None] | None = None,
 ) -> list[Any]:
     """Attach per-PR removal checks and follow every check page before eligibility.
 
     Pre: ``fetch_checks(pr_number)`` returns removal events for that PR.
     ``fetch_suite_page(oid, cursor)`` returns one later check-suite page.
     ``fetch_run_page(suite_id, cursor)``, when given, returns one later check-run
-    page of that suite (#4817). ``check_page_budget`` (a
-    :class:`~coordination.merge_shepherd_scan_budget.CheckPageBudget`)
-    caps total enrichment pages for the scan; the per-PR caps bound one
-    PR's share. All three are optional so existing callers keep the
-    per-suite caps alone (#4251).
+    page of that suite (#4817). ``check_page_budget`` caps total enrichment
+    pages for the scan; the per-PR caps bound one PR's share. All three are
+    optional so existing callers keep the per-suite caps alone (#4251).
     Post: a PR with no queue removal is unchanged. A removal's unread suite or
     run page stays ``hasNextPage`` so eligibility fails closed. A spent
-    budget issues no further page requests.
+    budget issues no further page requests and notifies ``on_budget_skip``.
     """
-    from coordination.merge_shepherd_scan_budget import (  # noqa: PLC0415
-        DEFAULT_CHECK_PAGES_PER_PR,
-        CheckPageBudget,
-    )
 
-    def admit(per_pr: Any, kind: str) -> bool:
+    def admit(per_pr: CheckPageBudget, pr_number: int, kind: str) -> bool:
         total_run_spent = check_page_budget is not None and check_page_budget.run_exhausted
         total_suite_spent = check_page_budget is not None and check_page_budget.suite_exhausted
         if kind == "run" and (per_pr.run_exhausted or total_run_spent):
+            if on_budget_skip is not None:
+                on_budget_skip(pr_number)
             return False
         if kind == "suite" and (per_pr.suite_exhausted or total_suite_spent):
+            if on_budget_skip is not None:
+                on_budget_skip(pr_number)
             return False
         if kind == "run":
             per_pr.admit_run()
@@ -596,20 +610,21 @@ def enrich_open_pr_nodes(
         bounded = (
             check_page_budget is not None or max_run_pages_per_pr is not None or max_suite_pages_per_pr is not None
         )
-        per_pr_default = DEFAULT_CHECK_PAGES_PER_PR if bounded else 10**9
+        per_pr_default = DEFAULT_CHECK_PAGES_PER_PR if bounded else None
         per_pr = CheckPageBudget(
             max_run_pages=max_run_pages_per_pr if max_run_pages_per_pr is not None else per_pr_default,
             max_suite_pages=max_suite_pages_per_pr if max_suite_pages_per_pr is not None else per_pr_default,
         )
-        merged = attach_removal_checks(node, fetch_checks(int(node["number"])))
+        pr_number = int(node["number"])
+        merged = attach_removal_checks(node, fetch_checks(pr_number))
         timeline = dict(merged.get("timelineItems") or {})
         events: list[Any] = []
 
-        def admit_suite_page(bound: Any = per_pr) -> bool:
-            return admit(bound, "suite")
+        def admit_suite_page(bound: CheckPageBudget = per_pr, num: int = pr_number) -> bool:
+            return admit(bound, num, "suite")
 
-        def admit_run_page(bound: Any = per_pr) -> bool:
-            return admit(bound, "run")
+        def admit_run_page(bound: CheckPageBudget = per_pr, num: int = pr_number) -> bool:
+            return admit(bound, num, "run")
 
         for event in timeline.get("nodes") or []:
             if isinstance(event, Mapping):
@@ -1741,9 +1756,12 @@ def run_merge_shepherd_pass(
                 summary.scan_ledger.append(scan_row(full, SCAN_UNREADABLE_ACCESS, scanned_at, reason))
             else:
                 summary.errors.append(f"{full}: {exc}")
-                summary.scan_ledger.append(
-                    scan_row(full, SCAN_FETCH_ERROR, scanned_at, _first_fetch_error_line(message))
+                outcome = (
+                    SCAN_BUDGET_EXHAUSTED
+                    if ("open_prs_scan_budget_exhausted" in message or "open_prs_pagination_exceeded_pages" in message)
+                    else SCAN_FETCH_ERROR
                 )
+                summary.scan_ledger.append(scan_row(full, outcome, scanned_at, _first_fetch_error_line(message)))
             continue
         incomplete_reads = payload.get("incomplete_pr_reads")
         if incomplete_reads:

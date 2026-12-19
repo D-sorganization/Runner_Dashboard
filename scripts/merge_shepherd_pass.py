@@ -22,6 +22,7 @@ _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
+from coordination import merge_shepherd_scan_budget as _scan_budget  # noqa: E402
 from coordination.merge_shepherd_admission import (  # noqa: E402
     admission_progress,
     admission_state_path,
@@ -71,9 +72,6 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     utc_stamp,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
-    DEFAULT_CHECK_PAGES_PER_PR,
-    DEFAULT_SCAN_MAX_PAGES,
-    DEFAULT_SCAN_MAX_PRS,
     CheckPageBudget,
     ScanBudgetState,
     sort_oldest_first,
@@ -372,8 +370,8 @@ def _read_open_pr_pages(
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
     sleep: Callable[[float], None] = time.sleep,
     ladder: Sequence[int] = OPEN_PR_PAGE_LADDER,
-    scan_max_pages: int = DEFAULT_SCAN_MAX_PAGES,
-    scan_max_prs: int = DEFAULT_SCAN_MAX_PRS,
+    scan_max_pages: int | None = None,
+    scan_max_prs: int | None = None,
 ) -> tuple[list[Mapping[str, Any]], Mapping[str, Any]]:
     """Walk a repo's open-PR connection, slimming the page when GitHub still objects.
 
@@ -386,7 +384,8 @@ def _read_open_pr_pages(
     A ``Resource limits`` answer re-reads the *same* cursor with a smaller page (#4796), so
     no PR is skipped, and the slimmer size then sticks for the rest of the walk. An
     exhausted ladder, a lost cursor or a walk past the cap raises: the repo keeps its
-    ``fetch_error`` scan-ledger row instead of planning arms on half a snapshot.
+    ``scan_budget_exhausted`` or ``fetch_error`` scan-ledger row instead of planning
+    arms on half a snapshot.
     Spending the scan budget — including a mid-page truncation on the
     final page — raises ``open_prs_scan_budget_exhausted`` before any
     page is returned, so no eligibility decision uses partial data.
@@ -395,12 +394,15 @@ def _read_open_pr_pages(
     """
     if not ladder:
         raise ValueError("ladder must name at least one page size")
-    state = ScanBudgetState(max_pages=scan_max_pages, max_prs=scan_max_prs)
+    state = ScanBudgetState(
+        max_pages=_scan_budget.scan_max_pages() if scan_max_pages is None else scan_max_pages,
+        max_prs=_scan_budget.scan_max_prs() if scan_max_prs is None else scan_max_prs,
+    )
     pages: list[Mapping[str, Any]] = []
     first_repo: Mapping[str, Any] = {}
     page_size = ladder[0]
     after: str | None = None
-    for _request in range(max(1, state.max_pages * len(ladder))):
+    for _request in range(max(1, state.max_pages + len(ladder) - 1)):
         query = open_pr_page_query(page_size) if pages else open_pr_snapshot_query(page_size)
         try:
             repo = _repository(
@@ -457,8 +459,8 @@ def _graphql(
     backoff_sec: float = DEFAULT_FETCH_BACKOFF_SEC,
     sleep: Callable[[float], None] = time.sleep,
     page_sizes: Sequence[int] = OPEN_PR_PAGE_LADDER,
-    scan_max_pages: int = DEFAULT_SCAN_MAX_PAGES,
-    scan_max_prs: int = DEFAULT_SCAN_MAX_PRS,
+    scan_max_pages: int | None = None,
+    scan_max_prs: int | None = None,
     profile: CheckRetrievalProfile | None = None,
     clock: Callable[[], float] = time.monotonic,
 ) -> Mapping[str, Any]:
@@ -581,18 +583,23 @@ def _graphql(
         if isinstance(node, Mapping)
     ]
     started = clock()
+    per_pr_cap = _scan_budget.check_pages_per_pr()
     refreshed["nodes"] = enrich_open_pr_nodes(
         completed,
         fetch_checks=fetch_checks,
         fetch_suite_page=fetch_suite_page,
         fetch_run_page=fetch_run_page,
-        check_page_budget=CheckPageBudget(),
-        max_run_pages_per_pr=DEFAULT_CHECK_PAGES_PER_PR,
-        max_suite_pages_per_pr=DEFAULT_CHECK_PAGES_PER_PR,
+        check_page_budget=CheckPageBudget(
+            max_run_pages=_scan_budget.check_run_pages_per_scan(),
+            max_suite_pages=_scan_budget.check_suite_pages_per_scan(),
+        ),
+        max_run_pages_per_pr=per_pr_cap,
+        max_suite_pages_per_pr=per_pr_cap,
+        on_budget_skip=ledger.record_budget_skip,
     )
     ledger.add_seconds(clock() - started)
     report = ledger.as_dict()
-    if report["suite_walks_at_cap"] or report["run_walks_at_cap"]:
+    if report["suite_walks_at_cap"] or report["run_walks_at_cap"] or report["budget_skipped_prs"]:
         log.warning(
             "merge shepherd %s/%s check paging stopped at its page cap: %s",
             owner,

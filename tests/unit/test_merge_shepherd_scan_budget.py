@@ -23,11 +23,16 @@ for _sub in ("backend", "scripts"):
 
 import merge_shepherd_pass as msp  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
+    COVERAGE_PARTIAL,
     OPEN_PR_PAGE_SIZE,
+    CheckRetrievalProfile,
+    PassConfig,
     enrich_open_pr_nodes,  # noqa: E402
     graphql_nodes,
     open_pr_page_query,
     open_pr_snapshot_query,
+    run_merge_shepherd_pass,
+    summary_to_json,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
     DEFAULT_CHECK_RUN_PAGES_PER_SCAN,
@@ -36,6 +41,11 @@ from coordination.merge_shepherd_scan_budget import (  # noqa: E402
     DEFAULT_SCAN_MAX_PRS,
     CheckPageBudget,
     ScanBudgetState,
+    check_pages_per_pr,
+    check_run_pages_per_scan,
+    check_suite_pages_per_scan,
+    scan_max_pages,
+    scan_max_prs,
     sort_oldest_first,
 )
 
@@ -171,28 +181,32 @@ def test_queries_request_oldest_first_order() -> None:
 # ------------------------------------------------------------------ the driver
 
 
-def _stub(responses: dict[tuple[int, str | None], list[Any]]) -> Any:
-    import re
+class _StubRunner:
+    """Callable test stub recording GraphQL page requests without type: ignore."""
 
-    conn = re.compile(r"(?<!armedPullRequests: )pullRequests\(states: OPEN, first: (\d+)")
-    buckets = {k: list(v) for k, v in responses.items()}
-    seen: list[tuple[int, str | None]] = []
+    def __init__(self, responses: dict[tuple[int, str | None], list[Any]]) -> None:
+        import re
 
-    def call(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        self._conn = re.compile(r"(?<!armedPullRequests: )pullRequests\(states: OPEN, first: (\d+)")
+        self._buckets = {k: list(v) for k, v in responses.items()}
+        self.seen: list[tuple[int, str | None]] = []
+
+    def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
         query = next(p[len("query=") :] for p in cmd if p.startswith("query="))
         after = next((p[len("after=") :] for p in cmd if p.startswith("after=")), None)
-        size = int(conn.findall(query)[0])
-        seen.append((size, after))
-        rows = buckets.get((size, after))
+        size = int(self._conn.findall(query)[0])
+        self.seen.append((size, after))
+        rows = self._buckets.get((size, after))
         if not rows:
-            raise AssertionError(f"unexpected gh request first={size} after={after!r}; seen={seen}")
+            raise AssertionError(f"unexpected gh request first={size} after={after!r}; seen={self.seen}")
         outcome = rows.pop(0) if len(rows) > 1 else rows[0]
         if isinstance(outcome, str):
             return subprocess.CompletedProcess(cmd, 1, "", outcome)
         return subprocess.CompletedProcess(cmd, 0, json.dumps(outcome), "")
 
-    call.seen = seen  # type: ignore[attr-defined]
-    return call
+
+def _stub(responses: dict[tuple[int, str | None], list[Any]]) -> _StubRunner:
+    return _StubRunner(responses)
 
 
 def _page(prs: list[dict[str, Any]], *, has_next: bool, cursor: str | None) -> dict[str, Any]:
@@ -398,3 +412,116 @@ def test_check_page_per_pr_cap_bounds_a_single_pr() -> None:
     )
     assert len(calls) == 1
     assert _enriched_runs(enriched[0]) == (40, True)
+
+
+def test_defaults_cover_main_ceiling_and_support_env_overrides(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert DEFAULT_SCAN_MAX_PRS >= DEFAULT_SCAN_MAX_PAGES * OPEN_PR_PAGE_SIZE
+    assert scan_max_pages() == DEFAULT_SCAN_MAX_PAGES
+    assert scan_max_prs() == DEFAULT_SCAN_MAX_PRS
+    assert check_run_pages_per_scan() == DEFAULT_CHECK_RUN_PAGES_PER_SCAN
+    assert check_suite_pages_per_scan() == DEFAULT_CHECK_SUITE_PAGES_PER_SCAN
+    assert check_pages_per_pr() > 0
+
+    monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PAGES", "12")
+    monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PRS", "250")
+    monkeypatch.setenv("MERGE_SHEPHERD_CHECK_RUN_PAGES_PER_SCAN", "30")
+    monkeypatch.setenv("MERGE_SHEPHERD_CHECK_SUITE_PAGES_PER_SCAN", "40")
+    monkeypatch.setenv("MERGE_SHEPHERD_CHECK_PAGES_PER_PR", "5")
+    assert scan_max_pages() == 12
+    assert scan_max_prs() == 250
+    assert check_run_pages_per_scan() == 30
+    assert check_suite_pages_per_scan() == 40
+    assert check_pages_per_pr() == 5
+
+    monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PRS", "0")
+    with pytest.raises(ValueError):
+        scan_max_prs()
+
+
+def test_admit_page_ignores_null_nodes_without_reporting_exhaustion() -> None:
+    state = ScanBudgetState(max_pages=5, max_prs=10)
+    raw_nodes: list[Any] = [{"number": 1}, None, {"number": 2}]
+    admitted = state.admit_page(raw_nodes, end_cursor="c1", has_next=False)
+    assert [n["number"] for n in admitted] == [1, 2]
+    assert state.prs_seen == 2
+    assert state.exhausted is False
+
+
+def test_check_page_budget_allows_none_for_unbounded_per_pr() -> None:
+    budget = CheckPageBudget(max_run_pages=None, max_suite_pages=None)
+    assert budget.run_exhausted is False
+    assert budget.suite_exhausted is False
+    for _ in range(5):
+        assert budget.admit_run() is True
+        assert budget.admit_suite() is True
+
+
+def test_read_open_pr_pages_uses_tight_request_bound() -> None:
+    stub = _stub(
+        {
+            (25, None): ["Resource limits for this query exceeded"],
+            (10, None): ["Resource limits for this query exceeded"],
+            (5, None): [_snapshot(_prs(1, 5), has_next=True, cursor="c1")],
+            (5, "c1"): [_page_payload(_prs(6, 5), has_next=True, cursor="c2")],
+        }
+    )
+    # max_pages=2, ladder len=3 -> tight bound is 2 + 3 - 1 = 4 requests (not 2 * 3 = 6).
+    with pytest.raises(OSError, match="open_prs_pagination_exceeded_pages"):
+        msp._read_open_pr_pages("D-sorganization", "Runner_Dashboard", runner=stub, attempts=1, scan_max_pages=2)
+    assert len(stub.seen) == 4
+
+
+def test_enrich_records_budget_skipped_prs_in_check_retrieval_ledger() -> None:
+    calls: list[tuple[str, str]] = []
+    profile = CheckRetrievalProfile()
+    nodes = [_removal_node(1), _removal_node(2)]
+    enrich_open_pr_nodes(
+        nodes,
+        fetch_checks=lambda pr: [],
+        fetch_suite_page=lambda oid, cur: {},
+        fetch_run_page=_run_page_fetcher(calls),
+        check_page_budget=CheckPageBudget(max_run_pages=2, max_suite_pages=2),
+        max_run_pages_per_pr=10,
+        max_suite_pages_per_pr=10,
+        on_budget_skip=profile.record_budget_skip,
+    )
+    report = profile.as_dict()
+    assert report["budget_skipped_prs"] == [2]
+
+
+def test_scan_budget_exhausted_records_distinct_ledger_outcome_and_partial_coverage(tmp_path: Path) -> None:
+    from coordination.merge_shepherd_pass import SCAN_BUDGET_EXHAUSTED
+
+    def fetch(owner: str, repo: str) -> dict[str, Any]:
+        if repo == "UpstreamDrift":
+            raise OSError("open_prs_scan_budget_exhausted:pages=20:prs=500")
+        return {
+            "repository": {
+                "mergeQueue": {"entries": {"totalCount": 0}},
+                "armedPullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                "pullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+            }
+        }
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(live=False, dry_run=True, repo_root=tmp_path, fetch_attempts=1),
+        fetch_graphql=fetch,
+    )
+    rows = {row["repo"]: row for row in summary.scan_ledger}
+    assert rows["D-sorganization/UpstreamDrift"]["outcome"] == SCAN_BUDGET_EXHAUSTED
+    assert "open_prs_scan_budget_exhausted" in rows["D-sorganization/UpstreamDrift"]["reason"]
+    assert summary_to_json(summary)["coverage_status"] == COVERAGE_PARTIAL
+
+
+def test_system_utils_net_io_counters_none_reports_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+
+    import system_utils
+
+    monkeypatch.setattr(system_utils.psutil, "net_io_counters", lambda: None)
+
+    metrics = asyncio.run(system_utils.get_system_metrics_snapshot())
+    assert metrics["network"]["bytes_sent"] is None
+    assert metrics["network"]["bytes_recv"] is None
+    assert metrics["network"]["packets_sent"] is None
+    assert metrics["network"]["packets_recv"] is None

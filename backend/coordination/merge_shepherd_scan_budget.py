@@ -29,16 +29,18 @@ instead of the repo scan dying on its time window.
 
 from __future__ import annotations
 
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 #: Successful pages one repo scan may read. At the default page size this
-#: still covers the fleet's largest backlog; the PR cap below binds first.
+#: covers 20 * 25 = 500 open PRs, matching main's pre-budget ceiling.
 DEFAULT_SCAN_MAX_PAGES = 20
-#: PR nodes one repo scan may examine per run. 100 covers UpstreamDrift's
-#: 61-PR backlog with headroom while bounding per-PR enrichment work.
-DEFAULT_SCAN_MAX_PRS = 100
+#: PR nodes one repo scan may examine per run. 500 matches main's
+#: OPEN_PR_MAX_PAGES (20) * OPEN_PR_PAGE_SIZE (25) ceiling so no repo
+#: regresses below main's capacity while cursor persistence is separate.
+DEFAULT_SCAN_MAX_PRS = 500
 
 #: Extra check-run pages one repo scan may issue across all PRs. Sized so
 #: the representative workload (a dozen merge-group suites needing two
@@ -56,6 +58,43 @@ def _check_cap(name: str, value: Any) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
     return value
+
+
+def _env_positive_int(env_name: str, default: int) -> int:
+    """Read a positive-int override from ``os.environ`` or return ``default``."""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{env_name} must be a positive int, got {raw!r}") from exc
+    return _check_cap(env_name, parsed)
+
+
+def scan_max_pages() -> int:
+    """Return the configured per-repo open-PR page cap."""
+    return _env_positive_int("MERGE_SHEPHERD_SCAN_MAX_PAGES", DEFAULT_SCAN_MAX_PAGES)
+
+
+def scan_max_prs() -> int:
+    """Return the configured per-repo open-PR node cap."""
+    return _env_positive_int("MERGE_SHEPHERD_SCAN_MAX_PRS", DEFAULT_SCAN_MAX_PRS)
+
+
+def check_run_pages_per_scan() -> int:
+    """Return the configured per-scan check-run page cap."""
+    return _env_positive_int("MERGE_SHEPHERD_CHECK_RUN_PAGES_PER_SCAN", DEFAULT_CHECK_RUN_PAGES_PER_SCAN)
+
+
+def check_suite_pages_per_scan() -> int:
+    """Return the configured per-scan check-suite page cap."""
+    return _env_positive_int("MERGE_SHEPHERD_CHECK_SUITE_PAGES_PER_SCAN", DEFAULT_CHECK_SUITE_PAGES_PER_SCAN)
+
+
+def check_pages_per_pr() -> int:
+    """Return the configured per-PR check-page cap."""
+    return _env_positive_int("MERGE_SHEPHERD_CHECK_PAGES_PER_PR", DEFAULT_CHECK_PAGES_PER_PR)
 
 
 @dataclass
@@ -101,19 +140,21 @@ class ScanBudgetState:
 
         Pre: ``nodes`` are one connection page in scan order;
         ``node_cursors``, when given, parallels ``nodes`` (edge cursor per
-        node). Post: at most the remaining PR budget is returned; when the
-        budget stops the scan — mid-page truncation on any page, or a cap
-        spent with ``has_next`` still true — ``exhausted`` is set and the
+        node). Post: at most the remaining PR budget is returned; non-Mapping
+        (null) connection nodes are ignored without triggering truncation;
+        when the budget stops the scan — mid-page truncation on any page, or a
+        cap spent with ``has_next`` still true — ``exhausted`` is set and the
         resume cursor names the last admitted node.
         """
         if node_cursors is not None and len(node_cursors) != len(nodes):
             raise ValueError("node_cursors must parallel nodes")
         remaining = max(0, self.max_prs - self.prs_seen)
-        admitted_positions = [i for i, node in enumerate(nodes[:remaining]) if isinstance(node, Mapping)]
+        mapping_positions = [i for i, node in enumerate(nodes) if isinstance(node, Mapping)]
+        admitted_positions = mapping_positions[:remaining]
         admitted = [nodes[i] for i in admitted_positions]
         self.pages_read += 1
         self.prs_seen += len(admitted)
-        truncated = len(admitted) < len(nodes)
+        truncated = len(admitted) < len(mapping_positions)
         if truncated or (has_next and (self.pages_read >= self.max_pages or self.prs_seen >= self.max_prs)):
             self.exhausted = True
             if truncated and admitted_positions and node_cursors is not None:
@@ -134,31 +175,33 @@ class ScanBudgetState:
 class CheckPageBudget:
     """Total check-suite/run enrichment pages one repo scan (or PR) may issue.
 
-    Pre: both caps are positive ints. Post: :meth:`admit_run` /
-    :meth:`admit_suite` charge one page and return True while budget
-    remains; once spent they return False and charge nothing, so the
-    caller stops paging and leaves the connection truncated
+    Pre: both caps are positive ints or ``None`` (unbounded). Post:
+    :meth:`admit_run` / :meth:`admit_suite` charge one page and return True
+    while budget remains; once spent they return False and charge nothing,
+    so the caller stops paging and leaves the connection truncated
     (fail-closed for that PR, never a repo-wide time-window death).
     """
 
-    max_run_pages: int = DEFAULT_CHECK_RUN_PAGES_PER_SCAN
-    max_suite_pages: int = DEFAULT_CHECK_SUITE_PAGES_PER_SCAN
+    max_run_pages: int | None = DEFAULT_CHECK_RUN_PAGES_PER_SCAN
+    max_suite_pages: int | None = DEFAULT_CHECK_SUITE_PAGES_PER_SCAN
     run_pages_used: int = 0
     suite_pages_used: int = 0
 
     def __post_init__(self) -> None:
-        self.max_run_pages = _check_cap("max_run_pages", self.max_run_pages)
-        self.max_suite_pages = _check_cap("max_suite_pages", self.max_suite_pages)
+        if self.max_run_pages is not None:
+            self.max_run_pages = _check_cap("max_run_pages", self.max_run_pages)
+        if self.max_suite_pages is not None:
+            self.max_suite_pages = _check_cap("max_suite_pages", self.max_suite_pages)
         if self.run_pages_used < 0 or self.suite_pages_used < 0:
             raise ValueError("check page counters must be >= 0")
 
     @property
     def run_exhausted(self) -> bool:
-        return self.run_pages_used >= self.max_run_pages
+        return self.max_run_pages is not None and self.run_pages_used >= self.max_run_pages
 
     @property
     def suite_exhausted(self) -> bool:
-        return self.suite_pages_used >= self.max_suite_pages
+        return self.max_suite_pages is not None and self.suite_pages_used >= self.max_suite_pages
 
     def admit_run(self) -> bool:
         """Charge one check-run page. Post: False with no charge when spent."""
