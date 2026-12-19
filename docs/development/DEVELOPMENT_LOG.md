@@ -23,6 +23,19 @@ reachable from any live state and `abandoned` from `parked`.
 
 ## Active
 
+### DL-#5179 — PR Closes-link parser (report-only slice)
+
+- **State:** in_progress
+- **Owner:** muse-impl-runner_dashboard-5179
+- **Issue:** #5179
+- **Branch:** `feat/runner_dashboard-5179-slice-2814`
+- **PR:** not created at commit time
+- **Paths:** `scripts/check_pr_closes_link.py`, `tests/test_pr_closes_link.py`
+- **Started:** 2026-12-19
+- **Last verified:** 2026-12-19 @ SELF; pytest/ruff/mypy on touched files passed locally.
+- **Summary:** Single DbC parser for the Closes-link rule (feat/fix gating, exempt prefixes, closes-waiver, bot and merge_group pass); RM reusable pin bump deferred until Repository_Management#3281 gains the check.
+- **Next step:** Open the slice PR and watch CI.
+
 ### DL-#2022 — Fleet hub on hub-a, node-c node, Codex default model
 
 - **State:** in_review

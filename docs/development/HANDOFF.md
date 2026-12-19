@@ -1,4 +1,15 @@
-# Current handoff — quoted PASS and foreign-pin dequeue hold (#4904)
+# Current handoff — PR Closes-link parser slice (#5179)
+
+- **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261219-000128-ff19`.
+- **Branch / commit / PR:** `feat/runner_dashboard-5179-slice-2814`, commit SELF, PR not created at commit time.
+- **Governing issue:** #5179 (slice 2814). Closes-link rule for feat:/fix: PRs, report-only rollout.
+- **Completed:** `scripts/check_pr_closes_link.py` DbC parser (rejects bool/None/non-str/non-iterable labels, CRLF bodies, closing synonyms, org-qualified targets, exempt prefixes, closes-waiver, bot authors, merge_group no-op) plus CLI with `--report-only`; `tests/test_pr_closes_link.py` including forged-pass recomputation and workflow trigger exclusion of merge_group. Existing RM reusable caller in `.github/workflows/pr-body-lint.yml` left unchanged: RM#3281 reusable has no closes check yet (blob 2babaf2), so the pin bump is deferred.
+- **Files:** `scripts/check_pr_closes_link.py`, `tests/test_pr_closes_link.py`, `docs/development/DEVELOPMENT_LOG.md` (DL-#5179), this handoff.
+- **Validation:** RED first (ModuleNotFoundError), then `pytest tests/test_pr_closes_link.py -q` passed; `ruff check`, `ruff format --check`, `mypy scripts/check_pr_closes_link.py` passed on touched files. Gemini spec path `runner_dashboard_5179_slice_2814\output.md` did not exist on this host; slice follows the live #5179 body.
+- **Blockers:** none known. Do not touch #2657/#2880 or held PRs.
+- **Next step:** Push branch, open one non-draft PR with `Refs #5179`, watch CI, then remove this worktree.
+
+## Prior handoff — quoted PASS and foreign-pin dequeue hold (#4904)
 
 - **Repository / worktree:** Runner_Dashboard, `C:\Users\diete\Repositories\Runner_Dashboard-worktrees\grok-rd-4904`.
 - **Branch / commit / PR:** `claude/rd-shepherd-bot-suffix-pass-dequeue`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/4904 (open). Not armed.

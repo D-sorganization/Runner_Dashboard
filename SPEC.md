@@ -11,6 +11,7 @@
 
 | Date | PR / Issue | Summary |
 | --- | --- | --- |
+| 2026-12-19 | #5179 | Report-only Closes-link parser in scripts/check_pr_closes_link.py (DbC: feat/fix gating, exempt prefixes, closes-waiver, bot/merge_group pass) with tests; RM reusable pin bump deferred until RM#3281 lands the check. |
 | 2026-10-21 | #2022 | hub-a is the fleet hub in `machine_registry.yml`; spokes derive `HUB_URL` and local `MACHINE_ROLE` from the registry (env override only) with dual-hub startup guard; node-c registered; Codex default model `gpt-6-luna` in `config/staff_provider_defaults.json` passed explicitly on `codex exec`; unsupported ChatGPT-account models classify as `config`. |
 | 2026-10-04 | #1900 | Read-only `fleetctl doctor` (step 1 of BR-09): DNS/TLS, token validity, scopes, schema-version compatibility and briefing freshness checks as pure functions in `clients/fleet/fleet_client.py`; Barb round-trip only behind `--with-roundtrip`. |
 | 2026-10-04 | #1338 | Mobile Maxwell page drops its own chat and links to the Staff Console (last SC-G6 slice). |
