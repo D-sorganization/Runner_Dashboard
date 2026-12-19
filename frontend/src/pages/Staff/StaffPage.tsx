@@ -131,8 +131,9 @@ export function StaffPage({ routeThreadId, onThreadSelected }: StaffPageProps = 
   } = useStaffRoster();
   const rosterError = rosterErr ? errorMessage(rosterErr) : null;
   // Read-only Barb authority status (#5172, RM#2818): StaffPage forwards
-  // the parsed status to the banner without inspecting nested fields.
-  const { status: barbStatus } = useBarbStatus();
+  // the parsed status and fetch/parse error to the banner without inspecting
+  // nested fields.
+  const { status: barbStatus, error: barbError } = useBarbStatus();
   const [initialPrefill] = useState<Partial<WorkRequest> | null>(
     prefillFromUrl,
   );
@@ -191,7 +192,7 @@ export function StaffPage({ routeThreadId, onThreadSelected }: StaffPageProps = 
 
   return (
     <div className="staff">
-      <BarbAuthorityBanner status={barbStatus} />
+      <BarbAuthorityBanner status={barbStatus} error={barbError} />
       <SubTabs
         tabs={SECTION_TABS}
         activeKey={section}

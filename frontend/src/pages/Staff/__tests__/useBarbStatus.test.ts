@@ -213,7 +213,17 @@ describe("useBarbStatus (read-only GET, abort lifecycle, fail-safe)", () => {
     expect(signals[1].aborted).toBe(false);
   });
 
-  it.each([0, -5, 500, Number.NaN, Number.POSITIVE_INFINITY])(
+  it.each([
+    0,
+    -5,
+    500,
+    Number.NaN,
+    Number.POSITIVE_INFINITY,
+    Number.NEGATIVE_INFINITY,
+    true as unknown as number,
+    false as unknown as number,
+    "5000" as unknown as number,
+  ])(
     "disables polling for invalid pollIntervalMs %s (no tight timer loop)",
     async (pollIntervalMs) => {
       vi.useFakeTimers();

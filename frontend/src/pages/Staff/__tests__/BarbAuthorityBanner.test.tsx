@@ -95,4 +95,27 @@ describe("BarbAuthorityBanner (#5172)", () => {
     expect(css).toMatch(/\.barb-authority-banner\b/);
     expect(css).toMatch(/var\(--status-warning-bg\)/);
   });
+
+  it("is shown with unavailable message when status is null and error is set", () => {
+    render(
+      <BarbAuthorityBanner
+        status={null}
+        error="Barb status request failed (503)"
+      />,
+    );
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveClass("barb-authority-banner");
+    expect(alert).toHaveTextContent(/unavailable/i);
+    expect(alert).toHaveTextContent(/503/);
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it.each([null, undefined, "", "   ", true as unknown as string])(
+    "stays hidden when status is null and error is blank or non-string (%s)",
+    (error) => {
+      render(<BarbAuthorityBanner status={null} error={error} />);
+      expect(screen.queryByRole("alert")).toBeNull();
+    },
+  );
 });
