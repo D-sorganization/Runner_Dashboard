@@ -235,10 +235,12 @@ def _run_windows_powershell(
     (validated; invalid values fall back to ``DEFAULT_POWERSHELL_TIMEOUT_S``,
     env ``RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S`` when no arg is given).
 
-    If a pass over the candidates times out, exactly one retry pass runs when
-    budget remains (#5181: a loaded host often answers on the second try).
-    Timeouts/failures are counted in ``get_powershell_diagnostics()``; on
-    total failure this returns ``None`` rather than raising or hanging.
+    If a pass over the candidates times out and ``deadline`` is set with budget
+    remaining, one retry pass runs (#5181: a loaded host often answers on the
+    second try). Without a ``deadline``, no retry runs so blocking time is not
+    multiplied. Timeouts/failures are counted in
+    ``get_powershell_diagnostics()``; on total failure this returns ``None``
+    rather than raising or hanging.
     """
     if not isinstance(command, str) or not command.strip():
         return None
@@ -286,9 +288,9 @@ def _run_windows_powershell(
                 continue
             except (OSError, subprocess.SubprocessError):
                 continue
-        if not timed_out:
+        if not timed_out or deadline is None:
             break
-        if deadline is not None and deadline - time.monotonic() <= 0:
+        if deadline - time.monotonic() <= 0:
             break
     if attempted:
         _record_powershell_event("failure_count")
@@ -520,7 +522,8 @@ try:
     if "microsoft-standard" in platform.uname().release.lower():
         data = _run_windows_powershell_json(
             "[pscustomobject]@{ total = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory } "
-            "| ConvertTo-Json -Compress"
+            "| ConvertTo-Json -Compress",
+            deadline=time.monotonic() + DEFAULT_POWERSHELL_TIMEOUT_S,
         )
         if data and isinstance(data, dict) and "total" in data:
             HOST_MEMORY_GB = round(int(data["total"]) / (1024**3), 1)

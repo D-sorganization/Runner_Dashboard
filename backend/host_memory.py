@@ -13,6 +13,7 @@ import math
 import os
 import re
 import subprocess
+import time
 from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,7 +147,8 @@ def _commit_limit_free_gb() -> tuple[float, float] | None:
 
     data = _run_windows_powershell_json(
         "$o = Get-CimInstance Win32_OperatingSystem; [pscustomobject]@{ limit = $o.TotalVirtualMemorySize; "
-        "free = $o.FreeVirtualMemory } | ConvertTo-Json -Compress"
+        "free = $o.FreeVirtualMemory } | ConvertTo-Json -Compress",
+        deadline=time.monotonic() + 10.0,
     )
     if not isinstance(data, dict):
         return None

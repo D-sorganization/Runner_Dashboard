@@ -459,7 +459,7 @@ def test_powershell_timeout_retries_once_and_counts(monkeypatch) -> None:
 
     _mock_wsl_powershell(monkeypatch, flaky)
     before = system_utils.get_powershell_diagnostics()["timeout_count"]
-    assert system_utils._run_windows_powershell("x", timeout_s=1.0) == "ok"
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, timeout_s=1.0) == "ok"
     assert calls["n"] == 2
     assert system_utils.get_powershell_diagnostics()["timeout_count"] == before + 1
 
@@ -474,7 +474,7 @@ def test_powershell_all_timeouts_return_none_and_count(monkeypatch) -> None:
 
     _mock_wsl_powershell(monkeypatch, always_timeout)
     before = system_utils.get_powershell_diagnostics()
-    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, timeout_s=1.0) is None
     assert calls["n"] == 2  # initial attempt + exactly one retry
     after = system_utils.get_powershell_diagnostics()
     assert after["timeout_count"] == before["timeout_count"] + 2
@@ -496,6 +496,47 @@ def test_powershell_oserror_failure_no_retry(monkeypatch) -> None:
     after = system_utils.get_powershell_diagnostics()
     assert after["failure_count"] == before["failure_count"] + 1
     assert after["timeout_count"] == before["timeout_count"]
+
+
+def test_powershell_no_deadline_two_candidates_bounded_budget(monkeypatch) -> None:
+    """#5184: without a deadline, two candidates must not retry and double the budget."""
+    timeouts: list[float] = []
+
+    def always_timeout(args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps1.exe", "ps2.exe"])
+    monkeypatch.setattr(system_utils.subprocess, "run", always_timeout)
+
+    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert len(timeouts) == 2
+    assert sum(timeouts) <= 2.0
+
+
+def test_commit_limit_free_gb_passes_deadline(monkeypatch) -> None:
+    """#5184: _commit_limit_free_gb must bound its PowerShell probe with a deadline."""
+    import host_memory
+
+    seen_deadlines: list[float | None] = []
+
+    def fake_ps_json(command: str, *, deadline: float | None = None, timeout_s: float | None = None):
+        seen_deadlines.append(deadline)
+        return {"limit": 1024**2 * 16, "free": 1024**2 * 8}
+
+    monkeypatch.setattr(host_memory.os, "name", "posix")
+    monkeypatch.setattr(system_utils, "_run_windows_powershell_json", fake_ps_json)
+
+    res = host_memory._commit_limit_free_gb()
+    assert res == (16.0, 8.0)
+    assert len(seen_deadlines) == 1
+    assert seen_deadlines[0] is not None
+    assert seen_deadlines[0] > 0
 
 
 def test_host_snapshot_caches_within_ttl(monkeypatch) -> None:
