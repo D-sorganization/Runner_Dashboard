@@ -68,7 +68,7 @@ def _validated_label_names(record: dict[str, Any], *, kind: str) -> list[str]:
             raise TypeError(f"{kind} label must be a string, got bool")
         if isinstance(label, dict):
             name = label.get("name")
-            if not isinstance(name, str) or isinstance(name, bool):
+            if not isinstance(name, str):
                 raise TypeError(f"{kind} label dict must carry a string name")
             names.append(name)
         elif isinstance(label, str):
@@ -129,27 +129,27 @@ def assess_public_heavy_provisioning(
     }
 
 
-def policy_provisioning_snapshot(runners: list[dict[str, Any]]) -> dict[str, Any]:
-    """Cross-check documented public-heavy label demand vs online runner inventory."""
+def policy_provisioning_snapshot(
+    runners: list[dict[str, Any]],
+    queued_jobs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Cross-check public-heavy demand vs inventory via the single verdict implementation.
+
+    Raises ``TypeError``/``ValueError`` on malformed inventory (see
+    ``assess_public_heavy_provisioning``); callers surface that under their
+    own ``errors`` field instead of failing the whole payload.
+    """
     policy = load_public_heavy_policy()
-    group_label = str(policy.get("group_label") or "")
-    online_with_label = 0
-    if group_label:
-        for runner in runners:
-            if runner.get("status") != "online":
-                continue
-            labels = runner.get("labels", []) or []
-            names = {str(label.get("name") if isinstance(label, dict) else label) for label in labels if label}
-            if group_label in names:
-                online_with_label += 1
+    assessment = assess_public_heavy_provisioning(runners, queued_jobs)
     jobs = policy.get("jobs") if isinstance(policy.get("jobs"), list) else []
     return {
-        "group_label": group_label,
+        "group_label": assessment["group_label"],
         "environment": policy.get("environment"),
         "workflow_jobs": jobs,
-        "online_runners_with_label": online_with_label,
-        "provisioning_verdict": "provisioned" if online_with_label > 0 else "unprovisioned",
-        "meets_issue_criterion": online_with_label > 0,
+        "online_runners_with_label": assessment["online_runners_with_label"],
+        "queued_jobs_requiring_label": assessment["queued_jobs_requiring_label"],
+        "provisioning_verdict": assessment["provisioning_verdict"],
+        "meets_issue_criterion": assessment["meets_issue_criterion"],
         "note": (
             "Jobs listed in config/public_repo_heavy_jobs.json require this label; "
             "zero online runners with the label yields label_mismatch stalls."

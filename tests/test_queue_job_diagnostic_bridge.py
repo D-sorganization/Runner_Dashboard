@@ -123,11 +123,41 @@ def test_assess_rejects_invalid_queued_jobs() -> None:
 
 def test_snapshot_exposes_recomputed_provisioning_verdict() -> None:
     snap = policy_provisioning_snapshot([])
-    assert snap["provisioning_verdict"] == "unprovisioned"
+    assert snap["provisioning_verdict"] == "awaiting_demand"
     assert snap["meets_issue_criterion"] is False
     ready = policy_provisioning_snapshot([{"status": "online", "labels": [{"name": "d-sorg-fleet-public-heavy"}]}])
     assert ready["provisioning_verdict"] == "provisioned"
     assert ready["meets_issue_criterion"] is True
+
+
+def test_snapshot_starved_when_demand_and_no_online_runner() -> None:
+    snap = policy_provisioning_snapshot([], [{"labels": ["d-sorg-fleet-public-heavy"]}])
+    assert snap["provisioning_verdict"] == "starved"
+    assert snap["queued_jobs_requiring_label"] == 1
+    assert snap["online_runners_with_label"] == 0
+    assert snap["meets_issue_criterion"] is False
+
+
+def test_snapshot_ignores_forged_verdict_fields() -> None:
+    snap = policy_provisioning_snapshot(
+        [{"status": "offline", "labels": ["d-sorg-fleet-public-heavy"], "provisioning_verdict": "provisioned"}],
+        [],
+    )
+    assert snap["provisioning_verdict"] == "awaiting_demand"
+    assert snap["online_runners_with_label"] == 0
+
+
+@pytest.mark.parametrize(
+    "runners",
+    [
+        [{"status": "online", "labels": [1]}],
+        [{"status": "online", "labels": "d-sorg-fleet-public-heavy"}],
+        [{"status": 1, "labels": []}],
+    ],
+)
+def test_snapshot_rejects_malformed_runner_inventory(runners: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        policy_provisioning_snapshot(runners)  # type: ignore[arg-type]
 
 
 def test_incomplete_runner_groups_skips_access_check() -> None:
