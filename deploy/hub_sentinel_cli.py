@@ -14,11 +14,14 @@ from __future__ import annotations
 import argparse
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 from hub_sentinel import SentinelEvent, default_state_path, evaluate_probe, load_state, probe_hub, save_state
 from hub_sentinel_alerts import AlertSink, build_sinks_from_env, dispatch
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 
 def run_once(

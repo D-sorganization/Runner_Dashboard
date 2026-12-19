@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -85,7 +84,8 @@ def test_cached_provider_unknown_when_missing(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_fresh_cache_without_windows_reports_degraded_on_wsl(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Failed Windows probe must not surface as status ok with null CPU/RAM (#4309)."""
     monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
@@ -102,8 +102,106 @@ def test_fresh_cache_without_windows_reports_degraded_on_wsl(
     assert view["memory"]["percent"] is None
 
 
+def test_sample_reuses_last_good_windows_marked_stale_on_probe_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: failed/timed-out Windows probe reuses last good sample, marked stale."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    payload = _fresh_payload()
+    payload["sampled_at"] = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    hmc.write_cache_atomic(payload)
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    assert sampled["windows"] is not None
+    assert sampled["windows"]["cpu_percent"] == pytest.approx(61.0)
+    assert sampled["windows"]["memory_percent"] == pytest.approx(83.0)
+    assert sampled["windows"]["stale"] is True
+    assert sampled["windows"]["stale_age_seconds"] >= 290
+    diag = sampled["powershell_diagnostics"]
+    assert diag["windows_stale"] is True
+    assert isinstance(diag["timeout_count"], int)
+
+
+def test_sample_without_last_good_keeps_windows_none_but_surfaces_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: no last-good sample -> windows stays None, diagnostics still present."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    assert sampled["windows"] is None
+    assert sampled["powershell_diagnostics"]["windows_stale"] is True
+    assert isinstance(sampled["powershell_diagnostics"]["timeout_count"], int)
+
+
 def test_scheduler_cache_helpers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
     hmc.write_cache_atomic(_fresh_payload())
     assert hmc.scheduler_cached_disk_free_gb("/mnt/c") == pytest.approx(120.0)
     assert hmc.scheduler_cached_memory_psi_avg60() == pytest.approx(5.0)
+
+
+def test_stale_windows_sample_reports_degraded_gauge_and_skips_host_gpu_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5181: 14-min-old sample + failed probe must report degraded gauge and skip stale host/GPU."""
+    monkeypatch.setattr(hmc, "cache_file_path", lambda: tmp_path / "host_metrics.json")
+    monkeypatch.setattr(hmc, "_expects_windows_host_metrics", lambda: True)
+    payload = _fresh_payload(windows_memory_percent=30.0)
+    payload["windows"]["cpu_percent"] = 12.0
+    payload["windows"]["gpu"] = {"vendor": "nvidia", "utilization_gpu_percent": 15.0}
+    payload["sampled_at"] = (datetime.now(UTC) - timedelta(minutes=14)).isoformat()
+    hmc.write_cache_atomic(payload)
+
+    monkeypatch.setattr(hmc, "_windows_host_probe_json", lambda: None)
+    monkeypatch.setattr(hmc, "_disk_snapshots", lambda: {})
+    sampled = hmc.sample_host_metrics()
+    hmc.write_cache_atomic(sampled)
+
+    result = hmc.read_cache()
+    assert result.is_usable
+    view = hmc.metrics_view_for_gauge(result)
+    assert view is not None
+    assert view["status"] == "degraded"
+    assert view["cpu"]["percent"] is None
+    assert view["memory"]["percent"] is None
+    assert hmc.windows_host_from_cache() is None
+    assert hmc.gpu_from_cache() is None
+
+
+def test_windows_probes_pass_accepted_powershell_timeout_keywords(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5184/#5178: all three Windows probes must call _run_windows_powershell_json with accepted kwargs."""
+    import inspect
+    import subprocess
+
+    import system_utils
+
+    sig = inspect.signature(system_utils._run_windows_powershell_json)
+    real_ps_json = system_utils._run_windows_powershell_json
+    bound_kwargs: list[dict[str, object]] = []
+
+    def spy_ps_json(command: str, **kwargs: object) -> object:
+        sig.bind(command, **kwargs)
+        bound_kwargs.append(dict(kwargs))
+        return real_ps_json(command, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(system_utils, "_run_windows_powershell_json", spy_ps_json)
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps.exe"])
+    monkeypatch.setattr(
+        system_utils.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args=args[0], returncode=0, stdout="{}"),
+    )
+
+    assert hmc._windows_cpu_ram_probe_json() == {}
+    assert hmc._windows_gpu_probe_json() == {}
+    assert hmc._windows_cli_probe_json() == {}
+    assert len(bound_kwargs) == 3
+    assert all("per_call_timeout" in kw and "deadline" in kw for kw in bound_kwargs)

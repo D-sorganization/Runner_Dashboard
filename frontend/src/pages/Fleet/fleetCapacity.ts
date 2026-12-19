@@ -329,12 +329,19 @@ export function extractHostCapacity(
   const nameLower = name.toLowerCase();
   const matchedCliKey = Object.keys(cliResolved.byHost).find((k) => k.toLowerCase() === nameLower);
   const hasHostInCli = matchedCliKey !== undefined;
-  const cliSessions = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[matchedCliKey] : null;
+  const inventoryFleet = online && cliResolved.usable && hasHostInCli ? cliResolved.byHost[matchedCliKey] : null;
   const cliAgeSec = cliResolved.usable ? cliResolved.ageSec : null;
   const rawCliProbe = sys.cli_sessions as Record<string, unknown> | undefined;
   const rawManual =
     online && !stale && rawCliProbe?.status === "ok" ? finiteNumber(rawCliProbe.manual) : null;
   const manualCliSessions = rawManual !== null && rawManual >= 0 ? Math.round(rawManual) : null;
+  const rawProbeFleet =
+    online && !stale && rawCliProbe?.status === "ok" ? finiteNumber(rawCliProbe.fleet) : null;
+  const probeFleet = rawProbeFleet !== null && rawProbeFleet >= 0 ? Math.round(rawProbeFleet) : null;
+  const cliSessions =
+    inventoryFleet !== null && probeFleet !== null
+      ? Math.max(inventoryFleet, probeFleet)
+      : (inventoryFleet ?? probeFleet);
   const manualNote = !online
     ? "Host offline"
     : stale

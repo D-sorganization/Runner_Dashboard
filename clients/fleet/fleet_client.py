@@ -13,7 +13,9 @@ status (``0`` when the server was unreachable) and the decoded response body.
 from __future__ import annotations
 
 import json
+import math
 import os
+import random
 import socket
 import ssl
 import time
@@ -94,6 +96,31 @@ def _library_snippet(value: Any) -> str:
 DEFAULT_URL = "http://127.0.0.1:8321"
 DEFAULT_TIMEOUT = 30.0
 USER_AGENT = "fleet-client/1.0 (+Runner_Dashboard clients/fleet)"
+
+
+CLAIM_RETRY_AFTER_CAP_S = 10.0  # a launch never waits longer than this on one claim check
+_CLAIM_RETRY_JITTER = 0.5  # wait is spread over [retry_after, retry_after * 1.5], within the cap
+
+
+def _parse_retry_after(raw: str | None) -> float | None:
+    """Delta-seconds from a Retry-After header; HTTP-dates, negatives and non-finite values give None."""
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
+
+
+def _claim_retry_delay(retry_after: float | None) -> float:
+    """Seconds to wait before the single claim-check retry."""
+    if retry_after is None:
+        return 0.2 + random.random() * 0.4
+    base = min(retry_after, CLAIM_RETRY_AFTER_CAP_S)
+    return min(CLAIM_RETRY_AFTER_CAP_S, base * (1.0 + random.random() * _CLAIM_RETRY_JITTER))
 
 
 class FleetClient(
@@ -196,13 +223,14 @@ class FleetClient(
                 return result
             except urllib.error.HTTPError as exc:
                 body_decoded = _decode(exc.read())
+                retry_after = _parse_retry_after(exc.headers.get("Retry-After") if exc.headers else None)
                 lost_seat = self._barb_translate(FleetAPIError(exc.code, body_decoded), req_headers)
                 if lost_seat is not None:
                     raise lost_seat from None  # never retried: the hub refused this write
                 if is_idempotent and exc.code in (502, 503, 504) and attempt < max_attempts - 1:
                     time.sleep(0.2)
                     continue
-                raise FleetAPIError(exc.code, body_decoded) from None
+                raise FleetAPIError(exc.code, body_decoded, retry_after=retry_after) from None
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 if is_idempotent and attempt < max_attempts - 1:
                     time.sleep(0.2)
@@ -648,16 +676,20 @@ class FleetClient(
         return self._check_claim_with_jitter(params)
 
     def _check_claim_with_jitter(self, params: dict[str, Any]) -> Any:
-        """One bounded retry on 503 or timeout (#4592); jitter avoids lockstep client herds."""
-        import random
+        """One bounded retry on 503 or timeout (#4592, #4594).
 
+        The hub's own ``Retry-After`` sets the floor of the wait (capped at
+        ``CLAIM_RETRY_AFTER_CAP_S``); jitter on top avoids lockstep client herds.
+        ``request()``'s internal retry is off here so one call reaches the hub at
+        most twice.
+        """
         for attempt in range(2):
             try:
-                return self.request("GET", "/api/coordination/claims", params=params)
+                return self.request("GET", "/api/coordination/claims", params=params, retry_idempotent=False)
             except FleetAPIError as exc:
                 retryable = exc.status in (503, 0, 504)
                 if attempt == 0 and retryable:
-                    time.sleep(0.2 + random.random() * 0.4)
+                    time.sleep(_claim_retry_delay(exc.retry_after))
                     continue
                 raise
         raise AssertionError("unreachable")
