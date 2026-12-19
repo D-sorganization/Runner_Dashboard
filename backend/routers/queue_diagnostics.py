@@ -268,6 +268,17 @@ def _bottleneck(
     return "Queued jobs appear routable with current runner capacity"
 
 
+def _workflow_label_policy(
+    runners: list[dict[str, Any]],
+    sampled_jobs: list[dict[str, Any]],
+) -> tuple[dict[str, Any], str | None]:
+    """Recompute the provisioning verdict; malformed inventory lands in ``errors``."""
+    try:
+        return policy_provisioning_snapshot(runners, sampled_jobs), None
+    except (TypeError, ValueError) as exc:
+        return {"provisioning_verdict": None}, str(exc)
+
+
 @router.get("/api/queue/diagnose")
 async def diagnose_queue() -> dict[str, Any]:
     """Explain why queued jobs are waiting using live queue and runner data."""
@@ -331,6 +342,11 @@ async def diagnose_queue() -> dict[str, Any]:
     except (TypeError, ValueError):
         queued_jobs_for_bottleneck = len(sampled_jobs)
 
+    workflow_label_policy, provisioning_error = _workflow_label_policy(
+        [runner for runner in runners if isinstance(runner, dict)],
+        sampled_jobs,
+    )
+
     result = {
         "runner_pool": runner_pool,
         "queued_runs_found": len(queued_runs),
@@ -359,11 +375,10 @@ async def diagnose_queue() -> dict[str, Any]:
         "errors": {
             "runner_inventory": runner_error,
             "job_details": job_errors,
+            "provisioning": provisioning_error,
         },
         "wait_reason_classification": wait_reason_classification,
-        "workflow_label_policy": policy_provisioning_snapshot(
-            [runner for runner in runners if isinstance(runner, dict)]
-        ),
+        "workflow_label_policy": workflow_label_policy,
         "generated_at": datetime.now(UTC).isoformat(),
     }
     cache_set(_DIAGNOSE_CACHE_KEY, result)

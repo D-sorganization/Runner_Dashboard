@@ -52,25 +52,104 @@ def load_public_heavy_policy() -> dict[str, Any]:
         return {}
 
 
-def policy_provisioning_snapshot(runners: list[dict[str, Any]]) -> dict[str, Any]:
-    """Cross-check documented public-heavy label demand vs online runner inventory."""
+def _validated_label_names(record: dict[str, Any], *, kind: str) -> list[str]:
+    """Return label names from a runner/job record, rejecting malformed shapes.
+
+    Precondition: ``record`` is a dict (enforced by callers). ``bool`` is
+    rejected explicitly because it is an ``int`` subclass in Python, and
+    non-string scalars (including NaN/inf floats) are not label names.
+    """
+    labels = record.get("labels", []) or []
+    if isinstance(labels, (str, bytes)) or not isinstance(labels, (list, tuple)):
+        raise TypeError(f"{kind} labels must be a list, got {type(labels).__name__}")
+    names: list[str] = []
+    for label in labels:
+        if isinstance(label, bool):
+            raise TypeError(f"{kind} label must be a string, got bool")
+        if isinstance(label, dict):
+            name = label.get("name")
+            if not isinstance(name, str):
+                raise TypeError(f"{kind} label dict must carry a string name")
+            names.append(name)
+        elif isinstance(label, str):
+            names.append(label)
+        else:
+            raise TypeError(f"{kind} label must be a string, got {type(label).__name__}")
+    return names
+
+
+def assess_public_heavy_provisioning(
+    runners: list[dict[str, Any]],
+    queued_jobs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Recompute the #3995 provisioning verdict from raw inventory records.
+
+    Any precomputed verdict/count fields on the records are ignored: the
+    online-with-label count and queued demand are derived solely from each
+    record's ``status``/``labels``. Raises ``TypeError``/``ValueError`` on
+    malformed inventory (wrong types, bools, non-finite/non-string labels).
+    """
+    if isinstance(runners, (str, bytes)) or not isinstance(runners, list):
+        raise TypeError(f"runners must be a list, got {type(runners).__name__}")
+    jobs = [] if queued_jobs is None else queued_jobs
+    if isinstance(jobs, (str, bytes)) or not isinstance(jobs, list):
+        raise TypeError(f"queued_jobs must be a list, got {type(jobs).__name__}")
     policy = load_public_heavy_policy()
-    group_label = str(policy.get("group_label") or "")
+    group_label = policy.get("group_label")
+    if not isinstance(group_label, str) or not group_label:
+        raise ValueError("public-heavy policy is missing a string group_label")
     online_with_label = 0
-    if group_label:
-        for runner in runners:
-            if runner.get("status") != "online":
-                continue
-            labels = runner.get("labels", []) or []
-            names = {str(label.get("name") if isinstance(label, dict) else label) for label in labels if label}
-            if group_label in names:
-                online_with_label += 1
-    jobs = policy.get("jobs") if isinstance(policy.get("jobs"), list) else []
+    for runner in runners:
+        if not isinstance(runner, dict):
+            raise TypeError(f"runner record must be a dict, got {type(runner).__name__}")
+        status = runner.get("status")
+        if status is not None and not isinstance(status, str):
+            raise TypeError("runner status must be a string")
+        names = _validated_label_names(runner, kind="runner")
+        if status == "online" and group_label in names:
+            online_with_label += 1
+    demand = 0
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise TypeError(f"queued job record must be a dict, got {type(job).__name__}")
+        if group_label in _validated_label_names(job, kind="queued job"):
+            demand += 1
+    if online_with_label > 0:
+        verdict = "provisioned"
+    elif demand > 0:
+        verdict = "starved"
+    else:
+        verdict = "awaiting_demand"
     return {
         "group_label": group_label,
+        "online_runners_with_label": online_with_label,
+        "queued_jobs_requiring_label": demand,
+        "provisioning_verdict": verdict,
+        "meets_issue_criterion": online_with_label > 0,
+    }
+
+
+def policy_provisioning_snapshot(
+    runners: list[dict[str, Any]],
+    queued_jobs: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Cross-check public-heavy demand vs inventory via the single verdict implementation.
+
+    Raises ``TypeError``/``ValueError`` on malformed inventory (see
+    ``assess_public_heavy_provisioning``); callers surface that under their
+    own ``errors`` field instead of failing the whole payload.
+    """
+    policy = load_public_heavy_policy()
+    assessment = assess_public_heavy_provisioning(runners, queued_jobs)
+    jobs = policy.get("jobs") if isinstance(policy.get("jobs"), list) else []
+    return {
+        "group_label": assessment["group_label"],
         "environment": policy.get("environment"),
         "workflow_jobs": jobs,
-        "online_runners_with_label": online_with_label,
+        "online_runners_with_label": assessment["online_runners_with_label"],
+        "queued_jobs_requiring_label": assessment["queued_jobs_requiring_label"],
+        "provisioning_verdict": assessment["provisioning_verdict"],
+        "meets_issue_criterion": assessment["meets_issue_criterion"],
         "note": (
             "Jobs listed in config/public_repo_heavy_jobs.json require this label; "
             "zero online runners with the label yields label_mismatch stalls."
