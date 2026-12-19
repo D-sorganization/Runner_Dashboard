@@ -179,6 +179,23 @@ def test_both_surfaces_agree_on_both_receipts(review: dict[str, object], head: s
 # ── Fail-closed invariants (#4885, #4954) ───────────────────────────────────
 
 
+def test_pr5189_phrasing_and_approve_verdict_bind_on_both_surfaces() -> None:
+    """#5192/#5193: PR 5189 review 6425764615 phrasing ('Exact-head re-review at `<short>`',
+    'Head is still `<short>`') with 'Verdict: APPROVE.' is a PASS on both the automerge-guard
+    parser and the mirrored merge-shepherd parser."""
+    short = RD_HEAD[:8]
+    body = (
+        f"Exact-head re-review at `{short}` (lane claude-lane-3391).\n\n"
+        f"- Head is still `{short}`, the commit reviewed. The code is unchanged.\n\n"
+        "Verdict: APPROVE."
+    )
+    review = _review("APPROVED", body, CLAUDE_BOT, "2026-12-09T14:55:52Z", sha=RD_HEAD)
+    rows = _rows(review)
+    assert [(row.verdict, row.head_sha, row.reviewer_login) for row in rows] == [("PASS", RD_HEAD, CLAUDE_BOT)]
+    assert independent_review_hold_reason(rows, head_sha=RD_HEAD, author_model=AUTHOR_MODEL) == []
+    assert _shepherd_ok([review], RD_HEAD, pr=5189) is True
+
+
 def test_gm6077_reanchored_to_a_later_commit_binds_nothing() -> None:
     """#4954: the declaration names another head than the commit GitHub attests."""
     rows = _rows(_gm6077_review(sha=GM_REANCHORED))

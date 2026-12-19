@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from itertools import permutations
 
 import pytest
 
+from backend.coordination.merge_shepherd_exact_head import _APPROVED_HEAD_DECLARATION
 from shared_scripts.independent_exact_head_review import (
+    _HEAD_DECLARATION,
     INDEPENDENT_REVIEW_MARKER,
     RUNNER_DASHBOARD_BOT_LOGIN,
     IndependentHeadReview,
@@ -16,6 +19,7 @@ from shared_scripts.independent_exact_head_review import (
     independent_review_hold_reason,
     latest_independent_verdict_at_head,
     models_are_independent,
+    parse_github_reviews,
     parse_independent_review_comment,
     parse_issue_comments,
     resolve_author_model,
@@ -558,3 +562,150 @@ def test_same_provider_lane_pass_does_not_clear_the_barrier() -> None:
     )
     reasons = _barrier_hold(reviews, author_model="", author_login="d-sorgcodexagent[bot]")
     assert reasons and "REVIEW-ABORTED" in reasons[0]
+
+
+def _rest_review(
+    review_id: int,
+    state: str,
+    *,
+    submitted_at: str,
+    login: str = "d-sorgclaudeagent[bot]",
+    body: str = "",
+    sha: str = _HEAD,
+) -> dict[str, object]:
+    return {
+        "id": review_id,
+        "state": state,
+        "commit_id": sha,
+        "submitted_at": submitted_at,
+        "body": body,
+        "html_url": f"https://example.test/reviews/{review_id}",
+        "user": {"login": login},
+    }
+
+
+def _approve_by_claude() -> dict[str, object]:
+    return _rest_review(
+        2,
+        "APPROVED",
+        submitted_at="2026-12-19T19:00:00Z",
+        body=f"Head: {_HEAD}\n\nVerdict: APPROVE.",
+    )
+
+
+def test_later_same_reviewer_approved_supersedes_earlier_changes_requested() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
+            _approve_by_claude(),
+        ]
+    )
+    assert any(row.verdict == "PASS" for row in reviews)
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert not any("FIX-NEEDED" in reason for reason in reasons)
+
+
+def test_other_reviewer_changes_requested_still_blocks_after_approve() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(
+                1,
+                "CHANGES_REQUESTED",
+                submitted_at="2026-12-19T18:00:00Z",
+                login="d-sorgcodexagent[bot]",
+                body="FIX-NEEDED",
+            ),
+            _approve_by_claude(),
+        ]
+    )
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is not None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert any("FIX-NEEDED" in reason for reason in reasons)
+
+
+def test_pr5189_phrasing_approve_yields_pass_and_supersedes_same_reviewer_veto() -> None:
+    """PR 5189 review 6425764615 phrasing (#5192/#5193): 'Exact-head re-review at `<short>`'
+    and 'Head is still `<short>`' declare the head for a trailing 'Verdict: APPROVE.'."""
+    short = _HEAD[:8]
+    body = (
+        f"Exact-head re-review at `{short}` (lane claude-lane-3391).\n\n"
+        f"- Head is still `{short}`, the commit reviewed. The code is unchanged.\n\n"
+        "Verdict: APPROVE."
+    )
+    reviews = parse_github_reviews(
+        [
+            _rest_review(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
+            _rest_review(2, "APPROVED", submitted_at="2026-12-19T19:00:00Z", body=body),
+        ]
+    )
+    assert any(row.verdict == "PASS" and row.head_sha == _HEAD for row in reviews)
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is None
+
+
+def test_pr5189_phrasing_declared_head_must_match_commit_id() -> None:
+    short = _OLD_HEAD[:8]
+    body = f"Exact-head re-review at `{short}`.\n\n- Head is still `{short}`.\n\nVerdict: APPROVE."
+    reviews = parse_github_reviews(
+        [_rest_review(2, "APPROVED", submitted_at="2026-12-19T19:00:00Z", body=body, sha=_HEAD)]
+    )
+    assert not any(row.verdict == "PASS" for row in reviews)
+
+
+def test_later_changes_requested_after_approve_by_same_reviewer_still_blocks() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(
+                1,
+                "APPROVED",
+                submitted_at="2026-12-19T18:00:00Z",
+                body=f"Head: {_HEAD}\n\nVerdict: APPROVE.",
+            ),
+            _rest_review(2, "CHANGES_REQUESTED", submitted_at="2026-12-19T19:00:00Z", body="FIX-NEEDED"),
+        ]
+    )
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is not None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert any("FIX-NEEDED" in reason for reason in reasons)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [_HEAD_DECLARATION, _APPROVED_HEAD_DECLARATION],
+    ids=["shared", "merge-shepherd"],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "head" + " is still" * 30 + "!",
+        "head" + "  is" * 30 + "!",
+        "head",
+    ],
+)
+def test_head_declaration_patterns_return_promptly_on_repeated_prose(pattern, payload) -> None:
+    """ReDoS regression (#5193 review): the unbounded filler loop backtracked
+    exponentially on repeated prose; matching must stay linear."""
+    start = time.perf_counter()
+    assert pattern.search(payload) is None
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [_HEAD_DECLARATION, _APPROVED_HEAD_DECLARATION],
+    ids=["shared", "merge-shepherd"],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Head is still `{sha}`.",
+        "Exact-head re-review at `{sha}`.",
+        "Head SHA: {sha}",
+        "head remains still {sha}",
+        "head unchanged {sha}",
+    ],
+)
+def test_head_declaration_patterns_still_match_existing_phrasings(pattern, text) -> None:
+    match = pattern.search(text.format(sha=_HEAD))
+    assert match is not None
+    assert match.group("sha").lower() == _HEAD
