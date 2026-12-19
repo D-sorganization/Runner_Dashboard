@@ -104,9 +104,7 @@ _UNMARKED_APPROVAL = re.compile(
 #: 6425764615: ``Exact-head re-review at `b5e80a4d` ``, ``Head is still `b5e80a4d` ``).
 _HEAD_DECLARATION = re.compile(
     r"\bhead(?:[ \t_-]*sha)?"
-    r"(?:[ \t:*`\u2014\u2013-]"
-    r"|[ \t]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at)"
-    r"|-[ \t]*re-?review[ \t]+at)*"
+    r"(?:[ \t:*`\u2014\u2013-]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at))?"
     r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
     re.IGNORECASE,
 )

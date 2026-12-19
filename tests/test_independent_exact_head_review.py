@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import time
 from itertools import permutations
 
 import pytest
 
+from backend.coordination.merge_shepherd_exact_head import _APPROVED_HEAD_DECLARATION
 from shared_scripts.independent_exact_head_review import (
+    _HEAD_DECLARATION,
     INDEPENDENT_REVIEW_MARKER,
     RUNNER_DASHBOARD_BOT_LOGIN,
     IndependentHeadReview,
@@ -664,3 +667,45 @@ def test_later_changes_requested_after_approve_by_same_reviewer_still_blocks() -
     assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is not None
     reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
     assert any("FIX-NEEDED" in reason for reason in reasons)
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [_HEAD_DECLARATION, _APPROVED_HEAD_DECLARATION],
+    ids=["shared", "merge-shepherd"],
+)
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "head" + " is still" * 30 + "!",
+        "head" + "  is" * 30 + "!",
+        "head",
+    ],
+)
+def test_head_declaration_patterns_return_promptly_on_repeated_prose(pattern, payload) -> None:
+    """ReDoS regression (#5193 review): the unbounded filler loop backtracked
+    exponentially on repeated prose; matching must stay linear."""
+    start = time.perf_counter()
+    assert pattern.search(payload) is None
+    assert time.perf_counter() - start < 1.0
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [_HEAD_DECLARATION, _APPROVED_HEAD_DECLARATION],
+    ids=["shared", "merge-shepherd"],
+)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Head is still `{sha}`.",
+        "Exact-head re-review at `{sha}`.",
+        "Head SHA: {sha}",
+        "head remains still {sha}",
+        "head unchanged {sha}",
+    ],
+)
+def test_head_declaration_patterns_still_match_existing_phrasings(pattern, text) -> None:
+    match = pattern.search(text.format(sha=_HEAD))
+    assert match is not None
+    assert match.group("sha").lower() == _HEAD
