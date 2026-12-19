@@ -10,9 +10,12 @@ import json
 import os
 import re
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 DEFAULT_HOST_CAPS: dict[str, int] = {
     "huba": 6,
