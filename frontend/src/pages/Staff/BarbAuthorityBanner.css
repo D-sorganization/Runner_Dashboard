@@ -1,0 +1,16 @@
+/**
+ * BarbAuthorityBanner.css — read-only authority warning banner (#5172).
+ * Token-based styling matching StaffPage / Board conventions.
+ */
+
+.barb-authority-banner {
+  background: var(--status-warning-bg);
+  border: 1px solid var(--border-warning);
+  border-radius: var(--radius-md);
+  color: var(--status-warning-fg);
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  margin-bottom: 12px;
+  overflow-wrap: anywhere;
+  padding: 8px 12px;
+}
