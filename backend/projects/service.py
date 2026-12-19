@@ -34,6 +34,7 @@ from cache_utils import cache_get, cache_get_swr, cache_set
 from dashboard_config import ORG
 from fastapi import HTTPException
 from gh_utils import gh_api
+from github_app_auth import canonical_repo_name
 from projects import rollup
 from projects.charter import CharterError, Feature, feature_progress, parse_charter, parse_decisions_needed
 from projects.coverage import classify
@@ -96,8 +97,11 @@ def configured_repos() -> list[str]:
     repos = payload.get("repos") if isinstance(payload, dict) else None
     if not isinstance(repos, list):
         return list(DEFAULT_REPOS)
-    valid = [r for r in repos if isinstance(r, str) and _REPO_NAME.match(r)]
-    return valid or list(DEFAULT_REPOS)
+    # A stale hub-local config may still name a renamed repository (#5180);
+    # rewrite it here so steward fetches and token scopes use the new name.
+    valid = [canonical_repo_name(r) for r in repos if isinstance(r, str) and _REPO_NAME.match(r)]
+    deduped = list(dict.fromkeys(valid))
+    return deduped or list(DEFAULT_REPOS)
 
 
 async def fetch_repo_file(repo: str, path: str, fetch: Fetcher | None = None) -> str | None:
