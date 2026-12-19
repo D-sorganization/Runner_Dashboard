@@ -29,7 +29,7 @@ reachable from any live state and `abandoned` from `parked`.
 - **Owner:** muse-impl-runner_dashboard-5179
 - **Issue:** #5179
 - **Branch:** `feat/runner_dashboard-5179-slice-2814`
-- **PR:** not created at commit time
+- **PR:** https://github.com/D-sorganization/Runner_Dashboard/pull/5188
 - **Paths:** `scripts/check_pr_closes_link.py`, `tests/test_pr_closes_link.py`
 - **Started:** 2026-12-19
 - **Last verified:** 2026-12-19 @ SELF; pytest/ruff/mypy on touched files passed locally.

@@ -1,7 +1,7 @@
 # Current handoff — PR Closes-link parser slice (#5179)
 
 - **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261219-000128-ff19`.
-- **Branch / commit / PR:** `feat/runner_dashboard-5179-slice-2814`, commit SELF, PR not created at commit time.
+- **Branch / commit / PR:** `feat/runner_dashboard-5179-slice-2814`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/5188 (open).
 - **Governing issue:** #5179 (slice 2814). Closes-link rule for feat:/fix: PRs, report-only rollout.
 - **Completed:** `scripts/check_pr_closes_link.py` DbC parser (rejects bool/None/non-str/non-iterable labels, CRLF bodies, closing synonyms, org-qualified targets, exempt prefixes, closes-waiver, bot authors, merge_group no-op) plus CLI with `--report-only`; `tests/test_pr_closes_link.py` including forged-pass recomputation and workflow trigger exclusion of merge_group. Existing RM reusable caller in `.github/workflows/pr-body-lint.yml` left unchanged: RM#3281 reusable has no closes check yet (blob 2babaf2), so the pin bump is deferred.
 - **Files:** `scripts/check_pr_closes_link.py`, `tests/test_pr_closes_link.py`, `docs/development/DEVELOPMENT_LOG.md` (DL-#5179), this handoff.
