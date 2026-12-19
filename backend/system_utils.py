@@ -8,6 +8,7 @@ import copy
 import errno
 import json
 import logging
+import math
 import os
 import platform
 import shutil
@@ -100,6 +101,65 @@ _HARDWARE_FACTS_FILE = _HARDWARE_FACTS_DIR / "hardware_facts.json"
 # probe degrades to "Unknown" rather than timing out the whole endpoint.
 _HW_PROBE_TIMEOUT_S = 4.0
 
+# Per-candidate PowerShell timeout (#5181). The old fixed 5 s timed out under
+# heavy host load (WSL load 40+) and returned null host metrics. Safer default
+# is 10 s, overridable per call (``per_call_timeout``) or via env var, capped so
+# a probe can never hang its caller indefinitely.
+DEFAULT_POWERSHELL_TIMEOUT_S = 10.0
+_MAX_POWERSHELL_TIMEOUT_S = 30.0
+_POWERSHELL_TIMEOUT_ENV = "RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S"
+_powershell_diagnostics: dict[str, int] = {"timeout_count": 0, "failure_count": 0}
+_powershell_diagnostics_lock = threading.Lock()
+
+
+def _validated_timeout_s(value: object) -> float | None:
+    """Return ``value`` as a usable timeout, or None if it violates the contract.
+
+    Rejects bool (an int subclass), non-numeric types, NaN/inf, and non-positive
+    values so a bad env/config value degrades to the default instead of
+    hanging (non-positive) or crashing the probe (wrong type).
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return min(number, _MAX_POWERSHELL_TIMEOUT_S)
+
+
+def _resolve_powershell_timeout_s(per_call_timeout: object = None) -> float:
+    """Resolve the effective per-candidate timeout: arg > env > default."""
+    if per_call_timeout is not None:
+        validated = _validated_timeout_s(per_call_timeout)
+        if validated is None:
+            raise ValueError("per_call_timeout must be a finite number > 0")
+        return validated
+    env_value = os.environ.get(_POWERSHELL_TIMEOUT_ENV, "").strip()
+    if env_value:
+        try:
+            parsed: object = float(env_value)
+        except ValueError:
+            return DEFAULT_POWERSHELL_TIMEOUT_S
+        validated_env = _validated_timeout_s(parsed)
+        return validated_env if validated_env is not None else DEFAULT_POWERSHELL_TIMEOUT_S
+    return DEFAULT_POWERSHELL_TIMEOUT_S
+
+
+def get_powershell_diagnostics() -> dict[str, Any]:
+    """Snapshot of PowerShell probe counters (#5181), surfaced in host metrics."""
+    with _powershell_diagnostics_lock:
+        return {
+            "timeout_count": _powershell_diagnostics["timeout_count"],
+            "failure_count": _powershell_diagnostics["failure_count"],
+            "default_timeout_s": DEFAULT_POWERSHELL_TIMEOUT_S,
+        }
+
+
+def _record_powershell_event(kind: str) -> None:
+    with _powershell_diagnostics_lock:
+        _powershell_diagnostics[kind] = _powershell_diagnostics.get(kind, 0) + 1
+
+
 # How long a probe result (including an "Unknown" failure) stays valid in the
 # persistent cache before we re-probe. On some hosts ``Get-PhysicalDisk`` is
 # both slow (~10 s) and returns nothing useful, so persisting the negative
@@ -166,54 +226,76 @@ def _run_windows_powershell(
     command: str,
     *,
     deadline: float | None = None,
-    per_call_timeout: float = 5.0,
+    per_call_timeout: float | None = None,
 ) -> str | None:
     """Run a PowerShell command on the Windows host and return its stdout.
 
     ``deadline`` is an optional ``time.monotonic()`` wall-clock budget for the
-    whole call. Without it, a fully-failing probe iterates every PowerShell
-    candidate at 5 s each (~10 s observed cold), which on its own can blow the
-    15 s endpoint budget. With a deadline, each candidate's subprocess timeout
-    is clamped to ``min(per_call_timeout, remaining)`` and the loop stops once
-    it is exhausted, so the call degrades fast instead of hanging the request.
+    whole call: each candidate's subprocess timeout is clamped to the remaining
+    budget and the loop stops once it is exhausted, so the call degrades fast
+    instead of hanging the request. ``per_call_timeout`` is the per-candidate
+    timeout (must be a finite number > 0 when given; defaults to
+    ``RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S`` or ``DEFAULT_POWERSHELL_TIMEOUT_S``).
+
+    If a pass over the candidates times out and ``deadline`` is set with budget
+    remaining, one retry pass runs (#5181: a loaded host often answers on the
+    second try). Without a ``deadline``, no retry runs so blocking time is not
+    multiplied. Timeouts/failures are counted in
+    ``get_powershell_diagnostics()``; on total failure this returns ``None``
+    rather than raising or hanging.
     """
-    if per_call_timeout <= 0:
-        raise ValueError("per_call_timeout must be > 0")
+    base_timeout = _resolve_powershell_timeout_s(per_call_timeout)
+    if not isinstance(command, str) or not command.strip():
+        return None
     if "microsoft" not in platform.uname().release.lower():
         return None
     candidates = get_powershell_candidates()
-    for powershell in candidates:
-        if deadline is not None:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            timeout = min(per_call_timeout, remaining)
-        else:
-            timeout = per_call_timeout
-        try:
-            result = subprocess.run(
-                # -WindowStyle Hidden / -NonInteractive: when the dashboard runs
-                # inside WSL and shells out to the Windows host powershell.exe,
-                # Windows would otherwise pop a visible console window for every
-                # hardware-spec probe. These flags keep the spec sync silent.
-                [
-                    powershell,
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-WindowStyle",
-                    "Hidden",
-                    "-Command",
-                    command,
-                ],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                env=safe_subprocess_env(),
-            )
-            if result.returncode == 0 and result.stdout.strip():
-                return result.stdout.strip()
-        except (OSError, subprocess.SubprocessError):
-            continue
+    attempted = False
+    for _attempt in range(2):
+        timed_out = False
+        for powershell in candidates:
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                timeout = min(base_timeout, remaining)
+            else:
+                timeout = base_timeout
+            attempted = True
+            try:
+                result = subprocess.run(
+                    # -WindowStyle Hidden / -NonInteractive: when the dashboard runs
+                    # inside WSL and shells out to the Windows host powershell.exe,
+                    # Windows would otherwise pop a visible console window for every
+                    # hardware-spec probe. These flags keep the spec sync silent.
+                    [
+                        powershell,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-WindowStyle",
+                        "Hidden",
+                        "-Command",
+                        command,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    env=safe_subprocess_env(),
+                )
+                if result.returncode == 0 and result.stdout.strip():
+                    return result.stdout.strip()
+            except subprocess.TimeoutExpired:
+                _record_powershell_event("timeout_count")
+                timed_out = True
+                continue
+            except (OSError, subprocess.SubprocessError):
+                continue
+        if not timed_out or deadline is None:
+            break
+        if deadline - time.monotonic() <= 0:
+            break
+    if attempted:
+        _record_powershell_event("failure_count")
     return None
 
 
@@ -221,7 +303,7 @@ def _run_windows_powershell_json(
     command: str,
     *,
     deadline: float | None = None,
-    per_call_timeout: float = 5.0,
+    per_call_timeout: float | None = None,
 ) -> Any:
     """Run a PowerShell command on the Windows host and parse its stdout as JSON."""
     raw = _run_windows_powershell(command, deadline=deadline, per_call_timeout=per_call_timeout)
@@ -442,7 +524,8 @@ try:
     if "microsoft-standard" in platform.uname().release.lower():
         data = _run_windows_powershell_json(
             "[pscustomobject]@{ total = (Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory } "
-            "| ConvertTo-Json -Compress"
+            "| ConvertTo-Json -Compress",
+            deadline=time.monotonic() + DEFAULT_POWERSHELL_TIMEOUT_S,
         )
         if data and isinstance(data, dict) and "total" in data:
             HOST_MEMORY_GB = round(int(data["total"]) / (1024**3), 1)

@@ -413,6 +413,132 @@ def test_run_windows_powershell_launches_hidden(monkeypatch) -> None:
     assert "-Command" in args and args[args.index("-Command") + 1] == "Get-Thing"
 
 
+def _mock_wsl_powershell(monkeypatch, fake_run) -> None:
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps.exe"])
+    monkeypatch.setattr(system_utils.subprocess, "run", fake_run)
+
+
+def test_powershell_timeout_configurable_and_validated(monkeypatch) -> None:
+    """#5181: per_call_timeout honored; invalid explicit args raise ValueError; bad env falls back to default."""
+    seen: list[float] = []
+
+    def fake_run(args, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return _cp(stdout="ok", returncode=0)
+
+    _mock_wsl_powershell(monkeypatch, fake_run)
+    default = system_utils.DEFAULT_POWERSHELL_TIMEOUT_S
+    assert default > 5.0  # safer default under load
+    assert system_utils._run_windows_powershell("x", per_call_timeout=2.5) == "ok"
+    assert seen[-1] == 2.5
+    for bad in (True, float("nan"), float("inf"), -1.0, 0, "3", object()):
+        with pytest.raises(ValueError, match="per_call_timeout"):
+            system_utils._run_windows_powershell("x", per_call_timeout=bad)  # type: ignore[arg-type]
+    monkeypatch.setenv("RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S", "3.5")
+    assert system_utils._run_windows_powershell("x") == "ok"
+    assert seen[-1] == 3.5
+    monkeypatch.setenv("RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S", "not-a-number")
+    assert system_utils._run_windows_powershell("x") == "ok"
+    assert seen[-1] == default
+
+
+def test_powershell_timeout_retries_once_and_counts(monkeypatch) -> None:
+    """#5181: a timed-out probe retries once, then succeeds; counter surfaces."""
+    calls = {"n": 0}
+
+    def flaky(args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+        return _cp(stdout="ok", returncode=0)
+
+    _mock_wsl_powershell(monkeypatch, flaky)
+    before = system_utils.get_powershell_diagnostics()["timeout_count"]
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, per_call_timeout=1.0) == "ok"
+    assert calls["n"] == 2
+    assert system_utils.get_powershell_diagnostics()["timeout_count"] == before + 1
+
+
+def test_powershell_all_timeouts_return_none_and_count(monkeypatch) -> None:
+    """#5181: persistent timeouts return None (never hang) after one retry."""
+    calls = {"n": 0}
+
+    def always_timeout(args, **kwargs):
+        calls["n"] += 1
+        raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+
+    _mock_wsl_powershell(monkeypatch, always_timeout)
+    before = system_utils.get_powershell_diagnostics()
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, per_call_timeout=1.0) is None
+    assert calls["n"] == 2  # initial attempt + exactly one retry
+    after = system_utils.get_powershell_diagnostics()
+    assert after["timeout_count"] == before["timeout_count"] + 2
+    assert after["failure_count"] == before["failure_count"] + 1
+
+
+def test_powershell_oserror_failure_no_retry(monkeypatch) -> None:
+    """#5181: non-timeout failure returns None promptly without retry storm."""
+    calls = {"n": 0}
+
+    def boom(args, **kwargs):
+        calls["n"] += 1
+        raise OSError("missing exe")
+
+    _mock_wsl_powershell(monkeypatch, boom)
+    before = system_utils.get_powershell_diagnostics()
+    assert system_utils._run_windows_powershell("x", per_call_timeout=1.0) is None
+    assert calls["n"] == 1
+    after = system_utils.get_powershell_diagnostics()
+    assert after["failure_count"] == before["failure_count"] + 1
+    assert after["timeout_count"] == before["timeout_count"]
+
+
+def test_powershell_no_deadline_two_candidates_bounded_budget(monkeypatch) -> None:
+    """#5184: without a deadline, two candidates must not retry and double the budget."""
+    timeouts: list[float] = []
+
+    def always_timeout(args, **kwargs):
+        timeouts.append(kwargs["timeout"])
+        raise subprocess.TimeoutExpired(cmd=args, timeout=kwargs.get("timeout"))
+
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps1.exe", "ps2.exe"])
+    monkeypatch.setattr(system_utils.subprocess, "run", always_timeout)
+
+    assert system_utils._run_windows_powershell("x", per_call_timeout=1.0) is None
+    assert len(timeouts) == 2
+    assert sum(timeouts) <= 2.0
+
+
+def test_commit_limit_free_gb_passes_deadline(monkeypatch) -> None:
+    """#5184: _commit_limit_free_gb must bound its PowerShell probe with a deadline."""
+    import host_memory
+
+    seen_deadlines: list[float | None] = []
+
+    def fake_ps_json(command: str, *, deadline: float | None = None, per_call_timeout: float | None = None):
+        seen_deadlines.append(deadline)
+        return {"limit": 1024**2 * 16, "free": 1024**2 * 8}
+
+    monkeypatch.setattr(host_memory.os, "name", "posix")
+    monkeypatch.setattr(system_utils, "_run_windows_powershell_json", fake_ps_json)
+
+    res = host_memory._commit_limit_free_gb()
+    assert res == (16.0, 8.0)
+    assert len(seen_deadlines) == 1
+    assert seen_deadlines[0] is not None
+    assert seen_deadlines[0] > 0
+
+
 def test_host_snapshot_caches_within_ttl(monkeypatch) -> None:
     """Rapid successive calls must reuse one on-disk cache read within the TTL."""
     monkeypatch.setattr(system_utils, "_host_snapshot_cache", None)
