@@ -21,6 +21,7 @@ import {
   useStaffRoster,
 } from "../../hooks/useStaffQueries";
 import { AdvancedDispatchForm } from "./AdvancedDispatchForm";
+import { BarbAuthorityBanner } from "./BarbAuthorityBanner";
 import { Board } from "./Board";
 import { Holds } from "./Holds";
 import { InboxPanel } from "./InboxPanel";
@@ -29,6 +30,7 @@ import { Roster } from "./Roster";
 import { RunDetail } from "./RunDetail";
 import { RunLog } from "./RunLog";
 import { errorMessage } from "./staffApi";
+import { useBarbStatus } from "./useBarbStatus";
 import "./StaffPage.css";
 
 import type { WorkRequest } from "./staffApi";
@@ -128,6 +130,9 @@ export function StaffPage({ routeThreadId, onThreadSelected }: StaffPageProps = 
     refetch: refetchRoster,
   } = useStaffRoster();
   const rosterError = rosterErr ? errorMessage(rosterErr) : null;
+  // Read-only Barb authority status (#5172, RM#2818): StaffPage forwards
+  // the parsed status to the banner without inspecting nested fields.
+  const { status: barbStatus } = useBarbStatus();
   const [initialPrefill] = useState<Partial<WorkRequest> | null>(
     prefillFromUrl,
   );
@@ -186,6 +191,7 @@ export function StaffPage({ routeThreadId, onThreadSelected }: StaffPageProps = 
 
   return (
     <div className="staff">
+      <BarbAuthorityBanner status={barbStatus} />
       <SubTabs
         tabs={SECTION_TABS}
         activeKey={section}
