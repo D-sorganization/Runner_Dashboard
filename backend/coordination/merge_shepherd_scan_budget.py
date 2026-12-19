@@ -97,6 +97,15 @@ def check_pages_per_pr() -> int:
     return _env_positive_int("MERGE_SHEPHERD_CHECK_PAGES_PER_PR", DEFAULT_CHECK_PAGES_PER_PR)
 
 
+def validate_budget_env_overrides() -> None:
+    """Validate all merge-shepherd budget environment overrides upfront at pass start."""
+    scan_max_pages()
+    scan_max_prs()
+    check_run_pages_per_scan()
+    check_suite_pages_per_scan()
+    check_pages_per_pr()
+
+
 @dataclass
 class ScanBudgetState:
     """Pages/PRs one repo scan has admitted, and the exact resume cursor.

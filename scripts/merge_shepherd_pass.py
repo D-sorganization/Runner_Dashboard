@@ -436,9 +436,10 @@ def _read_open_pr_pages(
             first_repo = repo
         has_next, cursor = connection_has_next_page(block)
         raw_nodes = block.get("nodes") or []
+        mapping_count = sum(1 for node in raw_nodes if isinstance(node, Mapping))
         admitted = state.admit_page(raw_nodes, end_cursor=cursor, has_next=has_next)
         if state.exhausted:
-            if len(admitted) < len(raw_nodes) or state.prs_seen >= state.max_prs:
+            if len(admitted) < mapping_count or state.prs_seen >= state.max_prs:
                 raise OSError(f"open_prs_scan_budget_exhausted:pages={state.pages_read}:prs={state.prs_seen}")
             raise OSError(f"open_prs_pagination_exceeded_pages:{state.pages_read}:prs={state.prs_seen}")
         pages.append({**block, "nodes": admitted})
@@ -888,6 +889,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="print JSON summary to stdout")
     parser.add_argument("--scan-history", type=Path, help="restore and update per-repo scan timestamps")
     args = parser.parse_args(argv)
+    _scan_budget.validate_budget_env_overrides()
     start = time.monotonic()
     budget = ScanBudget(start + SCAN_TIMEOUT_SEC)
     history = _read_scan_history(args.scan_history)

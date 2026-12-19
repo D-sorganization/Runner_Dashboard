@@ -525,3 +525,143 @@ def test_system_utils_net_io_counters_none_reports_none(monkeypatch: pytest.Monk
     assert metrics["network"]["bytes_recv"] is None
     assert metrics["network"]["packets_sent"] is None
     assert metrics["network"]["packets_recv"] is None
+
+
+def test_read_open_pr_pages_null_node_at_page_cap_reports_exceeded_pages() -> None:
+    """A null node on a page that hits max_pages must not mislabel as scan_budget_exhausted."""
+    stub = _stub(
+        {
+            (25, None): [_snapshot([{"number": 1}, None], has_next=True, cursor="c1")],
+        }
+    )
+    with pytest.raises(OSError, match="open_prs_pagination_exceeded_pages:1:prs=1"):
+        msp._read_open_pr_pages(
+            "D-sorganization",
+            "Runner_Dashboard",
+            runner=stub,
+            attempts=1,
+            scan_max_pages=1,
+            scan_max_prs=10,
+        )
+
+
+def test_main_validates_budget_env_overrides_before_scanning_any_repo(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Invalid budget env overrides fail loudly at pass start before run_merge_shepherd_pass."""
+    calls: list[str] = []
+
+    def fail_if_called(**kwargs: Any) -> Any:
+        calls.append("run_merge_shepherd_pass")
+        raise AssertionError("run_merge_shepherd_pass must not run when budget env override is invalid")
+
+    monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PAGES", "not-an-int")
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", fail_if_called)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+
+    with pytest.raises(ValueError, match="MERGE_SHEPHERD_SCAN_MAX_PAGES"):
+        msp.main(["--repo-root", str(tmp_path), "--dry-run"])
+    assert calls == []
+
+
+def test_large_repo_scan_does_not_exhaust_next_repo_and_incomplete_snapshot_cannot_arm(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A large repo exhausting its scan budget must not starve the next repo or authorize queue changes."""
+    from coordination.merge_shepherd_pass import SCAN_BUDGET_EXHAUSTED, SCAN_SCANNED
+
+    monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PRS", "2")
+    monkeypatch.setenv("MERGE_SHEPHERD_CHECK_RUN_PAGES_PER_SCAN", "1")
+    monkeypatch.setenv("MERGE_SHEPHERD_CHECK_SUITE_PAGES_PER_SCAN", "1")
+
+    eligible_node = {
+        "number": 101,
+        "title": "feat: eligible PR",
+        "isDraft": False,
+        "createdAt": "2026-12-01T00:00:00Z",
+        "url": "https://github.com/D-sorganization/UpstreamDrift/pull/101",
+        "headRefOid": "abc123",
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "CLEAN",
+        "reviewDecision": "APPROVED",
+        "autoMergeRequest": None,
+        "labels": {"nodes": []},
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "oid": "abc123",
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "pageInfo": {"hasNextPage": False},
+                                "nodes": [
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "ci",
+                                        "status": "COMPLETED",
+                                        "conclusion": "SUCCESS",
+                                    }
+                                ],
+                            }
+                        },
+                    }
+                }
+            ]
+        },
+        "reviews": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "comments": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+        "timelineItems": {"pageInfo": {"hasNextPage": False}, "nodes": []},
+    }
+
+    def runner(cmd: list[str], *, timeout: int = 30, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        joined = " ".join(cmd)
+        if "name=UpstreamDrift" in joined:
+            # 3 PRs exceeds MERGE_SHEPHERD_SCAN_MAX_PRS=2 -> incomplete snapshot must fail closed.
+            payload = {
+                "data": {
+                    "repository": {
+                        "mergeQueue": {"entries": {"totalCount": 0}},
+                        "armedPullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                        "pullRequests": {
+                            "nodes": [
+                                eligible_node,
+                                {**eligible_node, "number": 102},
+                                {**eligible_node, "number": 103},
+                            ],
+                            "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                        },
+                    }
+                }
+            }
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+        # All subsequent repos (e.g. Runner_Dashboard, Tools) have 1 PR and must get a fresh budget.
+        payload = {
+            "data": {
+                "repository": {
+                    "mergeQueue": {"entries": {"totalCount": 0}},
+                    "armedPullRequests": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                    "pullRequests": {
+                        "nodes": [{**eligible_node, "number": 201}],
+                        "pageInfo": {"hasNextPage": False, "endCursor": "c1"},
+                    },
+                }
+            }
+        }
+        return subprocess.CompletedProcess(cmd, 0, json.dumps(payload), "")
+
+    def fetch_graphql(owner: str, name: str) -> Any:
+        return msp._graphql(owner, name, runner=runner, attempts=1, sleep=lambda _: None)
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(live=False, dry_run=True, repo_root=tmp_path, fetch_attempts=1),
+        fetch_graphql=fetch_graphql,
+    )
+    rows = {row["repo"]: row for row in summary_to_json(summary)["scan_ledger"]}
+    assert rows["D-sorganization/UpstreamDrift"]["outcome"] == SCAN_BUDGET_EXHAUSTED
+    assert rows["D-sorganization/UpstreamDrift"]["scan_complete"] is False
+    assert rows["D-sorganization/Runner_Dashboard"]["outcome"] == SCAN_SCANNED
+    assert rows["D-sorganization/Runner_Dashboard"]["scan_complete"] is True
+    # Incomplete snapshot for UpstreamDrift must not authorize any arm or disarm for UpstreamDrift.
+    assert [a for a in summary.armed if a["repo"] == "D-sorganization/UpstreamDrift"] == []
+    assert [d for d in summary.disarmed if d["repo"] == "D-sorganization/UpstreamDrift"] == []
