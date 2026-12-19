@@ -4,10 +4,15 @@
  * (#5172, slice 2709; RM#2818 / ADR 0008). Read-only: no promotion controls.
  */
 import "@testing-library/jest-dom/vitest";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, render, screen } from "@testing-library/react";
 import { BarbAuthorityBanner } from "../BarbAuthorityBanner";
 import type { BarbStatusData } from "../useBarbStatus";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 afterEach(() => {
   cleanup();
@@ -29,6 +34,15 @@ describe("BarbAuthorityBanner (#5172)", () => {
     expect(screen.queryByRole("alert")).toBeNull();
     unmount();
     render(<BarbAuthorityBanner status={null} />);
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("is hidden when role is unset and healthy", () => {
+    render(
+      <BarbAuthorityBanner
+        status={status({ role: "unset", degraded: false, fenced: false })}
+      />,
+    );
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
@@ -70,5 +84,15 @@ describe("BarbAuthorityBanner (#5172)", () => {
     render(<BarbAuthorityBanner status={status({ degraded: true })} />);
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
+  });
+
+  it("applies barb-authority-banner class backed by token-based CSS", () => {
+    render(<BarbAuthorityBanner status={status({ degraded: true })} />);
+    expect(screen.getByRole("alert")).toHaveClass("barb-authority-banner");
+
+    const cssPath = path.join(__dirname, "../BarbAuthorityBanner.css");
+    const css = fs.readFileSync(cssPath, "utf8");
+    expect(css).toMatch(/\.barb-authority-banner\b/);
+    expect(css).toMatch(/var\(--status-warning-bg\)/);
   });
 });

@@ -14,7 +14,7 @@ export const BARB_STATUS_ENDPOINT = "/api/v1/staff/barb/status" as const;
 export const DEFAULT_BARB_POLL_INTERVAL_MS = 30_000;
 export const MIN_BARB_POLL_INTERVAL_MS = 1_000;
 
-export type BarbRole = "primary" | "replica";
+export type BarbRole = "primary" | "replica" | "unset";
 
 export interface BarbRpoScope {
   readonly synchronous_standby: boolean;
@@ -69,11 +69,11 @@ function parseRpoScope(raw: unknown): BarbRpoScope | null | undefined {
 
 /**
  * Parse an undecoded Barb status payload. Accepts any JSON-decoded
- * value without throwing. Returns a frozen BarbStatusData iff role,
- * degraded, and fenced have exact types (the backend spells the
- * primary role "authority", normalized here to "primary") and
- * rpo_scope is absent/null or carries a boolean synchronous_standby;
- * otherwise returns null (fail closed).
+ * value without throwing. Returns a frozen BarbStatusData iff role
+ * ("primary", "authority" normalized to "primary", "replica", or
+ * "unset"), degraded, and fenced have exact types and rpo_scope is
+ * absent/null or carries a boolean synchronous_standby; otherwise
+ * returns null (fail closed).
  */
 export function parseBarbStatusPayload(raw: unknown): BarbStatusData | null {
   if (!isPlainRecord(raw)) return null;
@@ -84,6 +84,8 @@ export function parseBarbStatusPayload(raw: unknown): BarbStatusData | null {
     role = "primary";
   } else if (roleRaw === "replica") {
     role = "replica";
+  } else if (roleRaw === "unset") {
+    role = "unset";
   } else {
     return null;
   }

@@ -9,6 +9,7 @@
  * controls — there is deliberately no button here.
  */
 import type { BarbStatusData } from "./useBarbStatus";
+import "./BarbAuthorityBanner.css";
 
 export interface BarbAuthorityBannerProps {
   readonly status: BarbStatusData | null;

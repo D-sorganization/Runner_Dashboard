@@ -94,4 +94,28 @@ describe("StaffPage & Board (Workstream D)", () => {
     expect(css).toMatch(/500/);
     expect(css).not.toMatch(/\.glass-card:hover/);
   });
+
+  it("mounts BarbAuthorityBanner when /api/v1/staff/barb/status reports degraded", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((url: string) => {
+        if (/\/staff\/roster$/.test(url)) return jsonResponse(200, ROSTER);
+        if (/\/staff\/board$/.test(url)) return jsonResponse(200, BOARD);
+        if (/\/staff\/inbox$/.test(url)) {
+          return jsonResponse(200, { items: [], count: 0, counts: { total: 0 } });
+        }
+        if (/\/staff\/quota$/.test(url)) return jsonResponse(200, { providers: [] });
+        if (/\/staff\/barb\/status$/.test(url)) {
+          return jsonResponse(200, { role: "authority", degraded: true, fenced: false });
+        }
+        return jsonResponse(404, { detail: "Not Found" });
+      }),
+    );
+
+    render(<StaffPage />);
+
+    await waitFor(() => {
+      expect(screen.getByRole("alert")).toHaveTextContent(/degraded/i);
+    });
+  });
 });

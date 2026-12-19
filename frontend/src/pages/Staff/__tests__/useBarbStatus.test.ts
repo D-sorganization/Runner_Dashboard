@@ -34,6 +34,11 @@ describe("parseBarbStatusPayload (fail-closed, never throws)", () => {
       expected: { role: "primary", degraded: false, fenced: false, rpo_scope: null },
     },
     {
+      name: "parses unset role as valid non-error status",
+      raw: { role: "unset", degraded: false, fenced: false },
+      expected: { role: "unset", degraded: false, fenced: false, rpo_scope: null },
+    },
+    {
       name: "parses async replica with synchronous_standby=false",
       raw: {
         role: "replica",
@@ -67,7 +72,6 @@ describe("parseBarbStatusPayload (fail-closed, never throws)", () => {
     ["array root", []],
     ["missing role", { degraded: false, fenced: false }],
     ["unknown role", { role: "standby", degraded: false, fenced: false }],
-    ["unset role", { role: "unset", degraded: false, fenced: false }],
     ["string degraded", { role: "primary", degraded: "true", fenced: false }],
     ["numeric fenced", { role: "primary", degraded: false, fenced: 1 }],
     ["null degraded", { role: "primary", degraded: null, fenced: false }],
