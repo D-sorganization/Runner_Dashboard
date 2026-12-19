@@ -621,6 +621,34 @@ def test_other_reviewer_changes_requested_still_blocks_after_approve() -> None:
     assert any("FIX-NEEDED" in reason for reason in reasons)
 
 
+def test_pr5189_phrasing_approve_yields_pass_and_supersedes_same_reviewer_veto() -> None:
+    """PR 5189 review 6425764615 phrasing (#5192/#5193): 'Exact-head re-review at `<short>`'
+    and 'Head is still `<short>`' declare the head for a trailing 'Verdict: APPROVE.'."""
+    short = _HEAD[:8]
+    body = (
+        f"Exact-head re-review at `{short}` (lane claude-lane-3391).\n\n"
+        f"- Head is still `{short}`, the commit reviewed. The code is unchanged.\n\n"
+        "Verdict: APPROVE."
+    )
+    reviews = parse_github_reviews(
+        [
+            _rest_review(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
+            _rest_review(2, "APPROVED", submitted_at="2026-12-19T19:00:00Z", body=body),
+        ]
+    )
+    assert any(row.verdict == "PASS" and row.head_sha == _HEAD for row in reviews)
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is None
+
+
+def test_pr5189_phrasing_declared_head_must_match_commit_id() -> None:
+    short = _OLD_HEAD[:8]
+    body = f"Exact-head re-review at `{short}`.\n\n- Head is still `{short}`.\n\nVerdict: APPROVE."
+    reviews = parse_github_reviews(
+        [_rest_review(2, "APPROVED", submitted_at="2026-12-19T19:00:00Z", body=body, sha=_HEAD)]
+    )
+    assert not any(row.verdict == "PASS" for row in reviews)
+
+
 def test_later_changes_requested_after_approve_by_same_reviewer_still_blocks() -> None:
     reviews = parse_github_reviews(
         [

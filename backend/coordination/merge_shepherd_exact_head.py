@@ -887,20 +887,25 @@ _MARKER_VERDICT_AT_SHA = re.compile(
 
 
 # MIRRORED from shared_scripts.independent_exact_head_review._UNMARKED_VERDICT/_UNMARKED_APPROVAL/
-# _HEAD_DECLARATION (#4359, #5076). The approval line has to open the line, so a generic
+# _HEAD_DECLARATION (#4359, #5076, #5192, #5193). The approval line has to open the line, so a generic
 # ``LGTM`` or a bare APPROVED click still proves nothing (#4885).
 _APPROVED_ANY_VERDICT = re.compile(
-    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)\b",
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)"
+    r"\b",
     re.IGNORECASE,
 )
 _APPROVED_VERDICT_AT_SHA = re.compile(
-    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS)"
-    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|PASS)[ \t*`]*\))?"
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS)"
+    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|APPROVE|PASS)[ \t*`]*\))?"
     r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
     re.IGNORECASE,
 )
 _APPROVED_HEAD_DECLARATION = re.compile(
-    r"\bhead(?:[ \t_-]*sha)?[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    r"\bhead(?:[ \t_-]*sha)?"
+    r"(?:[ \t:*`\u2014\u2013-]"
+    r"|[ \t]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at)"
+    r"|-[ \t]*re-?review[ \t]+at)*"
+    r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
     re.IGNORECASE,
 )
 
@@ -923,7 +928,7 @@ def _fleet_approved_review_names_head(text: str, commit_sha: str, reviewer_login
         if match is not None:
             line = candidate
             break
-    if match is None or match.group("verdict").upper() not in {"PASS", "APPROVED"}:
+    if match is None or match.group("verdict").upper() not in {"PASS", "APPROVED", "APPROVE"}:
         return False
     inline = _APPROVED_VERDICT_AT_SHA.match(line)
     if inline is not None:

@@ -99,9 +99,15 @@ _UNMARKED_APPROVAL = re.compile(
 )
 #: A prose exact-head declaration (``head 95514d69``, ``Exact Head SHA: `35058efd` ``). It only
 #: binds an approving verdict line that names no commit itself, and only when the body declares
-#: one distinct head that GitHub's ``commit_id`` then confirms (#5076).
+#: one distinct head that GitHub's ``commit_id`` then confirms (#5076). The filler between
+#: ``head`` and the SHA is limited to separators and a few prose words (#5193, PR 5189 review
+#: 6425764615: ``Exact-head re-review at `b5e80a4d` ``, ``Head is still `b5e80a4d` ``).
 _HEAD_DECLARATION = re.compile(
-    r"\bhead(?:[ \t_-]*sha)?[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    r"\bhead(?:[ \t_-]*sha)?"
+    r"(?:[ \t:*`\u2014\u2013-]"
+    r"|[ \t]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at)"
+    r"|-[ \t]*re-?review[ \t]+at)*"
+    r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
     re.IGNORECASE,
 )
 #: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance

@@ -1426,7 +1426,7 @@ def test_guard_later_same_reviewer_approved_supersedes_changes_requested() -> No
         reviews=[
             _rest_review_for_guard(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
             _approve_review_for_guard(),
-        ]
+        ],
     )
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
     assert verdict.held is False
@@ -1445,7 +1445,7 @@ def test_guard_other_reviewer_changes_requested_still_blocks_after_approve() -> 
                 body="FIX-NEEDED",
             ),
             _approve_review_for_guard(),
-        ]
+        ],
     )
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
     assert verdict.held is True
@@ -1462,8 +1462,7 @@ def test_guard_later_changes_requested_after_approve_by_same_reviewer_still_bloc
                 body=f"Head: {HEAD_SHA}\n\nVerdict: APPROVE.",
             ),
             _rest_review_for_guard(2, "CHANGES_REQUESTED", submitted_at="2026-12-19T19:00:00Z", body="FIX-NEEDED"),
-        ]
+        ],
     )
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
     assert verdict.held is True
-
