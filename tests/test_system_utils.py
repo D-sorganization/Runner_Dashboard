@@ -1309,3 +1309,20 @@ async def test_get_system_metrics_snapshot_probe_caching(monkeypatch) -> None:
     assert storage_calls == 1
     assert host_vol_calls == 1
     assert first["hostname"] == second["hostname"]
+
+
+@pytest.mark.asyncio
+async def test_system_metrics_snapshot_handles_none_net_io_counters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """psutil.net_io_counters() may return None; snapshot must not crash (mypy)."""
+    monkeypatch.setattr(system_utils.psutil, "net_io_counters", lambda *a, **k: None)
+
+    snapshot = await system_utils.get_system_metrics_snapshot()
+
+    assert snapshot["network"] == {
+        "bytes_sent": None,
+        "bytes_recv": None,
+        "packets_sent": None,
+        "packets_recv": None,
+    }
