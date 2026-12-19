@@ -738,3 +738,28 @@ def test_scan_budget_reserve_still_caps_stretched_windows(monkeypatch) -> None:
 def test_open_pr_count_rejects_boolean_total_count() -> None:
     stdout = json.dumps({"data": {"repository": {"pullRequests": {"totalCount": True}}}})
     assert msp._open_pr_count_from_stdout(stdout) is None
+
+
+def test_main_arm_failure_takes_precedence_over_partial_coverage(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed arm must exit EXIT_HARD_FAILURE (1) even when a repo was budget-cut (3)."""
+    from coordination.merge_shepherd_pass import PassSummary
+
+    import scripts.merge_shepherd_pass as msp
+
+    summary = PassSummary()
+    summary.armed = [{"repo": "D-sorganization/Runner_Dashboard", "pr": 42, "head_sha": "abc1234", "dry_run": False}]
+    summary.errors = ["D-sorganization/UpstreamDrift: repo_scan_budget_exhausted"]
+
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
+    monkeypatch.setattr(
+        msp,
+        "_arm_via_guard",
+        lambda repo, pr, **kw: {"exit_code": 1, "armed": False, "error": "GraphQL 403"},
+    )
+
+    code = msp.main(["--json"])
+    assert code == msp.EXIT_HARD_FAILURE

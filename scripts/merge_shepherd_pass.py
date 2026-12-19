@@ -1137,13 +1137,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             len(summary.completed_scans),
             len(fatal_errors),
         )
-    if fatal_errors or disarm_failed or escalated_errors:
+    if fatal_errors or disarm_failed or escalated_errors or arm_failed:
         return EXIT_HARD_FAILURE
     if alert:
         return EXIT_ADMISSION_STALL
     if incomplete_repos or budget_errors:
         return EXIT_PARTIAL_COVERAGE
-    return EXIT_HARD_FAILURE if arm_failed else EXIT_OK
+    return EXIT_OK
 
 
 if __name__ == "__main__":
