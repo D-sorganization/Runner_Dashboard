@@ -38,9 +38,9 @@ WAIVER_LABEL = "closes-waiver"
 BOT_AUTHORS = frozenset({"dependabot", "renovate"})
 
 _TITLE_RE = re.compile(r"^\s*([A-Za-z]+)(?:\([^)]*\))?!?:")
-_TARGET = r"(?:[\w.-]+/[\w.-]+)?#\d+"
+_TARGET = r"(?:https?://github\.com/[\w.-]+/[\w.-]+/issues/\d+|(?:[\w.-]+/[\w.-]+)?#\d+)"
 _CLOSING_RE = re.compile(
-    r"\b(?:closes?|closed|fixes|fixed|resolves?|resolved)\b:?\s+(?:" + _TARGET + r")",
+    r"\b(?:close(?:s|d)?|fix(?:es|ed)?|resolve(?:s|d)?)\b:?\s+(?:" + _TARGET + r")",
     re.IGNORECASE,
 )
 _REFS_RE = re.compile(r"\brefs?\b:?\s+(?:" + _TARGET + r")", re.IGNORECASE)

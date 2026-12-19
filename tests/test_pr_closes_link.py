@@ -19,7 +19,7 @@ def test_feat_with_closes_passes() -> None:
     assert verdict.has_closing_link
 
 
-@pytest.mark.parametrize("keyword", ["Closes", "closes", "Fixes", "Resolves", "Closed"])
+@pytest.mark.parametrize("keyword", ["Closes", "closes", "Fix", "fix", "Fixes", "Fixed", "Resolves", "Closed"])
 def test_closing_synonyms_pass(keyword: str) -> None:
     verdict = evaluate_pr_closes_link("fix(core): bug", f"body\n{keyword} #12", [], None, "pull_request")
     assert verdict.passed
@@ -30,6 +30,14 @@ def test_org_qualified_closes_passes() -> None:
         "feat: x", "Closes D-sorganization/Repository_Management#3281", [], None, "pull_request_target"
     )
     assert verdict.passed
+
+
+def test_full_url_closes_passes() -> None:
+    verdict = evaluate_pr_closes_link(
+        "fix: x", "Closes https://github.com/D-sorganization/Runner_Dashboard/issues/5179", [], None, "pull_request"
+    )
+    assert verdict.passed
+    assert verdict.has_closing_link
 
 
 def test_crlf_body_passes() -> None:
