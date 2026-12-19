@@ -1,4 +1,4 @@
-﻿"""Regression (#5182): deploy scripts must import on Python 3.10.
+"""Regression (#5182): deploy scripts must import on Python 3.10.
 
 datetime.UTC was added in 3.11; a 3.10 host runs, so any
 ``from datetime import UTC`` in deploy/*.py dies with ImportError there.
@@ -7,10 +7,10 @@ The supported spelling is ``timezone.utc``.
 
 from __future__ import annotations
 
+import datetime
 import importlib.util
 import re
 import sys
-from datetime import UTC
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -42,4 +42,4 @@ def test_runner_scheduler_modules_import_and_expose_timezone_utc() -> None:
         module = importlib.util.module_from_spec(spec)
         sys.modules[name] = module
         spec.loader.exec_module(module)
-        assert module.UTC is UTC
+        assert module.UTC is datetime.timezone.utc  # noqa: UP017
