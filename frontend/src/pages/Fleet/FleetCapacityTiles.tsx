@@ -2,7 +2,7 @@ import React, { useMemo } from "react";
 import { Badge } from "../../primitives/Badge";
 import {
   extractHostCapacity,
-  formatAgeShort,
+  formatCliSessionsSummary,
   formatReadingAge,
   IO_DANGER_THRESHOLD,
   IO_WARN_THRESHOLD,
@@ -115,10 +115,8 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
     tile.runners.busy !== null && tile.runners.online !== null
       ? `${tile.runners.busy}/${tile.runners.online}${tile.runners.cap !== null ? ` (cap ${tile.runners.cap})` : ""}`
       : "Unknown";
-  const cliText =
-    tile.cliSessions !== null
-      ? `${tile.cliSessions} live${tile.cliAgeSec !== null ? ` · ${formatAgeShort(tile.cliAgeSec)}` : ""}`
-      : "Unknown";
+  const cliText = formatCliSessionsSummary(tile.cliSessions, tile.manualCliSessions);
+  const cliAllUnknown = tile.cliSessions === null && tile.manualCliSessions === null;
 
   return (
     <article
@@ -237,15 +235,15 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           </strong>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
-          <span style={{ color: "var(--text-muted, #8b949e)" }}>Fleet CLI lanes</span>
+          <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
           <strong
             style={{
-              color:
-                tile.cliSessions === null
-                  ? "var(--text-muted, #8b949e)"
-                  : "var(--text-primary, #c9d1d9)",
-              fontWeight: tile.cliSessions === null ? 500 : 600,
+              color: cliAllUnknown
+                ? "var(--text-muted, #8b949e)"
+                : "var(--text-primary, #c9d1d9)",
+              fontWeight: cliAllUnknown ? 500 : 600,
               fontVariantNumeric: "tabular-nums",
+              textAlign: "right",
             }}
           >
             {cliText}

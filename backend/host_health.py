@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from datetime import UTC, datetime, time
 from pathlib import Path
@@ -153,10 +154,17 @@ def _metric_percent(system: dict[str, Any], key: str, nested: str | None = None)
     block = system.get(key) if nested is None else (system.get(key) or {}).get(nested)
     if not isinstance(block, dict):
         return None
-    raw = block.get("percent")
-    if isinstance(raw, (int, float)):
-        return float(raw)
-    return None
+    return _valid_percent(block.get("percent"))
+
+
+def _valid_percent(raw: object) -> float | None:
+    """Return ``raw`` as a float in [0, 100]; bools, NaN, inf and out-of-range read as unknown."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    value = float(raw)
+    if math.isnan(value) or not 0.0 <= value <= 100.0:
+        return None
+    return value
 
 
 def _parse_hhmm(value: str) -> time:
@@ -209,6 +217,25 @@ def _active_schedule_window(capacity: dict[str, Any], *, at: datetime | None = N
     }
 
 
+def _windows_host_snapshot(system: dict[str, Any]) -> tuple[float | None, float | None]:
+    """CPU/RAM that ``system`` already published from the Windows host cache (#5166).
+
+    ``get_system_metrics_snapshot`` memoises the Windows cache read for up to 60 s, so
+    ``memory.source == "windows-host"`` can carry a real figure while a second cache read
+    in the gauge sees a failed or just-stale sample. Only Windows-sourced fields count;
+    WSL VM memory and an unlabelled CPU percent are never used (#5164).
+    """
+    mem_block = system.get("memory")
+    cpu_block = system.get("cpu")
+    mem = None
+    cpu = None
+    if isinstance(mem_block, dict) and mem_block.get("source") == "windows-host":
+        mem = _valid_percent(mem_block.get("percent"))
+    if isinstance(cpu_block, dict) and cpu_block.get("host_source") == "windows-host":
+        cpu = _valid_percent(cpu_block.get("percent"))
+    return cpu, mem
+
+
 def _is_native_linux_system(system: dict[str, Any]) -> bool:
     """Return True when ``system`` reports native Linux host metrics (not WSL2)."""
     mem = system.get("memory")
@@ -247,7 +274,15 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
     metrics = get_host_metrics_provider().read_cached(host)
     cache_untrusted = isinstance(metrics, dict) and metrics.get("source") == "cache" and metrics.get("status") != "ok"
     native_fallback = cache_untrusted and _is_native_linux_system(system)
+    snapshot_cpu, snapshot_mem = (None, None)
     if cache_untrusted and not native_fallback:
+        snapshot_cpu, snapshot_mem = _windows_host_snapshot(system)
+    windows_fallback = snapshot_cpu is not None or snapshot_mem is not None
+    if windows_fallback:
+        cpu = snapshot_cpu
+        mem = snapshot_mem
+        metrics_source = "windows-host-snapshot"
+    elif cache_untrusted and not native_fallback:
         cpu = None
         mem = None
         metrics_source = "cache"
@@ -267,10 +302,12 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
             if isinstance(metrics, dict) and metrics.get("source") == "cache"
             else ("cache" if metrics else "system")
         )
-    if cache_untrusted and not native_fallback:
+    if cache_untrusted and not native_fallback and not windows_fallback:
         level: HealthLevel = "amber"
     else:
         level = _pick_level(cpu, mem, busy, online, desired)
+        if windows_fallback and (cpu is None or mem is None) and level == "green":
+            level = "amber"
     until_hint = (override or {}).get("until") if isinstance(override, dict) else None
     return {
         "level": level,

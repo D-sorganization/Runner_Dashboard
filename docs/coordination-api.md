@@ -193,7 +193,8 @@ Explicit live refresh: always RM `check_agent_claim` and its cache, whatever `CL
 subprocess; results stay cached briefly (default ~45s, `CLAIMS_CHECK_CACHE_TTL_SECONDS`). If a fresh read cannot
 finish within the request budget (default ~8s, `CLAIMS_CHECK_REQUEST_BUDGET_SECONDS`), the hub returns the last
 known payload with `stale: true`, `as_of`, and `age_sec`. When no prior payload exists yet, the hub returns
-**503** with `Retry-After` and guidance to retry once with jitter (not lockstep). Claim/release writes and
+**503** with `Retry-After` and guidance to retry once with jitter (not lockstep). `FleetClient.check_claim`
+waits at least `Retry-After` (capped at 10s, plus up to 50% jitter) before its one retry. Claim/release writes and
 presence release invalidate the cache for that issue or repo. RM fails open
 (`held: false, reason: "error:<Exception>"`) when GitHub cannot be read; the API reports that as
 `available: false`, never as a free issue. `held: true` may carry an empty `agent` (`do-not-automate` label, an

@@ -26,6 +26,8 @@ ISSUE_REMEDIATOR_SKIP_LABELS = frozenset(
         "judgement:contested",
         "judgement:design",
         "measurement",
+        # Blocked on an owner/board spec decision; never auto-dispatched (#5174).
+        "needs-spec",
         "research",
     }
 )

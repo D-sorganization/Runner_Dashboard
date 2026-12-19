@@ -11,9 +11,12 @@ import logging
 import math
 import os
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 log = logging.getLogger(__name__)
 

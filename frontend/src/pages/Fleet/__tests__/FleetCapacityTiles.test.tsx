@@ -40,7 +40,15 @@ describe("fleetCapacity helpers (#5163)", () => {
     ).toBe(false);
   });
 
-  it("distinguishes No GPU (native Linux with gpu_count=0) from Unread GPU (WSL2/empty)", () => {
+  it("distinguishes Integrated only, No GPU, Unread GPU, and named GPU readings", () => {
+    expect(
+      resolveGpuState({
+        gpu: { status: "integrated_only", integrated_only: true, gpus: [] },
+        hardware_specs: { gpu_count: 0 },
+        memory: { source: "linux" },
+      }),
+    ).toMatchObject({ kind: "integrated_only", label: "Integrated only", percent: null });
+
     expect(
       resolveGpuState({
         gpu: {},
@@ -58,10 +66,12 @@ describe("fleetCapacity helpers (#5163)", () => {
     ).toBe("unread");
 
     const reading = resolveGpuState({
-      gpu: { gpus: [{ name: "RTX 4090", utilization_percent: 42 }] },
+      gpu: { gpus: [{ name: "NVIDIA GeForce RTX 5070 Laptop GPU", gpu_util_percent: 42, vram_percent: 18 }] },
     });
     expect(reading.kind).toBe("reading");
-    expect(reading.label).toBe("42%");
+    expect(reading.label).toBe("RTX 5070 · 42%");
+    expect(reading.detail).toContain("NVIDIA GeForce RTX 5070 Laptop GPU");
+    expect(reading.detail).toContain("VRAM 18%");
   });
 
   it("ranks known headroom first, flags 46% IO pressure as warning, and never reports false zero CLI", () => {
@@ -207,6 +217,79 @@ describe("fleetCapacity helpers (#5163)", () => {
     expect(compactOnline.runners.online).toBeNull();
     expect(compactOnline.runners.cap).toBeNull();
   });
+
+  it("extracts count-only manual CLI sessions and clears them when stale or unreadable", () => {
+    const fresh = extractHostCapacity(
+      {
+        name: "hub-a",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 30.0 },
+          memory: { percent: 45.0, source: "windows-host" },
+          cli_sessions: { manual: 1, status: "ok", source: "windows-process-tree" },
+        },
+      },
+      [],
+      FRESH_CLI,
+      NOW_MS,
+    );
+    expect(fresh.cliSessions).toBe(2);
+    expect(fresh.manualCliSessions).toBe(1);
+
+    const stale = extractHostCapacity(
+      {
+        name: "hub-a",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:35:00Z",
+          cli_sessions: { manual: 1, status: "ok", source: "windows-process-tree" },
+        },
+      },
+      [],
+      FRESH_CLI,
+      NOW_MS,
+    );
+    expect(stale.manualCliSessions).toBeNull();
+  });
+
+  it("merges probe-reported automated fleet sessions without double-counting inventory lanes", () => {
+    const nodeCWithSubq = extractHostCapacity(
+      {
+        name: "node-c",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 25.0 },
+          memory: { percent: 30.0, source: "linux" },
+          cli_sessions: { manual: 0, fleet: 2, status: "ok", source: "linux-proc" },
+        },
+      },
+      [],
+      FRESH_CLI, // node-c has 0 in cli_inventory
+      NOW_MS,
+    );
+    expect(nodeCWithSubq.cliSessions).toBe(2);
+    expect(nodeCWithSubq.manualCliSessions).toBe(0);
+
+    const hubANoDoubleCount = extractHostCapacity(
+      {
+        name: "hub-a",
+        online: true,
+        system: {
+          timestamp: "2026-12-16T08:44:50Z",
+          cpu: { percent: 25.0 },
+          memory: { percent: 30.0, source: "windows-host" },
+          cli_sessions: { manual: 1, fleet: 1, status: "ok", source: "windows-process-tree" },
+        },
+      },
+      [],
+      FRESH_CLI, // hub-a already has 2 in cli_inventory
+      NOW_MS,
+    );
+    expect(hubANoDoubleCount.cliSessions).toBe(2);
+    expect(hubANoDoubleCount.manualCliSessions).toBe(1);
+  });
 });
 
 describe("FleetCapacityTiles component", () => {
@@ -223,8 +306,9 @@ describe("FleetCapacityTiles component", () => {
               cpu: { percent: 20.6 },
               memory: { percent: 23.8, source: "linux" },
               io_pressure: { some: { avg60: 3.1 } },
-              gpu: {},
+              gpu: { status: "integrated_only", integrated_only: true, gpus: [] },
               hardware_specs: { gpu_count: 0 },
+              cli_sessions: { manual: 1, status: "ok", source: "linux-proc" },
               host_health: { level: "green", online: 0, busy: 0, cap: 2 },
             },
           },
@@ -244,9 +328,10 @@ describe("FleetCapacityTiles component", () => {
     );
 
     expect(screen.getByRole("region", { name: /Fleet Capacity/i })).toBeInTheDocument();
-    expect(screen.getByText("No GPU")).toBeInTheDocument();
+    expect(screen.getByText("Integrated only")).toBeInTheDocument();
     expect(screen.getByText("Unread")).toBeInTheDocument();
-    expect(screen.getAllByText("0 live · 5m ago").length).toBe(2);
+    expect(screen.getByText("0 fleet, 1 manual")).toBeInTheDocument();
+    expect(screen.getByText("0 fleet, manual unknown")).toBeInTheDocument();
 
     // Unknown capacity pill in the ranking strip must use neutral tone (never green/success)
     const rankingList = screen.getByRole("list", { name: /Capacity ranking/i });

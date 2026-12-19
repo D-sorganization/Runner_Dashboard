@@ -24,6 +24,8 @@ from staff.adapter_policies import (
     READ_ONLY_RUN_PROVIDERS,
     READ_ONLY_RUN_SHELL_ALLOW,
     READ_ONLY_RUN_SHELL_DENY,
+    SCOPED_SHELL_FAIL_CLOSED_ROLES,
+    SCOPED_SHELL_ROLES,
     UNATTENDED_SHELL_ALLOW,
     UNATTENDED_SHELL_DENY,
     ChatReadOnlyUnsupportedError,
@@ -31,7 +33,6 @@ from staff.adapter_policies import (
     _extract_text,
     _extract_usage,
     claude_allowed_tools,
-    claude_board_secretary_tools,
     claude_read_only_run_tools,
     claude_unattended_tools,
     gemini_policy_toml,
@@ -177,6 +178,10 @@ class ProviderAdapter:
             raise UnattendedUnsupportedError(
                 f"provider {self.provider_id!r} has no code-read-only unattended mode (#1659)"
             )
+        if role in SCOPED_SHELL_FAIL_CLOSED_ROLES and not read_only and "--allowedTools" not in self.argv:
+            raise UnattendedUnsupportedError(
+                f"provider {self.provider_id!r} cannot apply the scoped {role} shell allowlist; refusing to fall open"
+            )
         chosen_model = model or self.default_model or default_model_for_provider(self.provider_id) or ""
         if chosen_model and self.models and chosen_model not in self.models and chosen_model != "m":
             raise ValueError(
@@ -218,8 +223,8 @@ class ProviderAdapter:
                 )
             if self.provider_id == "antigravity" and "--mode" in out:
                 out[out.index("--mode") + 1] = "plan"
-        if role == "board-secretary" and not read_only and "--allowedTools" in out:
-            scoped_allowed, scoped_denied = claude_board_secretary_tools()
+        if role is not None and role in SCOPED_SHELL_ROLES and not read_only and "--allowedTools" in out:
+            scoped_allowed, scoped_denied = SCOPED_SHELL_ROLES[role]()
             out[out.index("--allowedTools") + 1] = scoped_allowed
             if "--disallowedTools" in out:
                 out[out.index("--disallowedTools") + 1] = scoped_denied
@@ -227,7 +232,7 @@ class ProviderAdapter:
             # Plan passes ``<workdir>``; write the file only once that directory exists.
             from staff.board_secretary_bash_hook import launch_settings_path
 
-            out.extend(["--settings", str(launch_settings_path(workdir))])
+            out.extend(["--settings", str(launch_settings_path(workdir, role=role))])
         if self.provider_id == "cursor-agent" and "--sandbox" in out:
             out[out.index("--sandbox") + 1] = _cursor_agent_sandbox_mode()
         if session_id:

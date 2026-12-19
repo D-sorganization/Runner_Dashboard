@@ -12,8 +12,11 @@ import subprocess
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
+
+# datetime.UTC is 3.11+; timezone.utc is the 3.10-compatible spelling (#5182).
+UTC = timezone.utc  # noqa: UP017
 
 _FULL_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _MAX_STATIC_ASSET_FILES = 512

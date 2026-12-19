@@ -7,9 +7,10 @@ Contains the shared shell allow/deny lists, permission bypass constants, and pol
 from __future__ import annotations
 
 import json
+import re
 import shlex
-from collections.abc import Mapping, Sequence
-from pathlib import Path
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 # ── Read-only chat turns (#1484) ────────────────────────────────────────────
@@ -224,15 +225,16 @@ def claude_board_secretary_tools() -> tuple[str, str]:
 
 
 def board_secretary_launch_kwargs(role: Any, kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    """Pass ``role`` into ``build_command`` only for board-secretary.
+    """Pass ``role`` into ``build_command`` only for a scoped-shell role.
 
-    Pre: ``kwargs`` is the existing launch mapping. Post: other roles are unchanged
-    so older ``build_command`` signatures keep working (#4656).
+    Pre: ``kwargs`` is the existing launch mapping. Post: board-secretary (#4656) and
+    librarian (Alexandria PR 2) gain ``role``; other roles are unchanged so older
+    ``build_command`` signatures keep working.
     """
     merged = dict(kwargs)
     name = str(getattr(role, "name", role) or "")
-    if name == "board-secretary":
-        merged["role"] = "board-secretary"
+    if name in SCOPED_SHELL_ROLES:
+        merged["role"] = name
     return merged
 
 
@@ -269,6 +271,140 @@ def board_secretary_archive_command_allowed(command: str) -> bool:
             for path in positional
         )
     return False
+
+
+# ── Librarian scoped curation shell (Alexandria PR 2) ───────────────────────
+# Librarian keeps host_shell false. Its weekly pass may only validate the library
+# inventory, branch and push with git, open or inspect PRs with ``gh pr``, and run
+# ``pre_pr``. Each subcommand lists the options it may take; anything else
+# (``--output``, ``--ext-diff``, ``--upload-pack``, ``--no-verify``, ``-f``,
+# ``--repo``, abbreviations, combined short flags) is refused, as is curl.
+_LIBRARIAN_OPTIONS: Mapping[tuple[str, ...], frozenset[str]] = {
+    ("python", "-m", "scripts.board.validate_library_inventory"): frozenset({"--inventory"}),
+    ("python3", "-m", "scripts.board.validate_library_inventory"): frozenset({"--inventory"}),
+    ("python", "-m", "scripts.pre_pr"): frozenset(),
+    ("python3", "-m", "scripts.pre_pr"): frozenset(),
+    ("git", "status"): frozenset({"--short", "--porcelain", "-s", "-b"}),
+    ("git", "diff"): frozenset({"--stat", "--name-only", "--name-status", "--cached", "--staged"}),
+    ("git", "log"): frozenset({"--oneline", "--stat", "-n"}),
+    ("git", "show"): frozenset({"--stat", "--name-only"}),
+    ("git", "rev-parse"): frozenset({"--abbrev-ref", "--short", "--show-toplevel"}),
+    ("git", "fetch"): frozenset(),
+    ("git", "checkout", "-b"): frozenset(),
+    ("git", "switch", "-c"): frozenset(),
+    ("git", "add"): frozenset(),
+    ("git", "commit"): frozenset({"-m", "--message"}),
+    ("git", "push"): frozenset({"-u", "--set-upstream"}),
+    ("gh", "pr", "create"): frozenset({"--base", "--head", "--title", "--body-file", "-B", "-H", "-t", "-F"}),
+    ("gh", "pr", "view"): frozenset({"--json", "--comments"}),
+    ("gh", "pr", "list"): frozenset({"--author", "--state", "--limit", "--head", "--base", "--json", "-A", "-s", "-L"}),
+    ("gh", "pr", "checks"): frozenset(),
+}
+LIBRARIAN_SHELL_PREFIXES: tuple[str, ...] = tuple(" ".join(prefix) for prefix in _LIBRARIAN_OPTIONS)
+# The shared unattended tools minus outbound web access: Librarian curates local files.
+_CLAUDE_LIBRARIAN_TOOLS: tuple[str, ...] = tuple(
+    tool for tool in _CLAUDE_UNATTENDED_TOOLS if tool not in ("WebFetch", "WebSearch")
+)
+# Files whose edit would change what an allow-listed command executes (validators,
+# hooks, git and Claude config). Write tools are denied there.
+_LIBRARIAN_PROTECTED_PATHS: tuple[str, ...] = (
+    "scripts/**",
+    "**/*.py",
+    "**/*.pth",
+    ".git/**",
+    ".githooks/**",
+    ".claude/**",
+    ".staff/**",
+    ".pre-commit-config.yaml",
+    "pyproject.toml",
+    "setup.cfg",
+)
+
+
+# Librarian runs branch as ``staff/librarian-<issue>-<hex>`` (runner_planning); its git
+# writes may only name such a branch on ``origin``, never main, a refspec, or a glob.
+_LIBRARIAN_BRANCH = re.compile(r"staff/librarian[-/][A-Za-z0-9._/-]+")
+# Characters a shell may still expand after shlex parsing: brace, glob, tilde, escape.
+_LIBRARIAN_EXPANSION_CHARS = frozenset("${}*?[]~\\")
+
+
+def _librarian_branch(token: str) -> bool:
+    return _LIBRARIAN_BRANCH.fullmatch(token) is not None and ".." not in token
+
+
+def _librarian_positionals_ok(prefix: tuple[str, ...], positional: list[str]) -> bool:
+    """Ref shapes for git writes: ``origin`` then one Librarian branch (or ``main`` for fetch)."""
+    sub = prefix[1]
+    if sub == "fetch":
+        return positional[:1] == ["origin"] and all(ref == "main" for ref in positional[1:2]) and len(positional) <= 2
+    if sub == "push":
+        branch = positional[1].removeprefix("HEAD:") if len(positional) == 2 else ""
+        return positional[:1] == ["origin"] and _librarian_branch(branch)
+    if sub in ("checkout", "switch"):
+        start_ok = positional[1:] in ([], ["origin/main"])
+        return 1 <= len(positional) <= 2 and _librarian_branch(positional[0]) and start_ok
+    return True
+
+
+def _inside_worktree(path: str) -> bool:
+    """A relative path with no ``..`` and no drive, on POSIX and Windows hosts alike."""
+    win = PureWindowsPath(path)
+    return not (path.startswith(("/", "\\")) or win.drive or ".." in win.parts)
+
+
+def librarian_command_allowed(command: str) -> bool:
+    """True only for one Librarian curation command.
+
+    Pre: ``command`` is the raw Bash tool string. Post: True only when the leading
+    tokens are exactly a :data:`LIBRARIAN_SHELL_PREFIXES` entry, every option is in
+    that subcommand's allowlist, there is no shell syntax or expansion character, git
+    writes name only ``origin`` and a ``staff/librarian`` branch (never ``main``), and
+    a ``gh pr create`` body file stays inside the worktree.
+    """
+    text = command.strip()
+    if not text or _LIBRARIAN_EXPANSION_CHARS & set(text) or shell_control_operator_present(text):
+        return False
+    try:
+        parts = shlex.split(text, posix=True)
+    except ValueError:
+        return False
+    prefix = next((pre for pre in _LIBRARIAN_OPTIONS if tuple(parts[: len(pre)]) == pre), None)
+    if prefix is None:
+        return False
+    rest = parts[len(prefix) :]
+    # Options match exactly: ``--opt=value`` and combined short flags are refused.
+    if any(arg.startswith("-") and arg not in _LIBRARIAN_OPTIONS[prefix] for arg in rest):
+        return False
+    if prefix[0] == "git" and not _librarian_positionals_ok(prefix, [a for a in rest if not a.startswith("-")]):
+        return False
+    if prefix == ("gh", "pr", "create"):
+        flags = [i for i, arg in enumerate(rest) if arg in ("--body-file", "-F")]
+        return all(i + 1 < len(rest) and _inside_worktree(rest[i + 1]) for i in flags)
+    return True
+
+
+def claude_librarian_tools() -> tuple[str, str]:
+    """Claude allow/deny for librarian: scoped curation prefixes, no bare shell or web.
+
+    Post: no ``Bash``, ``Bash(git:*)``, ``Bash(gh:*)``, ``Bash(python:*)`` or
+    ``Bash(curl:*)`` allow rule; curl and wget are denied outright, and write tools
+    are denied on :data:`_LIBRARIAN_PROTECTED_PATHS`. The settings hook applies
+    :func:`librarian_command_allowed` to what the prefixes admit.
+    """
+    _allowed, shared_denied = claude_unattended_tools()
+    allowed = [*_CLAUDE_LIBRARIAN_TOOLS, *(f"Bash({prefix}:*)" for prefix in LIBRARIAN_SHELL_PREFIXES)]
+    protected = [f"{tool}({path})" for tool in CLAUDE_WRITE_TOOLS for path in _LIBRARIAN_PROTECTED_PATHS]
+    denied = [*shared_denied.split(","), "Bash(curl:*)", "Bash(wget:*)", "WebFetch", "WebSearch", *protected]
+    return ",".join(allowed), ",".join(denied)
+
+
+# Roles whose unattended Claude launch swaps the shared shell list for a scoped one.
+# A fail-closed role refuses a provider that cannot apply the scoped list and hook.
+SCOPED_SHELL_FAIL_CLOSED_ROLES = frozenset({"librarian"})
+SCOPED_SHELL_ROLES: Mapping[str, Callable[[], tuple[str, str]]] = {
+    "board-secretary": claude_board_secretary_tools,
+    "librarian": claude_librarian_tools,
+}
 
 
 # ── Code-read-only unattended runs (#1659) ──────────────────────────────────
