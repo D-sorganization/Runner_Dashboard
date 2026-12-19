@@ -1,0 +1,103 @@
+"""Fixture-log tests for the read-only 24h Merge Shepherd checker (PR #5170)."""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(_REPO_ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT / "scripts"))
+
+import check_merge_shepherd_24h as chk  # noqa: E402
+
+
+def _ledger_log(*, upstream_complete: bool, affine_complete: bool = True) -> str:
+    payload = {
+        "coverage_status": "complete" if (upstream_complete and affine_complete) else "partial",
+        "scan_ledger": [
+            {"repo": "D-sorganization/UpstreamDrift", "scan_complete": upstream_complete},
+            {"repo": "D-sorganization/AffineDrift", "scan_complete": affine_complete},
+        ],
+    }
+    return "noise line\n```json\n" + json.dumps(payload, indent=2, sort_keys=True) + "\n```\n"
+
+
+@pytest.fixture
+def complete_log() -> str:
+    return _ledger_log(upstream_complete=True)
+
+
+@pytest.fixture
+def partial_log() -> str:
+    return _ledger_log(upstream_complete=False)
+
+
+def _run(run_id: int, log: str | None) -> chk.RunAssessment:
+    return chk.RunAssessment(
+        run_id=run_id,
+        created_at="2026-12-18T00:00:00Z",
+        scan_complete=chk.parse_scan_ledger(log) if log is not None else {},
+    )
+
+
+def test_parse_scan_ledger_reads_fixture_log(complete_log: str, partial_log: str) -> None:
+    assert chk.parse_scan_ledger(complete_log)["D-sorganization/UpstreamDrift"] is True
+    assert chk.parse_scan_ledger(partial_log)["D-sorganization/UpstreamDrift"] is False
+    assert chk.parse_scan_ledger("no ledger here") == {}
+
+
+def test_evaluate_passes_when_every_scheduled_run_is_complete(complete_log: str) -> None:
+    verdict = chk.evaluate_runs([_run(1, complete_log), _run(2, complete_log)])
+    assert verdict.ok is True
+    assert verdict.failures == ()
+
+
+def test_evaluate_fails_when_upstreamdrift_incomplete_in_any_run(partial_log: str, complete_log: str) -> None:
+    verdict = chk.evaluate_runs([_run(1, complete_log), _run(2, partial_log)])
+    assert verdict.ok is False
+    assert any("UpstreamDrift" in failure for failure in verdict.failures)
+
+
+def test_evaluate_fails_and_alerts_on_repeated_partial_coverage(partial_log: str) -> None:
+    verdict = chk.evaluate_runs([_run(1, partial_log), _run(2, partial_log)])
+    assert verdict.ok is False
+    assert any("repeated" in failure.lower() for failure in verdict.failures)
+
+
+def test_evaluate_fails_when_no_scheduled_runs() -> None:
+    verdict = chk.evaluate_runs([])
+    assert verdict.ok is False
+    assert any("no scheduled" in failure.lower() for failure in verdict.failures)
+
+
+def test_evaluate_fails_when_log_missing_upstreamdrift_row() -> None:
+    verdict = chk.evaluate_runs([_run(1, "```json\n{}\n```")])
+    assert verdict.ok is False
+    assert any("UpstreamDrift" in failure for failure in verdict.failures)
+
+
+def test_main_fails_with_fixture_runner(partial_log: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    runs = "2026-12-18T00:00:00Z"
+    monkeypatch.setattr(
+        chk,
+        "_list_scheduled_runs",
+        lambda **kw: [{"databaseId": 7, "createdAt": runs, "status": "completed", "event": "schedule"}],
+    )
+    monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: partial_log)
+    assert chk.main(["--now", runs]) == 1
+    assert "UpstreamDrift" in capsys.readouterr().out
+
+
+def test_main_passes_with_complete_fixture_runner(complete_log: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    runs = "2026-12-18T00:00:00Z"
+    monkeypatch.setattr(
+        chk,
+        "_list_scheduled_runs",
+        lambda **kw: [{"databaseId": 7, "createdAt": runs, "status": "completed", "event": "schedule"}],
+    )
+    monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: complete_log)
+    assert chk.main(["--now", runs]) == 0
