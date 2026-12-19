@@ -84,15 +84,16 @@ _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 #: read here, not only approvals: the last declaration on the review is the one that governs, so
 #: a later objection still outranks an earlier approval.
 _UNMARKED_VERDICT = re.compile(
-    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)\b",
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS|FIX-NEEDED|BLOCKED|WITHDRAWN|REVIEW-ABORTED)"
+    r"\b",
     re.IGNORECASE,
 )
 #: An approving verdict line in the WP-1 variants lanes type (#5076): the verdict word may be
 #: ``PASS`` or ``APPROVED``, and a parenthetical qualifier (``(`APPROVED`)``) may sit between it
 #: and the ``@sha``. The exact head is still required on the line.
 _UNMARKED_APPROVAL = re.compile(
-    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|PASS)"
-    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|PASS)[ \t*`]*\))?"
+    r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS)"
+    r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|APPROVE|PASS)[ \t*`]*\))?"
     r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
     re.IGNORECASE,
 )
@@ -437,7 +438,10 @@ def _unmarked_approval_verdict(
     attests the review was filed against. The declaration may name the head inline
     (``VERDICT: PASS (`APPROVED`) @<sha>``) or in prose (``head <sha>`` plus
     ``**Verdict:** Approved.``), but a prose head only binds when the body names exactly one
-    (#5076). Anything else yields nothing: the approval *state* alone is still not evidence
+    (#5076). The verb form ``Verdict: APPROVE.`` approves the same way (#5192): without it a
+    reviewer's later APPROVED re-review yielded no PASS row and their own earlier
+    CHANGES_REQUESTED kept standing at the same head. Anything else yields nothing: the
+    approval *state* alone is still not evidence
     (#4885), and a declaration about a different commit contradicts the review it sits on.
     """
     login = comment_author_login(item)
@@ -451,7 +455,7 @@ def _unmarked_approval_verdict(
         if match is not None:
             line = candidate
             break
-    if match is None or match.group("verdict").upper() not in {ACCEPT_VERDICT, "APPROVED"}:
+    if match is None or match.group("verdict").upper() not in {ACCEPT_VERDICT, "APPROVED", "APPROVE"}:
         return None
     approval = _UNMARKED_APPROVAL.match(line)
     if approval is not None:

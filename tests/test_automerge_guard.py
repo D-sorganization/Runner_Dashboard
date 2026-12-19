@@ -1391,3 +1391,79 @@ def test_unknown_author_model_same_reviewer_later_pass_supersedes_fix_needed() -
     )
     assert not any("FIX-NEEDED" in r for r in reasons)
 
+
+def _rest_review_for_guard(
+    review_id: int,
+    state: str,
+    *,
+    submitted_at: str,
+    login: str = "d-sorgclaudeagent[bot]",
+    body: str = "",
+) -> dict[str, object]:
+    return {
+        "id": review_id,
+        "state": state,
+        "commit_id": HEAD_SHA,
+        "submitted_at": submitted_at,
+        "body": body,
+        "html_url": f"https://example.test/reviews/{review_id}",
+        "user": {"login": login},
+    }
+
+
+def _approve_review_for_guard() -> dict[str, object]:
+    return _rest_review_for_guard(
+        2,
+        "APPROVED",
+        submitted_at="2026-12-19T19:00:00Z",
+        body=f"Head: {HEAD_SHA}\n\nVerdict: APPROVE.",
+    )
+
+
+def test_guard_later_same_reviewer_approved_supersedes_changes_requested() -> None:
+    fake = FakeGh(
+        labels=["agent-model:agy-desk-001"],
+        reviews=[
+            _rest_review_for_guard(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
+            _approve_review_for_guard(),
+        ]
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is False
+    assert not any("FIX-NEEDED" in reason or "conflicting" in reason for reason in verdict.reasons)
+
+
+def test_guard_other_reviewer_changes_requested_still_blocks_after_approve() -> None:
+    fake = FakeGh(
+        labels=["agent-model:agy-desk-001"],
+        reviews=[
+            _rest_review_for_guard(
+                1,
+                "CHANGES_REQUESTED",
+                submitted_at="2026-12-19T18:00:00Z",
+                login="d-sorgcodexagent[bot]",
+                body="FIX-NEEDED",
+            ),
+            _approve_review_for_guard(),
+        ]
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+
+
+def test_guard_later_changes_requested_after_approve_by_same_reviewer_still_blocks() -> None:
+    fake = FakeGh(
+        labels=["agent-model:agy-desk-001"],
+        reviews=[
+            _rest_review_for_guard(
+                1,
+                "APPROVED",
+                submitted_at="2026-12-19T18:00:00Z",
+                body=f"Head: {HEAD_SHA}\n\nVerdict: APPROVE.",
+            ),
+            _rest_review_for_guard(2, "CHANGES_REQUESTED", submitted_at="2026-12-19T19:00:00Z", body="FIX-NEEDED"),
+        ]
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+

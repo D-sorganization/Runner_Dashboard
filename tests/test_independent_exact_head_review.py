@@ -16,6 +16,7 @@ from shared_scripts.independent_exact_head_review import (
     independent_review_hold_reason,
     latest_independent_verdict_at_head,
     models_are_independent,
+    parse_github_reviews,
     parse_independent_review_comment,
     parse_issue_comments,
     resolve_author_model,
@@ -558,3 +559,80 @@ def test_same_provider_lane_pass_does_not_clear_the_barrier() -> None:
     )
     reasons = _barrier_hold(reviews, author_model="", author_login="d-sorgcodexagent[bot]")
     assert reasons and "REVIEW-ABORTED" in reasons[0]
+
+
+def _rest_review(
+    review_id: int,
+    state: str,
+    *,
+    submitted_at: str,
+    login: str = "d-sorgclaudeagent[bot]",
+    body: str = "",
+    sha: str = _HEAD,
+) -> dict[str, object]:
+    return {
+        "id": review_id,
+        "state": state,
+        "commit_id": sha,
+        "submitted_at": submitted_at,
+        "body": body,
+        "html_url": f"https://example.test/reviews/{review_id}",
+        "user": {"login": login},
+    }
+
+
+def _approve_by_claude() -> dict[str, object]:
+    return _rest_review(
+        2,
+        "APPROVED",
+        submitted_at="2026-12-19T19:00:00Z",
+        body=f"Head: {_HEAD}\n\nVerdict: APPROVE.",
+    )
+
+
+def test_later_same_reviewer_approved_supersedes_earlier_changes_requested() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(1, "CHANGES_REQUESTED", submitted_at="2026-12-19T18:00:00Z", body="FIX-NEEDED"),
+            _approve_by_claude(),
+        ]
+    )
+    assert any(row.verdict == "PASS" for row in reviews)
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert not any("FIX-NEEDED" in reason for reason in reasons)
+
+
+def test_other_reviewer_changes_requested_still_blocks_after_approve() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(
+                1,
+                "CHANGES_REQUESTED",
+                submitted_at="2026-12-19T18:00:00Z",
+                login="d-sorgcodexagent[bot]",
+                body="FIX-NEEDED",
+            ),
+            _approve_by_claude(),
+        ]
+    )
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is not None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert any("FIX-NEEDED" in reason for reason in reasons)
+
+
+def test_later_changes_requested_after_approve_by_same_reviewer_still_blocks() -> None:
+    reviews = parse_github_reviews(
+        [
+            _rest_review(
+                1,
+                "APPROVED",
+                submitted_at="2026-12-19T18:00:00Z",
+                body=f"Head: {_HEAD}\n\nVerdict: APPROVE.",
+            ),
+            _rest_review(2, "CHANGES_REQUESTED", submitted_at="2026-12-19T19:00:00Z", body="FIX-NEEDED"),
+        ]
+    )
+    assert unresolved_veto_at_head(reviews, head_sha=_HEAD) is not None
+    reasons = independent_review_hold_reason(reviews, head_sha=_HEAD, author_model="", labels=[])
+    assert any("FIX-NEEDED" in reason for reason in reasons)
