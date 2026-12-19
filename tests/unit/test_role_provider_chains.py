@@ -168,7 +168,7 @@ def test_resolve_chain_keeps_antigravity_for_gasification_and_drops_when_configu
                 "failover_chain": [
                     {"provider": "codex", "model": "gpt-6.1-sol"},
                     {"provider": "claude", "model": "claude-opus-5-5"},
-                    {"provider": "antigravity", "model": "gemini-4-hydrogen"},
+                    {"provider": "antigravity", "model": "gemini-helium"},
                 ]
             },
         },
@@ -241,7 +241,7 @@ def test_pr_remediator_enrichment_resolves_antigravity_with_gemini_model() -> No
     assert spec.valid, spec.errors
     resolved = resolve_failover_chain(spec, requested_provider="codex", repo="Runner_Dashboard")
     assert [s.provider for s in resolved] == ["codex", "cursor-agent", "claude", "antigravity"]
-    assert resolved[-1].model == "gemini-4-hydrogen"
+    assert resolved[-1].model == "gemini-helium"
 
 
 # --- #5085: code-reviewer chain must skip quota-cooled providers ----------------

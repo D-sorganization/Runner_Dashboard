@@ -153,6 +153,17 @@ def test_antigravity_pricing_token_cost_estimation() -> None:
     )
     assert usd > 0.0
     assert method == "token_table"
+    helium_usd, helium_method = estimate_cost(
+        "antigravity", "gemini-helium", input_tokens=1_000_000, output_tokens=100_000
+    )
+    assert helium_usd > 0.0
+    assert helium_method == "token_table"
+    # Historical hydrogen pricing is retained for past runs.
+    hydrogen_usd, hydrogen_method = estimate_cost(
+        "antigravity", "gemini-4-hydrogen", input_tokens=1_000_000, output_tokens=100_000
+    )
+    assert hydrogen_usd > 0.0
+    assert hydrogen_method == "token_table"
 
 
 # ── 4. Failure & Quota Classification ─────────────────────────────────────────

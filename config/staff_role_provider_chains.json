@@ -5,7 +5,7 @@
     "codex": "gpt-6.1-sol",
     "claude": "claude-opus-5-5",
     "cursor-agent": "grok-4.7-high",
-    "antigravity": "gemini-4-hydrogen",
+    "antigravity": "gemini-helium",
     "qwen": "qwen3.8-flash",
     "deepseek-api": "deepseek-v4-pro"
   },
