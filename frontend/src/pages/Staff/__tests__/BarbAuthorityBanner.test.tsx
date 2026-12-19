@@ -96,6 +96,12 @@ describe("BarbAuthorityBanner (#5172)", () => {
     expect(css).toMatch(/var\(--status-warning-bg\)/);
   });
 
+  it("wraps long unbroken error tokens within the banner at narrow widths", () => {
+    const cssPath = path.join(__dirname, "../BarbAuthorityBanner.css");
+    const css = fs.readFileSync(cssPath, "utf8");
+    expect(css).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+
   it("is shown with unavailable message when status is null and error is set", () => {
     render(
       <BarbAuthorityBanner

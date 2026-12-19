@@ -11,5 +11,6 @@
   font-size: var(--font-size-sm);
   font-weight: 500;
   margin-bottom: 12px;
+  overflow-wrap: anywhere;
   padding: 8px 12px;
 }
