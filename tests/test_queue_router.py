@@ -300,3 +300,50 @@ class TestPurgeStaleQueue:
         response = client.post("/api/queue/purge-stale", headers={"X-Requested-With": "XMLHttpRequest"})
         assert response.status_code == 502
         assert "Failed to purge stale runs: Failed to cancel" in response.json()["detail"]["detail"]
+
+
+class TestQueueDiagnoseProvisioning:
+    """Diagnose endpoint carries the recomputed public-heavy verdict (#3995)."""
+
+    def _diagnose(self, client: TestClient, runners: list[dict[str, Any]]) -> Any:
+        sampled = [
+            {
+                "repo": "r",
+                "run_id": 1,
+                "workflow": "w",
+                "job": "j",
+                "target": "self-hosted (d-sorg-fleet)",
+                "labels": ["d-sorg-fleet-public-heavy"],
+                "runner_group_name": None,
+                "html_url": "",
+            }
+        ]
+        with (
+            patch("routers.queue_diagnostics.cache_get", return_value=None),
+            patch("routers.queue_diagnostics.cache_set"),
+            patch("routers.queue_diagnostics._queue_impl", new_callable=AsyncMock) as queue_mock,
+            patch("routers.queue_diagnostics.fetch_org_runners", new_callable=AsyncMock) as runners_mock,
+            patch("routers.queue_diagnostics._sample_queued_jobs", new_callable=AsyncMock) as sample_mock,
+            patch("routers.queue_diagnostics._fetch_runner_groups_payload", new_callable=AsyncMock) as groups_mock,
+            patch("routers.queue_diagnostics.build_wait_reason_classification", return_value=None),
+        ):
+            queue_mock.return_value = {"queued": [], "in_progress": [], "queued_jobs_count": 1}
+            runners_mock.return_value = {"total_count": len(runners), "runners": runners}
+            sample_mock.return_value = (sampled, [])
+            groups_mock.return_value = ({}, [])
+            return client.get("/api/queue/diagnose")
+
+    def test_diagnose_starved_when_demand_without_online_runner(self, client: TestClient) -> None:
+        response = self._diagnose(client, [])
+        assert response.status_code == 200
+        policy = response.json()["workflow_label_policy"]
+        assert policy["provisioning_verdict"] == "starved"
+        assert policy["queued_jobs_requiring_label"] == 1
+        assert policy["online_runners_with_label"] == 0
+
+    def test_diagnose_malformed_runner_surfaces_under_errors(self, client: TestClient) -> None:
+        response = self._diagnose(client, [{"status": "online", "labels": [1]}])
+        assert response.status_code == 200
+        data = response.json()
+        assert data["workflow_label_policy"]["provisioning_verdict"] is None
+        assert "label" in data["errors"]["provisioning"]
