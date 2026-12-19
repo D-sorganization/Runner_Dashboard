@@ -61,7 +61,7 @@ def _wsl_system(mem: Any = 68.0, cpu: Any = 30.0, *, mem_source: str = "windows-
 @pytest.mark.parametrize("view", [_DEGRADED, _STALE], ids=["degraded", "stale"])
 def test_wsl_gauge_reports_published_windows_memory(monkeypatch: pytest.MonkeyPatch, view: dict[str, Any]) -> None:
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(view))
-    gauge = host_health.build_host_health_gauge("DeskComputer", _wsl_system())
+    gauge = host_health.build_host_health_gauge("node-b", _wsl_system())
     assert gauge["memory_percent"] == pytest.approx(68.0)
     assert gauge["cpu_percent"] == pytest.approx(30.0)
     assert gauge["metrics_source"] == "windows-host-snapshot"
@@ -70,7 +70,7 @@ def test_wsl_gauge_reports_published_windows_memory(monkeypatch: pytest.MonkeyPa
 
 def test_wsl_gauge_level_follows_windows_memory_pressure(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
-    gauge = host_health.build_host_health_gauge("DeskComputer", _wsl_system(mem=93.0))
+    gauge = host_health.build_host_health_gauge("node-b", _wsl_system(mem=93.0))
     assert gauge["memory_percent"] == pytest.approx(93.0)
     assert gauge["level"] == "red"
 
@@ -79,7 +79,7 @@ def test_wsl_gauge_memory_only_when_cpu_unknown(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
     system = _wsl_system()
     system["cpu"] = {"percent": None, "host_source": "unknown"}
-    gauge = host_health.build_host_health_gauge("DeskComputer", system)
+    gauge = host_health.build_host_health_gauge("node-b", system)
     assert gauge["memory_percent"] == pytest.approx(68.0)
     assert gauge["cpu_percent"] is None
     assert gauge["metrics_source"] == "windows-host-snapshot"
@@ -91,7 +91,7 @@ def test_wsl_vm_or_unknown_memory_never_used(monkeypatch: pytest.MonkeyPatch, me
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
     system = _wsl_system(mem_source=mem_source)  # type: ignore[arg-type]
     system["cpu"] = {"percent": 30.0}
-    gauge = host_health.build_host_health_gauge("DeskComputer", system)
+    gauge = host_health.build_host_health_gauge("node-b", system)
     assert gauge["memory_percent"] is None
     assert gauge["cpu_percent"] is None
     assert gauge["metrics_source"] == "cache"
@@ -101,7 +101,7 @@ def test_wsl_vm_or_unknown_memory_never_used(monkeypatch: pytest.MonkeyPatch, me
 @pytest.mark.parametrize("bad", [True, False, math.nan, math.inf, -1.0, 100.5, "68", None])
 def test_invalid_windows_memory_percent_stays_unknown(monkeypatch: pytest.MonkeyPatch, bad: Any) -> None:
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
-    gauge = host_health.build_host_health_gauge("DeskComputer", _wsl_system(mem=bad, cpu=bad))
+    gauge = host_health.build_host_health_gauge("node-b", _wsl_system(mem=bad, cpu=bad))
     assert gauge["memory_percent"] is None
     assert gauge["cpu_percent"] is None
     assert gauge["level"] == "amber"
@@ -128,7 +128,7 @@ def test_stub_provider_bool_cpu_not_read_as_one_percent() -> None:
 def test_fresh_trusted_cache_still_wins_over_system(monkeypatch: pytest.MonkeyPatch) -> None:
     view = {"status": "ok", "source": "cache", "cpu": {"percent": 11.0}, "memory": {"percent": 55.0}}
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(view))
-    gauge = host_health.build_host_health_gauge("DeskComputer", _wsl_system())
+    gauge = host_health.build_host_health_gauge("node-b", _wsl_system())
     assert gauge["memory_percent"] == pytest.approx(55.0)
     assert gauge["cpu_percent"] == pytest.approx(11.0)
     assert gauge["metrics_source"] == "cache"
