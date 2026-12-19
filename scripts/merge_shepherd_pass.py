@@ -94,7 +94,10 @@ CONSECUTIVE_CUTS_MARKER = "consecutive_cuts"
 #: (:data:`EXIT_HARD_FAILURE`, real errors / arm failures / escalated cuts) and
 #: from the admission-stall alert (:data:`EXIT_ADMISSION_STALL`) — so a partial
 #: sweep is never silently green (exit 0). Precedence in ``main``: hard
-#: failure, then admission stall, then partial coverage.
+#: failure (real errors, disarm failures, escalated cuts), then admission
+#: stall, then arm failure (also :data:`EXIT_HARD_FAILURE`), then partial
+#: coverage. A stall caused by repeatedly failing arms still exits
+#: :data:`EXIT_ADMISSION_STALL`.
 EXIT_OK = 0
 EXIT_HARD_FAILURE = 1
 EXIT_ADMISSION_STALL = 2
@@ -1137,10 +1140,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             len(summary.completed_scans),
             len(fatal_errors),
         )
-    if fatal_errors or disarm_failed or escalated_errors or arm_failed:
+    if fatal_errors or disarm_failed or escalated_errors:
         return EXIT_HARD_FAILURE
     if alert:
         return EXIT_ADMISSION_STALL
+    if arm_failed:
+        return EXIT_HARD_FAILURE
     if incomplete_repos or budget_errors:
         return EXIT_PARTIAL_COVERAGE
     return EXIT_OK
