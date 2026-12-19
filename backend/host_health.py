@@ -306,6 +306,8 @@ def build_host_health_gauge(host: str, system: dict[str, Any]) -> dict[str, Any]
         level: HealthLevel = "amber"
     else:
         level = _pick_level(cpu, mem, busy, online, desired)
+        if windows_fallback and (cpu is None or mem is None) and level == "green":
+            level = "amber"
     until_hint = (override or {}).get("until") if isinstance(override, dict) else None
     return {
         "level": level,

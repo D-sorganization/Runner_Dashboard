@@ -49,7 +49,7 @@ def _capacity() -> dict[str, Any]:
     }
 
 
-def _wsl_system(mem: Any = 68.0, cpu: Any = 30.0, *, mem_source: str = "windows-host") -> dict[str, Any]:
+def _wsl_system(mem: Any = 68.0, cpu: Any = 30.0, *, mem_source: str | None = "windows-host") -> dict[str, Any]:
     return {
         "cpu": {"percent": cpu, "host_source": "windows-host"},
         "memory": {"percent": mem, "source": mem_source, "wsl_percent": 12.0},
@@ -83,13 +83,23 @@ def test_wsl_gauge_memory_only_when_cpu_unknown(monkeypatch: pytest.MonkeyPatch)
     assert gauge["memory_percent"] == pytest.approx(68.0)
     assert gauge["cpu_percent"] is None
     assert gauge["metrics_source"] == "windows-host-snapshot"
+    assert gauge["level"] == "amber"
+
+
+def test_wsl_gauge_cpu_only_when_memory_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
+    gauge = host_health.build_host_health_gauge("node-b", _wsl_system(mem=None))
+    assert gauge["memory_percent"] is None
+    assert gauge["cpu_percent"] == pytest.approx(30.0)
+    assert gauge["metrics_source"] == "windows-host-snapshot"
+    assert gauge["level"] == "amber"
 
 
 @pytest.mark.parametrize("mem_source", ["wsl", "unknown", "", None])
 def test_wsl_vm_or_unknown_memory_never_used(monkeypatch: pytest.MonkeyPatch, mem_source: str | None) -> None:
     """#5164 kept WSL hosts unknown on purpose: WSL VM memory is not Windows memory."""
     monkeypatch.setattr(host_health, "get_host_metrics_provider", lambda: _Provider(_DEGRADED))
-    system = _wsl_system(mem_source=mem_source)  # type: ignore[arg-type]
+    system = _wsl_system(mem_source=mem_source)
     system["cpu"] = {"percent": 30.0}
     gauge = host_health.build_host_health_gauge("node-b", system)
     assert gauge["memory_percent"] is None
