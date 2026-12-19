@@ -143,12 +143,12 @@ def _commit_limit_free_gb() -> tuple[float, float] | None:
         if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(mem)):  # type: ignore[attr-defined]
             return None
         return mem.tpf / _GIB, mem.apf / _GIB
-    from system_utils import _run_windows_powershell_json
+    from system_utils import DEFAULT_POWERSHELL_TIMEOUT_S, _run_windows_powershell_json
 
     data = _run_windows_powershell_json(
         "$o = Get-CimInstance Win32_OperatingSystem; [pscustomobject]@{ limit = $o.TotalVirtualMemorySize; "
         "free = $o.FreeVirtualMemory } | ConvertTo-Json -Compress",
-        deadline=time.monotonic() + 10.0,
+        deadline=time.monotonic() + DEFAULT_POWERSHELL_TIMEOUT_S,
     )
     if not isinstance(data, dict):
         return None

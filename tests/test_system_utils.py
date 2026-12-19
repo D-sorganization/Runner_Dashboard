@@ -424,7 +424,7 @@ def _mock_wsl_powershell(monkeypatch, fake_run) -> None:
 
 
 def test_powershell_timeout_configurable_and_validated(monkeypatch) -> None:
-    """#5181: timeout_s honored; bool/NaN/negative/wrong-type fall back to default."""
+    """#5181: per_call_timeout honored; invalid explicit args raise ValueError; bad env falls back to default."""
     seen: list[float] = []
 
     def fake_run(args, **kwargs):
@@ -432,13 +432,13 @@ def test_powershell_timeout_configurable_and_validated(monkeypatch) -> None:
         return _cp(stdout="ok", returncode=0)
 
     _mock_wsl_powershell(monkeypatch, fake_run)
-    default = getattr(system_utils, "DEFAULT_POWERSHELL_TIMEOUT_S", 10.0)
+    default = system_utils.DEFAULT_POWERSHELL_TIMEOUT_S
     assert default > 5.0  # safer default under load
-    assert system_utils._run_windows_powershell("x", timeout_s=2.5) == "ok"
+    assert system_utils._run_windows_powershell("x", per_call_timeout=2.5) == "ok"
     assert seen[-1] == 2.5
     for bad in (True, float("nan"), float("inf"), -1.0, 0, "3", object()):
-        assert system_utils._run_windows_powershell("x", timeout_s=bad) == "ok"  # type: ignore[arg-type]
-        assert seen[-1] == default, bad
+        with pytest.raises(ValueError, match="per_call_timeout"):
+            system_utils._run_windows_powershell("x", per_call_timeout=bad)  # type: ignore[arg-type]
     monkeypatch.setenv("RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S", "3.5")
     assert system_utils._run_windows_powershell("x") == "ok"
     assert seen[-1] == 3.5
@@ -459,7 +459,7 @@ def test_powershell_timeout_retries_once_and_counts(monkeypatch) -> None:
 
     _mock_wsl_powershell(monkeypatch, flaky)
     before = system_utils.get_powershell_diagnostics()["timeout_count"]
-    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, timeout_s=1.0) == "ok"
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, per_call_timeout=1.0) == "ok"
     assert calls["n"] == 2
     assert system_utils.get_powershell_diagnostics()["timeout_count"] == before + 1
 
@@ -474,7 +474,7 @@ def test_powershell_all_timeouts_return_none_and_count(monkeypatch) -> None:
 
     _mock_wsl_powershell(monkeypatch, always_timeout)
     before = system_utils.get_powershell_diagnostics()
-    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, timeout_s=1.0) is None
+    assert system_utils._run_windows_powershell("x", deadline=time.monotonic() + 10.0, per_call_timeout=1.0) is None
     assert calls["n"] == 2  # initial attempt + exactly one retry
     after = system_utils.get_powershell_diagnostics()
     assert after["timeout_count"] == before["timeout_count"] + 2
@@ -491,7 +491,7 @@ def test_powershell_oserror_failure_no_retry(monkeypatch) -> None:
 
     _mock_wsl_powershell(monkeypatch, boom)
     before = system_utils.get_powershell_diagnostics()
-    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert system_utils._run_windows_powershell("x", per_call_timeout=1.0) is None
     assert calls["n"] == 1
     after = system_utils.get_powershell_diagnostics()
     assert after["failure_count"] == before["failure_count"] + 1
@@ -514,7 +514,7 @@ def test_powershell_no_deadline_two_candidates_bounded_budget(monkeypatch) -> No
     monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps1.exe", "ps2.exe"])
     monkeypatch.setattr(system_utils.subprocess, "run", always_timeout)
 
-    assert system_utils._run_windows_powershell("x", timeout_s=1.0) is None
+    assert system_utils._run_windows_powershell("x", per_call_timeout=1.0) is None
     assert len(timeouts) == 2
     assert sum(timeouts) <= 2.0
 
@@ -525,7 +525,7 @@ def test_commit_limit_free_gb_passes_deadline(monkeypatch) -> None:
 
     seen_deadlines: list[float | None] = []
 
-    def fake_ps_json(command: str, *, deadline: float | None = None, timeout_s: float | None = None):
+    def fake_ps_json(command: str, *, deadline: float | None = None, per_call_timeout: float | None = None):
         seen_deadlines.append(deadline)
         return {"limit": 1024**2 * 16, "free": 1024**2 * 8}
 

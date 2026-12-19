@@ -103,8 +103,8 @@ _HW_PROBE_TIMEOUT_S = 4.0
 
 # Per-candidate PowerShell timeout (#5181). The old fixed 5 s timed out under
 # heavy host load (WSL load 40+) and returned null host metrics. Safer default
-# is 10 s, overridable per call (``timeout_s``) or via env var, capped so a
-# probe can never hang its caller indefinitely.
+# is 10 s, overridable per call (``per_call_timeout``) or via env var, capped so
+# a probe can never hang its caller indefinitely.
 DEFAULT_POWERSHELL_TIMEOUT_S = 10.0
 _MAX_POWERSHELL_TIMEOUT_S = 30.0
 _POWERSHELL_TIMEOUT_ENV = "RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S"
@@ -127,11 +127,13 @@ def _validated_timeout_s(value: object) -> float | None:
     return min(number, _MAX_POWERSHELL_TIMEOUT_S)
 
 
-def _resolve_powershell_timeout_s(timeout_s: object = None) -> float:
+def _resolve_powershell_timeout_s(per_call_timeout: object = None) -> float:
     """Resolve the effective per-candidate timeout: arg > env > default."""
-    if timeout_s is not None:
-        validated = _validated_timeout_s(timeout_s)
-        return validated if validated is not None else DEFAULT_POWERSHELL_TIMEOUT_S
+    if per_call_timeout is not None:
+        validated = _validated_timeout_s(per_call_timeout)
+        if validated is None:
+            raise ValueError("per_call_timeout must be a finite number > 0")
+        return validated
     env_value = os.environ.get(_POWERSHELL_TIMEOUT_ENV, "").strip()
     if env_value:
         try:
@@ -224,16 +226,16 @@ def _run_windows_powershell(
     command: str,
     *,
     deadline: float | None = None,
-    timeout_s: float | None = None,
+    per_call_timeout: float | None = None,
 ) -> str | None:
     """Run a PowerShell command on the Windows host and return its stdout.
 
     ``deadline`` is an optional ``time.monotonic()`` wall-clock budget for the
     whole call: each candidate's subprocess timeout is clamped to the remaining
     budget and the loop stops once it is exhausted, so the call degrades fast
-    instead of hanging the request. ``timeout_s`` is the per-candidate timeout
-    (validated; invalid values fall back to ``DEFAULT_POWERSHELL_TIMEOUT_S``,
-    env ``RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S`` when no arg is given).
+    instead of hanging the request. ``per_call_timeout`` is the per-candidate
+    timeout (must be a finite number > 0 when given; defaults to
+    ``RUNNER_DASHBOARD_POWERSHELL_TIMEOUT_S`` or ``DEFAULT_POWERSHELL_TIMEOUT_S``).
 
     If a pass over the candidates times out and ``deadline`` is set with budget
     remaining, one retry pass runs (#5181: a loaded host often answers on the
@@ -242,11 +244,11 @@ def _run_windows_powershell(
     ``get_powershell_diagnostics()``; on total failure this returns ``None``
     rather than raising or hanging.
     """
+    base_timeout = _resolve_powershell_timeout_s(per_call_timeout)
     if not isinstance(command, str) or not command.strip():
         return None
     if "microsoft" not in platform.uname().release.lower():
         return None
-    base_timeout = _resolve_powershell_timeout_s(timeout_s)
     candidates = get_powershell_candidates()
     attempted = False
     for _attempt in range(2):
@@ -301,10 +303,10 @@ def _run_windows_powershell_json(
     command: str,
     *,
     deadline: float | None = None,
-    timeout_s: float | None = None,
+    per_call_timeout: float | None = None,
 ) -> Any:
     """Run a PowerShell command on the Windows host and parse its stdout as JSON."""
-    raw = _run_windows_powershell(command, deadline=deadline, timeout_s=timeout_s)
+    raw = _run_windows_powershell(command, deadline=deadline, per_call_timeout=per_call_timeout)
     if not raw:
         return None
     try:

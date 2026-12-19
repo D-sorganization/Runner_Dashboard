@@ -169,3 +169,39 @@ def test_stale_windows_sample_reports_degraded_gauge_and_skips_host_gpu_caches(
     assert view["memory"]["percent"] is None
     assert hmc.windows_host_from_cache() is None
     assert hmc.gpu_from_cache() is None
+
+
+def test_windows_probes_pass_accepted_powershell_timeout_keywords(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#5184/#5178: all three Windows probes must call _run_windows_powershell_json with accepted kwargs."""
+    import inspect
+    import subprocess
+
+    import system_utils
+
+    sig = inspect.signature(system_utils._run_windows_powershell_json)
+    real_ps_json = system_utils._run_windows_powershell_json
+    bound_kwargs: list[dict[str, object]] = []
+
+    def spy_ps_json(command: str, **kwargs: object) -> object:
+        sig.bind(command, **kwargs)
+        bound_kwargs.append(dict(kwargs))
+        return real_ps_json(command, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(system_utils, "_run_windows_powershell_json", spy_ps_json)
+    monkeypatch.setattr(
+        system_utils.platform,
+        "uname",
+        lambda: type("Uname", (), {"release": "6.6-microsoft-standard-WSL2"})(),
+    )
+    monkeypatch.setattr(system_utils, "get_powershell_candidates", lambda: ["ps.exe"])
+    monkeypatch.setattr(
+        system_utils.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args=args[0], returncode=0, stdout="{}"),
+    )
+
+    assert hmc._windows_cpu_ram_probe_json() == {}
+    assert hmc._windows_gpu_probe_json() == {}
+    assert hmc._windows_cli_probe_json() == {}
+    assert len(bound_kwargs) == 3
+    assert all("per_call_timeout" in kw and "deadline" in kw for kw in bound_kwargs)

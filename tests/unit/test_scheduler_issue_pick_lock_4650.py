@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -81,6 +82,30 @@ def test_pick_issue_target_bounds_claim_checks_when_all_held(monkeypatch: pytest
     picked = pick_issue_target(role, now, fetch_open=_fetch_open, fetch_claim=_fetch_claim)
     assert picked == (None, None)
     assert len(claim_calls) == MAX_CLAIM_CHECKS
+
+
+@pytest.mark.parametrize("label", ["needs-spec", "Needs-Spec"])
+def test_pick_issue_target_skips_needs_spec_label(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, label: str
+) -> None:
+    """Issues blocked on a spec (#5174) are skipped, case-insensitively, before any claim check."""
+    monkeypatch.setattr("staff.claim_guard.scheduler_blocker", lambda *a, **kw: "")
+    now = datetime(2026, 11, 23, 23, 5, tzinfo=TZ)
+    role = _issue_remediator_role(("Tools",))
+    claim_calls: list[int] = []
+
+    def _fetch_open(_repo: str):
+        return [{"number": 2106, "labels": [{"name": label}]}], None
+
+    def _fetch_claim(_repo: str, issue: int):
+        claim_calls.append(issue)
+        return {"available": True, "held": False}
+
+    with caplog.at_level(logging.INFO, logger="dashboard.staff.scheduler"):
+        picked = pick_issue_target(role, now, fetch_open=_fetch_open, fetch_claim=_fetch_claim)
+    assert picked == (None, None)
+    assert claim_calls == []
+    assert "skip labels: needs-spec" in caplog.text
 
 
 def test_scheduler_tick_does_not_hold_lock_during_pick_issue_target(
