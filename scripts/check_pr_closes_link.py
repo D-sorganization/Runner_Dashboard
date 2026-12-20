@@ -3,6 +3,8 @@
 
 Contract: title/body/labels/author/event in, verdict out. Non-string or
 bool inputs are rejected with TypeError. merge_group is a no-op pass.
+Only text that asserts a link counts: fenced blocks, HTML comments and inline
+code spans are masked out first, so quoting the PR template does not pass.
 Rollout is report-only: the workflow passes --report-only so a failing
 verdict annotates instead of blocking.
 """
@@ -45,6 +47,9 @@ _CLOSING_RE = re.compile(
     re.IGNORECASE,
 )
 _REFS_RE = re.compile(r"\brefs?\b:?\s+(?:" + _TARGET + r")", re.IGNORECASE)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]*`")
+_FENCE_MARKER_RE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})")
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,46 @@ def _is_bot(author: str | None) -> bool:
     return author.removesuffix("[bot]").strip().lower() in BOT_AUTHORS
 
 
+def _fence_marker(line: str) -> str | None:
+    """Return the fence marker of an opening/closing fenced-block line."""
+    match = _FENCE_MARKER_RE.match(line)
+    return match.group("marker") if match else None
+
+
+def _strip_fenced_blocks(text: str) -> str:
+    """Blank out ``` / ~~~ fenced blocks, keeping the line structure.
+
+    An unterminated fence hides the rest of the body on purpose: a snippet the
+    author forgot to close is still a snippet, not a linkage claim.
+    """
+    kept: list[str] = []
+    open_marker: str | None = None
+    for line in text.split("\n"):
+        marker = _fence_marker(line)
+        if open_marker is not None:
+            if marker is not None and marker[0] == open_marker[0] and len(marker) >= len(open_marker):
+                open_marker = None
+            kept.append("")
+            continue
+        if marker is not None:
+            open_marker = marker
+            kept.append("")
+            continue
+        kept.append(line)
+    return "\n".join(kept)
+
+
+def _mask_forged_records(body: str) -> str:
+    """Remove text that documents a link instead of asserting one.
+
+    Order matters: fences are stripped first so an unclosed ``<!--`` inside a
+    code sample cannot swallow the real body text that follows it.
+    """
+    without_fences = _strip_fenced_blocks(body)
+    without_comments = _HTML_COMMENT_RE.sub(" ", without_fences)
+    return _INLINE_CODE_RE.sub(" ", without_comments)
+
+
 def evaluate_pr_closes_link(
     title: str,
     body: str,
@@ -102,7 +147,7 @@ def evaluate_pr_closes_link(
     if event_name is not None:
         _require_str(event_name, "event_name")
 
-    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = _mask_forged_records(body.replace("\r\n", "\n").replace("\r", "\n"))
     has_closing = bool(_CLOSING_RE.search(normalized))
     has_refs = bool(_REFS_RE.search(normalized))
 

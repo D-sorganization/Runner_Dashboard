@@ -159,3 +159,73 @@ def test_non_finite_title_body_rejected(bad: float) -> None:
         evaluate_pr_closes_link(bad, "Closes #1", [], None, "pull_request")  # type: ignore[arg-type]
     with pytest.raises(TypeError):
         evaluate_pr_closes_link("feat: x", bad, [], None, "pull_request")  # type: ignore[arg-type]
+
+
+# --- Forged-record masking (#5179) -------------------------------------------
+#
+# A PR body ships a template with an example link inside an HTML comment or a
+# fenced snippet. Those are documentation, not a linkage claim, so they must not
+# satisfy the rule. Without masking, a body that never references an issue still
+# passes simply by quoting the template verbatim.
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<!-- Closes #5179 -->\nSummary only.",
+        "<!--\nCloses #5179\n-->\nSummary only.",
+        "```md\nCloses #5179\n```\nSummary only.",
+        "~~~text\nCloses #5179\n~~~\nSummary only.",
+        "```yaml\nfixes: D-sorganization/Runner_Dashboard#5179\n```",
+        "Put `Closes #5179` in your PR body.",
+    ],
+)
+def test_masked_regions_do_not_satisfy_the_rule(body: str) -> None:
+    verdict = evaluate_pr_closes_link("feat: x", body, [], None, "pull_request")
+    assert not verdict.passed, f"template text satisfied the rule: {body!r}"
+    assert not verdict.has_closing_link
+    assert not verdict.has_refs_link
+
+
+def test_unclosed_comment_inside_fence_does_not_mask_real_link() -> None:
+    """Fences are stripped before comments, so example text cannot hide the body.
+
+    An open `<!--` written inside a code sample would, if comments were stripped
+    first, swallow every later line — including the real closing link.
+    """
+    body = "```markdown\n<!-- unclosed template comment\nCloses #1\n```\n\nCloses #5179\n"
+    verdict = evaluate_pr_closes_link("feat: x", body, [], None, "pull_request")
+    assert verdict.passed
+    assert verdict.reason == "closing_link"
+
+
+def test_real_link_survives_masking_of_surrounding_template() -> None:
+    body = "## Template\n<!-- Closes #99 -->\n\nUse `Refs #98` for epics.\n\nCloses #5179\n"
+    verdict = evaluate_pr_closes_link("fix: x", body, [], None, "pull_request")
+    assert verdict.passed
+    assert verdict.reason == "closing_link"
+
+
+def test_refs_only_inside_fence_still_fails_without_waiver() -> None:
+    verdict = evaluate_pr_closes_link("feat: x", "```\nRefs #5179\n```", [], None, "pull_request")
+    assert not verdict.has_refs_link
+    assert not verdict.passed
+
+
+def test_unterminated_fence_does_not_credit_a_link() -> None:
+    verdict = evaluate_pr_closes_link("feat: x", "Closes #5179\n```\nCloses #9\n", [], None, "pull_request")
+    assert verdict.passed
+    assert verdict.has_closing_link
+
+
+def test_crlf_body_masks_fenced_block_and_keeps_real_link() -> None:
+    body = "Summary\r\n```\r\nCloses #9\r\n```\r\nCloses #5179\r\n"
+    verdict = evaluate_pr_closes_link("feat: x", body, [], None, "pull_request")
+    assert verdict.passed
+    assert verdict.has_closing_link
+
+
+def test_evaluate_does_not_mutate_the_labels_argument() -> None:
+    labels = ["closes-waiver"]
+    evaluate_pr_closes_link("feat: x", "Refs #5179", labels, None, "pull_request")
+    assert labels == ["closes-waiver"]
