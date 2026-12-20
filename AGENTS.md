@@ -114,25 +114,17 @@ Ship a change fragment: `python shared_scripts/changes_fragment.py new --issue N
 
 ### Development Logs
 
-`docs/development/DEVELOPMENT_LOG.md` is a state table: one `DL-#<issue>` entry per feature, updated in place (by collated fragments), never appended to, never a new serial. Check with `python shared_scripts/development_log.py --repo-root .`.
-
 <!-- END FLEET-MANAGED: development-logs -->
 
 <!-- BEGIN FLEET-MANAGED: agent-tiers -->
 
 ### Agent Tiers
 
-`tier:strong` is reserved for frontier agents, `tier:cli` is for any CLI agent, `tier:ollama` is mechanical work. An explicit label wins; an unclassified issue is strong. A CLI-tier agent never claims a strong issue: open a ready PR with a `Blocked:` section and stop. Dispatch with `python -m scripts.dispatch_cli_agent`.
-
 <!-- END FLEET-MANAGED: agent-tiers -->
 
 <!-- BEGIN FLEET-MANAGED: reasoning-engagement -->
 
 ### Reasoning and Engagement
-
-- Surface genuine requirement ambiguity and ask; make routine choices yourself and state the assumption. Never guess silently. Push back on overcomplication.
-- Stay surgical: every changed line traces to the request. Report unrelated problems as follow-ups. Clean up only your own orphans.
-- State a verifiable success criterion (for a bug, a failing test) before coding.
 
 <!-- END FLEET-MANAGED: reasoning-engagement -->
 
