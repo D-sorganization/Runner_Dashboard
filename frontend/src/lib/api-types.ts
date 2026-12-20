@@ -958,6 +958,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/barb/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Barb Status
+         * @description Measured RTO/RPO; null until a verified drill is recorded.
+         */
+        get: operations["barb_status_api_barb_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/cache/size": {
         parameters: {
             query?: never;
@@ -1670,6 +1690,32 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/coordination/ejection/webhook": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ejection Webhook
+         * @description Accept one signed raw GitHub delivery.
+         *
+         *     Pre: ``request`` carries the exact bytes GitHub signed.
+         *     Post: 503 without ``GITHUB_WEBHOOK_SECRET``, 401 on a bad signature, 400 on
+         *     invalid JSON and 422 on a non-object body or a malformed delivery identity.
+         *     A delivery that is not an ejection trigger is 202 ``accepted=False``; an
+         *     accepted one is ingested idempotently by the responder.
+         */
+        post: operations["ejection_webhook_api_coordination_ejection_webhook_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/coordination/fleet-efficiency": {
         parameters: {
             query?: never;
@@ -1846,6 +1892,23 @@ export interface paths {
         put?: never;
         /** Post Lane Exit */
         post: operations["post_lane_exit_api_coordination_lane_exit_post"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/coordination/lane-exit/failure-buckets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Lane Exit Failure Buckets */
+        get: operations["get_lane_exit_failure_buckets_api_coordination_lane_exit_failure_buckets_get"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -9760,6 +9823,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/barb/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Barb Status
+         * @description Measured RTO/RPO; null until a verified drill is recorded.
+         */
+        get: operations["barb_status_barb_status_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/favicon.ico": {
         parameters: {
             query?: never;
@@ -16664,6 +16747,28 @@ export interface operations {
             };
         };
     };
+    barb_status_api_barb_status_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
     get_cache_size_api_cache_size_get: {
         parameters: {
             query?: never;
@@ -17887,6 +17992,40 @@ export interface operations {
             };
         };
     };
+    ejection_webhook_api_coordination_ejection_webhook_post: {
+        parameters: {
+            query?: never;
+            header?: {
+                "X-Hub-Signature-256"?: string | null;
+                "X-GitHub-Event"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
     get_fleet_efficiency_api_coordination_fleet_efficiency_get: {
         parameters: {
             query?: never;
@@ -18199,6 +18338,39 @@ export interface operations {
                 "application/json": components["schemas"]["ExitIn"];
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_lane_exit_failure_buckets_api_coordination_lane_exit_failure_buckets_get: {
+        parameters: {
+            query?: {
+                window_hours?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {
@@ -31059,6 +31231,28 @@ export interface operations {
         };
     };
     list_workflows_api_workflows_list_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+        };
+    };
+    barb_status_barb_status_get: {
         parameters: {
             query?: never;
             header?: never;

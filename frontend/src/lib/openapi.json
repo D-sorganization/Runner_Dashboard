@@ -13277,6 +13277,36 @@
         "tags": ["autoscaler"]
       }
     },
+    "/api/barb/status": {
+      "get": {
+        "description": "Measured RTO/RPO; null until a verified drill is recorded.",
+        "operationId": "barb_status_api_barb_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Barb Status Api Barb Status Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Barb Status",
+        "tags": ["barb"]
+      }
+    },
     "/api/cache/size": {
       "get": {
         "description": "Return current entry count for each bounded cache.\n\nExposes the ``dashboard_cache_entries{cache}`` gauge so operators and\nmonitoring scripts can track memory growth without a Prometheus scrape.\nResponse shape: ``{\"gauges\": {\"dashboard_cache_entries\": {<cache>: <count>}}}``.",
@@ -36743,6 +36773,36 @@
         },
         "summary": "List Workflows",
         "tags": ["runs_workflows"]
+      }
+    },
+    "/barb/status": {
+      "get": {
+        "description": "Measured RTO/RPO; null until a verified drill is recorded.",
+        "operationId": "barb_status_barb_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Barb Status Barb Status Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Barb Status",
+        "tags": ["barb"]
       }
     },
     "/favicon.ico": {
