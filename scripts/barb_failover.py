@@ -29,6 +29,8 @@ from typing import Any
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _BACKEND_DIR = _REPO_ROOT / "backend"
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
@@ -89,6 +91,8 @@ def cmd_backup(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_advance(args: argparse.Namespace) -> dict[str, Any]:
+    from staff.barb_fence import FencedAuthorityError  # noqa: E402
+
     epoch = _epoch(args.epoch)
     if not args.node.strip():
         raise UsageError("--node must not be empty")
@@ -96,13 +100,19 @@ def cmd_advance(args: argparse.Namespace) -> dict[str, Any]:
     try:
         fence = store.advance_barb_epoch_fence(epoch, args.node.strip(), args.reason)
         return {"db": str(store.path), "fence": fence.to_dict()}
+    except FencedAuthorityError as exc:
+        raise _RefusedError(str(exc)) from exc
     finally:
         store.close()
 
 
+class _RefusedError(RuntimeError):
+    """Operation refused by policy or epoch fence: exit 1."""
+
+
 def cmd_drill_record(args: argparse.Namespace) -> dict[str, Any]:
     """Record a physical rehearsal drill (#5173); refuses without Dieter's go-ahead."""
-    from barb_failover import BarbFailoverRecordError, build_record
+    from backend.barb_failover import BarbFailoverRecordError, build_record
 
     try:
         record = build_record(
@@ -114,9 +124,9 @@ def cmd_drill_record(args: argparse.Namespace) -> dict[str, Any]:
             operator=args.operator,
             dieter_go_ahead=args.dieter_go_ahead,
         )
-    except BarbFailoverRecordError as exc:
+        Path(args.output).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    except (BarbFailoverRecordError, OSError) as exc:
         raise UsageError(str(exc)) from exc
-    Path(args.output).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return {
         "record": args.output,
         "rto_measured_minutes": record["rto_measured_minutes"],
@@ -126,7 +136,7 @@ def cmd_drill_record(args: argparse.Namespace) -> dict[str, Any]:
 
 def cmd_drill_verify(args: argparse.Namespace) -> dict[str, Any]:
     """Recompute RTO/RPO from raw timestamps; a forged derived value is refused."""
-    from barb_failover import BarbFailoverRecordError, load_record_file, verify_record
+    from backend.barb_failover import BarbFailoverRecordError, load_record_file, verify_record
 
     try:
         record = load_record_file(args.record)
@@ -192,11 +202,9 @@ def _emit(doc: dict[str, Any]) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Post: exactly one JSON document on stdout; returns 0, 1 (refused) or 2 (usage error)."""
     args = _parser().parse_args(argv)
-    from staff.barb_fence import FencedAuthorityError  # noqa: E402
-
     try:
         _emit(args.func(args))
-    except FencedAuthorityError as exc:
+    except _RefusedError as exc:
         _emit({"error": str(exc)})
         return EXIT_REFUSED
     except UsageError as exc:

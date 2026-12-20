@@ -138,6 +138,122 @@ def test_status_endpoint_null_without_record(monkeypatch) -> None:  # type: igno
     assert payload["drill_recorded"] is False
 
 
+def test_status_endpoint_valid_and_forged_record(
+    tmp_path: Path,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    import json
+
+    from routers.barb import barb_status
+
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps(build_record(**RAW)), encoding="utf-8")
+    monkeypatch.setenv("BARB_FAILOVER_RECORD", str(good))
+    valid_payload = barb_status(None)
+    assert valid_payload["rto_measured_minutes"] == pytest.approx(30.0)
+    assert valid_payload["rpo_measured_minutes"] == pytest.approx(15.0)
+    assert valid_payload["drill_recorded"] is True
+    assert "record_invalid" not in valid_payload
+
+    forged = build_record(**RAW)
+    forged["rto_measured_minutes"] = 0.01
+    bad = tmp_path / "forged.json"
+    bad.write_text(json.dumps(forged), encoding="utf-8")
+    monkeypatch.setenv("BARB_FAILOVER_RECORD", str(bad))
+    invalid_payload = barb_status(None)
+    assert invalid_payload["rto_measured_minutes"] is None
+    assert invalid_payload["drill_recorded"] is False
+    assert invalid_payload["record_invalid"] is True
+
+
+def test_script_verify_works_with_backend_on_pythonpath(tmp_path: Path) -> None:
+    import json
+    import os
+    import subprocess
+    import sys
+
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps(build_record(**RAW)), encoding="utf-8")
+    script = REPO_ROOT / "scripts" / "barb_failover.py"
+    env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "backend")}
+    proc = subprocess.run(
+        [sys.executable, str(script), "drill-verify", str(good)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout)["rto_measured_minutes"] == pytest.approx(30.0)
+
+
+def test_script_drill_record_refusal_roundtrip_and_unwritable_output(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    script = REPO_ROOT / "scripts" / "barb_failover.py"
+    out_file = tmp_path / "drill.json"
+    base_args = [
+        "--authority-host",
+        RAW["authority_host"],
+        "--standby-host",
+        RAW["standby_host"],
+        "--authority-down-at",
+        RAW["authority_down_at"],
+        "--standby-accepting-at",
+        RAW["standby_accepting_at"],
+        "--last-committed-at-before-down",
+        RAW["last_committed_at_before_down"],
+        "--operator",
+        RAW["operator"],
+    ]
+
+    refused = subprocess.run(
+        [sys.executable, str(script), "drill-record", "--output", str(out_file), *base_args],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert refused.returncode == 2
+    assert "error" in json.loads(refused.stdout)
+    assert not out_file.exists()
+
+    recorded = subprocess.run(
+        [sys.executable, str(script), "drill-record", "--output", str(out_file), *base_args, "--dieter-go-ahead"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert recorded.returncode == 0, recorded.stderr
+    rec_doc = json.loads(recorded.stdout)
+    assert rec_doc["rto_measured_minutes"] == pytest.approx(30.0)
+    assert rec_doc["rpo_measured_minutes"] == pytest.approx(15.0)
+
+    verified = subprocess.run(
+        [sys.executable, str(script), "drill-verify", str(out_file)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert verified.returncode == 0, verified.stderr
+    assert json.loads(verified.stdout)["rto_measured_minutes"] == pytest.approx(30.0)
+
+    unwritable = subprocess.run(
+        [sys.executable, str(script), "drill-record", "--output", str(tmp_path), *base_args, "--dieter-go-ahead"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert unwritable.returncode == 2
+    assert "error" in json.loads(unwritable.stdout)
+
+
 def test_rpo_scope_reports_measured_only_from_verified_record(
     tmp_path: Path,
     monkeypatch,  # type: ignore[no-untyped-def]

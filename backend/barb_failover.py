@@ -9,10 +9,17 @@ never a simulated number. This module never schedules or runs a drill.
 
 from __future__ import annotations
 
+import json
+import logging
 import math
+import os
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
+log = logging.getLogger("dashboard.barb_failover")
+
+RECORD_ENV = "BARB_FAILOVER_RECORD"
 RUNBOOK_PATH = "docs/operations/barb-authority-failover.md"
 SCRIPT_PATH = "scripts/barb_failover.py"
 
@@ -77,15 +84,18 @@ def compute_measurements(record: dict[str, Any]) -> tuple[float, float]:
     """Recompute (RTO, RPO) minutes from raw timestamps only.
 
     Preconditions: all raw fields present and valid; ``dieter_go_ahead`` is
-    exactly ``True``; timestamps are tz-aware with
+    exactly ``True``; ``authority_host`` and ``standby_host`` differ after
+    stripping whitespace; timestamps are tz-aware with
     last_committed <= down <= standby_accepting.
     """
     if not isinstance(record, dict):
         raise BarbFailoverRecordError("record must be an object")
     if record.get("dieter_go_ahead") is not True:
         raise BarbFailoverRecordError("dieter_go_ahead must be True (manual-only drill)")
-    _require_str(record, "authority_host")
-    _require_str(record, "standby_host")
+    authority_host = _require_str(record, "authority_host")
+    standby_host = _require_str(record, "standby_host")
+    if authority_host.strip() == standby_host.strip():
+        raise BarbFailoverRecordError("standby_host must differ from authority_host")
     _require_str(record, "operator")
     down = _parse_ts(record, "authority_down_at")
     accepting = _parse_ts(record, "standby_accepting_at")
@@ -115,15 +125,23 @@ def verify_record(record: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(record, dict):
         raise BarbFailoverRecordError("record must be an object")
     rto, rpo = compute_measurements(record)
-    for field in _RAW_FIELDS:
-        if field not in record:
-            raise BarbFailoverRecordError(f"missing field: {field}")
     _check_derived(record, "rto_measured_minutes", rto)
     _check_derived(record, "rpo_measured_minutes", rpo)
     verified = dict(record)
     verified["rto_measured_minutes"] = rto
     verified["rpo_measured_minutes"] = rpo
     return verified
+
+
+def _project_drill_scope(status: dict[str, Any]) -> dict[str, Any]:
+    scope: dict[str, Any] = {
+        "rto_measured_minutes": status["rto_measured_minutes"],
+        "rpo_measured_minutes": status["rpo_measured_minutes"],
+        "drill_recorded": status["drill_recorded"],
+    }
+    if status.get("record_invalid"):
+        scope["record_invalid"] = True
+    return scope
 
 
 def drill_scope_from_record(record: dict[str, Any] | None) -> dict[str, Any]:
@@ -137,25 +155,33 @@ def drill_scope_from_record(record: dict[str, Any] | None) -> dict[str, Any]:
             "drill_recorded": False,
             "record_invalid": True,
         }
-    return {
-        "rto_measured_minutes": status["rto_measured_minutes"],
-        "rpo_measured_minutes": status["rpo_measured_minutes"],
-        "drill_recorded": status["drill_recorded"],
-    }
+    return _project_drill_scope(status)
 
 
 def load_record_file(path: str) -> dict[str, Any] | None:
-    """Load a drill record JSON file; missing file means no drill recorded."""
-    import json
-    from pathlib import Path
+    """Load a drill record JSON file; missing file means no drill recorded.
 
+    Fails closed when ``path`` points to a directory or non-regular file.
+    """
     candidate = Path(path)
-    if not candidate.is_file():
+    if candidate.is_dir():
+        raise BarbFailoverRecordError(f"record path is a directory: {path}")
+    if not candidate.exists():
         return None
+    if not candidate.is_file():
+        raise BarbFailoverRecordError(f"record path is not a regular file: {path}")
     data = json.loads(candidate.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise BarbFailoverRecordError("record file must contain a JSON object")
     return data
+
+
+def load_record_from_env() -> dict[str, Any] | None:
+    """Load the drill record configured by ``BARB_FAILOVER_RECORD``, if set."""
+    raw_path = os.environ.get(RECORD_ENV, "").strip()
+    if not raw_path:
+        return None
+    return load_record_file(raw_path)
 
 
 def status_from_record(record: dict[str, Any] | None) -> dict[str, Any]:
@@ -181,3 +207,23 @@ def status_from_record(record: dict[str, Any] | None) -> dict[str, Any]:
         recorded_at=verified["standby_accepting_at"],
     )
     return base
+
+
+def status_from_env() -> dict[str, Any]:
+    """`/barb/status` payload loaded from ``BARB_FAILOVER_RECORD``.
+
+    Malformed, forged, unreadable, or directory record paths fail closed with
+    null measures and ``record_invalid: True``.
+    """
+    try:
+        return status_from_record(load_record_from_env())
+    except (BarbFailoverRecordError, ValueError, OSError) as exc:
+        log.warning("barb failover record invalid: %s", exc)
+        payload = status_from_record(None)
+        payload["record_invalid"] = True
+        return payload
+
+
+def drill_scope_from_env() -> dict[str, Any]:
+    """Measured-drill fields for `rpo_scope()` loaded from ``BARB_FAILOVER_RECORD``."""
+    return _project_drill_scope(status_from_env())
