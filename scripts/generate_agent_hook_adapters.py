@@ -1,8 +1,4 @@
 #!/usr/bin/env python3
-# ruff: noqa
-# fmt: off
-# flake8: noqa
-# mypy: ignore-errors
 """Generate fleet agent-hook adapter files from fleet-hooks/manifest.yml."""
 
 from __future__ import annotations
@@ -16,11 +12,10 @@ def main(argv: list[str] | None = None) -> int:
     repo_root = Path(__file__).resolve().parents[1]
     if str(repo_root) not in sys.path:
         sys.path.insert(0, str(repo_root))
-    from shared_scripts.agent_hook_adapters import (  # noqa: PLC0415
+    from shared_scripts.agent_hook_adapters import (
         SUPPORTED_TARGETS,
         check_adapters,
         generate_adapters,
-        load_runtime_descriptor,
     )
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -40,11 +35,6 @@ def main(argv: list[str] | None = None) -> int:
         default=Path.cwd(),
         help="repository root (default: cwd)",
     )
-    parser.add_argument(
-        "--runtime-descriptor",
-        type=Path,
-        help="absolute protected host runtime.json installed outside the checkout",
-    )
     args = parser.parse_args(argv)
     targets = frozenset(t.strip() for t in args.targets.split(",") if t.strip())
     unknown = targets - SUPPORTED_TARGETS
@@ -53,22 +43,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     root = args.repo_root.resolve()
     if args.check:
-        runtime = (
-            load_runtime_descriptor(args.runtime_descriptor, root)
-            if args.runtime_descriptor
-            else None
-        )
-        drift = check_adapters(root, targets=targets, runtime=runtime)
+        drift = check_adapters(root, targets=targets)
         if drift:
             for path in drift:
                 print(f"drift: {path}", file=sys.stderr)
             return 1
         return 0
-    if not args.runtime_descriptor:
-        print("runtime is not installed; run scripts/install_trusted_agent_hooks.py", file=sys.stderr)
-        return 2
-    runtime = load_runtime_descriptor(args.runtime_descriptor, root)
-    generate_adapters(root, targets=targets, runtime=runtime, write=True)
+    generate_adapters(root, targets=targets, write=True)
     return 0
 
 
