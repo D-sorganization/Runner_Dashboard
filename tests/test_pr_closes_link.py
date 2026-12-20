@@ -136,6 +136,23 @@ def test_workflow_enables_closes_link_report_only() -> None:
     assert job["with"]["enforce_closes"] is False
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Closes #0",
+        "Closes #01",
+        "Closes D-sorganization/Runner_Dashboard#0",
+        "Closes https://github.com/D-sorganization/Runner_Dashboard/issues/0",
+        "Refs #0",
+    ],
+)
+def test_zero_or_leading_zero_issue_number_rejected(body: str) -> None:
+    verdict = evaluate_pr_closes_link("feat: x", body, [], None, "pull_request")
+    assert not verdict.passed
+    assert not verdict.has_closing_link
+    assert not verdict.has_refs_link
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
 def test_non_finite_title_body_rejected(bad: float) -> None:
     with pytest.raises(TypeError):
