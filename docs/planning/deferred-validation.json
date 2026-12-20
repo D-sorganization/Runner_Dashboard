@@ -122,8 +122,8 @@
       "origin_state": "open",
       "disposition": "retain",
       "retained_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/5173",
-      "blocked_on": ["real_hosts", "owner_or_operator"],
-      "validation_state": "pending_measurement",
+      "blocked_on": ["physical_measurement"],
+      "validation_state": "blocked_external",
       "justification": "The drill takes the real Barb authority host down on real hosts and measures recovery; it is never simulated in CI and never faked. The date waits for Dieters explicit go-ahead, so no agent can execute it now. Runbook: docs/operations/barb-authority-failover.md; recording/verification: scripts/barb_failover.py drill-record/drill-verify. Measurement method: RTO (rto_measured_minutes) = standby_accepting_at - authority_down_at; RPO (rpo_measured_minutes) = authority_down_at - last_committed_at_before_down, recomputed from raw timestamps by the verifier. rto_measured_minutes in /barb/status stays null until a drill is recorded.",
       "evidence": [
         "https://github.com/D-sorganization/Runner_Dashboard/issues/5173",
