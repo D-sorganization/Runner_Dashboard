@@ -156,6 +156,26 @@ async def drain_loop(interval: float = DEFAULT_DRAIN_INTERVAL_SECONDS) -> None:
         await asyncio.sleep(interval)
 
 
+RPO_SECONDS = 0
+RTO_TARGET_MINUTES = 15
+
+
+def rpo_scope() -> dict[str, Any]:
+    """What RPO=0 covers and excludes (RM#2818, ADR 0008); unconditional, any role.
+
+    ``rto_measured_minutes`` stays ``None`` until a failover drill is recorded, so the
+    target never implies demonstrated performance. Returns a fresh dict per call.
+    """
+    return {
+        "rpo_seconds": RPO_SECONDS,
+        "covers": "authority_durable_commit",
+        "excludes": ["authority_disk_loss"],
+        "synchronous_standby": False,
+        "rto_target_minutes": RTO_TARGET_MINUTES,
+        "rto_measured_minutes": None,
+    }
+
+
 def barb_status() -> dict[str, Any]:
     """Role, epoch, outbox depth and degradation for operators and the Console banner."""
     config = get_authority_config()
@@ -165,6 +185,7 @@ def barb_status() -> dict[str, Any]:
         "epoch": config.epoch,
         "local_node": config.local_node,
         "enqueue_failures": _enqueue_failures,
+        "rpo_scope": rpo_scope(),
         "outbox": None,
         "degraded": False,
         **_fence_status(config),
