@@ -16,6 +16,7 @@ import os
 import threading
 from typing import Any
 
+from barb_failover import drill_scope_from_record, load_record_file
 from staff.barb_authority import AuthorityClient, AuthorityConfig, AuthorityRole
 from staff.barb_fence import FencedAuthorityError, check_fence
 from staff.barb_outbox import OutboxFullError
@@ -166,14 +167,27 @@ def rpo_scope() -> dict[str, Any]:
     ``rto_measured_minutes`` stays ``None`` until a failover drill is recorded, so the
     target never implies demonstrated performance. Returns a fresh dict per call.
     """
+    drill = _drill_scope()
     return {
         "rpo_seconds": RPO_SECONDS,
         "covers": "authority_durable_commit",
         "excludes": ["authority_disk_loss"],
         "synchronous_standby": False,
         "rto_target_minutes": RTO_TARGET_MINUTES,
-        "rto_measured_minutes": None,
+        **drill,
     }
+
+
+def _drill_scope() -> dict[str, Any]:
+    """Measured RTO/RPO from the recorded drill (#5173); nulls until verified."""
+    record_path = os.environ.get("BARB_FAILOVER_RECORD", "").strip()
+    if not record_path:
+        return drill_scope_from_record(None)
+    try:
+        return drill_scope_from_record(load_record_file(record_path))
+    except Exception:  # malformed/forged record file: report invalid, never trust it
+        log.warning("barb failover drill record invalid", exc_info=True)
+        return drill_scope_from_record({"rto_measured_minutes": "invalid"})
 
 
 def barb_status() -> dict[str, Any]:

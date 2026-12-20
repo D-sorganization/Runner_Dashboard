@@ -110,3 +110,40 @@ direction. Never reuse an old epoch: the fence refuses it.
 - Automatic failover and a synchronous standby (follow-up; the owner ruling keeps failover manual).
 - A degraded banner in the Console and a replica write proxy for user-originated thread writes.
   Both need a UI decision and are tracked as follow-ups to #1800.
+
+## Rehearsal drill: measured RTO/RPO (#5173, RM#2818)
+
+Deferred validation: the physical rehearsal drill is **never simulated in CI and never
+faked**. It takes the real authority host down, so it is manual-only, has no auto-promotion,
+and its date waits for Dieter's explicit go-ahead. Do not schedule or run it without Dieter.
+The deliverable is the measured RTO/RPO from one rehearsal on real hosts; until a drill is
+recorded, `rto_measured_minutes` in `/barb/status` (and the staff barb status `rpo_scope`)
+stays null — null means "not yet measured", never 0.
+
+Measurement method — the operator records raw, timezone-aware timestamps and the script
+recomputes the measures from them:
+
+- **RTO** (`rto_measured_minutes`) = `standby_accepting_at - authority_down_at`
+- **RPO** (`rpo_measured_minutes`) = `authority_down_at - last_committed_at_before_down`
+
+with `last_committed_at_before_down <= authority_down_at <= standby_accepting_at`.
+Naive timestamps, non-finite/negative/out-of-range values, and wrong types are rejected.
+
+Recording (after Dieter's go-ahead; refuses without `--dieter-go-ahead`):
+
+```bash
+python scripts/barb_failover.py drill-record --output ./barb-failover-record.json \
+  --authority-host <primary> --standby-host <standby> \
+  --authority-down-at <iso8601> --standby-accepting-at <iso8601> \
+  --last-committed-at-before-down <iso8601> --operator <name> --dieter-go-ahead
+```
+
+Verification recomputes RTO/RPO from the raw timestamps and refuses a forged record:
+
+```bash
+python scripts/barb_failover.py drill-verify ./barb-failover-record.json
+```
+
+Point the dashboard at the record with `BARB_FAILOVER_RECORD=<path>`; status then reports the
+measured values. A forged or malformed record is reported invalid with null measures, never
+trusted. Catalog entry: `DV-#5173` in `docs/planning/deferred-validation.json`.

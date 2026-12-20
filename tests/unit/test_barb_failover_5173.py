@@ -1,0 +1,173 @@
+"""Tests for Barb authority failover drill recording (#5173).
+
+Synthetic fixtures only: they prove the recording/verification arithmetic,
+never a physical drill. The drill itself stays manual-only and deferred.
+"""
+
+from __future__ import annotations
+
+import copy
+import math
+from pathlib import Path
+
+import pytest
+from barb_failover import (
+    BarbFailoverRecordError,
+    build_record,
+    status_from_record,
+    verify_record,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+RAW = {
+    "authority_host": "barb-primary",
+    "standby_host": "barb-standby",
+    "authority_down_at": "2026-12-20T12:00:00+00:00",
+    "standby_accepting_at": "2026-12-20T12:30:00+00:00",
+    "last_committed_at_before_down": "2026-12-20T11:45:00+00:00",
+    "operator": "dieter",
+    "dieter_go_ahead": True,
+}
+
+
+def test_status_is_null_until_drill_recorded() -> None:
+    status = status_from_record(None)
+    assert status["rto_measured_minutes"] is None
+    assert status["rpo_measured_minutes"] is None
+    assert status["drill_recorded"] is False
+    assert status["manual_only"] is True
+    assert status["auto_promotion"] is False
+
+
+def test_build_and_verify_recomputes_rto_rpo() -> None:
+    record = build_record(**RAW)
+    assert record["rto_measured_minutes"] == pytest.approx(30.0)
+    assert record["rpo_measured_minutes"] == pytest.approx(15.0)
+    verified = verify_record(record)
+    assert verified["rto_measured_minutes"] == pytest.approx(30.0)
+    status = status_from_record(record)
+    assert status["rto_measured_minutes"] == pytest.approx(30.0)
+    assert status["drill_recorded"] is True
+
+
+def test_forged_record_is_rejected_by_verifier() -> None:
+    forged = build_record(**RAW)
+    forged["rto_measured_minutes"] = 0.01  # attacker-claimed instant failover
+    with pytest.raises(BarbFailoverRecordError, match="rto_measured_minutes"):
+        verify_record(forged)
+    with pytest.raises(BarbFailoverRecordError):
+        status_from_record(forged)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r.update(dieter_go_ahead=False),
+        lambda r: r.update(dieter_go_ahead=1),  # bool-as-int must not pass
+        lambda r: r.update(authority_down_at="2026-12-20T12:00:00"),  # naive tz
+        lambda r: r.update(standby_accepting_at="2026-12-20T11:00:00+00:00"),
+        lambda r: r.update(last_committed_at_before_down="2026-12-20T12:30:00+00:00"),
+        lambda r: r.update(operator=""),
+        lambda r: r.update(rto_measured_minutes=math.nan),
+        lambda r: r.update(rto_measured_minutes=math.inf),
+        lambda r: r.update(rto_measured_minutes=True),
+        lambda r: r.update(rpo_measured_minutes=-1.0),
+        lambda r: r.pop("standby_host"),
+    ],
+)
+def test_invalid_records_rejected(mutate) -> None:  # type: ignore[no-untyped-def]
+    record = build_record(**RAW)
+    mutate(record)
+    with pytest.raises(BarbFailoverRecordError):
+        verify_record(record)
+
+
+def test_build_rejects_without_dieter_go_ahead() -> None:
+    with pytest.raises(BarbFailoverRecordError):
+        build_record(**{**RAW, "dieter_go_ahead": False})
+
+
+def test_catalog_and_runbook_name_barb_failover_artifacts() -> None:
+    catalog = (REPO_ROOT / "docs" / "planning" / "deferred-validation.json").read_text(encoding="utf-8")
+    assert "5173" in catalog
+    assert "docs/operations/barb-authority-failover.md" in catalog
+    assert "scripts/barb_failover.py" in catalog
+    runbook = (REPO_ROOT / "docs" / "operations" / "barb-authority-failover.md").read_text(encoding="utf-8")
+    assert "rto_measured_minutes" in runbook
+    assert "never" in runbook.lower() and "simulat" in runbook.lower()
+
+
+def test_script_verify_rejects_forged_file(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    forged = build_record(**RAW)
+    forged["rpo_measured_minutes"] = 0.0
+    path = tmp_path / "record.json"
+    path.write_text(json.dumps(forged), encoding="utf-8")
+    good = build_record(**RAW)
+    good_path = tmp_path / "good.json"
+    good_path.write_text(json.dumps(good), encoding="utf-8")
+    script = REPO_ROOT / "scripts" / "barb_failover.py"
+    bad = subprocess.run(
+        [sys.executable, str(script), "drill-verify", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert bad.returncode != 0
+    ok = subprocess.run(
+        [sys.executable, str(script), "drill-verify", str(good_path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert ok.returncode == 0, ok.stderr
+
+
+def test_status_endpoint_null_without_record(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    monkeypatch.delenv("BARB_FAILOVER_RECORD", raising=False)
+    from routers.barb import barb_status
+
+    payload = barb_status(None)
+    assert payload["rto_measured_minutes"] is None
+    assert payload["drill_recorded"] is False
+
+
+def test_rpo_scope_reports_measured_only_from_verified_record(
+    tmp_path: Path,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    import json
+
+    from staff import barb_runtime
+
+    monkeypatch.delenv("BARB_FAILOVER_RECORD", raising=False)
+    assert barb_runtime.rpo_scope()["rto_measured_minutes"] is None
+
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps(build_record(**RAW)), encoding="utf-8")
+    monkeypatch.setenv("BARB_FAILOVER_RECORD", str(good))
+    scope = barb_runtime.rpo_scope()
+    assert scope["rto_measured_minutes"] == pytest.approx(30.0)
+    assert scope["rpo_measured_minutes"] == pytest.approx(15.0)
+
+    forged = build_record(**RAW)
+    forged["rto_measured_minutes"] = 0.01
+    bad = tmp_path / "forged.json"
+    bad.write_text(json.dumps(forged), encoding="utf-8")
+    monkeypatch.setenv("BARB_FAILOVER_RECORD", str(bad))
+    scope = barb_runtime.rpo_scope()
+    assert scope["rto_measured_minutes"] is None
+    assert scope.get("record_invalid") is True
+
+
+def test_copy_of_record_is_independent() -> None:
+    record = build_record(**RAW)
+    clone = copy.deepcopy(record)
+    clone["rto_measured_minutes"] = 999.0
+    assert verify_record(record)["rto_measured_minutes"] == pytest.approx(30.0)

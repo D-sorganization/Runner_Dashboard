@@ -32,9 +32,8 @@ _BACKEND_DIR = _REPO_ROOT / "backend"
 if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
-from staff.barb_fence import FencedAuthorityError  # noqa: E402
-from staff.conversation_migrations import backup_database  # noqa: E402
-from staff.conversations import ConversationStore  # noqa: E402
+# Staff imports are lazy (inside the commands that need them) so the offline
+# drill-record/drill-verify subcommands work without the full backend stack.
 
 EXIT_OK, EXIT_REFUSED, EXIT_USAGE = 0, 1, 2
 
@@ -65,7 +64,9 @@ def _url(raw: str) -> str:
     return url
 
 
-def _open(raw: str) -> ConversationStore:
+def _open(raw: str) -> Any:
+    from staff.conversations import ConversationStore  # noqa: E402
+
     return ConversationStore(_existing_db(raw))
 
 
@@ -79,6 +80,8 @@ def cmd_status(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def cmd_backup(args: argparse.Namespace) -> dict[str, Any]:
+    from staff.conversation_migrations import backup_database  # noqa: E402
+
     backup = backup_database(_existing_db(args.db))
     if backup is None:
         raise UsageError(f"backup of {args.db} failed (see the log)")
@@ -95,6 +98,43 @@ def cmd_advance(args: argparse.Namespace) -> dict[str, Any]:
         return {"db": str(store.path), "fence": fence.to_dict()}
     finally:
         store.close()
+
+
+def cmd_drill_record(args: argparse.Namespace) -> dict[str, Any]:
+    """Record a physical rehearsal drill (#5173); refuses without Dieter's go-ahead."""
+    from barb_failover import BarbFailoverRecordError, build_record
+
+    try:
+        record = build_record(
+            authority_host=args.authority_host,
+            standby_host=args.standby_host,
+            authority_down_at=args.authority_down_at,
+            standby_accepting_at=args.standby_accepting_at,
+            last_committed_at_before_down=args.last_committed_at_before_down,
+            operator=args.operator,
+            dieter_go_ahead=args.dieter_go_ahead,
+        )
+    except BarbFailoverRecordError as exc:
+        raise UsageError(str(exc)) from exc
+    Path(args.output).write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return {
+        "record": args.output,
+        "rto_measured_minutes": record["rto_measured_minutes"],
+        "rpo_measured_minutes": record["rpo_measured_minutes"],
+    }
+
+
+def cmd_drill_verify(args: argparse.Namespace) -> dict[str, Any]:
+    """Recompute RTO/RPO from raw timestamps; a forged derived value is refused."""
+    from barb_failover import BarbFailoverRecordError, load_record_file, verify_record
+
+    try:
+        record = load_record_file(args.record)
+        if record is None:
+            raise UsageError(f"no drill record at {args.record}")
+        return verify_record(record)
+    except (BarbFailoverRecordError, ValueError, OSError) as exc:
+        raise UsageError(str(exc)) from exc
 
 
 def cmd_env(args: argparse.Namespace) -> dict[str, Any]:
@@ -129,6 +169,19 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--url", required=True)
     p.add_argument("--epoch", type=int, required=True)
     p.set_defaults(func=cmd_env)
+    p = sub.add_parser("drill-record", help="record a physical rehearsal drill (#5173)")
+    p.add_argument("--output", required=True)
+    p.add_argument("--authority-host", required=True)
+    p.add_argument("--standby-host", required=True)
+    p.add_argument("--authority-down-at", required=True)
+    p.add_argument("--standby-accepting-at", required=True)
+    p.add_argument("--last-committed-at-before-down", required=True)
+    p.add_argument("--operator", required=True)
+    p.add_argument("--dieter-go-ahead", action="store_true", help="required: confirms Dieter's explicit go-ahead")
+    p.set_defaults(func=cmd_drill_record)
+    p = sub.add_parser("drill-verify", help="recompute drill RTO/RPO (#5173)")
+    p.add_argument("record")
+    p.set_defaults(func=cmd_drill_verify)
     return parser
 
 
@@ -139,6 +192,8 @@ def _emit(doc: dict[str, Any]) -> None:
 def main(argv: Sequence[str] | None = None) -> int:
     """Post: exactly one JSON document on stdout; returns 0, 1 (refused) or 2 (usage error)."""
     args = _parser().parse_args(argv)
+    from staff.barb_fence import FencedAuthorityError  # noqa: E402
+
     try:
         _emit(args.func(args))
     except FencedAuthorityError as exc:

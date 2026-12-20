@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "Runner_Dashboard",
-  "updated": "2026-12-01",
+  "updated": "2026-12-20",
   "records": [
     {
       "id": "DV-#2613",
@@ -114,6 +114,42 @@
       "reviewed_on": null,
       "record_url": null,
       "notes": "Tooling shipped on main via merged PR #4485 (systemd drop-ins, installer, measurement harness, runbook; default off). Live enablement remains a separate operator action under the deployment hold tracked on #2657. The issue stays open until the go/no-go is recorded."
+    },
+    {
+      "id": "DV-#5173",
+      "title": "Barb authority failover rehearsal drill with measured RTO/RPO (RM#2818)",
+      "origin_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/5173",
+      "origin_state": "open",
+      "disposition": "retain",
+      "retained_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/5173",
+      "blocked_on": ["real_hosts", "owner_or_operator"],
+      "validation_state": "pending_measurement",
+      "justification": "The drill takes the real Barb authority host down on real hosts and measures recovery; it is never simulated in CI and never faked. The date waits for Dieters explicit go-ahead, so no agent can execute it now. Runbook: docs/operations/barb-authority-failover.md; recording/verification: scripts/barb_failover.py drill-record/drill-verify. Measurement method: RTO (rto_measured_minutes) = standby_accepting_at - authority_down_at; RPO (rpo_measured_minutes) = authority_down_at - last_committed_at_before_down, recomputed from raw timestamps by the verifier. rto_measured_minutes in /barb/status stays null until a drill is recorded.",
+      "evidence": [
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/5173",
+        "docs/operations/barb-authority-failover.md",
+        "scripts/barb_failover.py",
+        "backend/barb_failover.py",
+        "backend/staff/barb_runtime.py"
+      ],
+      "resource_prerequisites": [
+        "Dieters explicit go-ahead for a rehearsal window",
+        "Primary Barb authority host that can be taken down safely",
+        "Standby host ready to accept authority",
+        "Operator present to record timestamps"
+      ],
+      "acceptance_criteria": [
+        "Catalog entry naming the runbook (docs/operations/barb-authority-failover.md, scripts/barb_failover.py), the measurement method for RTO and RPO, and that rto_measured_minutes in /barb/status stays null until a drill is recorded.",
+        "Do not schedule or run the drill without Dieter."
+      ],
+      "reopen_criteria": [
+        "Dieter gives the go-ahead for a scheduled rehearsal on real hosts; then record it with scripts/barb_failover.py drill-record and /barb/status reports the measured values."
+      ],
+      "discovery": "manual_review",
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "record_url": null,
+      "notes": "Spec: RM#2818 / ADR 0008. Manual-only, no auto-promotion. Synthetic test fixtures prove only the recording/verification arithmetic, never a physical drill."
     }
   ]
 }
