@@ -261,10 +261,12 @@ class StaffWatchdog:
     def _handle_expiry(self, reason: str, msg: str) -> None:
         log.warning("Staff run %s expired (%s): %s", self.run_id, reason, msg)
         pid = self.proc.pid
+        leader_alive = psutil is not None and pid is not None and psutil.pid_exists(pid)
         ok = terminate_process_group(pid, grace_period=self.grace_period)
-        # The leader may already be reaped (orphan-expiry path), in which
-        # case terminating its pid cannot reach the surviving descendants.
-        for tracked_pid in list(self._tracked_pids):
+        # A live leader's process-group termination already reaches its
+        # descendants. Only when the leader is already gone (orphan-expiry
+        # path) must tracked descendants be terminated individually.
+        for tracked_pid in list(self._tracked_pids) if not leader_alive else []:
             if tracked_pid == pid or psutil is None or not psutil.pid_exists(tracked_pid):
                 continue
             ok = terminate_process_group(tracked_pid, grace_period=self.grace_period) and ok

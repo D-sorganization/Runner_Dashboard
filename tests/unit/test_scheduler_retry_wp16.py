@@ -506,3 +506,53 @@ def test_watchdog_refresh_keeps_live_descendant_missed_by_snapshot(tmp_path: Pat
         if parent.poll() is None:
             parent.terminate()
         parent.wait(timeout=5)
+
+
+@pytest.mark.unit
+def test_watchdog_expiry_terminates_tracked_descendants_only_when_leader_gone(
+    tmp_path: Path,
+) -> None:
+    # PR 5194 follow-up: terminating a live leader's process group already
+    # reaches its descendants, so tracked pids must not be terminated a
+    # second time. When the leader is already gone (orphan expiry) the
+    # group call cannot reach descendants, so tracked pids are terminated.
+    from staff import watchdog as watchdog_mod
+
+    store = RunStore(tmp_path / "wd-expiry.sqlite3")
+    rec = RunRecord(
+        id="run-wd-expiry",
+        role="r",
+        provider="p",
+        model=None,
+        machine="m",
+        repo="",
+        target_kind="prompt",
+        target_ref="",
+        prompt="x",
+        status="running",
+    )
+    store.create_run(rec)
+    calls: list[int] = []
+
+    def _record(pid: int | None, grace_period: float = 3.0) -> bool:
+        if pid is not None:
+            calls.append(pid)
+        return True
+
+    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        wd = StaffWatchdog(run_id=rec.id, proc=parent, store=store)
+        wd._tracked_pids = {parent.pid, os.getpid()}
+        with patch.object(watchdog_mod, "terminate_process_group", _record):
+            wd._handle_expiry(reason="timeout", msg="test expiry")
+            assert calls == [parent.pid]
+
+            parent.terminate()
+            parent.wait(timeout=5)
+            calls.clear()
+            wd._handle_expiry(reason="stalled", msg="test orphan expiry")
+            assert calls == [parent.pid, os.getpid()]
+    finally:
+        if parent.poll() is None:
+            parent.terminate()
+            parent.wait(timeout=5)

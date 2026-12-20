@@ -1,3 +1,14 @@
+# Current handoff — PR 5194 watchdog replay duplicate-termination fix
+
+- **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261219-203500-564b`.
+- **Branch / commit / PR:** `bot/sync-fleet-agents`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/5194 (open). Not armed by this session.
+- **Governing issue:** PR 5194 CI failures on head 817d469c (tests, tests (3.11, 1, 1), quality-gate downstream).
+- **Completed:** `StaffWatchdog._handle_expiry` now terminates tracked descendants individually only when the leader is already gone; `scripts/verification/offline_replay.py` fake now models `terminate_process_group` faithfully (dead pid no-op, live leader takes descendants) instead of recording every tracked pid per call, which double-counted the orphan as [102, 102].
+- **Files:** `backend/staff/watchdog.py`, `scripts/verification/offline_replay.py`, `tests/unit/test_scheduler_retry_wp16.py`, `changes/5194-watchdog-keeps-live-tracked-descendants.md`.
+- **Validation:** RED first (replay test `[102, 102] == [102]`; new expiry test double-terminated). GREEN: `pytest tests/unit/test_verification_loop1_replay.py` plus the three watchdog wp16 tests passed.
+- **Blockers:** none. Do not self-arm; arming must go through safe_arm_pr.py by the controlling session.
+- **Next step:** Watch PR 5194 CI on the new head; merge only via the fleet arming path.
+
 # Current handoff — quoted PASS and foreign-pin dequeue hold (#4904)
 
 - **Repository / worktree:** Runner_Dashboard, `C:\Users\diete\Repositories\Runner_Dashboard-worktrees\grok-rd-4904`.
