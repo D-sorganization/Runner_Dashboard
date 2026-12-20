@@ -132,9 +132,21 @@ def replay_case(case: dict[str, Any]) -> dict[str, Any]:
     wd._stop_event = _Stop(world)  # type: ignore[assignment]
     saved = (watchdog_mod.psutil, watchdog_mod.terminate_process_group)
     watchdog_mod.psutil = _fake_psutil(world)  # type: ignore[assignment]
-    watchdog_mod.terminate_process_group = lambda pid, grace_period=3.0: (  # type: ignore[assignment]
-        world.terminated.extend(sorted(wd._tracked_pids)) or True
-    )
+
+    def _fake_terminate(pid: int | None, grace_period: float = 3.0) -> bool:
+        # Faithful to terminate_process_group: a dead pid is a no-op, a
+        # live leader takes its live descendants with it, any other live
+        # pid is terminated on its own. (Recording every tracked pid on
+        # every call double-counted the orphan after the watchdog learned
+        # to terminate tracked descendants individually.)
+        if pid is None or not world.pid_exists(pid):
+            return True
+        world.terminated.append(pid)
+        if pid == LEADER_PID and world.child_alive():
+            world.terminated.append(CHILD_PID)
+        return True
+
+    watchdog_mod.terminate_process_group = _fake_terminate  # type: ignore[assignment]
     try:
         wd._run_loop()
     finally:
