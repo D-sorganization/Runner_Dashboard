@@ -217,7 +217,7 @@ def test_script_drill_record_refusal_roundtrip_and_unwritable_output(tmp_path: P
         timeout=60,
         check=False,
     )
-    assert refused.returncode == 2
+    assert refused.returncode == 1
     assert "error" in json.loads(refused.stdout)
     assert not out_file.exists()
 
@@ -383,3 +383,92 @@ def test_script_drill_verify_malformed_json_single_json_no_traceback(
     doc = json.loads(proc.stdout)
     assert isinstance(doc, dict)
     assert "error" in doc and doc["error"]
+
+
+@pytest.mark.parametrize(
+    ("authority", "standby"),
+    [("hub-a", "HUB-A"), ("hub-a", "hub-a."), ("hub-a", "ｈｕｂ-ａ")],
+)
+def test_canonical_host_variants_rejected(authority: str, standby: str) -> None:
+    record = build_record(**RAW)
+    record.update(authority_host=authority, standby_host=standby)
+    with pytest.raises(BarbFailoverRecordError):
+        verify_record(record)
+
+
+@pytest.mark.parametrize("operator", ["dieter\nFORGED", "dieter\x00x", "dieter\x7f", "dieter\x85"])
+def test_operator_control_chars_rejected(operator: str) -> None:
+    record = build_record(**RAW)
+    record["operator"] = operator
+    with pytest.raises(BarbFailoverRecordError):
+        verify_record(record)
+
+
+def test_unknown_extra_keys_rejected() -> None:
+    record = build_record(**RAW)
+    record["extra_note"] = "hi"
+    with pytest.raises(BarbFailoverRecordError):
+        verify_record(record)
+
+
+@pytest.mark.parametrize(
+    "raw_extra",
+    [', "extra_nan": NaN}', ', "extra_inf": Infinity}', ', "extra_surrogate": "\\ud800"}'],
+)
+def test_extra_field_nan_inf_surrogate_fail_closed(tmp_path: Path, raw_extra: str) -> None:
+    import json
+
+    from barb_failover import load_record_file
+
+    base = json.dumps(build_record(**RAW), allow_nan=False)
+    corrupt = tmp_path / "extra.json"
+    corrupt.write_bytes((base[:-1] + raw_extra).encode("utf-8"))
+    with pytest.raises(ValueError):
+        load_record_file(str(corrupt))
+
+
+def test_oversized_record_file_rejected(tmp_path: Path) -> None:
+    from barb_failover import load_record_file
+
+    oversized = tmp_path / "huge.json"
+    oversized.write_bytes(b" " * (128 * 1024) + b"{}")
+    with pytest.raises(BarbFailoverRecordError):
+        load_record_file(str(oversized))
+
+
+def test_drill_record_refuses_clobber_without_force(tmp_path: Path) -> None:
+    import json
+    import subprocess
+    import sys
+
+    script = REPO_ROOT / "scripts" / "barb_failover.py"
+    out = tmp_path / "drill.json"
+    sentinel = '{"sentinel": "keep-intact"}\n'
+    out.write_text(sentinel, encoding="utf-8")
+    args = [
+        sys.executable,
+        str(script),
+        "drill-record",
+        "--output",
+        str(out),
+        "--authority-host",
+        RAW["authority_host"],
+        "--standby-host",
+        RAW["standby_host"],
+        "--authority-down-at",
+        RAW["authority_down_at"],
+        "--standby-accepting-at",
+        RAW["standby_accepting_at"],
+        "--last-committed-at-before-down",
+        RAW["last_committed_at_before_down"],
+        "--operator",
+        RAW["operator"],
+        "--dieter-go-ahead",
+    ]
+    refused = subprocess.run(args, capture_output=True, text=True, timeout=60, check=False)
+    assert refused.returncode != 0
+    assert out.read_text(encoding="utf-8") == sentinel
+    forced = subprocess.run([*args, "--force"], capture_output=True, text=True, timeout=60, check=False)
+    assert forced.returncode == 0, forced.stderr
+    assert json.loads(out.read_text(encoding="utf-8"))["authority_host"] == RAW["authority_host"]
+    assert not list(tmp_path.glob("*.tmp"))
