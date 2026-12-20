@@ -47,6 +47,10 @@ def _require_str(record: dict[str, Any], field: str) -> str:
     value = record.get(field)
     if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
         raise BarbFailoverRecordError(f"{field} must be a non-empty string")
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise BarbFailoverRecordError(f"{field} must be valid UTF-8") from exc
     return value
 
 

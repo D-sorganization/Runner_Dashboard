@@ -289,7 +289,7 @@ def test_copy_of_record_is_independent() -> None:
     assert verify_record(record)["rto_measured_minutes"] == pytest.approx(30.0)
 
 
-@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting"])
+@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting", "lone_surrogate_host"])
 def test_malformed_json_routes_fail_closed_http_200(
     kind: str,
     tmp_path: Path,
@@ -309,6 +309,10 @@ def test_malformed_json_routes_fail_closed_http_200(
     if kind == "huge_int":
         bad = build_record(**RAW)
         bad["rto_measured_minutes"] = 10**400
+        path.write_text(json.dumps(bad), encoding="utf-8")
+    elif kind == "lone_surrogate_host":
+        bad = build_record(**RAW)
+        bad["authority_host"] = "\ud800barb"
         path.write_text(json.dumps(bad), encoding="utf-8")
     else:
         path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
@@ -344,7 +348,7 @@ def test_malformed_json_routes_fail_closed_http_200(
     assert scope["record_invalid"] is True
 
 
-@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting"])
+@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting", "lone_surrogate_host"])
 def test_script_drill_verify_malformed_json_single_json_no_traceback(
     kind: str,
     tmp_path: Path,
@@ -357,6 +361,10 @@ def test_script_drill_verify_malformed_json_single_json_no_traceback(
     if kind == "huge_int":
         bad = build_record(**RAW)
         bad["rto_measured_minutes"] = 10**400
+        path.write_text(json.dumps(bad), encoding="utf-8")
+    elif kind == "lone_surrogate_host":
+        bad = build_record(**RAW)
+        bad["authority_host"] = "\ud800barb"
         path.write_text(json.dumps(bad), encoding="utf-8")
     else:
         path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
