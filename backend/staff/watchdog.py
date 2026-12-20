@@ -172,6 +172,20 @@ class StaffWatchdog:
             alive = {p for p in self._tracked_pids if psutil.pid_exists(p)}
             return alive
 
+    def _refresh_tracked_pids(self, snapshot: set[int]) -> None:
+        """Merge a fresh child snapshot without forgetting live descendants.
+
+        A transient psutil miss must not drop a previously tracked
+        descendant: once the leader exits the watchdog stops snapshotting,
+        so a forgotten orphan would take the clean-exit path and its
+        failure_class would never be recorded.
+        """
+        if psutil is None:
+            self._tracked_pids = snapshot
+            return
+        still_alive = {pid for pid in self._tracked_pids if psutil.pid_exists(pid)}
+        self._tracked_pids = snapshot | still_alive
+
     def _any_tracked_process_alive(self) -> bool:
         if psutil is None:
             return False
@@ -182,7 +196,7 @@ class StaffWatchdog:
             now = self._time_fn()
             leader_exited = self.proc.poll() is not None
             if not leader_exited:
-                self._tracked_pids = self._snapshot_child_pids()
+                self._refresh_tracked_pids(self._snapshot_child_pids())
             elif self._any_tracked_process_alive():
                 if self._leader_exit_at is None:
                     self._leader_exit_at = now
@@ -248,6 +262,12 @@ class StaffWatchdog:
         log.warning("Staff run %s expired (%s): %s", self.run_id, reason, msg)
         pid = self.proc.pid
         ok = terminate_process_group(pid, grace_period=self.grace_period)
+        # The leader may already be reaped (orphan-expiry path), in which
+        # case terminating its pid cannot reach the surviving descendants.
+        for tracked_pid in list(self._tracked_pids):
+            if tracked_pid == pid or psutil is None or not psutil.pid_exists(tracked_pid):
+                continue
+            ok = terminate_process_group(tracked_pid, grace_period=self.grace_period) and ok
         if not ok:
             unkillable_msg = (
                 f"failed to terminate process group (PID {pid}) after {reason} expiry; process is unkillable"

@@ -115,7 +115,7 @@ def test_cli_next_parses_provider_json_and_passes_flags() -> None:
     pick = wd.cli_next(current="claude", failure="auth_expired", run_id="r1", run=run)
     assert pick == wd.Pick("codex", None)
     assert calls[0][-7:] == ["next", "--current", "claude", "--failure", "auth_expired", "--run-id", "r1"]
-    assert calls[0][1].endswith("scripts/rd_barb_provider.py")
+    assert calls[0][1].replace("\\", "/").endswith("scripts/rd_barb_provider.py")
 
 
 def test_cli_next_exhausted_chain_returns_empty_pick() -> None:

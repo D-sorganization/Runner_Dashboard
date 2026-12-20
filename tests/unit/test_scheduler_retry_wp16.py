@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -466,3 +467,42 @@ def test_watchdog_waits_for_orphan_then_expires(tmp_path: Path) -> None:
 
 def test_compute_backoff_positive() -> None:
     assert compute_backoff(2) > 0
+
+
+@pytest.mark.unit
+def test_watchdog_refresh_keeps_live_descendant_missed_by_snapshot(tmp_path: Path) -> None:
+    # PR 5194 merge_group eviction (2026-12-20): a snapshot that transiently
+    # misses a live descendant must not forget it; after the leader exits the
+    # watchdog stops snapshotting, so a forgotten orphan takes the clean-exit
+    # path and failure_class stays None instead of "stalled".
+    store = RunStore(tmp_path / "wd-refresh.sqlite3")
+    rec = RunRecord(
+        id="run-wd-refresh",
+        role="r",
+        provider="p",
+        model=None,
+        machine="m",
+        repo="",
+        target_kind="prompt",
+        target_ref="",
+        prompt="x",
+        status="running",
+    )
+    store.create_run(rec)
+    parent = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        wd = StaffWatchdog(run_id=rec.id, proc=parent, store=store)
+        alive_pid = os.getpid()
+        wd._tracked_pids = {alive_pid}
+        wd._refresh_tracked_pids(set())
+        assert alive_pid in wd._tracked_pids
+
+        dead = subprocess.Popen([sys.executable, "-c", "pass"])
+        dead.wait(timeout=10)
+        wd._tracked_pids = {dead.pid}
+        wd._refresh_tracked_pids(set())
+        assert dead.pid not in wd._tracked_pids
+    finally:
+        if parent.poll() is None:
+            parent.terminate()
+        parent.wait(timeout=5)
