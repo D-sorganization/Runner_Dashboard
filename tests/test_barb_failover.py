@@ -146,3 +146,36 @@ def test_env_helpers_unset_valid_forged_and_directory(
     monkeypatch.setenv(RECORD_ENV, str(tmp_path))
     assert status_from_env()["record_invalid"] is True
     assert drill_scope_from_env()["record_invalid"] is True
+
+
+def test_overflow_and_recursion_inputs_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    huge = build_record(**RAW)
+    huge["rto_measured_minutes"] = 10**400
+    huge_path = tmp_path / "huge.json"
+    huge_path.write_text(json.dumps(huge), encoding="utf-8")
+
+    with pytest.raises(BarbFailoverRecordError, match="rto_measured_minutes"):
+        verify_record(huge)
+
+    monkeypatch.setenv(RECORD_ENV, str(huge_path))
+    huge_status = status_from_env()
+    assert huge_status["rto_measured_minutes"] is None
+    assert huge_status["rpo_measured_minutes"] is None
+    assert huge_status["drill_recorded"] is False
+    assert huge_status["record_invalid"] is True
+
+    nested_path = tmp_path / "nested.json"
+    nested_path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+
+    with pytest.raises(BarbFailoverRecordError, match="nested"):
+        load_record_file(str(nested_path))
+
+    monkeypatch.setenv(RECORD_ENV, str(nested_path))
+    nested_status = status_from_env()
+    assert nested_status["rto_measured_minutes"] is None
+    assert nested_status["rpo_measured_minutes"] is None
+    assert nested_status["drill_recorded"] is False
+    assert nested_status["record_invalid"] is True

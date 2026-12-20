@@ -287,3 +287,91 @@ def test_copy_of_record_is_independent() -> None:
     clone = copy.deepcopy(record)
     clone["rto_measured_minutes"] = 999.0
     assert verify_record(record)["rto_measured_minutes"] == pytest.approx(30.0)
+
+
+@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting"])
+def test_malformed_json_routes_fail_closed_http_200(
+    kind: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from identity import Principal, require_scope
+    from routers.barb import router as barb_router
+    from routers.staff_barb import router as staff_barb_router
+
+    from staff import barb_runtime
+
+    path = tmp_path / f"{kind}.json"
+    if kind == "huge_int":
+        bad = build_record(**RAW)
+        bad["rto_measured_minutes"] = 10**400
+        path.write_text(json.dumps(bad), encoding="utf-8")
+    else:
+        path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+
+    monkeypatch.setenv("BARB_FAILOVER_RECORD", str(path))
+    monkeypatch.delenv("BARB_AUTHORITY_NODE", raising=False)
+    monkeypatch.delenv("BARB_AUTHORITY_URL", raising=False)
+    monkeypatch.delenv("BARB_AUTHORITY_EPOCH", raising=False)
+    barb_runtime.reset_authority_config()
+
+    principal = Principal(id="u", type="human", name="U", roles=["admin"], scopes=["staff.read"])
+    app = FastAPI()
+    app.include_router(barb_router)
+    app.include_router(staff_barb_router, prefix="/api/v1/staff")
+    app.dependency_overrides[require_scope("staff.read")] = lambda: principal
+    client = TestClient(app)
+
+    for route in ("/barb/status", "/api/barb/status"):
+        resp = client.get(route)
+        assert resp.status_code == 200, route
+        data = resp.json()
+        assert data["rto_measured_minutes"] is None
+        assert data["rpo_measured_minutes"] is None
+        assert data["drill_recorded"] is False
+        assert data["record_invalid"] is True
+
+    staff_resp = client.get("/api/v1/staff/barb/status")
+    assert staff_resp.status_code == 200
+    scope = staff_resp.json()["rpo_scope"]
+    assert scope["rto_measured_minutes"] is None
+    assert scope["rpo_measured_minutes"] is None
+    assert scope["drill_recorded"] is False
+    assert scope["record_invalid"] is True
+
+
+@pytest.mark.parametrize("kind", ["huge_int", "deep_nesting"])
+def test_script_drill_verify_malformed_json_single_json_no_traceback(
+    kind: str,
+    tmp_path: Path,
+) -> None:
+    import json
+    import subprocess
+    import sys
+
+    path = tmp_path / f"{kind}.json"
+    if kind == "huge_int":
+        bad = build_record(**RAW)
+        bad["rto_measured_minutes"] = 10**400
+        path.write_text(json.dumps(bad), encoding="utf-8")
+    else:
+        path.write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+
+    script = REPO_ROOT / "scripts" / "barb_failover.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), "drill-verify", str(path)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 2, f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+    assert "Traceback" not in proc.stderr
+    assert "Traceback" not in proc.stdout
+    doc = json.loads(proc.stdout)
+    assert isinstance(doc, dict)
+    assert "error" in doc and doc["error"]

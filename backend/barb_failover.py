@@ -74,9 +74,13 @@ def _check_derived(record: dict[str, Any], field: str, recomputed: float) -> Non
     value = record.get(field)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BarbFailoverRecordError(f"{field} must be a number")
-    if not math.isfinite(float(value)):
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise BarbFailoverRecordError(f"{field} must be finite") from exc
+    if not math.isfinite(numeric):
         raise BarbFailoverRecordError(f"{field} must be finite")
-    if not math.isclose(float(value), recomputed, rel_tol=_REL_TOL, abs_tol=_ABS_TOL):
+    if not math.isclose(numeric, recomputed, rel_tol=_REL_TOL, abs_tol=_ABS_TOL):
         raise BarbFailoverRecordError(f"{field}={value!r} does not match recomputed {recomputed!r} (forged record)")
 
 
@@ -170,7 +174,10 @@ def load_record_file(path: str) -> dict[str, Any] | None:
         return None
     if not candidate.is_file():
         raise BarbFailoverRecordError(f"record path is not a regular file: {path}")
-    data = json.loads(candidate.read_text(encoding="utf-8"))
+    try:
+        data = json.loads(candidate.read_text(encoding="utf-8"))
+    except RecursionError as exc:
+        raise BarbFailoverRecordError(f"record JSON is too deeply nested: {path}") from exc
     if not isinstance(data, dict):
         raise BarbFailoverRecordError("record file must contain a JSON object")
     return data
