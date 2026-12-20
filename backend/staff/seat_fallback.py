@@ -15,20 +15,22 @@ from staff.panel_models import PanelSpeaker, TurnOutcome
 
 TurnRunner = Callable[[PanelSpeaker, str, str, str | None], Awaitable[TurnOutcome]]
 
-# Fable: Cursor subscription Fable 5.2 first, then Claude Opus, then Codex.
+# Fable: Cursor subscription Fable 5.2 first, then Codex, then Gemini.
 # cursor-agent --list-models names this seat ``claude-fable-5-2-high``; the bare
 # Claude CLI id ``claude-fable-5-2`` is rejected by the Cursor adapter (#4660).
-# Opus/Sonnet always go through the claude provider; antigravity is Gemini-only (#4494).
+# antigravity is Gemini-only (#4494).
+# Board O11(b) (Dieter 2026-12-20): no seat fallback may use claude-opus-5-5.
+# A degraded Board/Panel seat falls back to non-Claude Codex/Gemini only (the
+# Fable seat itself stays on Fable via cursor-agent), enforcing the Dec 19
+# Fable-only rule for Claude on Board/Panels.
 FABLE_FALLBACK: tuple[tuple[str, str | None], ...] = (
     ("cursor-agent", "claude-fable-5-2-high"),
-    ("claude", "claude-opus-5-5"),
     ("codex", "gpt-6.2-sol"),
     ("antigravity", "gemini-4-carbon"),
     ("antigravity", "gemini-helium"),
 )
 
 DEFAULT_SEAT_FALLBACK: tuple[tuple[str, str | None], ...] = (
-    ("claude", "claude-opus-5-5"),
     ("codex", "gpt-6.2-sol"),
     ("antigravity", "gemini-4-carbon"),
     ("antigravity", "gemini-helium"),
