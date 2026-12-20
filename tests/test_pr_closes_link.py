@@ -125,3 +125,20 @@ def test_workflow_triggers_exclude_merge_group() -> None:
     triggers = data.get("on") or data.get(True) or {}
     assert "merge_group" not in triggers
     assert "pull_request_target" in triggers
+
+
+def test_workflow_enables_closes_link_report_only() -> None:
+    data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    job = data["jobs"]["lint"]
+    uses = job["uses"]
+    pin = uses.rsplit("@", 1)[1]
+    assert len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
+    assert job["with"]["enforce_closes"] is False
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_title_body_rejected(bad: float) -> None:
+    with pytest.raises(TypeError):
+        evaluate_pr_closes_link(bad, "Closes #1", [], None, "pull_request")  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        evaluate_pr_closes_link("feat: x", bad, [], None, "pull_request")  # type: ignore[arg-type]

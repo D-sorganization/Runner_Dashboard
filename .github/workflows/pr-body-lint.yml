@@ -21,8 +21,12 @@ concurrency:
 
 jobs:
   lint:
-    uses: D-sorganization/Repository_Management/.github/workflows/reusable-pr-body-lint.yml@3b5e9f54febbd730bc2a650dc9193d26922ff49f
+    uses: D-sorganization/Repository_Management/.github/workflows/reusable-pr-body-lint.yml@4124237d25c8e16b8a92f1a6243400769b5337fe
     with:
+      # Report-only rollout for the Closes-link check (RM#3281, #5179):
+      # failures annotate as warnings; required enforcement is a separate
+      # owner-gated step after the baseline is measured.
+      enforce_closes: false
       pr_number: ${{ github.event.pull_request.number }}
       repo_owner: ${{ github.event.repository.owner.login }}
       repo_name: ${{ github.event.repository.name }}
