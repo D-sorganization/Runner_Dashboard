@@ -24,14 +24,14 @@ FABLE_FALLBACK: tuple[tuple[str, str | None], ...] = (
     ("claude", "claude-opus-5-5"),
     ("codex", "gpt-6.2-sol"),
     ("antigravity", "gemini-4-carbon"),
-    ("antigravity", "gemini-4-hydrogen"),
+    ("antigravity", "gemini-helium"),
 )
 
 DEFAULT_SEAT_FALLBACK: tuple[tuple[str, str | None], ...] = (
     ("claude", "claude-opus-5-5"),
     ("codex", "gpt-6.2-sol"),
     ("antigravity", "gemini-4-carbon"),
-    ("antigravity", "gemini-4-hydrogen"),
+    ("antigravity", "gemini-helium"),
 )
 
 _SEAT_CHAINS: dict[str, tuple[tuple[str, str | None], ...]] = {

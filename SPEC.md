@@ -11,6 +11,7 @@
 
 | Date | PR / Issue | Summary |
 | --- | --- | --- |
+| 2026-12-19 | #5191 | Antigravity default/fallback model switches from `gemini-4-hydrogen` to `gemini-helium` (`backend/agent_remediation/provider_registry.py`, `backend/staff/seat_fallback.py`, `config/staff_role_provider_chains.json`); `gemini-helium` pricing added at the former hydrogen rate while historical `gemini-4-hydrogen` pricing is retained for past runs (`backend/staff/pricing.py`). |
 | 2026-10-21 | #2022 | hub-a is the fleet hub in `machine_registry.yml`; spokes derive `HUB_URL` and local `MACHINE_ROLE` from the registry (env override only) with dual-hub startup guard; node-c registered; Codex default model `gpt-6-luna` in `config/staff_provider_defaults.json` passed explicitly on `codex exec`; unsupported ChatGPT-account models classify as `config`. |
 | 2026-10-04 | #1900 | Read-only `fleetctl doctor` (step 1 of BR-09): DNS/TLS, token validity, scopes, schema-version compatibility and briefing freshness checks as pure functions in `clients/fleet/fleet_client.py`; Barb round-trip only behind `--with-roundtrip`. |
 | 2026-10-04 | #1338 | Mobile Maxwell page drops its own chat and links to the Staff Console (last SC-G6 slice). |

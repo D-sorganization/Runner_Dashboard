@@ -74,6 +74,6 @@ def test_board_fable_seat_includes_cursor_before_claude_opus() -> None:
         ("claude", "claude-opus-5-5"),
         ("codex", "gpt-6.2-sol"),
         ("antigravity", "gemini-4-carbon"),
-        ("antigravity", "gemini-4-hydrogen"),
+        ("antigravity", "gemini-helium"),
     ]
     assert FABLE_FALLBACK[1] == ("claude", "claude-opus-5-5")

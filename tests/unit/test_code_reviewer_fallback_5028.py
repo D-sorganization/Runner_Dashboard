@@ -28,7 +28,7 @@ def _reset_cfg() -> None:
 
 def _adapter(provider: str, *, installed: bool = True, default_model: str | None = None) -> MagicMock:
     defaults = {
-        "antigravity": "gemini-4-hydrogen",
+        "antigravity": "gemini-helium",
         "claude": "claude-opus-5-5",
         "codex": "gpt-6.1-sol",
         "cursor-agent": "grok-4.7-high",
@@ -48,7 +48,7 @@ def _code_reviewer_role() -> RoleSpec:
         name="code-reviewer",
         title="Code Reviewer",
         providers=("antigravity", "claude", "codex", "cursor-agent"),
-        model="gemini-4-hydrogen",
+        model="gemini-helium",
         permissions={"code_read_only": True, "push_branch": False, "open_pr": False},
         failover_chain=(
             FailoverStep("antigravity", "gemini-4-neon"),
@@ -72,7 +72,7 @@ def test_config_chain_and_models_updated() -> None:
         "codex",
         "cursor-agent",
     )
-    assert provider_default_model("antigravity") == "gemini-4-hydrogen"
+    assert provider_default_model("antigravity") == "gemini-helium"
     assert provider_default_model("cursor-agent") == "grok-4.7-high"
 
 
