@@ -4,10 +4,18 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from typing import Any
 
 import yaml
 
-from scripts.fork_pr_runner_guard import SAME_REPO_GUARD, requires_conjunct
+from scripts.fork_pr_runner_guard import (
+    SAME_REPO_GUARD,
+    dotted,
+    find_violations,
+    normalize,
+    requires_conjunct,
+    split_top_level,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-body-lint.yml"
@@ -144,3 +152,117 @@ def test_guarded_action_pins_stay_uniform_across_workflows() -> None:
                 pins[match.group(1)].add(match.group(2))
     drifted = {action: sorted(shas) for action, shas in pins.items() if len(shas) > 1}
     assert not drifted, f"actions/{drifted} carry inconsistent SHA pins across .github/workflows"
+
+
+# --- fork-guard behavioural contract (#5203) ------------------------------------
+# The lint job runs on the self-hosted fleet label, so its if: must carry the
+# canonical SAME_REPO_GUARD conjunct. The rejected head (60de850b) shipped the
+# bare comparison half instead; substring checks stayed green there, so these
+# assertions evaluate the conjuncts against synthetic payloads: each fails on
+# the bare form's own semantics (no canonical conjunct to accept through, a
+# null-propagation refusal instead of a named one, and a merge_group payload
+# silently nulled rather than dispatched through the guard).
+
+_REPO = "D-sorganization/Runner_Dashboard"
+_FORK = "contributor/Runner_Dashboard"
+_MERGE_GROUP_CONJUNCT = normalize("github.event_name != 'merge_group'")
+_BARE_COMPARISON = "github.event.pull_request.head.repo.full_name == github.repository"
+
+
+def _github(event_name: str, head_repo: str | None) -> dict[str, Any]:
+    """Synthetic ``github`` context: a same-repo PR, a fork PR, or merge_group."""
+    event: dict[str, Any] = {}
+    if head_repo is not None:
+        event["pull_request"] = {"head": {"repo": {"full_name": head_repo}}}
+    return {"event_name": event_name, "event": event, "repository": _REPO}
+
+
+def _operand(token: str, github: dict[str, Any]) -> Any:
+    if token.startswith("'"):
+        assert token.endswith("'") and len(token) > 1, token
+        return token[1:-1]
+    parts = dotted(token).split(".")
+    assert parts[0] == "github", token
+    value: Any = github
+    for part in parts[1:]:
+        value = value.get(part) if isinstance(value, dict) else None
+    return value
+
+
+def _term(text: str, github: dict[str, Any]) -> bool:
+    """One equality/inequality/comparison-negation term, GitHub null semantics.
+
+    Property access on a missing key yields None; a None operand compares False
+    against any string, and ``!`` negates truthiness — same as the runner.
+    """
+    if text.startswith("!"):
+        value = _operand(text[1:], github)
+        return value is None or value is False or value == ""
+    match = re.fullmatch(r"(.+) (==|!=) (.+)", text)
+    assert match, f"fork-guard test evaluator: unsupported term {text!r}"
+    equal = _operand(match.group(1), github) == _operand(match.group(3), github)
+    return equal if match.group(2) == "==" else not equal
+
+
+def _conjuncts(condition: str, github: dict[str, Any]) -> list[tuple[str, bool]]:
+    """Each top-level ``&&`` conjunct as (normalised text, truthiness), in order."""
+    results: list[tuple[str, bool]] = []
+    for part in split_top_level(normalize(condition), "&&"):
+        terms = split_top_level(normalize(part), "||")
+        results.append((normalize(part), any(_term(term, github) for term in terms)))
+    return results
+
+
+def _verdict(condition: str, github: dict[str, Any]) -> tuple[bool, str | None]:
+    """(dispatched, first refusing conjunct) — GitHub short-circuits ``&&`` left to right."""
+    for conjunct, ok in _conjuncts(condition, github):
+        if not ok:
+            return False, conjunct
+    return True, None
+
+
+def test_same_repo_pull_request_is_accepted_by_the_canonical_conjunct() -> None:
+    """A valid same-repo PR is dispatched, through the labelled conjunct it needs."""
+    job = _workflow()["jobs"]["lint"]
+    assert requires_conjunct(job.get("if"), SAME_REPO_GUARD)
+    accepted, refused = _verdict(str(job.get("if", "")), _github("pull_request", _REPO))
+    assert accepted and refused is None
+    assert job["runs-on"] == "d-sorg-fleet"  # the fleet label the guard protects
+
+
+def test_fork_pull_request_is_refused_and_names_the_fork_guard(tmp_path: Path) -> None:
+    """A fork PR is skipped by the canonical conjunct, never by an accident.
+
+    On the bare comparison the same payload is refused too, but by a conjunct the
+    fleet guard does not recognise — which is the silent failure this pins. The
+    enforcement side is asserted in the same test: with the canonical conjunct
+    removed, ``find_violations`` must report the job and name the fork guard, so
+    a removal can never dispatch quietly.
+    """
+    job = _workflow()["jobs"]["lint"]
+    accepted, refused = _verdict(str(job.get("if", "")), _github("pull_request", _FORK))
+    assert not accepted
+    assert refused == normalize(SAME_REPO_GUARD)
+
+    unguarded = _workflow()
+    unguarded["jobs"]["lint"]["if"] = _BARE_COMPARISON
+    (tmp_path / "pr-body-lint.yml").write_text(yaml.safe_dump(unguarded), encoding="utf-8")
+    violations = find_violations(tmp_path)
+    assert len(violations) == 1
+    assert "fork guard" in violations[0]
+    assert normalize(SAME_REPO_GUARD) in violations[0]
+
+
+def test_merge_group_payload_never_dispatches_the_lint_guard() -> None:
+    """merge_group runs no job at all, and the canonical conjunct is why.
+
+    The guard's ``!github.event.pull_request`` half must carry a non-PR event
+    through as True, leaving exactly one refusing conjunct: the explicit
+    ``github.event_name != 'merge_group'`` check. On the bare form the head
+    comparison also refuses there (null == repository is false), so merge_group
+    would be skipped by accident — which is exactly what the conjunct exists for.
+    """
+    job = _workflow()["jobs"]["lint"]
+    conjuncts = _conjuncts(str(job.get("if", "")), _github("merge_group", None))
+    assert conjuncts[0] == (normalize(SAME_REPO_GUARD), True)
+    assert [text for text, ok in conjuncts if not ok] == [_MERGE_GROUP_CONJUNCT]
