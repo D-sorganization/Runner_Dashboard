@@ -9,6 +9,11 @@ on:
     types:
       - opened
       - edited
+      - reopened
+      - synchronize
+      - labeled
+      - unlabeled
+      - ready_for_review
 
 permissions:
   contents: read
@@ -21,6 +26,12 @@ concurrency:
 
 jobs:
   lint:
+    # The verdict reads the PR title/body/labels, all of which change after the
+    # PR is opened — `labeled` is what makes the closes-waiver branch of the
+    # rule reachable, and `synchronize`/`ready_for_review` re-check a PR that was
+    # rebased or taken out of draft. merge_group has no PR body to lint, so it is
+    # guarded off explicitly rather than relying on the trigger list alone.
+    if: github.event_name != 'merge_group'
     uses: D-sorganization/Repository_Management/.github/workflows/reusable-pr-body-lint.yml@4124237d25c8e16b8a92f1a6243400769b5337fe
     with:
       # Report-only rollout for the Closes-link check (RM#3281, #5179):
