@@ -195,6 +195,7 @@ from routers import assistant as _assistant_router  # noqa: E402
 from routers import (  # noqa: E402
     autoscaler_pools as _autoscaler_pools_router,
 )  # issue #755
+from routers import barb as _barb_router  # noqa: E402  # issue #5173
 from routers import client_errors as _client_errors_router  # noqa: E402  # issue #1292
 from routers import code_request_plans as _code_request_plans_router  # noqa: E402
 from routers import code_requests as _code_requests_router  # noqa: E402
@@ -820,6 +821,7 @@ app.include_router(_staff_requests_router.router, prefix="/api/v1/staff")  # Wor
 app.include_router(_staff_inbox_router.router)  # Inbox and briefings (issue #1328)
 app.include_router(_staff_inbox_router.v1_router)
 app.include_router(_staff_router.router)
+app.include_router(_barb_router.router)  # /barb/status, issue #5173
 app.include_router(_staff_local_runs_router.router)
 app.include_router(_staff_schedule_router.router)  # scheduler, holds, budgets (issue #1196)
 app.include_router(_staff_review_arm_router.router)  # review-arm status (issue #4249)

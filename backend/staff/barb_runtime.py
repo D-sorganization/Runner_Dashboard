@@ -16,6 +16,7 @@ import os
 import threading
 from typing import Any
 
+from barb_failover import drill_scope_from_env
 from staff.barb_authority import AuthorityClient, AuthorityConfig, AuthorityRole
 from staff.barb_fence import FencedAuthorityError, check_fence
 from staff.barb_outbox import OutboxFullError
@@ -172,7 +173,7 @@ def rpo_scope() -> dict[str, Any]:
         "excludes": ["authority_disk_loss"],
         "synchronous_standby": False,
         "rto_target_minutes": RTO_TARGET_MINUTES,
-        "rto_measured_minutes": None,
+        **drill_scope_from_env(),
     }
 
 
