@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shutil
 import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
@@ -815,3 +818,344 @@ def test_installed_fleet_gh_wrapper_stays_advisory_for_wip_gate() -> None:
     assert helper.is_file(), helper
     refs = installed_wip_gate_references(tree)
     assert refs == {}, f"installed fleet-gh tree {tree} references the WIP gate {refs}; enforcement is not advisory"
+
+
+# ---------------------------------------------------------------------------
+# #5113 pre-enforcement acceptance evidence: reclaim/cleanup atomicity and
+# installed-wrapper vs source parity. Test-only; adds no enforcement behaviour.
+# ---------------------------------------------------------------------------
+
+
+def require(condition: object, evidence: str) -> None:
+    """Explicit-raise invariant check: bare ``assert`` statements are stripped by ``python -O``
+    (and these evidence tests must hold when run with ``-O``), so mutation evidence raises here."""
+    if not condition:
+        raise AssertionError(evidence)
+
+
+def _api_audit(calls: list[list[str]], scenario: str) -> None:
+    """Fail if any recorded ``gh api`` call re-opens the #5113 check-then-delete window:
+    an exact-ref probe (``GET …/git/ref/<name>``), an in-place ref write (DELETE/PATCH)
+    or a force write. Ref *creation* (POST …/git/refs) is the eliminated-window mechanism."""
+    for cmd in calls:
+        joined = " ".join(cmd)
+        if len(cmd) < 3 or cmd[1] != "api":
+            continue
+        require("DELETE" not in cmd and "PATCH" not in cmd, f"{scenario}: reclaim wrote a ref in place ({joined})")
+        require("/git/ref/" not in cmd[2], f"{scenario}: reclaim probed one ref before writing it ({joined})")
+        require(
+            not any(tok in ("force=true", "force=True") for tok in cmd), f"{scenario}: reclaim force-wrote ({joined})"
+        )
+
+
+@pytest.mark.parametrize("scenario", ["free-slot", "expired-takeover", "full-with-expired", "corrupt", "race-lost"])
+def test_guard_reclaim_never_checks_then_deletes_on_any_path(monkeypatch: pytest.MonkeyPatch, scenario: str) -> None:
+    """Acceptance #5113 item 2: the TOCTOU window is *eliminated*, not merely untimed.
+
+    Landed commit bf4c4926 deleted expired slot refs as two requests (exact-ref SHA probe,
+    then DELETE by name), so a newer owner's reservation could be removed between them. Every
+    reclaim path now ends in atomic ref creation; this pin replays each scenario against the
+    recording fake server and refuses the pre-delete probe / DELETE / PATCH / force pattern.
+    Fails first against bf4c4926 (probe + DELETE observed); passes on the generation mechanism.
+    """
+    server = _FakeGitHubServer()
+    if scenario == "expired-takeover":
+        _expired_slot(server, 0)
+    elif scenario == "full-with-expired":
+        for slot in range(9):
+            _live_slot(server, slot)
+        _expired_slot(server, 9)
+    elif scenario == "corrupt":
+        _seed_slot(server, 0, "not json at all")
+    base_run = server.runner(0)
+    calls: list[list[str]] = []
+
+    def race_the_takeover(ref: str) -> None:
+        if ref.endswith("-g-seed0"):
+            server.refs[ref] = "other-host"
+
+    if scenario == "race-lost":
+        _expired_slot(server, 0)
+        server.on_create = race_the_takeover
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        return base_run(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    require(ok, f"scenario {scenario!r} must stay admittable: {err}")
+    _api_audit(calls, scenario)
+    require(server.deletes == [], f"scenario {scenario!r} deleted refs: {server.deletes}")
+
+
+def test_guard_source_contains_no_check_then_delete_cleanup_helper() -> None:
+    """Acceptance #5113 item 2 (static pin): the check-then-delete cleanup is gone from the guard source.
+
+    The behaviour matrix can only cover exercised paths; this text pin makes the elimination
+    total for the shipped module: no ``_cleanup_expired_slot``, no ``-X DELETE``, no PATCH verb
+    and no singular exact-ref probe path is constructible from the current guard.
+    """
+    source = (Path(__file__).resolve().parents[2] / "backend" / "staff" / "gh_wip_gate_guard.py").read_text(
+        encoding="utf-8"
+    )
+    require("_cleanup_expired_slot" not in source, "guard still ships the check-then-delete cleanup helper")
+    require("DELETE" not in source, "guard still issues a ref DELETE request")
+    require("PATCH" not in source, "guard still updates slot refs in place")
+    require("/git/ref/" not in source, "guard still probes one exact ref before acting on it")
+
+
+def test_guard_takeover_commit_failure_leaves_previous_state_intact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Atomicity #5113 (failure path): a reclaim that dies at the commit write applies nothing.
+
+    The takeover posts the reservation commit before creating its generation ref. When that
+    commit write fails the guard must fail closed with the expired ref exactly as seeded:
+    no generation ref, no ref create attempted, no delete or in-place update issued.
+    """
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    base_run = server.runner(0)
+    calls: list[list[str]] = []
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if len(cmd) > 3 and cmd[1] == "api" and cmd[2].endswith("/git/commits") and "POST" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 500 Server Error")
+        return base_run(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    require(not ok and "unavailable" in err, f"takeover commit failure must fail closed, got {(ok, err)!r}")
+    require(
+        server.refs == {"refs/wip-gate-reservations/slot-0": "seed0"},
+        f"failed takeover left refs half-applied: {server.refs}",
+    )
+    require(server.deletes == [], f"failed takeover deleted refs: {server.deletes}")
+    _api_audit(calls, "commit-failure takeover")
+    require(
+        not any(len(c) > 3 and c[1] == "api" and c[2].endswith("/git/refs") for c in calls),
+        "ref create was attempted after its parent commit write failed",
+    )
+
+
+def test_guard_takeover_relist_failure_leaves_previous_state_intact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Atomicity #5113 (failure path): a reclaim that dies between attempts re-reads, never rewrites.
+
+    The generation-ref create is refused (403), the loop re-lists, and that second listing
+    itself fails. The guard must fail closed having mutated nothing: the expired ref and every
+    live ref stand untouched, the refused generation was never written, nothing was deleted.
+    """
+    server = _FakeGitHubServer()
+    _expired_slot(server, 0)
+    base_run = server.runner(0)
+    calls: list[list[str]] = []
+    listings = 0
+
+    def run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        nonlocal listings
+        calls.append(list(cmd))
+        if len(cmd) > 3 and cmd[1] == "api" and cmd[2].endswith("/git/refs") and any("-g-" in tok for tok in cmd):
+            return subprocess.CompletedProcess(cmd, 403, "", "HTTP 403 Forbidden")
+        if "matching-refs" in " ".join(cmd):
+            listings += 1
+            if listings >= 2:
+                return subprocess.CompletedProcess(cmd, 1, "", "HTTP 502 Bad Gateway")
+        return base_run(cmd, **kw)  # type: ignore[arg-type]
+
+    ok, err = check_wip_gate(
+        ["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=_guard_env(monkeypatch), run=run
+    )
+    require(not ok and "unavailable" in err, f"relisting failure must fail closed, got {(ok, err)!r}")
+    require(
+        server.refs == {"refs/wip-gate-reservations/slot-0": "seed0"},
+        f"failed reclaim left refs half-applied: {server.refs}",
+    )
+    require(server.deletes == [], f"failed reclaim deleted refs: {server.deletes}")
+    _api_audit(calls, "relist-failure reclaim")
+
+
+def test_local_reservation_prune_failure_leaves_previous_state_intact(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Atomicity #5113 (local directory mode): cleanup that dies mid-prune touches no reservation.
+
+    ``_live_reservations`` prunes expired files before counting. If the unlink fails (e.g. a
+    Windows lock), nothing may be half-applied: every file stays as seeded, no new reservation
+    is written and admission fails closed rather than proceeding on a half-cleaned view.
+    """
+    directory = Path(os.environ["GH_WIP_GATE_RESERVATION_DIR"])
+    directory.mkdir(parents=True, exist_ok=True)
+    now = datetime.now(UTC)
+    expired = directory / "expired.json"
+    live = directory / "live.json"
+    expired_payload = {"repo": f"{ORG}/R9", "created_at": (now - timedelta(seconds=400)).isoformat()}
+    live_payload = {"repo": f"{ORG}/R8", "created_at": (now - timedelta(seconds=60)).isoformat()}
+    expired.write_text(json.dumps(expired_payload), encoding="utf-8")
+    live.write_text(json.dumps(live_payload), encoding="utf-8")
+    live_before = live.read_bytes()
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        if self.name == "expired.json":
+            raise OSError("simulated prune failure mid-cleanup")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+    ok, err = check_wip_gate(["pr", "create", "-R", f"{ORG}/R0", "-t", "feat: x"], "gh", env=ENV, run=_runner(5, []))
+    require(not ok and "unavailable" in err, f"prune failure must fail closed, got {(ok, err)!r}")
+    require(expired.is_file(), "the failed cleanup half-removed the expired reservation")
+    require(live.read_bytes() == live_before, "the failed cleanup mutated the live reservation")
+    written = {p.name for p in directory.glob("*.json")}
+    require(written == {"expired.json", "live.json"}, f"the failed cleanup still wrote a reservation: {written}")
+
+
+def _fake_real_gh(root: Path) -> Path:
+    """Inert stand-in for the real ``gh``: echoes each forwarded token, never touches GitHub."""
+    script = root / "real-gh"
+    script.write_text('#!/bin/sh\nfor a in "$@"; do printf "ARG=%s\\n" "$a"; done\nexit 0\n', encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _fresh_fleet_gh_copy(dest: Path) -> Path:
+    """Inert install of the shipped tree: what ``deploy/install-fleet-gh.sh`` copies, to a temp dir."""
+    shutil.copytree(
+        _FLEET_GH_SOURCE_DIR, dest, ignore=shutil.ignore_patterns("__pycache__"), copy_function=shutil.copy2
+    )
+    return dest
+
+
+def _installed_fleet_gh_tree(dest: Path) -> Path:
+    """Resolve the installed tree under test: the live install when ``FLEET_GH_INSTALL_DIR`` points
+    at one, else an inert fresh copy of the shipped ``deploy/fleet-gh`` (install-fleet-gh.sh copies
+    these files verbatim), so the parity receipt runs in CI without an install host and never skips."""
+    raw = os.environ.get("FLEET_GH_INSTALL_DIR", "").strip()
+    if raw:
+        tree = Path(raw).expanduser()
+        require((tree / "gh_app_credential.py").is_file(), f"FLEET_GH_INSTALL_DIR={raw} is not a fleet-gh tree")
+        return tree
+    return _fresh_fleet_gh_copy(dest / "installed-fleet-gh")
+
+
+def _run_wrapper(root: Path, fake: Path, argv: list[str]) -> tuple[int, str, str]:
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "STAFF_REAL_GH": str(fake),
+        "FLEET_GH_APP_TOKEN": "ghs_paritytoken",
+        "GH_BYPASS_DRAIN_GATE": "1",
+    }
+    for key in ("SYSTEMROOT", "COMSPEC", "PATHEXT"):
+        if os.environ.get(key):
+            env[key] = os.environ[key]
+    done = subprocess.run(
+        [sys.executable, str(root / "gh"), *argv],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    return done.returncode, done.stdout, done.stderr
+
+
+_INSTALLED_RECEIPT_FILES = ("gh", "gh-personal", "gh_app_credential.py", "git-credential-fleet-gh")
+
+
+def fleet_gh_parity(source_root: Path, installed_root: Path, fake: Path) -> tuple[dict[str, str], list[list[str]]]:
+    """Return ``(content_drift, behaviour_diffs)`` between shipped source and an installed tree.
+
+    Content: SHA256 per shipped wrapper file (the #5131 receipt made CI-checkable). Behaviour:
+    the same forwarded-command matrix through both ``gh`` shims with an inert stand-in real gh.
+    Empty outputs mean the installed wrapper is the source version; a receipt is only valid
+    when both views agree, since the #5113 risk is exactly the two diverging.
+    """
+    drift: dict[str, str] = {}
+    for name in _INSTALLED_RECEIPT_FILES:
+        source = source_root / name
+        installed = installed_root / name
+        if not source.is_file() or not installed.is_file():
+            drift[name] = "present in only one tree"
+            continue
+        src_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+        inst_sha = hashlib.sha256(installed.read_bytes()).hexdigest()
+        if src_sha != inst_sha:
+            drift[name] = f"sha256 {inst_sha[:12]} != source {src_sha[:12]}"
+    diffs: list[list[str]] = []
+    for argv in _WRAPPER_MATRIX:
+        src = _run_wrapper(source_root, fake, argv)
+        inst = _run_wrapper(installed_root, fake, argv)
+        if src != inst:
+            diffs.append(argv)
+    return drift, diffs
+
+
+_FLEET_GH_SOURCE_DIR = Path(__file__).resolve().parents[2] / "deploy" / "fleet-gh"
+_WRAPPER_MATRIX = (
+    ["pr", "create", "-t", "feat:x", "-R", f"{ORG}/R0"],
+    ["pr", "ready", "3"],
+    ["pr", "list"],
+    ["--version"],
+)
+
+
+def test_installed_fleet_gh_wrapper_matches_source_behaviour(tmp_path: Path) -> None:
+    """Acceptance #5113 item 3: installed wrapper ≡ shipped source, by content hash and behaviour.
+
+    The #5131 receipt compared installed vs shipped ``gh_app_credential.py`` manually on one
+    host; this makes the same receipt CI-checkable: every shipped wrapper file must hash
+    identically in the installed tree, and every activation command must produce byte-identical
+    wrapper behaviour (exit code, forwarded argv, stderr) through the real installed shim.
+    On hosts with ``FLEET_GH_INSTALL_DIR`` set the live tree is compared; in CI the shipped
+    tree is installed into a fresh copy first so the harness itself never skips and is proven
+    live by the drift test below. Neither tree may reference the WIP gate, and every command
+    must reach the real gh (advisory, fail-open on WIP) -- enforcement stays off until cutover.
+    """
+    installed = _installed_fleet_gh_tree(tmp_path)
+    fake = _fake_real_gh(tmp_path)
+    drift, diffs = fleet_gh_parity(_FLEET_GH_SOURCE_DIR, installed, fake)
+    require(drift == {}, f"installed fleet-gh content drifted from the shipped source: {drift}")
+    require(diffs == [], f"installed fleet-gh behaves differently from the source: {diffs}")
+    for tree, label in ((_FLEET_GH_SOURCE_DIR, "shipped source"), (installed, "installed tree")):
+        refs = installed_wip_gate_references(tree)
+        require(refs == {}, f"{label} {tree} references the WIP gate {refs}; enforcement is not advisory")
+        for argv in _WRAPPER_MATRIX:
+            code, out, err = _run_wrapper(tree, fake, argv)
+            require(
+                code == 0 and all(f"ARG={token}" in out for token in argv) and err == "",
+                f"{label} did not forward {argv} inertly to the real gh: {(code, out, err)!r}",
+            )
+
+
+def test_installed_fleet_gh_parity_receipt_detects_drift(tmp_path: Path) -> None:
+    """The parity receipt must not be vacuous: an installed copy that drifted must be caught.
+
+    Installs the shipped tree into an inert copy, then wires WIP-gate enforcement into the
+    *installed* ``gh`` only (the exact divergence #5113 exists to catch: green source tests,
+    different installed behaviour). Both the content hash and the behaviour matrix must flag
+    the drifted shim while the untouched files stay clean. Always operates on a fresh copy,
+    never on a live ``FLEET_GH_INSTALL_DIR`` tree.
+    """
+    installed = _fresh_fleet_gh_copy(tmp_path / "installed-drift")
+    shim = installed / "gh"
+    before = shim.read_text(encoding="utf-8")
+    drifted = before.replace(
+        "    args = list(sys.argv[1:])",
+        "    args = list(sys.argv[1:])\n"
+        '    if args[:2] == ["pr", "create"]:\n'
+        '        sys.stderr.write("ERROR [wip-gate]: enforcing on installed copy\\n")\n'
+        "        return 2",
+        1,
+    )
+    require(drifted != before, "the drift seam no longer exists in deploy/fleet-gh/gh")
+    shim.write_text(drifted, encoding="utf-8")
+    fake = _fake_real_gh(tmp_path)
+    drift, diffs = fleet_gh_parity(_FLEET_GH_SOURCE_DIR, installed, fake)
+    require(set(drift) == {"gh"}, f"content receipt missed the drifted gh shim: {drift}")
+    require(diffs == [_WRAPPER_MATRIX[0]], f"behaviour receipt missed the enforcement drift: {diffs}")
+    require(
+        installed_wip_gate_references(installed) != {},
+        "the token scan missed the WIP gate wired into the installed shim",
+    )
+    installed_sha = hashlib.sha256((installed / "gh_app_credential.py").read_bytes()).hexdigest()
+    source_sha = hashlib.sha256((_FLEET_GH_SOURCE_DIR / "gh_app_credential.py").read_bytes()).hexdigest()
+    require(installed_sha == source_sha, "the simulated drift leaked beyond the shim")
