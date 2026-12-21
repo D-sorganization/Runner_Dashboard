@@ -12,7 +12,8 @@ targeting `main`:
 
 - `quality-gate` — ruff lint, ruff format, mypy, no-placeholders, CODEOWNERS
   validity assertion, pip-audit (from `ci-standard.yml`).
-- `security-scan` — pip-audit on `requirements.txt` (from `ci-standard.yml`).
+- `security-scan` — pip-audit on an exact `uv export --frozen` of `uv.lock`
+  (from `ci-standard.yml`; `requirements.txt` only as the no-lock fallback).
 - `tests` — pytest suite (from `ci-standard.yml`).
 - `Spec Check` — SPEC.md updated when backend source files change
   (from `ci-spec-check.yml`); bypassable only via the `spec-exempt` label.

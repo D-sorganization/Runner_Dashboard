@@ -857,14 +857,27 @@ jobs:
         env:
           PYTHONNOUSERSITE: "1"
           PIP_NO_CACHE_DIR: "1"
+        # The shipped dependency set is uv.lock. requirements.txt is a committed
+        # `uv export` snapshot that drifts silently (#5206: 17 of its 41 pins had
+        # already diverged from the lock), so when a lock exists the audit target
+        # is exported from that lock at audit time instead of read from the file.
         run: |
           python -m venv "$RUNNER_TEMP/security-venv"
           AUDIT_PYTHON="$RUNNER_TEMP/security-venv/bin/python"
           "$AUDIT_PYTHON" -m pip install --upgrade pip setuptools wheel
           "$AUDIT_PYTHON" -m pip install --quiet --no-cache-dir pip-audit
 
-          if [ ! -f requirements.txt ]; then
-            echo "::error::requirements.txt is required for security-scan dependency audit."
+          AUDIT_TARGET="$RUNNER_TEMP/audit-requirements.txt"
+          if [ -f uv.lock ]; then
+            "$AUDIT_PYTHON" -m pip install --quiet --no-cache-dir uv
+            "$RUNNER_TEMP/security-venv/bin/uv" export --frozen --no-hashes --no-dev \
+              --no-emit-project -o "$AUDIT_TARGET"
+            echo "Auditing $(grep -c '==' "$AUDIT_TARGET") pins exported from uv.lock"
+          elif [ -f requirements.txt ]; then
+            cp requirements.txt "$AUDIT_TARGET"
+            echo "No uv.lock: auditing the committed requirements.txt"
+          else
+            echo "::error::uv.lock or requirements.txt is required for security-scan dependency audit."
             exit 1
           fi
 
@@ -878,7 +891,7 @@ jobs:
           fi
 
           # shellcheck disable=SC2086
-          "$AUDIT_PYTHON" -m pip_audit -r requirements.txt \
+          "$AUDIT_PYTHON" -m pip_audit -r "$AUDIT_TARGET" \
             --progress-spinner=off $IGNORE_FLAGS
 
   tests:
