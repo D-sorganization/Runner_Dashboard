@@ -127,7 +127,16 @@ class FakeGh4976:
         if "/issues/" in joined and "/comments" in joined:
             return _completed(json.dumps(self.issue_comments))
         if "/pulls/" in joined and "/commits" in joined:
-            return _completed(json.dumps([{"sha": HEAD_SHA, "commit": {"message": "feat: gate"}}]))
+            row = {
+                "sha": HEAD_SHA,
+                "commit": {
+                    "message": "feat: gate",
+                    "committer": {"date": "2020-01-01T00:00:00Z"},
+                    "tree": {"sha": "e" * 40},
+                },
+                "parents": [],
+            }
+            return _completed(json.dumps([row]))
         if "/pulls/" in joined and "/reviews" in joined:
             return _completed("[]")
         if "/pulls/" in joined and ".head.sha" in joined:

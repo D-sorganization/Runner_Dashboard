@@ -164,6 +164,20 @@ def test_arm_auto_merge_logs_approval_link(monkeypatch, caplog) -> None:
     monkeypatch.setattr(ag, "_issue_comments", lambda *a, **k: [comment])
     monkeypatch.setattr(ag, "_pr_reviews", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_commit_messages", lambda *a, **k: [])
+    monkeypatch.setattr(
+        ag,
+        "_commit_rows",
+        lambda *a, **k: [
+            {
+                "sha": _SHA,
+                "commit": {
+                    "committer": {"date": "2020-01-01T00:00:00Z"},
+                    "tree": {"sha": "e" * 40},
+                },
+                "parents": [],
+            }
+        ],
+    )
 
     mock_proc = MagicMock()
     mock_proc.returncode = 0

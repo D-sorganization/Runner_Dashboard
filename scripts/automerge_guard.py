@@ -597,6 +597,14 @@ def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return rows
 
 
+def _commit_rows(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
+    """``repo#pr``'s commit rows, which carry each commit's SHA, committer date, tree and parents."""
+    payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
+    if not isinstance(payload, list):
+        raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+    return [item for item in payload if isinstance(item, dict)]
+
+
 def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
     """The SHAs recorded on ``repo#pr``'s commits: heads this PR has actually had.
 
@@ -605,10 +613,7 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
     which no push can retire. Failing to read it must not change any verdict the
     current head accepts, so an empty result disables that extra check.
     """
-    payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
-    if not isinstance(payload, list):
-        raise RuntimeError(f"unreadable commits for {repo}#{pr}")
-    return [str(item.get("sha")) for item in payload if isinstance(item, dict) and item.get("sha")]
+    return [str(item["sha"]) for item in _commit_rows(run, repo, pr) if item.get("sha")]
 
 
 def _independent_review_state(
@@ -2124,11 +2129,49 @@ def arm_auto_merge(
     if suppressed:
         logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, suppressed)
         return ArmResult(False, verdict, suppressed)
+    pre_head = _pre_head_approval_refusal(repo, pr, verdict, run)
+    if pre_head:
+        logger.warning("Refusing to arm auto-merge on %s#%s: %s", repo, pr, pre_head)
+        return ArmResult(False, verdict, pre_head)
     logger.info("approval_link: %s", verdict.approval_link)
     result = _arm_pinned(repo, pr, strategy, delete_branch, verdict, run)
     if (result.armed or result.merged) and not verdict.pass_head_sha:
         return replace(result, pass_missing=True)
     return result
+
+
+def _pre_head_approval_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
+    """Why the PASS behind ``verdict`` may not bind the head it is pinned to, or ``""`` (#4251).
+
+    Pre: ``verdict`` is not held. A verdict carrying no PASS at its head is already answered by
+    :func:`_pin_refusal` whenever a PASS is required, so this gate reads only the approval the
+    review state actually accepted.
+    Post: ``""`` only when the approval postdates the head commit's committer date.
+    Fail closed (Barb matrix (a)): a PASS with a missing/unparseable stamp, or an
+    unreadable commit-history read, refuses rather than silently allowing the arm.
+    Otherwise a ``REFUSED pre_head_approval:`` reason, because GitHub re-binds a
+    review's ``commit_id`` to the current head and would otherwise arm a commit
+    no reviewer was shown. No verified distinct reviewed revision is available
+    on this seam, so the identical-tree exception is not inferred from stamps.
+    """
+    if not verdict.pass_head_sha:
+        return ""
+    _repo_root_on_path()
+    from shared_scripts.approval_head_freshness import (  # noqa: PLC0415
+        REFUSAL_PREFIX,
+        commit_facts,
+        pre_head_approval_reason,
+    )
+    from shared_scripts.independent_exact_head_review import parse_utc_stamp  # noqa: PLC0415
+
+    if parse_utc_stamp(verdict.pass_created_at) is None:
+        return f"{REFUSAL_PREFIX} approval stamp is missing or unreadable"
+    try:
+        rows = _commit_rows(run, repo, pr)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        return f"{REFUSAL_PREFIX} commit history is unreadable"
+    head = verdict.head_sha or verdict.pass_head_sha
+    return pre_head_approval_reason(commit_facts(rows), head, verdict.pass_created_at)
 
 
 def _pin_refusal(verdict: HoldVerdict, match_head_commit: str, *, require_pass: bool) -> str:
