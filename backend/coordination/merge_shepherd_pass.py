@@ -11,6 +11,8 @@ import re
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -166,6 +168,18 @@ HOLD_READ_STALE = "stale"
 HOLD_READ_MISSING = "missing"
 #: A fleet scan older than this is stale: the Queue SLO must not call itself fresh on it.
 FLEET_SCAN_STALE_MINUTES = 120
+#: Hub holds fetch retry policy and snapshot fallback (#5204).
+HOLDS_FETCH_ATTEMPTS = 3
+HOLDS_FETCH_BACKOFF_SEC: tuple[float, ...] = (2.0, 4.0)
+HOLDS_FETCH_TIMEOUT_SEC = 10.0
+HOLDS_SNAPSHOT_MAX_AGE_MINUTES = 45.0
+HOLDS_STALE_STATUS = "holds_stale"
+#: Pass wall-clock budget checked between repositories (#5204).
+PASS_WALL_CLOCK_BUDGET_SEC = 14 * 60
+PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
+#: Queue-staleness guard threshold before starting work (#5204).
+QUEUE_STALE_STATUS = "queue_stale"
+QUEUE_STALE_MAX_MINUTES = 10.0
 
 
 def _utc_now() -> datetime:
@@ -672,6 +686,10 @@ class PassConfig:
     #: Optional ISA-18.2 observer ``(repo, queue_depth, nodes)`` (#4857). Failures are logged,
     #: never turned into arm, requeue, or hold mutations.
     isa18_observer: Callable[[str, int, Sequence[Mapping[str, Any]]], None] | None = None
+    #: Wall-clock budget checked between repositories so the pass emits a partial payload
+    #: before the workflow job timeout kills it (#5204).
+    wall_clock_budget_sec: float | None = PASS_WALL_CLOCK_BUDGET_SEC
+    monotonic: Callable[[], float] = time.monotonic
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -724,6 +742,9 @@ class PassSummary:
     #: Age of the oldest queued PR across the fleet, and the hub hold-read result (#5079).
     oldest_queued_pr_age_minutes: float | None = None
     hold_read: dict[str, Any] | None = None
+    #: True when the pass stopped early at its wall-clock budget (#5204).
+    partial: bool = False
+    status: str | None = None
 
 
 def default_skip_path(repo_root: Path) -> Path:
@@ -829,14 +850,80 @@ def label_blocks_shepherd(node: Mapping[str, Any]) -> str:
 HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
 
 
+def _call_with_timeout(
+    fetch_holds: Callable[[str, str], list[dict[str, Any]]],
+    url: str,
+    token: str,
+    timeout_sec: float | None,
+) -> list[dict[str, Any]]:
+    if timeout_sec is None or timeout_sec <= 0:
+        return fetch_holds(url, token)
+    executor = ThreadPoolExecutor(max_workers=1)
+    future = executor.submit(fetch_holds, url, token)
+    try:
+        return future.result(timeout=timeout_sec)
+    except FuturesTimeoutError as exc:
+        future.cancel()
+        raise OSError(f"timeout:{timeout_sec:g}s") from exc
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _save_holds_snapshot(path: Path | None, holds: Sequence[Mapping[str, Any]], *, moment: datetime) -> None:
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pending = path.with_suffix(".tmp")
+        pending.write_text(
+            json.dumps({"fetched_at": utc_stamp(moment), "holds": [dict(row) for row in holds]}, sort_keys=True),
+            encoding="utf-8",
+        )
+        pending.replace(path)
+    except OSError as exc:
+        log.warning("Merge shepherd could not save holds snapshot %s: %s", path, exc)
+
+
+def _load_fresh_holds_snapshot(
+    path: Path | None,
+    *,
+    max_age_minutes: float,
+    moment: datetime,
+) -> list[dict[str, Any]] | None:
+    if path is None:
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    fetched_at = _as_utc(str(raw.get("fetched_at") or ""))
+    holds = raw.get("holds")
+    if fetched_at is None or not isinstance(holds, list) or not all(isinstance(row, dict) for row in holds):
+        return None
+    now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+    age_seconds = (now_utc - fetched_at).total_seconds()
+    if age_seconds < 0 or age_seconds > max_age_minutes * 60.0:
+        return None
+    return [dict(row) for row in holds]
+
+
 def resolve_hub_holds_policy(
     *,
     mode: str,
     dashboard_url: str,
     token: str,
     fetch_holds: Callable[[str, str], list[dict[str, Any]]] | None = None,
+    snapshot_path: Path | None = None,
+    snapshot_max_age_minutes: float = HOLDS_SNAPSHOT_MAX_AGE_MINUTES,
+    max_attempts: int = HOLDS_FETCH_ATTEMPTS,
+    backoff_sec: Sequence[float] = HOLDS_FETCH_BACKOFF_SEC,
+    timeout_sec: float | None = HOLDS_FETCH_TIMEOUT_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+    now: Callable[[], datetime] = _utc_now,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Hub schedule holds are required in production; fail closed when unavailable."""
+    """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed."""
     normalized = mode.strip().lower()
     if normalized in {"", "off", "false", "0"}:
         return [], None
@@ -848,13 +935,30 @@ def resolve_hub_holds_policy(
         return [], None
     if fetch_holds is None:
         return [], f"{HOLDS_UNAVAILABLE_PREFIX}:fetcher_missing"
-    try:
-        holds = fetch_holds(url, auth)
-    except OSError as exc:
-        if normalized == "required":
-            return [], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{exc}"
-        return [], None
-    return holds, None
+    attempts = max(1, int(max_attempts))
+    last_exc: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            holds = _call_with_timeout(fetch_holds, url, auth, timeout_sec)
+        except OSError as exc:
+            last_exc = exc
+            if attempt + 1 < attempts:
+                delay = backoff_sec[min(attempt, len(backoff_sec) - 1)] if backoff_sec else 0.0
+                if delay > 0:
+                    sleep(delay)
+        else:
+            _save_holds_snapshot(snapshot_path, holds, moment=now())
+            return holds, None
+    if normalized == "required":
+        cached = _load_fresh_holds_snapshot(
+            snapshot_path,
+            max_age_minutes=snapshot_max_age_minutes,
+            moment=now(),
+        )
+        if cached is not None:
+            return cached, f"{HOLDS_STALE_STATUS}:{last_exc}"
+        return [], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{last_exc}"
+    return [], None
 
 
 def resolve_live_arming(
@@ -884,6 +988,7 @@ def holds_gate_failed_payload(
 ) -> dict[str, Any]:
     moment = now or _utc_now()
     stamp = utc_stamp(moment)
+    is_stale = reason.startswith(f"{HOLDS_STALE_STATUS}:")
     summary = PassSummary(
         errors=[reason],
         scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
@@ -898,7 +1003,65 @@ def holds_gate_failed_payload(
     payload["armed"] = []
     payload["executed"] = []
     payload["holds_unavailable"] = reason
-    payload["status"] = "holds_unavailable"
+    payload["status"] = HOLDS_STALE_STATUS if is_stale else HOLDS_UNAVAILABLE_PREFIX
+    if is_stale:
+        payload["holds_stale"] = reason
+    return payload
+
+
+def check_queue_staleness(
+    *,
+    enqueued_at: str | datetime | None,
+    now: datetime | None = None,
+    max_wait_minutes: float = QUEUE_STALE_MAX_MINUTES,
+) -> tuple[bool, float | None]:
+    """Return ``(is_stale, wait_minutes)`` when a run sat queued longer than ``max_wait_minutes``."""
+    if max_wait_minutes < 0:
+        raise ValueError(f"max_wait_minutes must be >= 0, got {max_wait_minutes}")
+    if enqueued_at is None:
+        return False, None
+    queued: datetime | None
+    if isinstance(enqueued_at, datetime):
+        queued = enqueued_at if enqueued_at.tzinfo else enqueued_at.replace(tzinfo=UTC)
+    else:
+        queued = _as_utc(str(enqueued_at))
+    if queued is None:
+        return False, None
+    moment = now or _utc_now()
+    now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+    wait_minutes = max(0.0, (now_utc - queued).total_seconds() / 60.0)
+    return wait_minutes > max_wait_minutes, wait_minutes
+
+
+def queue_stale_payload(
+    *,
+    live: bool,
+    wait_minutes: float,
+    max_wait_minutes: float = QUEUE_STALE_MAX_MINUTES,
+    last_complete_passes: Mapping[str, str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Build the early-exit payload for a run that waited too long in the Actions queue (#5204)."""
+    moment = now or _utc_now()
+    stamp = utc_stamp(moment)
+    reason = f"{QUEUE_STALE_STATUS}:{wait_minutes:.1f}m>{max_wait_minutes:.1f}m"
+    summary = PassSummary(
+        errors=[reason],
+        scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
+    )
+    payload = summary_to_json(
+        summary,
+        last_complete_passes=last_complete_passes,
+        now=moment,
+        hold_read=hold_read_snapshot(f"{HOLDS_UNAVAILABLE_PREFIX}:skipped_queue_stale", checked_at=stamp),
+    )
+    payload["live"] = live
+    payload["armed"] = []
+    payload["executed"] = []
+    payload["executed_disarms"] = []
+    payload["status"] = QUEUE_STALE_STATUS
+    payload["queue_wait_minutes"] = round(wait_minutes, 2)
+    payload["queue_stale_threshold_minutes"] = max_wait_minutes
     return payload
 
 
@@ -1099,7 +1262,11 @@ def hold_read_snapshot(reason: str | None, *, checked_at: str) -> dict[str, Any]
     text = (reason or "").strip()
     if not text:
         return {"available": True, "status": HOLD_READ_OK, "reason": "", "checked_at": checked_at}
-    status = HOLD_READ_STALE if text.startswith(f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable") else HOLD_READ_MISSING
+    status = (
+        HOLD_READ_STALE
+        if text.startswith((f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable", f"{HOLDS_STALE_STATUS}:"))
+        else HOLD_READ_MISSING
+    )
     return {"available": False, "status": status, "reason": text, "checked_at": checked_at}
 
 
@@ -1742,9 +1909,26 @@ def run_merge_shepherd_pass(
     skip_list = load_skip_list(skip_path)
     hold_rows = list(holds or ())
     summary = PassSummary()
-    for full in SHEPHERD_REPOS:
+    started_monotonic = config.monotonic()
+    for idx, full in enumerate(SHEPHERD_REPOS):
         now_at = config.now()
         scanned_at = utc_stamp(now_at)
+        if config.wall_clock_budget_sec is not None:
+            elapsed = config.monotonic() - started_monotonic
+            if elapsed >= config.wall_clock_budget_sec:
+                reason = f"{PASS_BUDGET_EXHAUSTED_PREFIX}:{config.wall_clock_budget_sec:.0f}s"
+                log.warning(
+                    "merge shepherd wall-clock budget exhausted before %s (%.1fs >= %.1fs); returning partial payload",
+                    full,
+                    elapsed,
+                    config.wall_clock_budget_sec,
+                )
+                summary.errors.append(reason)
+                summary.partial = True
+                summary.status = "partial"
+                for remaining in SHEPHERD_REPOS[idx:]:
+                    summary.scan_ledger.append(scan_row(remaining, SCAN_BUDGET_EXHAUSTED, scanned_at, reason))
+                break
         try:
             payload, attempts = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
@@ -1891,7 +2075,7 @@ def summary_to_json(
         hold_read=hold,
         scan_coverage=scan,
     )
-    return {
+    payload: dict[str, Any] = {
         "repos": summary.repos,
         "armed": summary.armed,
         "disarmed": summary.disarmed,
@@ -1919,3 +2103,8 @@ def summary_to_json(
         "escalations": summary.escalations,
         "admission": summary.admission,
     }
+    if summary.partial:
+        payload["partial"] = True
+    if summary.status:
+        payload["status"] = summary.status
+    return payload

@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from unittest.mock import MagicMock
 
 if "fcntl" not in sys.modules and importlib.util.find_spec("fcntl") is None:
@@ -764,3 +765,160 @@ def test_node_to_candidate_reads_head_checks_not_the_oldest_commit() -> None:
     candidate = node_to_candidate("D-sorganization/Runner_Dashboard", node, is_drained=False, head_sha=new)
     assert candidate.checks_status == "SUCCESS"
     assert candidate.failed_fix_passes == 0
+
+
+def test_hub_holds_retries_twice_then_returns_holds_without_error(tmp_path) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    expected = [{"active": True, "kind": "schedule", "applies_to": ["*"], "text": "hold"}]
+    snap = tmp_path / "holds-snapshot.json"
+
+    def _flaky(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise OSError(f"blip-{calls}")
+        return expected
+
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_flaky,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+    )
+    assert err is None
+    assert holds == expected
+    assert calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert snap.is_file()
+
+
+def test_hub_holds_three_failures_with_fresh_snapshot_returns_holds_stale_and_no_arms(tmp_path) -> None:
+    now = datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC)
+    snap = tmp_path / "holds-snapshot.json"
+    saved = [{"active": True, "kind": "schedule", "applies_to": ["*"], "text": "cached"}]
+    calls = 0
+    sleeps: list[float] = []
+
+    def _ok(_url: str, _token: str) -> list[dict[str, object]]:
+        return saved
+
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_ok,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+        now=lambda: now,
+    )
+    assert err is None and holds == saved
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        raise OSError("network_down")
+
+    later = datetime(2026, 12, 21, 6, 30, 0, tzinfo=UTC)
+    stale_holds, stale_err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+        now=lambda: later,
+    )
+    assert calls == 3
+    assert stale_holds == saved
+    assert stale_err is not None and stale_err.startswith("holds_stale:")
+    payload = holds_gate_failed_payload(live=True, reason=stale_err, now=later)
+    assert payload["status"] == "holds_stale"
+    assert payload["armed"] == []
+    assert payload["executed"] == []
+
+
+def test_hub_holds_three_failures_without_snapshot_fails_closed(tmp_path) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    snap = tmp_path / "missing-holds-snapshot.json"
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        raise OSError("unreachable")
+
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+    )
+    assert calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert holds == []
+    assert err == "holds_unavailable:unreachable:unreachable"
+    payload = holds_gate_failed_payload(live=True, reason=err)
+    assert payload["status"] == "holds_unavailable"
+    assert payload["armed"] == []
+
+
+def test_run_merge_shepherd_pass_budget_exhaustion_returns_partial_payload() -> None:
+    clock = {"t": 0.0}
+    fetched: list[str] = []
+
+    def _fetch(owner: str, name: str):
+        fetched.append(f"{owner}/{name}")
+        clock["t"] += 8 * 60  # two repos consume 16m > 14m budget
+        return _EMPTY_REPO_PAYLOAD
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(
+            live=False,
+            wall_clock_budget_sec=14 * 60,
+            monotonic=lambda: clock["t"],
+        ),
+        fetch_graphql=_fetch,
+    )
+    assert fetched == list(SHEPHERD_REPOS[:2])
+    assert any("pass_budget_exhausted" in e for e in summary.errors)
+    payload = summary_to_json(summary)
+    assert payload["coverage_status"] == "partial"
+    assert payload["status"] == "partial"
+    assert payload["partial"] is True
+    assert len(payload["repos"]) == 2
+    assert len(payload["scan_ledger"]) == len(SHEPHERD_REPOS)
+
+
+def test_main_queue_wait_over_threshold_returns_queue_stale_without_arming(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.example")
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "tok")
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:40:00Z")
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC))
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("stale run must exit before fetching holds or scanning repos")
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _must_not_run)
+    monkeypatch.setattr(msp, "_arm_via_guard", _must_not_run)
+    rc = msp.main(["--repo-root", str(tmp_path), "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "queue_stale"
+    assert payload["armed"] == []
+    assert payload["executed"] == []
+    assert payload["queue_wait_minutes"] == pytest.approx(20.0)

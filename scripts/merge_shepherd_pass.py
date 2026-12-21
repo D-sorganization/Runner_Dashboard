@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import logging
 import os
@@ -43,13 +44,18 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     COVERAGE_PARTIAL,
     DEFAULT_FETCH_BACKOFF_SEC,
     DEFAULT_PAGE_ATTEMPTS,
+    HOLDS_FETCH_TIMEOUT_SEC,
+    HOLDS_STALE_STATUS,
     OPEN_PR_PAGE_LADDER,
+    PASS_BUDGET_EXHAUSTED_PREFIX,
+    PASS_WALL_CLOCK_BUDGET_SEC,
     QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
     SHEPHERD_REPOS,
     CheckRetrievalProfile,
     PassConfig,
     armed_pull_requests_has_next_page,
+    check_queue_staleness,
     collect_review_passes_from_store,
     connection_has_next_page,
     enrich_open_pr_nodes,
@@ -60,6 +66,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     open_pr_page_query,
     open_pr_snapshot_query,
     plan_repo_disarms,
+    queue_stale_payload,
     resolve_hub_holds_policy,
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
@@ -148,7 +155,9 @@ def _open_pr_count_from_stdout(stdout: str) -> int | None:
 
 def _is_budget_exhaustion_error(message: str) -> bool:
     """True for scan-budget verdicts only — real fetch/auth errors stay fatal."""
-    return REPO_BUDGET_EXHAUSTED in message or FLEET_BUDGET_EXHAUSTED in message
+    return (
+        REPO_BUDGET_EXHAUSTED in message or FLEET_BUDGET_EXHAUSTED in message or PASS_BUDGET_EXHAUSTED_PREFIX in message
+    )
 
 
 def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -765,7 +774,7 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+        with urllib.request.urlopen(req, timeout=HOLDS_FETCH_TIMEOUT_SEC) as resp:  # noqa: S310
             code = resp.getcode()
             if code and code >= 400:
                 raise OSError(f"http_{code}")
@@ -795,13 +804,36 @@ def hub_fleet_token_for_holds() -> str:
     return os.environ.get("HUB_FLEET_TOKEN", "").strip()
 
 
-def _resolve_hub_holds() -> tuple[list[dict[str, Any]], str | None]:
+def resolve_queue_enqueued_at() -> str | None:
+    """Return the Actions run enqueue timestamp if explicitly configured or readable via ``gh``."""
+    explicit = (
+        os.environ.get("MERGE_SHEPHERD_ENQUEUED_AT", "").strip() or os.environ.get("GITHUB_RUN_CREATED_AT", "").strip()
+    )
+    if explicit:
+        return explicit
+    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+    if not repo or not run_id:
+        return None
+    try:
+        proc = _run_command(["gh", "api", f"repos/{repo}/actions/runs/{run_id}", "--jq", ".created_at"], timeout=10)
+    except OSError as exc:
+        log.warning("Merge shepherd could not read run enqueue timestamp: %s", exc)
+        return None
+    if proc.returncode != 0:
+        return None
+    stamp = proc.stdout.strip()
+    return stamp or None
+
+
+def _resolve_hub_holds(*, snapshot_path: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
     token = hub_fleet_token_for_holds()
     return resolve_hub_holds_policy(
         mode=os.environ.get("MERGE_SHEPHERD_HUB_HOLDS", "required"),
         dashboard_url=os.environ.get("RUNNER_DASHBOARD_URL", ""),
         token=token,
         fetch_holds=_fetch_hub_holds,
+        snapshot_path=snapshot_path,
     )
 
 
@@ -1003,6 +1035,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="force dry run (no arming)")
     parser.add_argument("--json", action="store_true", help="print JSON summary to stdout")
     parser.add_argument("--scan-history", type=Path, help="restore and update per-repo scan timestamps")
+    parser.add_argument("--holds-snapshot", type=Path, help="path to persist and read last good hub holds snapshot")
     args = parser.parse_args(argv)
     _scan_budget.validate_budget_env_overrides()
     start = time.monotonic()
@@ -1016,6 +1049,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         cli_dry_run=bool(args.dry_run),
         github_event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
     )
+
+    is_queue_stale, wait_minutes = check_queue_staleness(
+        enqueued_at=resolve_queue_enqueued_at(),
+        now=observed_at(),
+    )
+    if is_queue_stale and wait_minutes is not None:
+        payload = queue_stale_payload(
+            live=live,
+            wait_minutes=wait_minutes,
+            last_complete_passes=history,
+            now=observed_at(),
+        )
+        _write_step_summary(payload)
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        return EXIT_OK
 
     def _hold_reason(repo: str, pr: int) -> str:
         try:
@@ -1041,8 +1090,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
         now=observed_at,
         isa18_observer=_isa18_observer,
+        wall_clock_budget_sec=PASS_WALL_CLOCK_BUDGET_SEC,
     )
-    holds, hold_error = _resolve_hub_holds()
+    env_snapshot = os.environ.get("MERGE_SHEPHERD_HOLDS_SNAPSHOT", "").strip()
+    holds_snapshot_path: Path | None = (
+        args.holds_snapshot
+        if args.holds_snapshot is not None
+        else (
+            Path(env_snapshot)
+            if env_snapshot
+            else (args.scan_history.with_name(".merge-shepherd-holds-snapshot.json") if args.scan_history else None)
+        )
+    )
+    if holds_snapshot_path is not None and "snapshot_path" in inspect.signature(_resolve_hub_holds).parameters:
+        holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path)
+    else:
+        holds, hold_error = _resolve_hub_holds()
     if hold_error:
         payload = holds_gate_failed_payload(
             live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
@@ -1050,7 +1113,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
-        return 1
+        if hold_error.startswith(f"{HOLDS_STALE_STATUS}:"):
+            return EXIT_PARTIAL_COVERAGE
+        return EXIT_HARD_FAILURE
     summary = run_merge_shepherd_pass(
         config=config,
         fetch_graphql=budget.fetch,
