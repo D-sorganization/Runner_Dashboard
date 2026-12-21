@@ -7,6 +7,8 @@ from pathlib import Path
 
 import yaml
 
+from scripts.fork_pr_runner_guard import SAME_REPO_GUARD, requires_conjunct
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-body-lint.yml"
 UNTRUSTED_REFS = ("head.sha", "head.ref", "refs/pull/", "/merge")
@@ -105,11 +107,17 @@ def test_lint_job_guarded_against_merge_group_event() -> None:
 
     The reusable caller inherits the parent event, so an explicit guard keeps
     the merge queue a no-op even if a future edit adds merge_group to `on`.
+
+    The fork half is asserted through ``requires_conjunct`` against the repo's
+    own ``SAME_REPO_GUARD`` instead of by substring: the bare same-repo
+    comparison alone satisfies a substring check yet is rejected by
+    ``test_fork_pr_runner_guard.py``, which is how a head went red carrying a
+    green copy of this suite (#5203 review P2).
     """
     job = _workflow()["jobs"]["lint"]
     guard = str(job.get("if", ""))
     assert "github.event_name != 'merge_group'" in guard
-    assert "github.event.pull_request.head.repo.full_name == github.repository" in guard  # forks skipped
+    assert requires_conjunct(job.get("if"), SAME_REPO_GUARD)  # canonical fork half
 
 
 def test_waiver_label_changes_retrigger_the_lint() -> None:
