@@ -44,15 +44,27 @@ _SCAN_BEFORE_REPO = re.compile(r'"scan_complete"\s*:\s*(?P<value>true|false)[^}]
 _TABLE_ROW = re.compile(
     r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|]*\|[^|]*\|\s*(?P<value>true|false)\s*\|"
 )
+#: The run-age guard record printed in a refusal payload, e.g. ``"guard": "run_age_clock"``
+#: followed by ``"status": "clock_future"`` (payload keys are sorted).
+_RUN_AGE_GUARD = re.compile(r'"guard"\s*:\s*"run_age_clock"[^}]{0,400}?"status"\s*:\s*"(?P<status>[a-z_]+)"')
+#: Run-age verdicts that refuse to start a pass. Such a run never scanned anything, so it
+#: must not be judged as partial coverage: it is its own state (exit 4/5/6 in the pass).
+REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 
 
 @dataclass(frozen=True)
 class RunAssessment:
-    """One scheduled run's parsed ledger: repo full name -> scan_complete."""
+    """One scheduled run's parsed ledger: repo full name -> scan_complete.
+
+    ``refusal`` names the run-age verdict that stopped the pass before scanning, or
+    ``""`` when the pass ran. A refused run has an empty ledger, and the two must never
+    be read the same way.
+    """
 
     run_id: int
     created_at: str
     scan_complete: dict[str, bool] = field(default_factory=dict)
+    refusal: str = ""
 
 
 @dataclass(frozen=True)
@@ -111,11 +123,27 @@ def parse_scan_ledger(log_text: str) -> dict[str, bool]:
     return result
 
 
+def parse_refusal(log_text: str) -> str:
+    """The run-age refusal verdict in a workflow-run log, or ``""`` when the pass ran.
+
+    Pre: ``log_text`` is any string (possibly empty). Post: one of
+    :data:`REFUSAL_STATUSES`, or ``""``; never raises.
+    """
+    if not log_text:
+        return ""
+    for match in _RUN_AGE_GUARD.finditer(log_text):
+        status = match.group("status")
+        if status in REFUSAL_STATUSES:
+            return status
+    return ""
+
+
 def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     """Judge chronological scheduled-run assessments.
 
-    Failures: no runs at all; any run missing UpstreamDrift or with it
-    ``scan_complete=False``; any repo incomplete in
+    Failures: no runs at all; any run refused by the run-age guard before scanning
+    (reported as its own state, never as success or as partial coverage); any run
+    missing UpstreamDrift or with it ``scan_complete=False``; any repo incomplete in
     :data:`REPEATED_PARTIAL_THRESHOLD`+ consecutive runs (repeated partial
     coverage alert).
     """
@@ -123,6 +151,11 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     if not assessments:
         return Verdict(ok=False, failures=("no scheduled Merge Shepherd runs in window",))
     for assessment in assessments:
+        if assessment.refusal:
+            failures.append(
+                f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
+            )
+            continue
         upstream = assessment.scan_complete.get(UPSTREAMDRIFT)
         if upstream is None:
             failures.append(f"run {assessment.run_id}: UpstreamDrift scan_complete missing from log")
@@ -235,7 +268,14 @@ def assess_window(
             continue
         run_id = int(row.get("databaseId") or 0)
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
-        assessments.append(RunAssessment(run_id=run_id, created_at=created, scan_complete=parse_scan_ledger(log_text)))
+        assessments.append(
+            RunAssessment(
+                run_id=run_id,
+                created_at=created,
+                scan_complete=parse_scan_ledger(log_text),
+                refusal=parse_refusal(log_text),
+            )
+        )
     assessments.sort(key=lambda item: item.created_at)
     return assessments, skipped
 
@@ -269,6 +309,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "run_id": item.run_id,
                 "created_at": item.created_at,
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
+                "refusal": item.refusal,
             }
             for item in assessments
         ],

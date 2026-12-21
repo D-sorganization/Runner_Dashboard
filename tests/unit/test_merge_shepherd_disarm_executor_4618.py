@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -162,7 +163,9 @@ def test_main_executes_planned_disarm_with_detail(
         }
 
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    # Eligibility needs a trusted clock, so a pass test supplies a fresh one (#5205).
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", msp.utc_stamp(datetime.now(UTC) - timedelta(minutes=1)))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
     monkeypatch.setattr(msp, "_disarm_via_guard", _fake_disarm)
 

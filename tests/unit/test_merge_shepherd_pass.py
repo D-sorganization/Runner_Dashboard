@@ -3,9 +3,16 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import subprocess
 import sys
-from datetime import UTC, datetime
+import threading
+import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock
+
+import yaml
 
 if "fcntl" not in sys.modules and importlib.util.find_spec("fcntl") is None:
     sys.modules["fcntl"] = MagicMock()
@@ -116,15 +123,36 @@ def test_hub_holds_fail_closed_when_required_but_unreachable():
         dashboard_url="https://hub.example",
         token="tok",
         fetch_holds=_boom,
+        sleep=lambda _seconds: None,
     )
     assert holds == [] and err and err.startswith("holds_unavailable:")
 
 
 def test_holds_gate_failed_payload_has_no_armed_rows():
-    payload = holds_gate_failed_payload(live=True, reason="holds_unavailable:not_configured")
+    guards: list[dict] = []
+    _, err = resolve_hub_holds_policy(mode="required", dashboard_url="", token="tok", guards=guards)
+    assert err == "holds_unavailable:not_configured"
+    payload = holds_gate_failed_payload(live=True, reason=err, guards=guards)
     assert payload["armed"] == []
     assert payload["holds_unavailable"] == "holds_unavailable:not_configured"
     assert payload["status"] == "holds_unavailable"
+
+
+@pytest.mark.parametrize(
+    "guards",
+    [
+        [{"guard": "holds_read", "status": "timeout", "attempt": 1}],
+        [
+            {"guard": "holds_read", "status": "holds_unavailable"},
+            {"guard": "holds_read", "status": "holds_unavailable"},
+        ],
+        [{"guard": "holds_read", "status": "snapshot"}],
+    ],
+    ids=["no-terminal", "two-terminals", "terminal-disagrees-with-reason"],
+)
+def test_holds_gate_failed_payload_rejects_an_incomplete_receipt(guards):
+    with pytest.raises(ValueError, match="holds receipt"):
+        holds_gate_failed_payload(live=True, reason="holds_unavailable:unreachable:x", guards=guards)
 
 
 def test_resolve_live_arming_scheduled_respects_live_var():
@@ -196,6 +224,87 @@ def test_hub_hold_blocks_named_pr():
     ]
     assert hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=2658, holds=holds) == "hub_hold"
     assert hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=holds) == ""
+
+
+def test_hub_hold_blocks_pr_fails_closed_on_a_malformed_but_dict_row():
+    # A dict row with no text would skip every check and read as "no hold applies".
+    malformed = {"active": True, "kind": "schedule", "applies_to": ["*"]}
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=[malformed])
+        == "hub_hold_unreadable:hold_row_text"
+    )
+    assert (
+        hub_hold_blocks_pr(
+            repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=[{**malformed, "text": "hold PR #1"}]
+        )
+        == ""
+    )
+
+
+@pytest.mark.parametrize(
+    ("row", "problem"),
+    [
+        ({"active": True, "kind": "schedule", "text": "absent"}, "hold_row_applies_to_absent"),
+        ({"active": True, "kind": "schedule", "applies_to": None, "text": "null"}, "hold_row_applies_to"),
+        ({"active": True, "kind": "schedule", "applies_to": [], "text": "empty"}, "hold_row_applies_to"),
+    ],
+    ids=["absent", "null", "empty"],
+)
+def test_hold_row_without_a_scope_is_unreadable(row: dict[str, object], problem: str) -> None:
+    """Absent is not empty: a scopeless row matches nothing and would read as 'no holds'."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    assert hold_row_problem(row) == problem
+    with pytest.raises(HoldRowSchemaError, match=f"hold_row_schema:{problem}"):
+        validate_hold_rows([row])
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=1, holds=[row])
+        == f"hub_hold_unreadable:{problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        ("*", ""),
+        ("repo:Runner_Dashboard", ""),
+        ("barb", ""),
+        ("repo:", "hold_row_scope_repo"),
+        ("env:prod", "hold_row_scope_unsupported"),
+        ("bad scope", "hold_row_scope"),
+    ],
+    ids=["all", "repo", "role", "repo-empty", "unsupported-prefix", "malformed"],
+)
+def test_hold_row_scope_must_match_the_hub_vocabulary(entry: str, problem: str) -> None:
+    """A scope outside the hub vocabulary matches nothing; refuse it instead of reading it."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    row = {"active": True, "kind": "schedule", "applies_to": [entry], "text": "hold PR #1"}
+    assert hold_row_problem(row) == problem
+    if not problem:
+        assert len(validate_hold_rows([row])) == 1
+        return
+    with pytest.raises(HoldRowSchemaError, match=problem):
+        validate_hold_rows([row])
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=1, holds=[row])
+        == f"hub_hold_unreadable:{problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [["schedule"], {"kind": "schedule"}, 1, None],
+    ids=["unhashable-list", "dict", "int", "absent"],
+)
+def test_hold_row_with_a_non_string_kind_is_a_structured_fault(kind: object) -> None:
+    """The type is checked before set membership, so an unhashable kind is a schema reason."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    row = {"active": True, "kind": kind, "applies_to": ["*"], "text": "hold"}
+    assert hold_row_problem(row) == "hold_row_kind"
+    with pytest.raises(HoldRowSchemaError, match="hold_row_kind"):
+        validate_hold_rows([row])
 
 
 def _open_pr_node(number: int, *, review: str = "APPROVED", paths: list[str] | None = None) -> dict:
@@ -596,6 +705,8 @@ _EMPTY_REPO_PAYLOAD = {
     }
 }
 
+_EMPTY_REPO_STDOUT = json.dumps({"data": _EMPTY_REPO_PAYLOAD})
+
 
 def _fetch_failing_for(failures: dict[str, str]):
     def fetch(owner: str, name: str):
@@ -764,3 +875,1062 @@ def test_node_to_candidate_reads_head_checks_not_the_oldest_commit() -> None:
     candidate = node_to_candidate("D-sorganization/Runner_Dashboard", node, is_drained=False, head_sha=new)
     assert candidate.checks_status == "SUCCESS"
     assert candidate.failed_fix_passes == 0
+
+
+def test_hub_holds_retries_twice_then_returns_holds_without_error(tmp_path) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    expected = [{"active": True, "kind": "schedule", "applies_to": ["*"], "text": "hold"}]
+    snap = tmp_path / "holds-snapshot.json"
+
+    def _flaky(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise OSError(f"blip-{calls}")
+        return expected
+
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_flaky,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+    )
+    assert err is None
+    assert holds == expected
+    assert calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert snap.is_file()
+
+
+def test_hub_holds_three_failures_with_fresh_snapshot_returns_holds_stale_and_no_arms(tmp_path) -> None:
+    now = datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC)
+    snap = tmp_path / "holds-snapshot.json"
+    saved = [{"active": True, "kind": "schedule", "applies_to": ["*"], "text": "cached"}]
+    calls = 0
+    sleeps: list[float] = []
+
+    def _ok(_url: str, _token: str) -> list[dict[str, object]]:
+        return saved
+
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_ok,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+        now=lambda: now,
+    )
+    assert err is None and holds == saved
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        raise OSError("network_down")
+
+    later = datetime(2026, 12, 21, 6, 30, 0, tzinfo=UTC)
+    stale_guards: list[dict] = []
+    stale_holds, stale_err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+        now=lambda: later,
+        guards=stale_guards,
+    )
+    assert calls == 3
+    assert stale_holds == saved
+    assert stale_err is not None and stale_err.startswith("holds_stale:")
+    payload = holds_gate_failed_payload(live=True, reason=stale_err, now=later, guards=stale_guards)
+    assert payload["status"] == "holds_stale"
+    assert payload["armed"] == []
+    assert payload["executed"] == []
+
+
+def test_hub_holds_three_failures_without_snapshot_fails_closed(tmp_path) -> None:
+    calls = 0
+    sleeps: list[float] = []
+    snap = tmp_path / "missing-holds-snapshot.json"
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        raise OSError("unreachable")
+
+    guards: list[dict] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=sleeps.append,
+        guards=guards,
+    )
+    assert calls == 3
+    assert sleeps == [2.0, 4.0]
+    assert holds == []
+    assert err == "holds_unavailable:unreachable:unreachable"
+    payload = holds_gate_failed_payload(live=True, reason=err, guards=guards)
+    assert payload["status"] == "holds_unavailable"
+    assert payload["armed"] == []
+
+
+def test_holds_snapshot_with_a_malformed_but_dict_row_is_not_a_fallback(tmp_path) -> None:
+    now = datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC)
+    snap = tmp_path / "holds-snapshot.json"
+    _write_holds_snapshot(snap, fetched_at=now, holds=[{"active": True, "kind": "schedule", "applies_to": ["*"]}])
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        raise OSError("unreachable")
+
+    guards: list[dict] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=lambda _seconds: None,
+        now=lambda: now,
+        guards=guards,
+    )
+    # The snapshot exists and is fresh, but one unreadable record makes it unusable:
+    # an unreadable record is not a cached hold set.
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:")
+    assert [row["status"] for row in guards if row["guard"] == "holds_read"][-1] == "holds_unavailable"
+
+
+_CLOCK = {"t": 0.0}
+
+
+def _real_budget(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    deadline: float,
+    pass_deadline: float | None = None,
+    repo_timeout: int = 5,
+):
+    """The production adapter, driven by the module's own monotonic clock (#5205)."""
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(msp.time, "monotonic", lambda: _CLOCK["t"])
+    monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", repo_timeout, raising=False)
+    return msp.ScanBudget(deadline, pass_deadline=pass_deadline)
+
+
+def test_pass_budget_and_scan_deadline_are_one_adapter_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The last-repo and scan deadlines come from the same adapter, not a second clock.
+
+    ``main`` builds one ``ScanBudget`` from :func:`pass_deadlines` and hands that same
+    object to the pass, so tightening only the pass deadline must stop the sweep
+    earlier than the scan deadline would. A separate ``wall_clock_deadline`` reading
+    its own injected ``monotonic`` would keep reading all four repos.
+    """
+    import scripts.merge_shepherd_pass as msp
+
+    _CLOCK["t"] = 0.0
+    budget = _real_budget(monkeypatch, deadline=120.0, pass_deadline=60.0, repo_timeout=60)
+    reads: list[str] = []
+    timeouts: list[float] = []
+
+    def _run_command(cmd, *, timeout, **_kwargs):
+        timeouts.append(timeout)
+        reads.append(next(part.removeprefix("name=") for part in cmd if part.startswith("name=")))
+        _CLOCK["t"] += 30.0
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp, "_run_command", _run_command)
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(live=False, pass_budget=budget),
+        fetch_graphql=budget.fetch,
+    )
+
+    # 2 repos x 30 s reaches the 60 s pass deadline; the 120 s scan deadline would
+    # have read 4, which is what a double-clock wiring would have done.
+    assert reads == [full.split("/", 1)[1] for full in SHEPHERD_REPOS[:2]]
+    assert summary.partial is True
+    assert summary.status == "partial"
+    assert any("pass_budget_exhausted" in error for error in summary.errors)
+    assert [row["outcome"] for row in summary.scan_ledger[2:]] == ["scan_budget_exhausted"] * 5
+    assert [row["repo"] for row in summary.scan_ledger] == list(SHEPHERD_REPOS)
+    assert max(timeouts) <= msp.REQUEST_TIMEOUT_SEC
+
+
+def test_timed_out_repo_does_not_block_the_next_eligible_read(monkeypatch: pytest.MonkeyPatch) -> None:
+    """One repo timing out must leave the shared budget for the next eligible read.
+
+    Driven through :meth:`ScanBudget.fetch` — the real adapter that also sets every
+    subprocess timeout — with only the ``gh`` transport (``_run_command``) faked.
+    """
+    import scripts.merge_shepherd_pass as msp
+
+    _CLOCK["t"] = 0.0
+    budget = _real_budget(monkeypatch, deadline=60.0, pass_deadline=600.0)
+    started: dict[str, float] = {}
+
+    def _run_command(cmd, *, timeout, **_kwargs):
+        name = next(part.removeprefix("name=") for part in cmd if part.startswith("name="))
+        started[name] = _CLOCK["t"]
+        if name == "UpstreamDrift":
+            _CLOCK["t"] += timeout
+            raise OSError("GitHub command timed out")
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp, "_run_command", _run_command)
+
+    summary = run_merge_shepherd_pass(
+        config=PassConfig(live=False, pass_budget=budget),
+        fetch_graphql=budget.fetch,
+    )
+
+    rows = {row["repo"]: row for row in summary.scan_ledger}
+    cut = next(row for full, row in rows.items() if full.endswith("/UpstreamDrift"))
+    assert cut["reason"] == msp.REPO_BUDGET_EXHAUSTED
+    assert not any(full.endswith("/UpstreamDrift") for full in summary.completed_scans)
+    # The repos after the timed-out one were still read, which is the point.
+    assert len(summary.completed_scans) == len(SHEPHERD_REPOS) - 1
+    later = [name for name in started if name != "UpstreamDrift"]
+    assert later, "a timed-out repo must not consume the budget of the next eligible read"
+    # Every later read starts inside the one shared scan deadline (60 s), so the timed-out
+    # repo left the rest of the pass usable rather than blocking it.
+    assert all(at < 60.0 for name, at in started.items() if name != "UpstreamDrift")
+
+
+def test_main_run_age_over_threshold_returns_queue_stale_without_arming(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.example")
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "tok")
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:40:00Z")
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC))
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("stale run must exit before fetching holds or scanning repos")
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _must_not_run)
+    monkeypatch.setattr(msp, "_arm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "_disarm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "_save_scan_history", _must_not_run)
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", _must_not_run)
+    rc = msp.main(["--repo-root", str(tmp_path), "--json"])
+    # A stale queue is not a successful pass: its own exit code, distinct from OK and
+    # from the holds gate, so nothing downstream reads "0" as a clean full scan (#5205).
+    assert rc == msp.EXIT_QUEUE_STALE == 4
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "queue_stale"
+    assert payload["armed"] == []
+    assert payload["executed"] == []
+    assert payload["executed_disarms"] == []
+    assert payload["run_age"]["eligible"] is False
+    assert payload["run_age"]["minutes"] == pytest.approx(20.0)
+    assert payload["run_age"]["source"] == "env"
+    assert payload["run_age"]["queue_wait_is_upper_bound"] is True
+    guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
+    assert guard["status"] == "queue_stale"
+    assert guard["age_minutes"] == pytest.approx(20.0)
+    actions = next(record for record in payload["guards"] if record["guard"] == "actions")
+    assert actions["status"] == "zero"
+    assert actions["armed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# #5205 pre-review corrections: persisted hold snapshots, one shared
+# monotonic deadline, and run-age (not queue-wait) staleness.
+# ---------------------------------------------------------------------------
+
+_WORKFLOW_PATH = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "merge-shepherd.yml"
+
+
+def _holds_row(text: str = "cached") -> dict[str, object]:
+    return {"active": True, "kind": "schedule", "applies_to": ["*"], "text": text}
+
+
+def _write_holds_snapshot(path: Path, *, fetched_at: datetime, holds: list[dict[str, object]]) -> None:
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "fetched_at": fetched_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+                "holds": holds,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def _unreachable(_url: str, _token: str) -> list[dict[str, object]]:
+    raise OSError("network_down")
+
+
+def test_merge_shepherd_workflow_persists_holds_snapshot_beside_scan_history() -> None:
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    cache_steps = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/")]
+    actions = {str(step["uses"]).split("@", 1)[0] for step in cache_steps}
+    assert actions == {"actions/cache/restore", "actions/cache/save"}
+    for step in cache_steps:
+        path = str(step["with"]["path"])
+        assert ".merge-shepherd-scan-history.json" in path
+        assert ".merge-shepherd-holds-snapshot.json" in path
+
+
+def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
+    """A pass needs a trusted clock, so the scheduled job must opt in to the lookup.
+
+    Without this env the pass refuses to start (exit 5), so dropping it from the
+    workflow would silently stop every scheduled sweep (#5205).
+    """
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    step = next(entry for entry in steps if entry.get("name") == "Merge shepherd pass")
+    assert str(step["env"]["MERGE_SHEPHERD_RUN_AGE_GUARD"]).strip() == "1"
+    assert "--scan-history" in str(step["run"])
+
+
+@pytest.mark.parametrize(
+    ("age_minutes", "snapshot_used"),
+    [
+        (44.9, True),
+        (45.0, False),
+        (45.1, False),
+        (-5.0, False),
+    ],
+)
+def test_holds_snapshot_age_boundary_and_future_dating(tmp_path: Path, age_minutes: float, snapshot_used: bool) -> None:
+    now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+    snapshot = tmp_path / "holds.json"
+    saved = [_holds_row()]
+    _write_holds_snapshot(snapshot, fetched_at=now - timedelta(minutes=age_minutes), holds=saved)
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        snapshot_path=snapshot,
+        sleep=lambda _seconds: None,
+        now=lambda: now,
+    )
+    assert err is not None
+    if snapshot_used:
+        assert holds == saved
+        assert err.startswith("holds_stale:")
+    else:
+        assert holds == []
+        assert err.startswith("holds_unavailable:unreachable:")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "{not-json",
+        '{"version": 1, "fetched_at": "2026-12-21T06:00:00Z"}',
+        '{"version": 1, "fetched_at": "not-a-stamp", "holds": []}',
+        '{"version": 1, "fetched_at": "2026-12-21T06:00:00Z", "holds": ["row"]}',
+        '{"version": 2, "fetched_at": "2026-12-21T06:00:00Z", "holds": []}',
+    ],
+)
+def test_holds_snapshot_corrupt_or_malformed_is_never_used(tmp_path: Path, raw: str) -> None:
+    now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+    snapshot = tmp_path / "holds.json"
+    snapshot.write_text(raw, encoding="utf-8")
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        snapshot_path=snapshot,
+        sleep=lambda _seconds: None,
+        now=lambda: now,
+    )
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:unreachable:")
+
+
+def test_holds_snapshot_missing_is_never_used(tmp_path: Path) -> None:
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        snapshot_path=tmp_path / "absent.json",
+        sleep=lambda _seconds: None,
+    )
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:unreachable:")
+
+
+def test_main_holds_stale_snapshot_is_telemetry_only(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    for name in ("MERGE_SHEPHERD_ENQUEUED_AT", "GITHUB_RUN_CREATED_AT", "GITHUB_REPOSITORY", "GITHUB_RUN_ID"):
+        monkeypatch.delenv(name, raising=False)
+    _fresh_run_clock(monkeypatch)
+    monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
+
+    def _stale_holds(**kwargs: object) -> tuple[list[dict[str, object]], str]:
+        # The receipt is the read's own stream: one timed-out attempt, then the fresh
+        # snapshot that stood in for it.
+        guards = kwargs["guards"]
+        assert isinstance(guards, list)
+        guards.append({"guard": "holds_read", "status": "timeout", "detail": "timeout:10s", "attempt": 1})
+        guards.append({"guard": "holds_read", "status": "snapshot", "detail": "timeout:10s", "holds": 1})
+        return [_holds_row()], "holds_stale:timeout:10s"
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _stale_holds)
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("a stale holds snapshot must never arm, disarm or rewrite history")
+
+    for name in ("_arm_via_guard", "_disarm_via_guard", "_save_scan_history", "run_merge_shepherd_pass"):
+        monkeypatch.setattr(msp, name, _must_not_run)
+
+    rc = msp.main(["--repo-root", str(tmp_path), "--json"])
+    assert rc == 3
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "holds_stale"
+    assert payload["armed"] == []
+    assert payload["executed"] == []
+    assert payload["executed_disarms"] == []
+    # The stale snapshot is telemetry, and the read is recorded as a timeout, with the
+    # clock verdict beside it — never as a cancellation (#5205).
+    statuses = [(record["guard"], record["status"]) for record in payload["guards"]]
+    assert ("run_age_clock", "eligible") in statuses
+    assert ("holds_read", "timeout") in statuses
+    assert ("actions", "zero") in statuses
+    assert "cancel" not in json.dumps(payload["guards"]).lower()
+
+
+def _incomplete_envelope(_url: str, _token: str) -> list[dict[str, object]]:
+    from coordination.merge_shepherd_pass import HoldsEnvelopeError
+
+    raise HoldsEnvelopeError("holds_envelope_missing_holds", {"path": ""})
+
+
+@pytest.mark.parametrize(
+    ("configured", "fetch", "snapshot", "expected_code", "expected_state", "expected_status"),
+    [
+        (False, None, False, 1, "unavailable", "missing"),
+        (True, _unreachable, False, 1, "unavailable", "stale"),
+        (True, _incomplete_envelope, False, 1, "unavailable", "stale"),
+        (True, _unreachable, True, 3, "read", "stale"),
+    ],
+    ids=["not-configured", "unreachable", "incomplete-envelope", "snapshot-fallback"],
+)
+def test_every_hold_refusal_path_calls_no_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    configured: bool,
+    fetch: object,
+    snapshot: bool,
+    expected_code: int,
+    expected_state: str,
+    expected_status: str,
+) -> None:
+    """Every refusal keeps its receipt and starts no work, in a tolerant mode too."""
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
+    _fresh_run_clock(monkeypatch)
+    monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    for name, value in (("RUNNER_DASHBOARD_URL", "https://hub.example"), ("HUB_FLEET_TOKEN", "tok")):
+        if configured:
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    if snapshot:
+        snap = tmp_path / "holds-snapshot.json"
+        _write_holds_snapshot(snap, fetched_at=datetime.now(UTC), holds=[_holds_row()])
+        monkeypatch.setenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", str(snap))
+    else:
+        monkeypatch.delenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", raising=False)
+    if fetch is not None:
+        monkeypatch.setattr(msp, "_fetch_hub_holds", fetch)
+    # The retry defaults are bound at import, so wrap the policy call to skip the backoff.
+    real_policy = msp.resolve_hub_holds_policy
+    monkeypatch.setattr(
+        msp,
+        "resolve_hub_holds_policy",
+        lambda **kwargs: real_policy(**{**kwargs, "sleep": lambda _seconds: None, "backoff_sec": (0.0,)}),
+    )
+    msp._HOLDS_READ_LIMITER.clear()
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("a refused hold read must never arm, disarm or scan")
+
+    monkeypatch.setattr(msp, "_arm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "_disarm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", _must_not_run)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json"]) == expected_code
+    payload = json.loads(capsys.readouterr().out)
+    hold_read = payload["queue_slo"]["hold_read"]
+    assert hold_read["state"] == expected_state
+    assert hold_read["status"] == expected_status
+    assert payload["armed"] == [] and payload["executed"] == [] and payload["executed_disarms"] == []
+    terminals = [
+        row
+        for row in payload["guards"]
+        if row["guard"] == "holds_read" and row["status"] in {"ok", "snapshot", "holds_unavailable", "disabled"}
+    ]
+    assert len(terminals) == 1, "the receipt keeps exactly one terminal state"
+    if fetch is _incomplete_envelope:
+        unparseable = next(row for row in payload["guards"] if row.get("status") == "unparseable")
+        assert unparseable["received"] == "object(fields=1, holds=absent, path=str)", (
+            "the receipt still cites what was received"
+        )
+
+
+def test_pass_deadlines_share_one_origin_and_keep_stricter_limits() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    deadlines = msp.pass_deadlines(100.0)
+    adapter = msp.ScanBudget(deadlines.scan, pass_deadline=deadlines.budget)
+    # One origin: the adapter holds the scan deadline the loop's last-repo reserve uses
+    # and the pass deadline the loop asks it for (#5205).
+    assert adapter.deadline == deadlines.scan
+    assert adapter.pass_deadline == deadlines.budget
+    assert deadlines.action == 100.0 + msp.PASS_TIMEOUT_SEC
+    assert deadlines.budget == 100.0 + msp.PASS_WALL_CLOCK_BUDGET_SEC
+    assert deadlines.scan < deadlines.action < deadlines.budget
+
+
+def test_adapter_without_a_pass_deadline_never_reports_exhaustion() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    # A caller that shares only the scan deadline keeps the old behaviour: the per-repo
+    # and fleet windows still bound it, and nothing claims a pass deadline it lacks.
+    assert msp.ScanBudget(1e9).pass_exhausted() is False
+
+
+def test_hub_holds_retry_wall_time_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    import coordination.merge_shepherd_pass as backend
+
+    clock = {"t": 0.0}
+    timeouts: list[float] = []
+
+    def _fake_call(_fetch, _url, _token, timeout_sec):
+        timeouts.append(timeout_sec)
+        clock["t"] += timeout_sec
+        raise OSError("timeout")
+
+    monkeypatch.setattr(backend, "_call_with_timeout", _fake_call)
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        sleep=lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
+        monotonic=lambda: clock["t"],
+        wall_budget_sec=20.0,
+    )
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:unreachable:")
+    assert timeouts == [10.0, 8.0]
+    assert clock["t"] <= 20.0
+
+
+def test_a_late_answer_after_the_deadline_is_recorded_and_never_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retry wall budget ends the read; a worker answering afterwards is receipt-only.
+
+    The abandoned worker cannot be cancelled, so the answer it eventually produces
+    must be recorded as ignored and discarded - never returned as the hold set, and
+    never turned into a successful read just because it arrived.
+    """
+    import coordination.merge_shepherd_pass as backend
+
+    clock = {"t": 0.0}
+    timeouts: list[float] = []
+
+    def _times_out_then_answers(_fetch, _url, _token, timeout_sec):
+        timeouts.append(timeout_sec)
+        clock["t"] += timeout_sec
+        done = threading.Event()
+        done.set()
+        raise backend.HoldFetchTimeout(timeout_sec, done, {"holds": [{"text": "late answer"}]})
+
+    monkeypatch.setattr(backend, "_call_with_timeout", _times_out_then_answers)
+    guards: list[dict[str, object]] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        max_attempts=3,
+        timeout_sec=1.0,
+        wall_budget_sec=1.5,
+        backoff_sec=(0.2,),
+        sleep=lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
+        monotonic=lambda: clock["t"],
+        guards=guards,
+    )
+
+    assert timeouts == pytest.approx([1.0, 0.3]), "the second attempt is shortened to the remaining budget"
+    assert clock["t"] == pytest.approx(1.5), "the read never runs past its wall budget"
+    statuses = [str(record["status"]) for record in guards if record["guard"] == "holds_read"]
+    assert statuses.count("timeout") == 2
+    assert "late_response_ignored" in statuses
+    # The late data is discarded: the result is a failure with no holds, not the answer.
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:")
+
+
+def test_call_with_timeout_abandons_a_stuck_worker_without_blocking_exit() -> None:
+    import coordination.merge_shepherd_pass as backend
+
+    release = threading.Event()
+
+    def _stuck(_url: str, _token: str) -> list[dict[str, object]]:
+        release.wait(5.0)
+        return []
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(OSError, match="timeout"):
+            backend._call_with_timeout(_stuck, "https://hub.example", "tok", 0.05)
+        elapsed = time.monotonic() - started
+        workers = [thread for thread in threading.enumerate() if thread.name.startswith("holds-fetch")]
+    finally:
+        release.set()
+    assert elapsed < 2.0
+    assert workers and all(worker.daemon for worker in workers)
+
+
+def test_timed_out_holds_read_is_recorded_as_a_timeout_not_a_cancellation() -> None:
+    """A timeout is recorded as ``timeout``, and a late answer is recorded as ignored.
+
+    The worker is abandoned, never cancelled, so neither the guard nor the hold-read
+    status may claim a cancellation — and the late answer must not be used as data.
+    """
+    import coordination.merge_shepherd_pass as backend
+
+    answered = threading.Event()
+    hang = threading.Event()
+    calls = {"n": 0}
+    guards: list[dict[str, object]] = []
+
+    def _slow(_url: str, _token: str) -> list[dict[str, object]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            time.sleep(0.05)  # answers after the caller's 20 ms wait
+            answered.set()
+            return [{"text": "late"}]
+        hang.wait(2.0)
+        return []
+
+    def _backoff(_seconds: float) -> None:
+        answered.wait(1.0)  # the abandoned first worker answers during the backoff
+
+    try:
+        holds, err = resolve_hub_holds_policy(
+            mode="required",
+            dashboard_url="https://hub.example",
+            token="tok",
+            fetch_holds=_slow,
+            max_attempts=2,
+            timeout_sec=0.02,
+            wall_budget_sec=5.0,
+            backoff_sec=(0.001,),
+            sleep=_backoff,
+            guards=guards,
+        )
+    finally:
+        hang.set()
+
+    statuses = [str(record["status"]) for record in guards if record["guard"] == "holds_read"]
+    assert statuses.count("timeout") == 2
+    assert "late_response_ignored" in statuses
+    assert "cancelled" not in statuses
+    assert not any("cancel" in json.dumps(record).lower() for record in guards)
+    # The late answer is discarded: the read is a failure, never the late data.
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:unreachable:")
+    hold_read = backend.hold_read_snapshot(err, checked_at="2026-12-21T06:00:00Z")
+    assert hold_read["transport"] == "timeout"
+    assert "cancel" not in json.dumps(hold_read).lower()
+
+
+def test_a_late_answer_is_recorded_only_when_observed_at_a_check() -> None:
+    """The receipt records a late answer observed at a check, not one still in flight.
+
+    The abandoned worker cannot be joined, so an answer that arrives after the last
+    check is discarded unrecorded; nothing may claim a complete late-answer telemetry.
+    """
+    from coordination.merge_shepherd_pass import HoldFetchTimeout, _record_late_response
+
+    done = threading.Event()
+    pending = HoldFetchTimeout(1.0, done, {"holds": [{"text": "late answer"}]})
+    guards: list[dict[str, object]] = []
+    assert _record_late_response(guards, pending) is False
+    assert guards == [], "a still-running worker has not answered, so nothing is recorded"
+    done.set()
+    assert _record_late_response(guards, pending) is True
+    assert [record["status"] for record in guards] == ["late_response_ignored"]
+
+
+def test_repeated_holds_poll_reuses_the_first_read() -> None:
+    """A second poll of the same endpoint inside the window must not re-read it."""
+    from coordination.merge_shepherd_pass import HoldReadRateLimiter
+
+    reads: list[str] = []
+    clock = {"t": 0.0}
+
+    def _counting(url: str, _token: str) -> list[dict[str, object]]:
+        reads.append(url)
+        return [_holds_row("held")]
+
+    limiter = HoldReadRateLimiter(window_sec=30.0, monotonic=lambda: clock["t"])
+    first_guards: list[dict[str, object]] = []
+    second_guards: list[dict[str, object]] = []
+    kwargs = {
+        "mode": "required",
+        "dashboard_url": "https://hub.example",
+        "token": "tok",
+        "fetch_holds": _counting,
+        "sleep": lambda _seconds: None,
+        "duplicate_guard": limiter,
+    }
+    first = resolve_hub_holds_policy(**kwargs, guards=first_guards)
+    second = resolve_hub_holds_policy(**kwargs, guards=second_guards)
+
+    assert reads == ["https://hub.example"], "a duplicate poll must not multiply work"
+    assert second == first
+    assert [record["status"] for record in first_guards] == ["ok"]
+    assert [record["status"] for record in second_guards] == ["duplicate_read_suppressed"]
+
+    clock["t"] = 30.0
+    resolve_hub_holds_policy(**kwargs, guards=[])
+    assert reads == ["https://hub.example"] * 2, "outside the window a fresh read is allowed"
+
+
+def test_run_age_verdict_pins_eligibility_and_the_boundary() -> None:
+    """Eligibility needs a known, acceptable clock — and the boundary is not eligible.
+
+    The boundary side is pinned deliberately: the limit itself is stale, matching the
+    holds-snapshot rule (``>=`` the limit is stale) so one pass has one convention.
+    """
+    from coordination.merge_shepherd_pass import judge_run_age_clock
+
+    now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+    inside = judge_run_age_clock(enqueued_at=now - timedelta(minutes=9, seconds=59), now=now)
+    assert inside.eligible is True
+    assert inside.status == "eligible"
+
+    boundary = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    assert boundary.eligible is False
+    assert boundary.status == "queue_stale"
+    assert boundary.at_boundary is True
+    assert boundary.age_minutes == pytest.approx(10.0)
+
+    over = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10, seconds=1), now=now)
+    assert over.status == "queue_stale"
+    assert over.at_boundary is False
+
+    future = judge_run_age_clock(enqueued_at=now + timedelta(minutes=5), now=now)
+    assert future.eligible is False
+    assert future.status == "clock_future"
+    assert future.age_minutes is None, "a future stamp is not a measured age of zero"
+
+    for unknown in (None, "", "not-a-timestamp"):
+        verdict = judge_run_age_clock(enqueued_at=unknown, now=now)
+        assert verdict.eligible is False
+        assert verdict.status == "clock_unknown"
+        assert verdict.age_minutes is None
+
+
+def test_run_age_guard_record_carries_the_boundary_and_clock_status() -> None:
+    from coordination.merge_shepherd_pass import judge_run_age_clock
+
+    now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+    verdict = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    record = verdict.to_guard()
+    assert record["guard"] == "run_age_clock"
+    assert record["status"] == "queue_stale"
+    assert record["at_boundary"] is True
+    assert record["max_age_minutes"] == 10.0
+    unknown = judge_run_age_clock(enqueued_at=None, now=now).to_guard()
+    assert unknown["status"] == "clock_unknown"
+    assert unknown["age_minutes"] is None
+
+
+def test_resolve_run_created_at_retries_then_succeeds() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    calls: list[list[str]] = []
+
+    def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return subprocess.CompletedProcess(cmd, 1, "", "gh: HTTP 502")
+        return subprocess.CompletedProcess(cmd, 0, "2026-12-21T05:40:00Z\n", "")
+
+    stamp = msp.resolve_run_created_at(
+        env={
+            "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+            "GITHUB_RUN_ID": "77",
+            "MERGE_SHEPHERD_RUN_AGE_GUARD": "1",
+        },
+        runner=_runner,
+        sleep=lambda _seconds: None,
+    )
+    assert (stamp.stamp, stamp.source, stamp.unknown_reason) == ("2026-12-21T05:40:00Z", "gh_api", "")
+    assert len(calls) == 2
+    assert calls[0][:3] == ["gh", "api", "repos/D-sorganization/Runner_Dashboard/actions/runs/77"]
+
+
+def test_resolve_run_created_at_reports_unknown_after_bounded_retries() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    calls: list[list[str]] = []
+
+    def _runner(cmd: list[str]) -> subprocess.CompletedProcess[str]:
+        calls.append(list(cmd))
+        raise OSError("GitHub command timed out")
+
+    stamp = msp.resolve_run_created_at(
+        env={
+            "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+            "GITHUB_RUN_ID": "77",
+            "MERGE_SHEPHERD_RUN_AGE_GUARD": "1",
+        },
+        runner=_runner,
+        attempts=2,
+        sleep=lambda _seconds: None,
+    )
+    assert stamp.stamp is None
+    assert stamp.source == "unknown"
+    assert "timed out" in stamp.unknown_reason.lower()
+    assert len(calls) == 2
+
+
+def test_resolve_run_created_at_never_trusts_a_non_github_env_stamp() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    stamp = msp.resolve_run_created_at(
+        env={"GITHUB_RUN_CREATED_AT": "2000-01-01T00:00:00Z"},
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("no run id means no api call")),
+        sleep=lambda _seconds: None,
+    )
+    assert stamp.stamp is None
+    assert stamp.source == "unknown"
+    assert stamp.unknown_reason
+
+
+def test_resolve_run_created_at_does_not_probe_the_api_without_the_guard() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    stamp = msp.resolve_run_created_at(
+        env={"GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard", "GITHUB_RUN_ID": "77"},
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("the run-age guard must be opted in")),
+        sleep=lambda _seconds: None,
+    )
+    assert (stamp.stamp, stamp.source, stamp.unknown_reason) == (None, "unknown", "guard_disabled")
+
+
+def test_resolve_run_created_at_prefers_the_explicit_override() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    stamp = msp.resolve_run_created_at(
+        env={
+            "MERGE_SHEPHERD_ENQUEUED_AT": "2026-12-21T05:40:00Z",
+            "GITHUB_REPOSITORY": "o/r",
+            "GITHUB_RUN_ID": "1",
+        },
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("override must not hit the API")),
+        sleep=lambda _seconds: None,
+    )
+    assert (stamp.stamp, stamp.source) == ("2026-12-21T05:40:00Z", "env")
+
+
+def _fresh_run_clock(monkeypatch: pytest.MonkeyPatch, *, minutes: float = 1.0) -> None:
+    """Give ``main`` a known, fresh run clock so the eligibility gate passes (#5205)."""
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(
+        msp,
+        "resolve_run_created_at",
+        lambda: msp.RunAgeStamp(msp.utc_stamp(msp.observed_at() - timedelta(minutes=minutes)), "env"),
+    )
+
+
+def test_main_refuses_to_start_when_the_clock_is_unknown(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(msp, "resolve_run_created_at", lambda: msp.RunAgeStamp(None, "unknown", "gh_api_empty"))
+    reached: dict[str, bool] = {}
+
+    def _must_not_run(name: str):
+        def _guard(*_a: object, **_k: object) -> object:
+            reached[name] = True
+            raise AssertionError(f"{name} must not run without an eligibility clock")
+
+        return _guard
+
+    for name in ("_resolve_hub_holds", "run_merge_shepherd_pass", "_save_scan_history"):
+        monkeypatch.setattr(msp, name, _must_not_run(name))
+
+    rc = msp.main(["--repo-root", str(tmp_path), "--json"])
+    # Unknown time is not eligible: its own exit code, never EXIT_OK and never the
+    # queue_stale code, because nothing was measured (#5205).
+    assert rc == msp.EXIT_CLOCK_UNAVAILABLE == 5
+    assert reached == {}
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "clock_unknown"
+    assert payload["run_age"]["eligible"] is False
+    assert payload["run_age"]["minutes"] is None
+    assert payload["run_age"]["queue_wait_is_upper_bound"] is False
+    assert payload["run_age"]["unknown_reason"] == "gh_api_empty"
+    guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
+    assert guard["status"] == "clock_unknown"
+    assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_main_refuses_a_future_dated_clock(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys) -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T06:05:00Z")
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
+    monkeypatch.setattr(
+        msp,
+        "run_merge_shepherd_pass",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("a future stamp is not fresh")),
+    )
+    rc = msp.main(["--repo-root", str(tmp_path), "--json"])
+    # A clock ahead of now is its own refusal, not a clamped "fresh" and not the
+    # unreadable-clock code: the two failures need different operator responses (#5205).
+    assert rc == msp.EXIT_CLOCK_FUTURE == 6
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "clock_future"
+    assert payload["run_age"]["minutes"] is None
+    guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
+    assert guard["status"] == "clock_future"
+
+
+def test_completed_pass_records_an_eligible_clock_and_zero_actions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from coordination.merge_shepherd_pass import PassSummary
+
+    import scripts.merge_shepherd_pass as msp
+
+    _fresh_run_clock(monkeypatch)
+    summary = PassSummary()
+    summary.armed = [{"repo": "D-sorganization/Runner_Dashboard", "pr": 7, "head_sha": "a" * 40, "dry_run": True}]
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **_kw: summary)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    clock = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
+    assert clock["status"] == "eligible"
+    actions = next(record for record in payload["guards"] if record["guard"] == "actions")
+    # Dry run planned one arm and executed none: the record must say which, so a health
+    # consumer can tell "nothing to do" from "could not act" (#5205).
+    assert actions["status"] == "zero"
+    assert actions["armed"] == 0
+    assert actions["planned_armed"] == 1
+
+
+_BOUNDARY_NOW = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected_status", "expected_code"),
+    [
+        (None, "clock_unknown", 5),
+        (_BOUNDARY_NOW + timedelta(minutes=5), "clock_future", 6),
+        (_BOUNDARY_NOW - timedelta(minutes=20), "queue_stale", 4),
+    ],
+    ids=["unknown", "future", "stale"],
+)
+def test_main_exit_code_names_the_refused_clock_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stamp: datetime | None,
+    expected_status: str,
+    expected_code: int,
+) -> None:
+    """Every refusal state must be readable from the process status alone (#5205).
+
+    A caller that runs the command and inspects ``$?`` — the workflow step, a cron
+    wrapper — cannot see the JSON payload, so one shared "not eligible" code would let
+    an unknown clock, a future-dated clock and a measured stale queue pass for each
+    other. Each is its own state, so each has its own code.
+    """
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(
+        msp,
+        "resolve_run_created_at",
+        lambda: msp.RunAgeStamp(stamp, "env" if stamp is not None else "unknown", "" if stamp else "gh_api_empty"),
+    )
+    monkeypatch.setattr(msp, "observed_at", lambda: _BOUNDARY_NOW)
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("a refused clock must start no work")
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _must_not_run)
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", _must_not_run)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json"]) == expected_code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == expected_status
+    assert payload["run_age"]["eligible"] is False
+    assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_the_boundary_codes_separate_unknown_future_stale_and_success() -> None:
+    """The four outcomes of a pass must not share a status code (#5205)."""
+    from coordination.merge_shepherd_pass import QUEUE_STALE_STATUS, RUN_AGE_CLOCK_FUTURE, RUN_AGE_CLOCK_UNKNOWN
+
+    import scripts.merge_shepherd_pass as msp
+
+    codes = {
+        "completed scan": msp.EXIT_OK,
+        RUN_AGE_CLOCK_UNKNOWN: msp.EXIT_CLOCK_UNAVAILABLE,
+        RUN_AGE_CLOCK_FUTURE: msp.EXIT_CLOCK_FUTURE,
+        QUEUE_STALE_STATUS: msp.EXIT_QUEUE_STALE,
+    }
+    assert set(codes) == {"completed scan", RUN_AGE_CLOCK_UNKNOWN, RUN_AGE_CLOCK_FUTURE, QUEUE_STALE_STATUS}
+    assert len(set(codes.values())) == len(codes)
+    assert codes["completed scan"] == 0
+    assert set(codes.values()) == {0, 4, 5, 6}
+
+
+def test_merge_shepherd_workflow_propagates_an_eligibility_refusal() -> None:
+    """The workflow must not turn a refusal into a green step (#5205)."""
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    step = next(entry for entry in workflow["jobs"]["shepherd"]["steps"] if entry.get("name") == "Merge shepherd pass")
+    assert "continue-on-error" not in step
+    script = str(step["run"])
+    assert "set -euo pipefail" in script
+    for swallow in ("|| true", "|| :", "exit 0", "set +e"):
+        assert swallow not in script
+    # The pass is the last command, so the step's status is the pass's status.
+    logical = [line.strip() for line in script.replace("\\\n", " ").splitlines() if line.strip()]
+    assert logical[0] == "set -euo pipefail"
+    assert logical[-1].startswith("python3 scripts/merge_shepherd_pass.py")

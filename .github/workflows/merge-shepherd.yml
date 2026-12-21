@@ -51,10 +51,15 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install Python dependencies
         run: pip install -r requirements.txt
-      - name: Restore scheduled scan timestamps
+      - name: Restore scheduled scan timestamps and holds snapshot
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: .merge-shepherd-scan-history.json
+          # The holds snapshot is the last validated hub read. The script refuses it
+          # when it is missing, corrupt, future-dated or 45 minutes old, and a stale
+          # snapshot can only add telemetry, never clear a hold (#5204/#5205).
+          path: |
+            .merge-shepherd-scan-history.json
+            .merge-shepherd-holds-snapshot.json
           key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: merge-shepherd-scan-v1-
       - name: Merge shepherd pass
@@ -67,6 +72,11 @@ jobs:
           RUNNER_DASHBOARD_URL: ${{ secrets.RUNNER_DASHBOARD_URL }}
           HUB_FLEET_TOKEN: ${{ secrets.HUB_FLEET_TOKEN }}
           MERGE_SHEPHERD_HUB_HOLDS: required
+          # Opt-in for the run-age guard: the script never infers it from the
+          # ambient GITHUB_* variables that every Actions job carries. Eligibility
+          # requires this clock, so a failed lookup refuses the pass (exit 5,
+          # status clock_unknown) instead of sweeping the fleet on a guess (#5205).
+          MERGE_SHEPHERD_RUN_AGE_GUARD: "1"
           MERGE_SHEPHERD_LIVE: ${{ vars.MERGE_SHEPHERD_LIVE }}
           INPUT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || '' }}
           PYTHONPATH: backend
@@ -74,9 +84,11 @@ jobs:
           set -euo pipefail
           python3 scripts/merge_shepherd_pass.py --repo-root "$GITHUB_WORKSPACE" --json \
             --scan-history .merge-shepherd-scan-history.json
-      - name: Save scheduled scan timestamps
-        if: ${{ !cancelled() && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json') != '' }}
+      - name: Save scheduled scan timestamps and holds snapshot
+        if: ${{ !cancelled() && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json', '.merge-shepherd-holds-snapshot.json') != '' }}
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          path: .merge-shepherd-scan-history.json
+          path: |
+            .merge-shepherd-scan-history.json
+            .merge-shepherd-holds-snapshot.json
           key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}

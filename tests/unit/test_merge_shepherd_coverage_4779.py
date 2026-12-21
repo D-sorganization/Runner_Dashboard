@@ -34,6 +34,7 @@ from coordination.merge_shepherd_pass import (
     PassConfig,
     coverage_status_for_ledger,
     holds_gate_failed_payload,
+    resolve_hub_holds_policy,
     run_merge_shepherd_pass,
     scanned_repos_from_ledger,
     summary_to_json,
@@ -182,7 +183,10 @@ def test_all_repos_unreadable_is_partial_and_still_fatal() -> None:
 
 
 def test_holds_gate_failure_reports_partial_coverage() -> None:
-    payload = holds_gate_failed_payload(live=True, reason="holds_unavailable:not_configured")
+    guards: list[dict[str, Any]] = []
+    _, reason = resolve_hub_holds_policy(mode="required", dashboard_url="", token="tok", guards=guards)
+    assert reason == "holds_unavailable:not_configured"
+    payload = holds_gate_failed_payload(live=True, reason=reason, guards=guards)
 
     assert payload["status"] == "holds_unavailable"
     assert payload["coverage_status"] == COVERAGE_PARTIAL
@@ -226,8 +230,10 @@ def _run_main(
 
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
+    # Eligibility needs a trusted clock, so a pass test supplies a fresh one (#5205).
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", msp.utc_stamp(datetime.now(UTC) - timedelta(minutes=1)))
     monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
     monkeypatch.delenv("MERGE_SHEPHERD_LIVE", raising=False)

@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -43,20 +44,36 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     COVERAGE_PARTIAL,
     DEFAULT_FETCH_BACKOFF_SEC,
     DEFAULT_PAGE_ATTEMPTS,
+    HOLDS_FETCH_TIMEOUT_SEC,
+    HOLDS_STALE_STATUS,
     OPEN_PR_PAGE_LADDER,
+    PASS_BUDGET_EXHAUSTED_PREFIX,
+    PASS_WALL_CLOCK_BUDGET_SEC,
     QUEUE_BACKOFF_THRESHOLD,
+    QUEUE_STALE_STATUS,
     REMOVAL_CHECKS_QUERY,
+    RUN_AGE_CLOCK_FUTURE,
+    RUN_AGE_CLOCK_UNKNOWN,
+    RUN_AGE_MAX_MINUTES,
     SHEPHERD_REPOS,
     CheckRetrievalProfile,
+    HoldReadRateLimiter,
+    HoldsEnvelopeError,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
     connection_has_next_page,
     enrich_open_pr_nodes,
     graphql_nodes,
+    guard_record,
     hold_read_snapshot,
+    holds_envelope_problem,
     holds_gate_failed_payload,
+    holds_mode_allows_live,
+    holds_read_reason,
+    holds_read_state,
     is_retryable_fetch_error,
+    judge_run_age_clock,
     open_pr_page_query,
     open_pr_snapshot_query,
     plan_repo_disarms,
@@ -64,12 +81,14 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
     retry_after_seconds,
+    run_age_blocked_payload,
     run_merge_shepherd_pass,
     slimmer_page_size,
     stitch_armed_pull_request_pages,
     stitch_connection_pages,
     summary_to_json,
     utc_stamp,
+    validate_hold_rows,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
     CheckPageBudget,
@@ -103,16 +122,63 @@ CONSECUTIVE_CUTS_MARKER = "consecutive_cuts"
 #: stall, then arm failure (also :data:`EXIT_HARD_FAILURE`), then partial
 #: coverage. A stall caused by repeatedly failing arms still exits
 #: :data:`EXIT_ADMISSION_STALL`.
+#:
+#: The two pre-work gates run before any repo is read and never report success:
+#: :data:`EXIT_QUEUE_STALE` when the measured clock says this run waited too long,
+#: :data:`EXIT_CLOCK_UNAVAILABLE` when the clock could not be read at all, and
+#: :data:`EXIT_CLOCK_FUTURE` when the clock is ahead of now. They are distinct from
+#: each other and from the holds gate (:data:`EXIT_PARTIAL_COVERAGE` when a fresh
+#: snapshot stood in, :data:`EXIT_HARD_FAILURE` when it did not), because a health
+#: consumer must be able to tell a stale queue from an unreadable clock from a
+#: nonsensical one from a failed hub read (#5205).
 EXIT_OK = 0
 EXIT_HARD_FAILURE = 1
 EXIT_ADMISSION_STALL = 2
 EXIT_PARTIAL_COVERAGE = 3
+EXIT_QUEUE_STALE = 4
+EXIT_CLOCK_UNAVAILABLE = 5
+EXIT_CLOCK_FUTURE = 6
+
+#: Process status each run-age refusal exits with (#5205). One table maps a verdict to
+#: its code, and :func:`pass_state_for_exit_code` maps it back, so a consumer that only
+#: sees ``$?`` can name the state instead of guessing.
+RUN_AGE_EXIT_CODES: dict[str, int] = {
+    QUEUE_STALE_STATUS: EXIT_QUEUE_STALE,
+    RUN_AGE_CLOCK_UNKNOWN: EXIT_CLOCK_UNAVAILABLE,
+    RUN_AGE_CLOCK_FUTURE: EXIT_CLOCK_FUTURE,
+}
+PASS_STATE_COMPLETED = "completed"
+PASS_STATE_HARD_FAILURE = "hard_failure"
 
 #: Consecutive per-repo budget cuts within one pass before :meth:`ScanBudget.fetch`
 #: escalates. The pass keeps only in-memory cut state plus the scan-history file
 #: of last-complete timestamps (no persisted cut streaks), so cross-pass
 #: repetition is detected by ``scripts/check_merge_shepherd_24h.py`` instead.
 REPO_CONSECUTIVE_CUT_LIMIT = 3
+
+
+@dataclass(frozen=True)
+class PassDeadlines:
+    """Every deadline of one pass, all derived from the same monotonic origin (#5204)."""
+
+    scan: float
+    action: float
+    budget: float
+
+
+def pass_deadlines(start: float) -> PassDeadlines:
+    """Return the scan, action and wall-clock deadlines for a pass started at ``start``.
+
+    Pre: ``start`` is a :func:`time.monotonic` reading taken before any work.
+    Post: all three deadlines share that origin; the scan and action limits keep
+    their original (stricter) values when the wall-clock budget is looser than them.
+    """
+    shared = start + PASS_WALL_CLOCK_BUDGET_SEC
+    return PassDeadlines(
+        scan=min(shared, start + SCAN_TIMEOUT_SEC),
+        action=min(shared, start + PASS_TIMEOUT_SEC),
+        budget=shared,
+    )
 
 
 def repo_timeout_for_open_prs(open_pr_count: int) -> int:
@@ -148,7 +214,9 @@ def _open_pr_count_from_stdout(stdout: str) -> int | None:
 
 def _is_budget_exhaustion_error(message: str) -> bool:
     """True for scan-budget verdicts only — real fetch/auth errors stay fatal."""
-    return REPO_BUDGET_EXHAUSTED in message or FLEET_BUDGET_EXHAUSTED in message
+    return (
+        REPO_BUDGET_EXHAUSTED in message or FLEET_BUDGET_EXHAUSTED in message or PASS_BUDGET_EXHAUSTED_PREFIX in message
+    )
 
 
 def _run_command(cmd: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
@@ -272,15 +340,26 @@ class ScanBudget:
     A repo cut by its own window is renewed while elapsed time is under that cap and
     the fleet deadline still leaves a window for a later repo. Unknown counts keep
     the legacy cap of two base windows (one renewal).
+
+    ``pass_deadline`` is the wall-clock deadline of the whole pass, from the same
+    :func:`pass_deadlines` origin as ``deadline``. This adapter — the one that also
+    sets every subprocess timeout — is what :meth:`pass_exhausted` reports, so the
+    last-repo check and the scan deadline can never be read from two different clocks
+    (#5205).
     """
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, *, pass_deadline: float | None = None) -> None:
         self.deadline = deadline
+        self.pass_deadline = pass_deadline
         self.repo = ""
         self.repo_deadline = deadline
         self._repo_started = deadline
         self._open_pr_count: int | None = None
         self._repo_cuts = 0
+
+    def pass_exhausted(self) -> bool:
+        """True once the pass wall-clock deadline of this same adapter has passed."""
+        return self.pass_deadline is not None and time.monotonic() >= self.pass_deadline
 
     def _cap_sec(self) -> float:
         if self._open_pr_count is None:
@@ -757,37 +836,49 @@ def _check_runs_page(node_block: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
+    import http.client
     import urllib.error
     import urllib.request
 
-    req = urllib.request.Request(
-        f"{url}/api/v1/staff/holds",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-    )
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:  # noqa: S310
+        req = urllib.request.Request(
+            f"{url}/api/v1/staff/holds",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=HOLDS_FETCH_TIMEOUT_SEC) as resp:  # noqa: S310
             code = resp.getcode()
             if code and code >= 400:
                 raise OSError(f"http_{code}")
-            raw = resp.read().decode("utf-8")
-            body = json.loads(raw)
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         raise OSError(f"http_{exc.code}") from exc
-    except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
-        raise OSError(f"unparseable:{exc}") from exc
-    if not isinstance(body, dict):
-        raise OSError("unparseable:not_object")
-    holds = body.get("holds")
-    if holds is None:
-        raise OSError("unparseable:missing_holds_key")
-    if not isinstance(holds, list):
-        raise OSError("unparseable:holds_not_list")
-    rows: list[dict[str, Any]] = []
-    for h in holds:
-        if not isinstance(h, dict):
-            raise OSError("unparseable:hold_row_not_object")
-        rows.append(dict(h))
-    return rows
+    except http.client.IncompleteRead as exc:
+        # A truncated body is a transport fault, retried like any other; when every
+        # attempt is short the read is unavailable, never an empty hold list. The
+        # fixed code says what happened without echoing exception text.
+        raise OSError("incomplete_read") from exc
+    except urllib.error.URLError as exc:
+        # urllib's message embeds the request URL, which carries the host and any
+        # credential or query string: only a fixed transport code is kept (#5205).
+        raise OSError("unreachable") from exc
+    except ValueError as exc:
+        # A malformed URL is a configuration fault; its message also carries the
+        # URL, so it is cited by code as well (#5205).
+        raise OSError("invalid_url") from exc
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError as exc:
+        # A complete body that is not UTF-8 is the record's fault, not the transport's:
+        # only an IncompleteRead is confirmed truncation, and only it is retried.
+        raise HoldsEnvelopeError("holds_envelope_not_utf8", raw, retryable=False) from exc
+    except ValueError as exc:
+        raise HoldsEnvelopeError("holds_envelope_not_json", raw, retryable=False) from exc
+    problem = holds_envelope_problem(body)
+    if problem:
+        # An incomplete or unrecognised body is not an empty hold set, and the
+        # structural citation of it rides on the error into the receipt (#5205).
+        raise HoldsEnvelopeError(problem, body)
+    return validate_hold_rows(body["holds"])
 
 
 def hub_fleet_token_for_holds() -> str:
@@ -795,13 +886,104 @@ def hub_fleet_token_for_holds() -> str:
     return os.environ.get("HUB_FLEET_TOKEN", "").strip()
 
 
-def _resolve_hub_holds() -> tuple[list[dict[str, Any]], str | None]:
+@dataclass(frozen=True)
+class RunAgeStamp:
+    """Where a run's creation stamp came from, or why it is unknown (#5204/#5205)."""
+
+    stamp: str | None
+    source: str
+    unknown_reason: str = ""
+
+
+#: Explicit opt-in for the Actions API lookup of this run's creation stamp.
+RUN_AGE_GUARD_ENV = "MERGE_SHEPHERD_RUN_AGE_GUARD"
+#: Attempts and pause for reading the run's creation stamp from the Actions API.
+RUN_AGE_API_ATTEMPTS = 2
+RUN_AGE_API_BACKOFF_SEC = 0.5
+RUN_AGE_API_TIMEOUT_SEC = 10.0
+
+
+def resolve_run_created_at(
+    *,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+    attempts: int = RUN_AGE_API_ATTEMPTS,
+    backoff_sec: float = RUN_AGE_API_BACKOFF_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+) -> RunAgeStamp:
+    """Resolve the run's creation stamp from a trusted source, with bounded retries.
+
+    ``MERGE_SHEPHERD_ENQUEUED_AT`` is the explicit operator/test override. Otherwise
+    the stamp comes from the Actions API for this repository and run id; the age is
+    then measured when the check executes, after setup, so callers must present it as
+    an upper bound on queue wait. ``GITHUB_RUN_CREATED_AT`` is deliberately ignored:
+    GitHub does not provide it, so trusting it would accept any caller-supplied time.
+    """
+    source_env = os.environ if env is None else env
+    explicit = source_env.get("MERGE_SHEPHERD_ENQUEUED_AT", "").strip()
+    if explicit:
+        return RunAgeStamp(explicit, "env")
+    repo = source_env.get("GITHUB_REPOSITORY", "").strip()
+    run_id = source_env.get("GITHUB_RUN_ID", "").strip()
+    if not repo or not run_id:
+        return RunAgeStamp(None, "unknown", "no_run_id")
+    # Ambient GITHUB_* variables are present in every Actions job, including the
+    # test job, so the API lookup is never inferred from them: it needs this
+    # explicit opt-in (set by merge-shepherd.yml) or the operator override above.
+    if source_env.get(RUN_AGE_GUARD_ENV, "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return RunAgeStamp(None, "unknown", "guard_disabled")
+    run = runner if runner is not None else lambda cmd: _run_command(cmd, timeout=RUN_AGE_API_TIMEOUT_SEC)
+    cmd = ["gh", "api", f"repos/{repo}/actions/runs/{run_id}", "--jq", ".created_at"]
+    reason = "no_attempt"
+    for attempt in range(max(1, attempts)):
+        try:
+            proc = run(cmd)
+        except OSError as exc:
+            reason = f"gh_api_error:{exc}"
+        else:
+            stamp = proc.stdout.strip()
+            if proc.returncode == 0 and stamp:
+                return RunAgeStamp(stamp, "gh_api")
+            reason = f"gh_api_exit_{proc.returncode}" if proc.returncode else "gh_api_empty"
+        if attempt + 1 < max(1, attempts) and backoff_sec > 0:
+            sleep(backoff_sec)
+    return RunAgeStamp(None, "unknown", reason)
+
+
+#: One hub endpoint is polled per pass, so a repeated read inside the pass reuses the
+#: first answer instead of paying for a second transport round trip (#5205).
+_HOLDS_READ_LIMITER = HoldReadRateLimiter()
+
+
+def pass_state_for_exit_code(code: int) -> str:
+    """Name the pass state a health consumer should report for process status ``code``.
+
+    Post: the run-age verdict's own state for codes 4/5/6, ``completed`` for 0, and
+    ``hard_failure`` for any other code, including an unknown one. Never returns
+    ``completed`` for a refusal, so a future clock can never read as success.
+    """
+    if code == EXIT_OK:
+        return PASS_STATE_COMPLETED
+    for state, mapped in RUN_AGE_EXIT_CODES.items():
+        if mapped == code:
+            return state
+    return PASS_STATE_HARD_FAILURE
+
+
+def _resolve_hub_holds(
+    *,
+    snapshot_path: Path | None = None,
+    guards: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
     token = hub_fleet_token_for_holds()
     return resolve_hub_holds_policy(
         mode=os.environ.get("MERGE_SHEPHERD_HUB_HOLDS", "required"),
         dashboard_url=os.environ.get("RUNNER_DASHBOARD_URL", ""),
         token=token,
         fetch_holds=_fetch_hub_holds,
+        snapshot_path=snapshot_path,
+        guards=guards,
+        duplicate_guard=_HOLDS_READ_LIMITER,
     )
 
 
@@ -1003,19 +1185,52 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="force dry run (no arming)")
     parser.add_argument("--json", action="store_true", help="print JSON summary to stdout")
     parser.add_argument("--scan-history", type=Path, help="restore and update per-repo scan timestamps")
+    parser.add_argument("--holds-snapshot", type=Path, help="path to persist and read last good hub holds snapshot")
     args = parser.parse_args(argv)
     _scan_budget.validate_budget_env_overrides()
     start = time.monotonic()
-    budget = ScanBudget(start + SCAN_TIMEOUT_SEC)
+    deadlines = pass_deadlines(start)
+    budget = ScanBudget(deadlines.scan, pass_deadline=deadlines.budget)
     history = _read_scan_history(args.scan_history)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    live = resolve_live_arming(
+    holds_mode = os.environ.get("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    live_requested = resolve_live_arming(
         merge_shepherd_live=os.environ.get("MERGE_SHEPHERD_LIVE", ""),
         input_dry_run=os.environ.get("INPUT_DRY_RUN", ""),
         cli_dry_run=bool(args.dry_run),
         github_event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
     )
+    # Live execution needs the fail-closed hold read: a pass running without holds
+    # (tolerant, or a disabled alias) may plan, but must never arm or disarm (#5205).
+    live = live_requested and holds_mode_allows_live(holds_mode)
+
+    run_age_stamp = resolve_run_created_at()
+    run_age = judge_run_age_clock(enqueued_at=run_age_stamp.stamp, now=observed_at())
+    guards: list[dict[str, Any]] = [run_age.to_guard()]
+    if live_requested and not live:
+        log.warning("Merge shepherd live arming needs the required holds mode; running dry-run only")
+        guards.append(guard_record("live_gate", "dry_run_only", detail="holds_mode_not_required"))
+    if not run_age.eligible:
+        # Unknown or nonsensical time is never "probably fine": the pass does not start,
+        # and the exit code says which gate closed (#5205).
+        log.warning(
+            "Merge shepherd not eligible to run (%s: %s); starting no work",
+            run_age.status,
+            run_age.reason,
+        )
+        payload = run_age_blocked_payload(
+            live=live,
+            verdict=run_age,
+            source=run_age_stamp.source,
+            unknown_reason=run_age_stamp.unknown_reason,
+            last_complete_passes=history,
+            now=observed_at(),
+        )
+        _write_step_summary(payload)
+        if args.json:
+            print(json.dumps(payload, indent=2, sort_keys=True))
+        return RUN_AGE_EXIT_CODES.get(run_age.status, EXIT_HARD_FAILURE)
 
     def _hold_reason(repo: str, pr: int) -> str:
         try:
@@ -1041,27 +1256,51 @@ def main(argv: Sequence[str] | None = None) -> int:
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
         now=observed_at,
         isa18_observer=_isa18_observer,
+        # The same adapter that enforces the scan deadline reads the pass deadline.
+        pass_budget=budget,
     )
-    holds, hold_error = _resolve_hub_holds()
+    env_snapshot = os.environ.get("MERGE_SHEPHERD_HOLDS_SNAPSHOT", "").strip()
+    holds_snapshot_path: Path | None = (
+        args.holds_snapshot
+        if args.holds_snapshot is not None
+        else (
+            Path(env_snapshot)
+            if env_snapshot
+            else (args.scan_history.with_name(".merge-shepherd-holds-snapshot.json") if args.scan_history else None)
+        )
+    )
+    holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path, guards=guards)
     if hold_error:
+        # The receipt is the read's own guard stream (clock verdict, every attempt, one
+        # terminal hold verdict) plus the actions record: never reassembled here (#5205).
         payload = holds_gate_failed_payload(
-            live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
+            live=live,
+            reason=hold_error,
+            guards=guards,
+            last_complete_passes=history,
+            now=observed_at(),
         )
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
-        return 1
+        if hold_error.startswith(f"{HOLDS_STALE_STATUS}:"):
+            return EXIT_PARTIAL_COVERAGE
+        return EXIT_HARD_FAILURE
     summary = run_merge_shepherd_pass(
         config=config,
         fetch_graphql=budget.fetch,
         holds=holds,
     )
-    summary.hold_read = hold_read_snapshot(None, checked_at=utc_stamp(observed_at()))
+    summary.hold_read = hold_read_snapshot(
+        hold_error or holds_read_reason(guards),
+        checked_at=utc_stamp(observed_at()),
+        state=holds_read_state(guards),
+    )
     _save_scan_history(args.scan_history, {**history, **summary.completed_scans})
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []
 
-    action_runner = partial(_run_guard_command, deadline=start + PASS_TIMEOUT_SEC)
+    action_runner = partial(_run_guard_command, deadline=deadlines.action)
 
     if live:
         for row in summary.disarmed:
@@ -1146,9 +1385,32 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     payload = summary_to_json(summary, last_complete_passes=history, now=observed_at())
     payload["live"] = live
+    payload["run_age"] = {
+        "status": run_age.status,
+        "eligible": run_age.eligible,
+        "minutes": None if run_age.age_minutes is None else round(run_age.age_minutes, 2),
+        "threshold_minutes": RUN_AGE_MAX_MINUTES,
+        "at_boundary": run_age.at_boundary,
+        "source": run_age_stamp.source,
+        "unknown_reason": run_age_stamp.unknown_reason,
+        # Nothing was measured when the clock is unknown, so no bound is claimed.
+        "queue_wait_is_upper_bound": run_age.age_minutes is not None,
+    }
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
     payload["admission_stall"] = alert
+    actions_taken = len(executed) + len(executed_disarms)
+    guards.append(
+        guard_record(
+            "actions",
+            "zero" if actions_taken == 0 else "taken",
+            armed=len(executed),
+            disarmed=len(executed_disarms),
+            planned_armed=len(summary.armed),
+            planned_disarmed=len(summary.disarmed),
+        )
+    )
+    payload["guards"] = guards
     _write_step_summary(payload)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

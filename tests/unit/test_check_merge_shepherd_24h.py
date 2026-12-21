@@ -37,10 +37,12 @@ def partial_log() -> str:
 
 
 def _run(run_id: int, log: str | None) -> chk.RunAssessment:
+    text = log or ""
     return chk.RunAssessment(
         run_id=run_id,
         created_at="2026-12-18T00:00:00Z",
-        scan_complete=chk.parse_scan_ledger(log) if log is not None else {},
+        scan_complete=chk.parse_scan_ledger(text),
+        refusal=chk.parse_refusal(text),
     )
 
 
@@ -101,3 +103,36 @@ def test_main_passes_with_complete_fixture_runner(complete_log: str, monkeypatch
     )
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: complete_log)
     assert chk.main(["--now", runs]) == 0
+
+
+def _refusal_log(status: str) -> str:
+    payload = {
+        "status": status,
+        "guards": [
+            {"guard": "run_age_clock", "status": status, "detail": "stamp_ahead_of_clock:3.0m"},
+            {"guard": "holds_read", "status": "ok"},
+        ],
+    }
+    return "noise line\n```json\n" + json.dumps(payload, indent=2, sort_keys=True) + "\n```\n"
+
+
+def test_parse_refusal_names_only_a_run_age_refusal() -> None:
+    for status in sorted(chk.REFUSAL_STATUSES):
+        assert chk.parse_refusal(_refusal_log(status)) == status
+    assert chk.parse_refusal(_ledger_log(upstream_complete=True)) == ""
+    assert chk.parse_refusal("") == ""
+
+
+@pytest.mark.parametrize("status", sorted(chk.REFUSAL_STATUSES))
+def test_a_refused_run_is_its_own_state_not_success_and_not_partial_coverage(status: str) -> None:
+    verdict = chk.evaluate_runs([_run(7, _refusal_log(status))])
+    assert verdict.ok is False
+    assert any(status in failure and "refused before scanning" in failure for failure in verdict.failures)
+    assert not any("scan_complete" in failure for failure in verdict.failures)
+
+
+def test_refusal_vocabulary_matches_the_pass_exit_codes() -> None:
+    import merge_shepherd_pass as msp
+
+    assert chk.REFUSAL_STATUSES == frozenset(msp.RUN_AGE_EXIT_CODES)
+    assert msp.pass_state_for_exit_code(msp.EXIT_CLOCK_FUTURE) == "clock_future"

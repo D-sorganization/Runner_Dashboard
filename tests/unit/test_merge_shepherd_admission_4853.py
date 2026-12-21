@@ -55,11 +55,17 @@ def _install(
     queue_depth: int = 0,
     live: bool = True,
 ) -> None:
-    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "off")
+    # Live execution is limited to the required holds mode (#5205), so this
+    # admission test runs there and stubs the hub read it does not exercise.
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true" if live else "false")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("MERGE_SHEPHERD_ADMISSION_STATE", str(tmp_path / "admission-state.json"))
     monkeypatch.setenv("MERGE_SHEPHERD_OBSERVED_AT", _T0.isoformat())
+    # Eligibility needs a trusted clock (#5205); anchor it to the same sweep clock so a
+    # test that advances OBSERVED_AT forward still reads as a young run.
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", (_T0 - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
     monkeypatch.delenv("RUNNER_TOOL_CACHE", raising=False)
 
     def fetch(_owner: str, name: str, **_kwargs: object) -> dict:
@@ -94,7 +100,10 @@ def _install(
 
 
 def _at(monkeypatch: pytest.MonkeyPatch, minutes: int) -> None:
-    monkeypatch.setenv("MERGE_SHEPHERD_OBSERVED_AT", (_T0 + timedelta(minutes=minutes)).isoformat())
+    moment = _T0 + timedelta(minutes=minutes)
+    monkeypatch.setenv("MERGE_SHEPHERD_OBSERVED_AT", moment.isoformat())
+    # The run clock advances with the sweep clock, so each sweep is a young run (#5205).
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", (moment - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ"))
 
 
 @pytest.fixture

@@ -557,7 +557,7 @@ def test_main_validates_budget_env_overrides_before_scanning_any_repo(
 
     monkeypatch.setenv("MERGE_SHEPHERD_SCAN_MAX_PAGES", "not-an-int")
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", fail_if_called)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
     with pytest.raises(ValueError, match="MERGE_SHEPHERD_SCAN_MAX_PAGES"):
