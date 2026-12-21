@@ -6,8 +6,10 @@ name: PR Body Lint
 # startup failure). pull_request_target is also restricted by this public repo's
 # Actions policy, so this uses the plain `pull_request` event: read-only token, no
 # secrets, no PR-head checkout. The trusted BASE commit supplies the lint scripts;
-# the PR title/body/labels are read as data from the event payload via `env:` and
-# never executed. merge_group never triggers this workflow (no PR body to lint).
+# the PR title/body/labels/author are read inside the step from the runner's own
+# event payload (`GITHUB_EVENT_PATH`) and never exported as step-level `env:`
+# values, because Actions echoes those into the run log preamble. merge_group
+# never triggers this workflow (no PR body to lint).
 #
 # Policy semantics (#5203 review):
 # - Advisory, never a gate: `pull_request` runs this file from the PR's own
@@ -74,10 +76,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          PR_BODY_JSON: ${{ toJSON(github.event.pull_request.body || '') }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         shell: bash
         run: |
           set -euo pipefail
@@ -88,16 +87,14 @@ jobs:
           python -m shared_scripts.pr_closing_ref | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report closes-link check (feat/fix PRs)
         env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
-          PR_BODY: ${{ github.event.pull_request.body }}
-          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
-          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         shell: bash
         run: |
           set -euo pipefail
-          if ! grep -q -e '--labels-json' scripts/check_pr_closes_link.py; then
-            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          python -m scripts.check_pr_closes_link --report-only --pr-number "$PR_NUMBER" --title "$PR_TITLE" --body "$PR_BODY" --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR" | tee -a "$GITHUB_STEP_SUMMARY"
+          for flag in --report-only --pr-number --event-path; do
+            if ! grep -q -e "$flag" scripts/check_pr_closes_link.py; then
+              echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent flag=${flag} (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          python -m scripts.check_pr_closes_link --report-only --pr-number "$PR_NUMBER" --event-path "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_STEP_SUMMARY"

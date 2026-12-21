@@ -70,10 +70,134 @@ def test_main_warns_but_exits_zero_on_malformed_body(monkeypatch: pytest.MonkeyP
     assert "::warning::" in out
 
 
-def test_main_rejects_malformed_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_main_malformed_envelope_emits_error_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A malformed envelope is a typed ERROR state, not an exception and not a warning.
+
+    The emission layer is the contract: a caller must read ``outcome=error`` with
+    a fixed code and the stable PR identifier, exactly like any other tool
+    failure, so a broken payload cannot be mistaken for a policy warning.
+    """
     _env(monkeypatch, "x", "{not json")
-    with pytest.raises(ValueError):
-        ref.main()
+    assert ref.main() == 2
+    out = capsys.readouterr().out
+    assert "::error::check=closing_ref pr=9 outcome=error code=malformed_envelope" in out
+    assert "::warning::" not in out
+
+
+def test_main_lookup_failure_emits_error_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed GitHub lookup is unavailable tooling, distinct from a policy warning."""
+    _env(monkeypatch, "Closes #12")
+
+    class _Failed:
+        returncode = 1
+        stdout = ""
+        stderr = "HTTP 500: server error"
+
+    monkeypatch.setattr(ref.subprocess, "run", lambda *args, **kwargs: _Failed())
+    assert ref.main() == 2
+    out = capsys.readouterr().out
+    assert "::error::check=closing_ref pr=9 outcome=error code=lookup_failed" in out
+    assert "::warning::" not in out
+
+
+def test_main_github_verification_failure_emits_error_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failed closing-reference verification is an error state, not a warning."""
+
+    class _Done:
+        def __init__(self, returncode: int, stdout: str, stderr: str = "") -> None:
+            self.returncode = returncode
+            self.stdout = stdout
+            self.stderr = stderr
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> _Done:
+        if "graphql" in cmd:
+            return _Done(1, "", "graphql unavailable")
+        return _Done(0, json.dumps({"state": "OPEN"}))
+
+    monkeypatch.setattr(ref.subprocess, "run", _fake_run)
+    _env(monkeypatch, "Closes #12")
+    assert ref.main() == 2
+    out = capsys.readouterr().out
+    assert "::error::check=closing_ref pr=9 outcome=error code=github_verification_failed" in out
+    assert "::warning::" not in out
+
+
+def test_main_reads_metadata_from_the_event_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The workflow binds PR metadata from GITHUB_EVENT_PATH, never from logged env values."""
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps(
+            {
+                "pull_request": {
+                    "number": 9,
+                    "body": "no closing reference",
+                    "labels": [{"name": "triage"}],
+                    "user": {"login": "someone"},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    for key in ("PR_BODY_JSON", "PR_LABELS_JSON", "PR_AUTHOR"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    assert ref.main() == 0
+    out = capsys.readouterr().out
+    assert "check=closing_ref pr=9 outcome=warning code=single_closing_ref_required" in out
+
+
+def test_main_malformed_event_payload_emits_error_state(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    event = tmp_path / "event.json"
+    event.write_text("{not json", encoding="utf-8")
+    monkeypatch.delenv("PR_BODY_JSON", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("PR_NUMBER", "9")
+    assert ref.main() == 2
+    assert "outcome=error code=malformed_envelope" in capsys.readouterr().out
+
+
+def _event_file(tmp_path, payload: dict) -> str:
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    return str(event)
+
+
+def test_closes_link_event_path_supplies_metadata(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _event_file(
+        tmp_path,
+        {"pull_request": {"number": 7, "title": "feat: x", "body": "no link", "labels": [], "user": {"login": "u"}}},
+    )
+    assert closes.main(["--event-path", path, "--pr-number", "7", "--report-only"]) == 0
+    out = capsys.readouterr().out
+    assert "::warning::closes-link pr=7 outcome=warning reason=missing_link_no_waiver" in out
+
+
+def test_closes_link_event_path_with_metadata_flags_is_a_contract_error(
+    tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = _event_file(tmp_path, {"pull_request": {"title": "feat: x"}})
+    assert closes.main(["--event-path", path, "--title", "feat: x", "--pr-number", "7"]) == 2
+    err = capsys.readouterr().err
+    assert "outcome=error kind=event_path_conflicts_with_flags" in err
+
+
+def test_closes_link_malformed_event_payload_is_an_error(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:
+    event = tmp_path / "event.json"
+    event.write_text("{not json", encoding="utf-8")
+    assert closes.main(["--event-path", str(event), "--pr-number", "7"]) == 2
+    assert "outcome=error kind=event_payload_invalid" in capsys.readouterr().err
 
 
 def _closes(*argv: str) -> int:

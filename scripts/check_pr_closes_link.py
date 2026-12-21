@@ -238,26 +238,57 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--labels-json", default=None, help="JSON list of label names (workflow env input)")
     parser.add_argument("--author", default=None)
     parser.add_argument("--event-name", default=None)
+    parser.add_argument(
+        "--event-path",
+        default=None,
+        help="GitHub event payload JSON file (event-bound workflow input; exclusive with metadata flags)",
+    )
     parser.add_argument("--pr-number", type=int, default=None, help="stable identifier for log lines")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args(argv)
 
     ident = f"pr={args.pr_number}" if args.pr_number is not None else "pr=unknown"
+    title = args.title
     body = args.body
-    if args.body_file is not None:
-        with open(args.body_file, encoding="utf-8") as handle:
-            body = handle.read()
     labels = list(args.label)
-    if args.labels_json is not None:
+    author = args.author
+    if args.event_path is not None:
+        # The event payload is the workflow's input path: it keeps contributor
+        # text out of the step-level `env:` block that Actions echoes into the
+        # run log. Mixing sources would make the checked values ambiguous.
+        if (
+            args.title
+            or args.body
+            or args.body_file is not None
+            or args.label
+            or args.labels_json is not None
+            or args.author is not None
+        ):
+            return _error(ident, "event_path_conflicts_with_flags")
         try:
-            parsed = json.loads(args.labels_json)
-        except json.JSONDecodeError:
-            return _error(ident, "labels_json_invalid")
-        if not isinstance(parsed, list):
-            return _error(ident, "labels_json_shape")
-        labels.extend(parsed)
+            with open(args.event_path, encoding="utf-8") as handle:
+                event = json.load(handle)
+            payload = event["pull_request"]
+            title = payload.get("title") or ""
+            body = payload.get("body") or ""
+            labels = [label["name"] for label in payload.get("labels") or []]
+            author = (payload.get("user") or {}).get("login")
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            return _error(ident, "event_payload_invalid")
+    else:
+        if args.body_file is not None:
+            with open(args.body_file, encoding="utf-8") as handle:
+                body = handle.read()
+        if args.labels_json is not None:
+            try:
+                parsed = json.loads(args.labels_json)
+            except json.JSONDecodeError:
+                return _error(ident, "labels_json_invalid")
+            if not isinstance(parsed, list):
+                return _error(ident, "labels_json_shape")
+            labels.extend(parsed)
     try:
-        verdict = evaluate_pr_closes_link(args.title, body, labels, args.author, args.event_name)
+        verdict = evaluate_pr_closes_link(title, body, labels, author, args.event_name)
     except TypeError as exc:
         return _error(ident, f"contract:{exc}")
     try:

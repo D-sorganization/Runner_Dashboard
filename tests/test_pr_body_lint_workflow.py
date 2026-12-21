@@ -114,8 +114,49 @@ def test_absent_prerequisite_reports_skipped_not_warning() -> None:
             assert "::warning::" not in line, f"{part}: a skip is not a warning"
 
 
-def test_pr_metadata_reaches_scripts_through_env_not_shell_interpolation() -> None:
+def test_pr_metadata_is_bound_from_the_event_payload_not_shell_interpolation() -> None:
     assert all("github.event.pull_request" not in str(step.get("run", "")) for step in _steps())
+    commands = "\n".join(str(step.get("run", "")) for step in _steps())
+    assert "GITHUB_EVENT_PATH" in commands  # event-bound read, not an exported payload
+
+
+PR_PAYLOAD_ENV_KEYS = frozenset({"PR_TITLE", "PR_BODY", "PR_BODY_JSON", "PR_LABELS_JSON", "PR_AUTHOR"})
+
+
+def test_steps_never_export_pr_payload_into_the_log_preamble() -> None:
+    """Actions echoes every step-level ``env:`` into the run log preamble (#5203 review).
+
+    PR title/body/author therefore must never be env values: the scripts read
+    them from ``GITHUB_EVENT_PATH``, which the runner already provides. A
+    redaction claim asserted only in a unit test cannot fix a workflow leak, so
+    this pins the workflow itself.
+    """
+    for step in _steps():
+        env = step.get("env") or {}
+        leaked = set(env) & PR_PAYLOAD_ENV_KEYS
+        assert not leaked, f"{step.get('name')}: payload exported to the log preamble: {sorted(leaked)}"
+        for value in env.values():
+            assert "pull_request.body" not in str(value)
+            assert "pull_request.title" not in str(value)
+            assert "pull_request.user" not in str(value)
+
+
+_PROBE_FLAG = re.compile(r"--[a-z][a-z-]+")
+
+
+def test_closes_link_probe_covers_every_flag_it_passes() -> None:
+    """The base-compatibility probe must check every flag the step actually passes.
+
+    The checkout is the trusted base commit, so a flag the base script lacks
+    would abort the step with an argparse error instead of the documented skip.
+    """
+    run = str(_step("closes-link")["run"])
+    command = next(line for line in run.splitlines() if "python -m scripts.check_pr_closes_link" in line)
+    passed = set(_PROBE_FLAG.findall(command))
+    probe = "\n".join(line for line in run.splitlines() if "grep -q" in line or "for flag in" in line)
+    probed = set(_PROBE_FLAG.findall(probe))
+    assert passed, f"no flags found in: {command}"
+    assert passed <= probed, f"flags passed but not probed: {sorted(passed - probed)}"
 
 
 def test_pr_body_lint_does_not_trigger_on_merge_group() -> None:
