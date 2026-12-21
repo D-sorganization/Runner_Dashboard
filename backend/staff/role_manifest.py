@@ -24,8 +24,8 @@ REQUIRED_HOLD_GUARDS: frozenset[str] = frozenset(
     {"C3", "sidekick-packaging", "assessment-board-gate", "rd-deploy-hold-2657"}
 )
 MAX_BUDGET_CAP_USD = 50.0
-_ROLE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,48}$")
-_CRON_TOKEN_RE = re.compile(r"^[A-Za-z0-9*,/\-]+$")
+_ROLE_ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,48}\Z")
+_CRON_TOKEN_RE = re.compile(r"^[A-Za-z0-9*,/\-]+\Z")
 
 _REQUIRED_KEYS = frozenset(
     {
@@ -62,6 +62,16 @@ class Sensitivity(StrEnum):
     SENSITIVE = "SENSITIVE"
 
 
+def _finite_float(name: str, value: int | float) -> float:
+    try:
+        converted = float(value)
+    except OverflowError as exc:
+        raise RoleManifestError(f"{name} must be a finite number") from exc
+    if not math.isfinite(converted):
+        raise RoleManifestError(f"{name} must be finite")
+    return converted
+
+
 def _require_str_tuple(name: str, value: object) -> tuple[str, ...]:
     if isinstance(value, (str, bytes)) or not isinstance(value, (tuple, list)):
         raise RoleManifestError(f"{name} must be a tuple of strings")
@@ -92,9 +102,8 @@ def _validate_fields(m: RoleManifest) -> None:
     allowed_tools = _require_str_tuple("allowed_tools", m.allowed_tools)
     if isinstance(m.budget_cap_usd, bool) or not isinstance(m.budget_cap_usd, (int, float)):
         raise RoleManifestError("budget_cap_usd must be a finite number")
-    if not math.isfinite(float(m.budget_cap_usd)):
-        raise RoleManifestError("budget_cap_usd must be finite")
-    if not 0.0 <= float(m.budget_cap_usd) <= MAX_BUDGET_CAP_USD:
+    budget_usd = _finite_float("budget_cap_usd", m.budget_cap_usd)
+    if not 0.0 <= budget_usd <= MAX_BUDGET_CAP_USD:
         raise RoleManifestError("budget_cap_usd must be within [0.0, 50.0]")
     if isinstance(m.budget_cap_calls_per_hour, bool) or not isinstance(m.budget_cap_calls_per_hour, int):
         raise RoleManifestError("budget_cap_calls_per_hour must be a strict int")
@@ -204,13 +213,18 @@ def select_routed_provider(
         raise RoleManifestError("calls_last_hour must be a strict int")
     if calls_last_hour < 0:
         raise RoleManifestError("calls_last_hour must be >= 0")
+    if isinstance(unhealthy_providers, (str, bytes)) or not isinstance(unhealthy_providers, AbstractSet):
+        raise RoleManifestError("unhealthy_providers must be a set of strings")
+    if any(not isinstance(p, str) for p in unhealthy_providers):
+        raise RoleManifestError("unhealthy_providers must contain only strings")
     if isinstance(spend_usd_today, bool) or not isinstance(spend_usd_today, (int, float)):
         raise RoleManifestError("spend_usd_today must be a finite number")
-    if not math.isfinite(float(spend_usd_today)) or float(spend_usd_today) < 0.0:
+    spend_usd = _finite_float("spend_usd_today", spend_usd_today)
+    if spend_usd < 0.0:
         raise RoleManifestError("spend_usd_today must be finite and >= 0")
     if calls_last_hour >= manifest.budget_cap_calls_per_hour:
         raise BudgetThrottleError("hourly call cap reached")
-    if float(spend_usd_today) > manifest.budget_cap_usd:
+    if spend_usd > manifest.budget_cap_usd:
         raise BudgetThrottleError("USD budget cap exceeded (zero-paygo when cap is 0.0)")
     unhealthy = set(unhealthy_providers)
     for provider in manifest.failover_chain:

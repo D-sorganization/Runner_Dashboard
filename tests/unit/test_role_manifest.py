@@ -169,6 +169,59 @@ def test_forged_direct_construction_is_revalidated() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "bad_unhealthy", ["codex-cli", b"codex-cli", None, 5, ["codex-cli"], ("codex-cli",), {"codex-cli", 5}, {5}]
+)
+def test_unhealthy_providers_fail_closed_on_malformed_precondition(bad_unhealthy: object) -> None:
+    manifest = parse_role_manifest(_valid_yaml())
+    with pytest.raises(RoleManifestError):
+        select_routed_provider(manifest, unhealthy_providers=bad_unhealthy, calls_last_hour=1, spend_usd_today=0.0)  # type: ignore[arg-type]
+
+
+def test_huge_int_budget_and_spend_raise_role_manifest_error_not_overflow() -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml(budget_cap_usd="1" + "0" * 400))
+    manifest = parse_role_manifest(_valid_yaml())
+    with pytest.raises(RoleManifestError):
+        select_routed_provider(manifest, unhealthy_providers=set(), calls_last_hour=1, spend_usd_today=10**400)  # type: ignore[arg-type]
+    with pytest.raises(RoleManifestError):
+        RoleManifest(
+            role_id="pm-upstreamdrift",
+            scope=("D-sorganization/UpstreamDrift",),
+            cron="15 * * * *",
+            reports_to="barb",
+            failover_chain=("codex-cli",),
+            allowed_tools=("gh_read",),
+            budget_cap_usd=10**400,
+            budget_cap_calls_per_hour=12,
+            sensitivity=rm.Sensitivity.INTERNAL,
+            privacy_gate_approved=False,
+            hold_guards=REQUIRED_HOLD_GUARDS,
+        )
+
+
+def test_role_id_trailing_newline_rejected_quoted_and_block_scalar() -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml(role_id='"pm-upstreamdrift\\n"'))
+    block = _valid_yaml().replace("role_id: pm-upstreamdrift", "role_id: |\n  pm-upstreamdrift")
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(block)
+    with pytest.raises(RoleManifestError):
+        RoleManifest(
+            role_id="pm-upstreamdrift\n",
+            scope=("D-sorganization/UpstreamDrift",),
+            cron="15 * * * *",
+            reports_to="barb",
+            failover_chain=("codex-cli",),
+            allowed_tools=("gh_read",),
+            budget_cap_usd=0.0,
+            budget_cap_calls_per_hour=12,
+            sensitivity=rm.Sensitivity.INTERNAL,
+            privacy_gate_approved=False,
+            hold_guards=REQUIRED_HOLD_GUARDS,
+        )
+
+
 def test_hold_guards_must_preserve_all_standing_holds_and_module_is_assert_free() -> None:
     with pytest.raises(RoleManifestError):
         parse_role_manifest(_valid_yaml(hold_guards='["C3", "sidekick-packaging", "assessment-board-gate"]'))
