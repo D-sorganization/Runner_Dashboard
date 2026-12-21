@@ -34,10 +34,13 @@ jobs:
   lint:
     name: PR Body Lint
     # merge_group is guarded off explicitly; fork PRs are skipped (as the reusable
-    # caller did) so the fleet runner never serves fork code.
+    # caller did) so the fleet runner never serves fork code. The canonical fleet
+    # fork guard (scripts/fork_pr_runner_guard.py SAME_REPO_GUARD) stays the first
+    # top-level conjunct: a bare same-repo comparison alone is rejected there.
     if: >-
-      github.event_name != 'merge_group' &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      (!github.event.pull_request ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.event_name != 'merge_group'
     runs-on: d-sorg-fleet
     timeout-minutes: 5
     steps:
