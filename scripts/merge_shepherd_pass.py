@@ -117,18 +117,20 @@ CONSECUTIVE_CUTS_MARKER = "consecutive_cuts"
 #: :data:`EXIT_ADMISSION_STALL`.
 #:
 #: The two pre-work gates run before any repo is read and never report success:
-#: :data:`EXIT_QUEUE_STALE` when the measured clock says this run waited too long, and
-#: :data:`EXIT_CLOCK_UNAVAILABLE` when the clock is unknown or nonsensical. They are
-#: distinct from each other and from the holds gate (:data:`EXIT_PARTIAL_COVERAGE`
-#: when a fresh snapshot stood in, :data:`EXIT_HARD_FAILURE` when it did not), because
-#: a health consumer must be able to tell a stale queue from an unreadable clock from
-#: a failed hub read (#5205).
+#: :data:`EXIT_QUEUE_STALE` when the measured clock says this run waited too long,
+#: :data:`EXIT_CLOCK_UNAVAILABLE` when the clock could not be read at all, and
+#: :data:`EXIT_CLOCK_FUTURE` when the clock is ahead of now. They are distinct from
+#: each other and from the holds gate (:data:`EXIT_PARTIAL_COVERAGE` when a fresh
+#: snapshot stood in, :data:`EXIT_HARD_FAILURE` when it did not), because a health
+#: consumer must be able to tell a stale queue from an unreadable clock from a
+#: nonsensical one from a failed hub read (#5205).
 EXIT_OK = 0
 EXIT_HARD_FAILURE = 1
 EXIT_ADMISSION_STALL = 2
 EXIT_PARTIAL_COVERAGE = 3
 EXIT_QUEUE_STALE = 4
 EXIT_CLOCK_UNAVAILABLE = 5
+EXIT_CLOCK_FUTURE = 6
 
 #: Consecutive per-repo budget cuts within one pass before :meth:`ScanBudget.fetch`
 #: escalates. The pass keeps only in-memory cut state plus the scan-history file
@@ -1176,8 +1178,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
-        if run_age.status == RUN_AGE_CLOCK_UNKNOWN or run_age.status == RUN_AGE_CLOCK_FUTURE:
+        if run_age.status == RUN_AGE_CLOCK_UNKNOWN:
             return EXIT_CLOCK_UNAVAILABLE
+        if run_age.status == RUN_AGE_CLOCK_FUTURE:
+            return EXIT_CLOCK_FUTURE
         return EXIT_QUEUE_STALE
 
     def _hold_reason(repo: str, pr: int) -> str:

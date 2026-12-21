@@ -1533,7 +1533,9 @@ def test_main_refuses_a_future_dated_clock(monkeypatch: pytest.MonkeyPatch, tmp_
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("a future stamp is not fresh")),
     )
     rc = msp.main(["--repo-root", str(tmp_path), "--json"])
-    assert rc == msp.EXIT_CLOCK_UNAVAILABLE == 5
+    # A clock ahead of now is its own refusal, not a clamped "fresh" and not the
+    # unreadable-clock code: the two failures need different operator responses (#5205).
+    assert rc == msp.EXIT_CLOCK_FUTURE == 6
     payload = json.loads(capsys.readouterr().out)
     assert payload["status"] == "clock_future"
     assert payload["run_age"]["minutes"] is None
@@ -1564,3 +1566,85 @@ def test_completed_pass_records_an_eligible_clock_and_zero_actions(
     assert actions["status"] == "zero"
     assert actions["armed"] == 0
     assert actions["planned_armed"] == 1
+
+
+_BOUNDARY_NOW = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("stamp", "expected_status", "expected_code"),
+    [
+        (None, "clock_unknown", 5),
+        (_BOUNDARY_NOW + timedelta(minutes=5), "clock_future", 6),
+        (_BOUNDARY_NOW - timedelta(minutes=20), "queue_stale", 4),
+    ],
+    ids=["unknown", "future", "stale"],
+)
+def test_main_exit_code_names_the_refused_clock_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    stamp: datetime | None,
+    expected_status: str,
+    expected_code: int,
+) -> None:
+    """Every refusal state must be readable from the process status alone (#5205).
+
+    A caller that runs the command and inspects ``$?`` — the workflow step, a cron
+    wrapper — cannot see the JSON payload, so one shared "not eligible" code would let
+    an unknown clock, a future-dated clock and a measured stale queue pass for each
+    other. Each is its own state, so each has its own code.
+    """
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(
+        msp,
+        "resolve_run_created_at",
+        lambda: msp.RunAgeStamp(stamp, "env" if stamp is not None else "unknown", "" if stamp else "gh_api_empty"),
+    )
+    monkeypatch.setattr(msp, "observed_at", lambda: _BOUNDARY_NOW)
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("a refused clock must start no work")
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _must_not_run)
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", _must_not_run)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json"]) == expected_code
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == expected_status
+    assert payload["run_age"]["eligible"] is False
+    assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_the_boundary_codes_separate_unknown_future_stale_and_success() -> None:
+    """The four outcomes of a pass must not share a status code (#5205)."""
+    from coordination.merge_shepherd_pass import QUEUE_STALE_STATUS, RUN_AGE_CLOCK_FUTURE, RUN_AGE_CLOCK_UNKNOWN
+
+    import scripts.merge_shepherd_pass as msp
+
+    codes = {
+        "completed scan": msp.EXIT_OK,
+        RUN_AGE_CLOCK_UNKNOWN: msp.EXIT_CLOCK_UNAVAILABLE,
+        RUN_AGE_CLOCK_FUTURE: msp.EXIT_CLOCK_FUTURE,
+        QUEUE_STALE_STATUS: msp.EXIT_QUEUE_STALE,
+    }
+    assert set(codes) == {"completed scan", RUN_AGE_CLOCK_UNKNOWN, RUN_AGE_CLOCK_FUTURE, QUEUE_STALE_STATUS}
+    assert len(set(codes.values())) == len(codes)
+    assert codes["completed scan"] == 0
+    assert set(codes.values()) == {0, 4, 5, 6}
+
+
+def test_merge_shepherd_workflow_propagates_an_eligibility_refusal() -> None:
+    """The workflow must not turn a refusal into a green step (#5205)."""
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    step = next(entry for entry in workflow["jobs"]["shepherd"]["steps"] if entry.get("name") == "Merge shepherd pass")
+    assert "continue-on-error" not in step
+    script = str(step["run"])
+    assert "set -euo pipefail" in script
+    for swallow in ("|| true", "|| :", "exit 0", "set +e"):
+        assert swallow not in script
+    # The pass is the last command, so the step's status is the pass's status.
+    logical = [line.strip() for line in script.replace("\\\n", " ").splitlines() if line.strip()]
+    assert logical[0] == "set -euo pipefail"
+    assert logical[-1].startswith("python3 scripts/merge_shepherd_pass.py")
