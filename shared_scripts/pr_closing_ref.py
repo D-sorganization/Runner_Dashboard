@@ -10,8 +10,11 @@ as ``outcome=error`` and exits 2, never as a default. A lookup or verification f
 tooling unavailable, and a malformed envelope is a contract failure: both emit the same
 typed ``outcome=error`` state (never a policy ``warning``) with a fixed code and only the
 PR number as identifier. PR metadata comes either from the explicit JSON env values or,
-in the workflow, from the runner's own ``GITHUB_EVENT_PATH`` payload. Validation rules
-are unchanged.
+in the workflow, from the runner's own ``GITHUB_EVENT_PATH`` payload; either way the
+number and repository are bound once, in one validated envelope, and every consumer
+reads them from it. ``CONTRACT_VERSION`` is the capability the workflow's trusted-base
+checkout probe compares before running this module at all. Validation rules are
+unchanged.
 """
 
 from __future__ import annotations
@@ -31,6 +34,16 @@ CLOSING_REF = re.compile(
 CLOSING_KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b", re.I)
 ALLOWED_CROSS_REPO = {"D-sorganization/Tools_Private": "D-sorganization/Tools"}
 BOT_AUTHORS = {"dependabot[bot]", "github-actions[bot]"}
+
+# The capability the workflow's trusted-base probe compares: the base checkout must
+# declare this exact version, or the step skips (unversioned) or errors (mismatch).
+# Bump it whenever the emission/input contract below changes incompatibly.
+CONTRACT_VERSION = 1
+CONTRACT_VERSION_FLAG = "--contract-version"
+
+# Bounded so a hung `gh` call cannot block the caller; utf-8 so a non-ASCII payload
+# is decoded the same regardless of the runner's locale.
+GITHUB_TIMEOUT_SECONDS = 30
 
 # One fixed code per situation (#5203). The emission layer only ever logs these
 # tokens plus numeric ids, so contributor-derived message text never reaches logs.
@@ -61,6 +74,26 @@ class ValidationResult:
     message: str
     retry: bool = False
     code: str = ""
+
+
+@dataclass(frozen=True)
+class Envelope:
+    """One validated source of PR metadata, read identically by every consumer."""
+
+    repo: str
+    number: int
+    body: str
+    labels: tuple[str, ...]
+    author: str
+
+
+class EnvelopeError(ValueError):
+    """A malformed or self-inconsistent event envelope, carrying a fixed emission code."""
+
+    def __init__(self, code: str, ident: str = "") -> None:
+        super().__init__(code)
+        self.code = code
+        self.ident = ident
 
 
 Lookup = Callable[[str, int], dict[str, str] | None]
@@ -98,6 +131,8 @@ def _gh_api_json(args: Sequence[str]) -> dict[str, object] | None:
         ["gh", "api", *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        timeout=GITHUB_TIMEOUT_SECONDS,
         check=False,
     )
     stdout = result.stdout or ""
@@ -197,82 +232,144 @@ def _env_pr_ident() -> str:
     return value if value.isdecimal() and int(value) > 0 else "unknown"
 
 
-def _positive_int(value: object) -> int:
+def _positive_int(value: object, ident: str = "") -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError("pull request number must be a positive integer")
+        raise EnvelopeError("malformed_envelope", ident)
     return value
 
 
-def _event_pull_request() -> dict[str, object]:
-    """Load the ``pull_request`` object from the runner's event payload file."""
+def _repo_name(value: object, ident: str = "") -> str:
+    """Validate one ``Owner/Repo`` string."""
+    if not isinstance(value, str):
+        raise EnvelopeError("malformed_envelope", ident)
+    owner, _, name = value.partition("/")
+    if not owner or not name or "/" in name:
+        raise EnvelopeError("malformed_envelope", ident)
+    return value
+
+
+def _sub_mapping(container: dict[str, object], key: str, ident: str) -> dict[str, object] | None:
+    value = container.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise EnvelopeError("malformed_envelope", ident)
+    return value
+
+
+def _bound_repo(candidates: Sequence[tuple[str, object]], ident: str) -> str:
+    """Require every present repository source to name the same ``Owner/Repo``.
+
+    The repository is bound once, from the same envelope as the PR number, instead
+    of each call site reading its own source (env or payload). Sources that
+    disagree are a contract failure, never silently resolved by precedence.
+    """
+    names = {_source: _repo_name(value, ident) for _source, value in candidates if value is not None}
+    if not names:
+        raise EnvelopeError("malformed_envelope", ident)
+    if len(set(names.values())) != 1:
+        raise EnvelopeError("envelope_mismatch", ident)
+    return next(iter(names.values()))
+
+
+def _event_payload() -> dict[str, object]:
+    """Load the runner's event payload file as one object."""
     event_path = os.environ.get("GITHUB_EVENT_PATH", "")
     if not event_path:
-        raise ValueError("GITHUB_EVENT_PATH is required when PR_BODY_JSON is absent")
+        raise EnvelopeError("malformed_envelope", _env_pr_ident())
     try:
         with open(event_path, encoding="utf-8") as handle:
             event = json.load(handle)
     except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError("event payload is unreadable") from exc
-    pull_request = event.get("pull_request") if isinstance(event, dict) else None
+        raise EnvelopeError("malformed_envelope", _env_pr_ident()) from exc
+    if not isinstance(event, dict):
+        raise EnvelopeError("malformed_envelope", _env_pr_ident())
+    return event
+
+
+def _envelope_from_event(event: dict[str, object]) -> Envelope:
+    """Validate the ``pull_request`` payload against the env values the workflow also sets."""
+    pull_request = event.get("pull_request")
     if not isinstance(pull_request, dict):
-        raise ValueError("event payload has no pull_request object")
-    return pull_request
+        raise EnvelopeError("malformed_envelope", _env_pr_ident())
+    number = _positive_int(pull_request.get("number"))
+    ident = str(number)
+    env_number = os.environ.get("PR_NUMBER", "")
+    if env_number and (not env_number.isdecimal() or int(env_number) != number):
+        # A number from one source and a payload from another is exactly the
+        # mismatch that made the old precedence order silently wrong.
+        raise EnvelopeError("envelope_mismatch", ident)
+    repository = _sub_mapping(event, "repository", ident)
+    base = _sub_mapping(pull_request, "base", ident)
+    base_repo = _sub_mapping(base, "repo", ident) if base is not None else None
+    repo = _bound_repo(
+        (
+            ("event.repository.full_name", repository.get("full_name") if repository is not None else None),
+            ("pull_request.base.repo.full_name", base_repo.get("full_name") if base_repo is not None else None),
+            ("GITHUB_REPOSITORY", os.environ.get("GITHUB_REPOSITORY") or None),
+        ),
+        ident,
+    )
+    body = pull_request.get("body")
+    if body is None:
+        body = ""
+    if not isinstance(body, str):
+        raise EnvelopeError("malformed_envelope", ident)
+    labels_value = pull_request.get("labels")
+    if labels_value is None:
+        labels_value = []
+    if not isinstance(labels_value, list):
+        raise EnvelopeError("malformed_envelope", ident)
+    labels: list[str] = []
+    for label in labels_value:
+        name = label.get("name") if isinstance(label, dict) else None
+        if not isinstance(name, str):
+            raise EnvelopeError("malformed_envelope", ident)
+        labels.append(name)
+    user = pull_request.get("user")
+    author = user.get("login") if isinstance(user, dict) else None
+    if not isinstance(author, str):
+        raise EnvelopeError("malformed_envelope", ident)
+    return Envelope(repo=repo, number=number, body=body, labels=tuple(labels), author=author)
 
 
-def _metadata() -> tuple[str, list[str], str, int]:
-    """Resolve (body, labels, author, number) from explicit JSON env or the event payload.
+def _envelope_from_env(body_json: str) -> Envelope:
+    """Validate the explicit JSON env values used by local callers and tests."""
+    labels_json = os.environ.get("PR_LABELS_JSON", "")
+    number_value = os.environ.get("PR_NUMBER", "")
+    repo_value = os.environ.get("GITHUB_REPOSITORY", "")
+    if not labels_json or not number_value.isdecimal() or not repo_value:
+        raise EnvelopeError("malformed_envelope", _env_pr_ident())
+    number = _positive_int(int(number_value), _env_pr_ident())
+    ident = str(number)
+    try:
+        body = json.loads(body_json)
+        labels = json.loads(labels_json)
+    except json.JSONDecodeError as exc:
+        raise EnvelopeError("malformed_envelope", ident) from exc
+    if not isinstance(body, str) or not isinstance(labels, list) or not all(isinstance(label, str) for label in labels):
+        raise EnvelopeError("malformed_envelope", ident)
+    return Envelope(
+        repo=_repo_name(repo_value, ident),
+        number=number,
+        body=body,
+        labels=tuple(labels),
+        author=os.environ.get("PR_AUTHOR", ""),
+    )
+
+
+def _envelope() -> Envelope:
+    """Resolve PR metadata from exactly one contract source: payload or explicit env.
 
     Two contract sources, never a mix: the explicit ``PR_BODY_JSON`` /
     ``PR_LABELS_JSON`` / ``PR_NUMBER`` values keep local and test callers
     working, while the workflow reads the payload the runner already has so no
-    contributor text ever becomes a logged ``env:`` value. Anything malformed
-    raises ``ValueError`` and is emitted as ``code=malformed_envelope``.
+    contributor text ever becomes a logged ``env:`` value.
     """
     body_json = os.environ.get("PR_BODY_JSON")
     if body_json is not None:
-        labels_json = os.environ.get("PR_LABELS_JSON", "")
-        number_value = os.environ.get("PR_NUMBER", "")
-        if not labels_json or not number_value:
-            raise ValueError("PR_BODY_JSON requires PR_LABELS_JSON and PR_NUMBER")
-        try:
-            body = json.loads(body_json)
-            labels = json.loads(labels_json)
-            number = int(number_value)
-        except (json.JSONDecodeError, TypeError, ValueError) as exc:
-            raise ValueError("pull request metadata is malformed") from exc
-        if (
-            not isinstance(body, str)
-            or not isinstance(labels, list)
-            or not all(isinstance(label, str) for label in labels)
-        ):
-            raise ValueError("pull request body and labels have invalid types")
-        return body, labels, os.environ.get("PR_AUTHOR", ""), _positive_int(number)
-
-    pull_request = _event_pull_request()
-    body = pull_request.get("body")
-    if body is None:
-        body = ""
-    labels = pull_request.get("labels")
-    if labels is None:
-        labels = []
-    user = pull_request.get("user")
-    raw_number = os.environ.get("PR_NUMBER") or pull_request.get("number")
-    if not isinstance(body, str) or not isinstance(labels, list) or not isinstance(user, dict):
-        raise ValueError("event pull_request has invalid field types")
-    author = user.get("login")
-    if not isinstance(author, str):
-        raise ValueError("event pull_request user has no login")
-    label_names: list[str] = []
-    for label in labels:
-        name = label.get("name") if isinstance(label, dict) else None
-        if not isinstance(name, str):
-            raise ValueError("event pull_request label is malformed")
-        label_names.append(name)
-    try:
-        number = _positive_int(int(raw_number) if isinstance(raw_number, str) else raw_number)
-    except (TypeError, ValueError) as exc:
-        raise ValueError("event pull_request has no number") from exc
-    return body, label_names, author, number
+        return _envelope_from_env(body_json)
+    return _envelope_from_event(_event_payload())
 
 
 def _verify_github_closing_ref(result: ValidationResult, *, body: str, repo: str, pr_number: int) -> ValidationResult:
@@ -289,7 +386,14 @@ def _verify_github_closing_ref(result: ValidationResult, *, body: str, repo: str
     )
     try:
         cmd = ["gh", "api", "graphql", "-f", f"query={query}", "-F", f"owner={owner}", "-F", f"repo={name}"]
-        response = subprocess.run([*cmd, "-F", f"number={pr_number}"], check=True, capture_output=True, text=True)
+        response = subprocess.run(
+            [*cmd, "-F", f"number={pr_number}"],
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=GITHUB_TIMEOUT_SECONDS,
+        )
         closes = json.loads(response.stdout)["data"]["repository"]["pullRequest"]
         expected = list(CLOSING_REF.finditer(body))[0]
         expected_repo = f"{expected.group('owner')}/{expected.group('repo')}" if expected.group("owner") else repo
@@ -313,36 +417,46 @@ def _verify_github_closing_ref(result: ValidationResult, *, body: str, repo: str
     return result
 
 
-def main() -> int:
-    """Validate pull request metadata: JSON-safe env values or the event payload."""
+def main(argv: Sequence[str] | None = None) -> int:
+    """Validate pull request metadata: JSON-safe env values or the event payload.
+
+    ``argv`` defaults to no arguments (not ``sys.argv``) so library/test callers
+    keep the old no-argument behaviour; the CLI entry point passes ``sys.argv[1:]``.
+    """
+    args = list(argv or ())
+    if args == [CONTRACT_VERSION_FLAG]:
+        _emit(str(CONTRACT_VERSION))
+        return 0
+    if args:
+        return _emit_error(_env_pr_ident(), "unexpected_arguments")
     try:
-        body, labels, author, pr_number = _metadata()
-    except ValueError:
-        return _emit_error(_env_pr_ident(), "malformed_envelope")
+        envelope = _envelope()
+    except EnvelopeError as exc:
+        return _emit_error(exc.ident or _env_pr_ident(), exc.code)
     try:
         result = validate_closing_reference(
-            body,
-            repo=os.environ.get("GITHUB_REPOSITORY", ""),
-            pr_number=pr_number,
-            labels=labels,
-            author=author,
+            envelope.body,
+            repo=envelope.repo,
+            pr_number=envelope.number,
+            labels=envelope.labels,
+            author=envelope.author,
         )
     except ValueError:
-        return _emit_error(str(pr_number), "malformed_envelope")
+        return _emit_error(str(envelope.number), "malformed_envelope")
     if result.valid and result.code == "target_open":
         result = _verify_github_closing_ref(
             result,
-            body=body,
-            repo=os.environ.get("GITHUB_REPOSITORY", ""),
-            pr_number=pr_number,
+            body=envelope.body,
+            repo=envelope.repo,
+            pr_number=envelope.number,
         )
     if result.code not in VALIDATION_CODES:
         # Design by Contract: an unknown situation is an error, never a default.
-        return _emit_error(str(pr_number), "unmapped_verdict")
+        return _emit_error(str(envelope.number), "unmapped_verdict")
     if result.code in ERROR_CODES:
-        return _emit_error(str(pr_number), result.code)
+        return _emit_error(str(envelope.number), result.code)
     outcome = "pass" if result.valid else "warning"
-    line = f"check=closing_ref pr={pr_number} outcome={outcome} code={result.code}"
+    line = f"check=closing_ref pr={envelope.number} outcome={outcome} code={result.code}"
     _emit(line)
     if result.retry or not result.valid:
         _emit("::warning::" + line)
@@ -350,4 +464,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

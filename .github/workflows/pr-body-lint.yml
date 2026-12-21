@@ -28,6 +28,12 @@ name: PR Body Lint
 #                      tooling, not a merge gate.
 # - Logs carry summaries and stable identifiers (check=, pr=, outcome=, code=);
 #   PR title/body/author text is never echoed into logs or the job summary.
+# - Trusted-base capability, not a flag grep (#5203): each step asks the base
+#   checkout for its CONTRACT_VERSION and compares it with LINT_CONTRACT_VERSION.
+#   A base that does not answer is an explicit skip (never assumed compatible);
+#   a base that answers a different version is an error, so an incompatible base
+#   can never read as compatible. A green run whose log holds no outcome= line
+#   from the scripts is NOT lint evidence - the skip line says so itself.
 
 on:
   pull_request:
@@ -77,24 +83,42 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          LINT_CONTRACT_VERSION: "1"
         shell: bash
         run: |
           set -euo pipefail
           if [ ! -f shared_scripts/pr_closing_ref.py ]; then
-            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=pr_closing_ref (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
+          fi
+          found=$(python -m shared_scripts.pr_closing_ref --contract-version 2>/dev/null || true)
+          if [ -z "${found}" ]; then
+            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=pr_closing_ref base=unversioned (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${found}" != "${LINT_CONTRACT_VERSION}" ]; then
+            echo "::error::check=closing_ref pr=${PR_NUMBER} outcome=error code=contract_mismatch expected=${LINT_CONTRACT_VERSION} found=${found}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
           fi
           python -m shared_scripts.pr_closing_ref | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report closes-link check (feat/fix PRs)
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          LINT_CONTRACT_VERSION: "1"
         shell: bash
         run: |
           set -euo pipefail
-          for flag in --report-only --pr-number --event-path; do
-            if ! grep -q -e "$flag" scripts/check_pr_closes_link.py; then
-              echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent flag=${flag} (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          done
+          if [ ! -f scripts/check_pr_closes_link.py ]; then
+            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=check_pr_closes_link (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          found=$(python -m scripts.check_pr_closes_link --contract-version 2>/dev/null || true)
+          if [ -z "${found}" ]; then
+            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=check_pr_closes_link base=unversioned (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${found}" != "${LINT_CONTRACT_VERSION}" ]; then
+            echo "::error::closes-link pr=${PR_NUMBER} outcome=error code=contract_mismatch expected=${LINT_CONTRACT_VERSION} found=${found}" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
           python -m scripts.check_pr_closes_link --report-only --pr-number "$PR_NUMBER" --event-path "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_STEP_SUMMARY"

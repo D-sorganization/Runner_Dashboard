@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
+from scripts import check_pr_closes_link
 from scripts.check_pr_closes_link import Outcome
 from scripts.fork_pr_runner_guard import (
     SAME_REPO_GUARD,
@@ -18,6 +23,7 @@ from scripts.fork_pr_runner_guard import (
     requires_conjunct,
     split_top_level,
 )
+from shared_scripts import pr_closing_ref
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-body-lint.yml"
@@ -141,22 +147,102 @@ def test_steps_never_export_pr_payload_into_the_log_preamble() -> None:
             assert "pull_request.user" not in str(value)
 
 
-_PROBE_FLAG = re.compile(r"--[a-z][a-z-]+")
+def test_base_probe_compares_an_explicit_contract_version() -> None:
+    """The probe asks the base for a declared capability, not for flag substrings.
 
-
-def test_closes_link_probe_covers_every_flag_it_passes() -> None:
-    """The base-compatibility probe must check every flag the step actually passes.
-
-    The checkout is the trusted base commit, so a flag the base script lacks
-    would abort the step with an argparse error instead of the documented skip.
+    A flag grep only checks the direction it enumerates: a base that has every
+    flag with different semantics looks compatible. One exact version comparison
+    is symmetric, and the expected version here is the modules' own.
     """
-    run = str(_step("closes-link")["run"])
-    command = next(line for line in run.splitlines() if "python -m scripts.check_pr_closes_link" in line)
-    passed = set(_PROBE_FLAG.findall(command))
-    probe = "\n".join(line for line in run.splitlines() if "grep -q" in line or "for flag in" in line)
-    probed = set(_PROBE_FLAG.findall(probe))
-    assert passed, f"no flags found in: {command}"
-    assert passed <= probed, f"flags passed but not probed: {sorted(passed - probed)}"
+    for part in ("closing reference", "closes-link"):
+        step = _step(part)
+        run = str(step["run"])
+        assert "--contract-version" in run
+        assert "grep -q" not in run  # the asymmetric flag probe is gone
+        expected = str((step.get("env") or {}).get("LINT_CONTRACT_VERSION", ""))
+        assert expected == str(pr_closing_ref.CONTRACT_VERSION) == str(check_pr_closes_link.CONTRACT_VERSION)
+
+
+_UNVERSIONED_BASE = """
+import sys
+if "--contract-version" in sys.argv:
+    sys.stderr.write("usage: lint\\nerror: unrecognized arguments: --contract-version\\n")
+    raise SystemExit(2)
+print("REAL-LINT-RAN")
+"""
+
+_MISMATCHED_BASE = """
+import sys
+if "--contract-version" in sys.argv:
+    print(999)
+    raise SystemExit(0)
+print("REAL-LINT-RAN")
+"""
+
+_MATCHING_BASE = """
+import sys
+if "--contract-version" in sys.argv:
+    print(1)
+    raise SystemExit(0)
+print("REAL-LINT-RAN")
+"""
+
+
+def _fake_base_module(root: Path, module: str, source: str) -> None:
+    path = root.joinpath(*module.split(".")).with_suffix(".py")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    (path.parent / "__init__.py").write_text("", encoding="utf-8")
+    path.write_text(source, encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("part", "module"),
+    [("closing reference", "shared_scripts.pr_closing_ref"), ("closes-link", "scripts.check_pr_closes_link")],
+)
+@pytest.mark.parametrize(
+    ("source", "expected_exit", "expected_text"),
+    [
+        (None, 0, "outcome=skipped code=prereq_absent"),
+        (_UNVERSIONED_BASE, 0, "base=unversioned"),
+        (_MISMATCHED_BASE, 2, "outcome=error code=contract_mismatch"),
+        (_MATCHING_BASE, 0, "REAL-LINT-RAN"),
+    ],
+)
+def test_base_probe_reads_the_contract_version(
+    tmp_path: Path, part: str, module: str, source: str | None, expected_exit: int, expected_text: str
+) -> None:
+    """Execute the real step script against a fabricated trusted base.
+
+    An unversioned base must skip explicitly (never assumed compatible), a base
+    declaring another version must be a red error, and only a matching base may
+    reach the lint command.
+    """
+    step = _step(part)
+    if source is not None:
+        _fake_base_module(tmp_path, module, source)
+    (tmp_path / "event.json").write_text("{}", encoding="utf-8")
+    env = {
+        "PATH": f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}",
+        "HOME": os.environ.get("HOME", str(tmp_path)),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+        "GITHUB_EVENT_PATH": str(tmp_path / "event.json"),
+        "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+        "PR_NUMBER": "5203",
+        "LINT_CONTRACT_VERSION": str((step.get("env") or {}).get("LINT_CONTRACT_VERSION", "")),
+    }
+    completed = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", str(step["run"])],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert completed.returncode == expected_exit, completed.stderr
+    assert expected_text in completed.stdout, completed.stdout
+    if source is not _MATCHING_BASE:
+        assert "REAL-LINT-RAN" not in completed.stdout
 
 
 def test_pr_body_lint_does_not_trigger_on_merge_group() -> None:

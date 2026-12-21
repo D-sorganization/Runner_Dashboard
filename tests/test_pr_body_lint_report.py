@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 
 import pytest
 
@@ -169,6 +170,10 @@ def test_main_malformed_event_payload_emits_error_state(
 
 
 def _event_file(tmp_path, payload: dict) -> str:
+    """Write a realistic payload: a PR event always carries its repository twice."""
+    pull = payload.setdefault("pull_request", {})
+    pull.setdefault("base", {"repo": {"full_name": REPO}})
+    payload.setdefault("repository", {"full_name": REPO})
     event = tmp_path / "event.json"
     event.write_text(json.dumps(payload), encoding="utf-8")
     return str(event)
@@ -368,3 +373,190 @@ def test_closing_ref_pass_line_is_structured(
 @pytest.mark.parametrize("raw", ["{not json", '{"a": 1}', "[1, 2]", '"closes-waiver"'])
 def test_labels_json_contract_violation_exits_two(raw: str) -> None:
     assert _closes("--labels-json", raw, "--report-only") == 2
+
+
+# --- envelope binding, contract version and bounded subprocess calls (#5203) ---
+
+
+def _payload(tmp_path, payload: dict) -> str:
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps(payload), encoding="utf-8")
+    return str(event)
+
+
+def _event_env(
+    monkeypatch: pytest.MonkeyPatch,
+    event_path: str,
+    *,
+    number: str | None = None,
+    repository: str | None = REPO,
+) -> None:
+    for key in ("PR_BODY_JSON", "PR_LABELS_JSON", "PR_AUTHOR", "PR_NUMBER"):
+        monkeypatch.delenv(key, raising=False)
+    if number is not None:
+        monkeypatch.setenv("PR_NUMBER", number)
+    if repository is None:
+        monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    else:
+        monkeypatch.setenv("GITHUB_REPOSITORY", repository)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", event_path)
+
+
+def _pull_request(**overrides: object) -> dict:
+    pull: dict[str, object] = {
+        "number": 9,
+        "body": "no closing reference",
+        "labels": [],
+        "user": {"login": "someone"},
+        "base": {"repo": {"full_name": REPO}},
+    }
+    pull.update(overrides)
+    return {"repository": {"full_name": REPO}, "pull_request": pull}
+
+
+def test_contract_version_is_declared_and_printable(capsys: pytest.CaptureFixture[str]) -> None:
+    """The probe's expected version and both modules' declared version are one value."""
+    assert ref.CONTRACT_VERSION == closes.CONTRACT_VERSION
+    assert ref.main(["--contract-version"]) == 0
+    assert capsys.readouterr().out.strip() == str(ref.CONTRACT_VERSION)
+    assert closes.main(["--contract-version"]) == 0
+    assert capsys.readouterr().out.strip() == str(closes.CONTRACT_VERSION)
+
+
+def test_event_payload_number_must_match_pr_number_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Env number and payload number are one fact: a mismatch is an error, not a precedence order."""
+    _event_env(monkeypatch, _payload(tmp_path, _pull_request()), number="10")
+    assert ref.main() == 2
+    out = capsys.readouterr().out
+    assert "::error::check=closing_ref pr=9 outcome=error code=envelope_mismatch" in out
+    assert "outcome=warning" not in out
+
+
+def test_event_payload_repositories_must_agree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    payload = _pull_request()
+    payload["pull_request"]["base"]["repo"]["full_name"] = "other/Runner_Dashboard"
+    _event_env(monkeypatch, _payload(tmp_path, payload))
+    assert ref.main() == 2
+    assert "outcome=error code=envelope_mismatch" in capsys.readouterr().out
+
+
+def test_event_payload_repository_is_bound_when_env_is_absent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Without GITHUB_REPOSITORY the payload's own repository is the source, not a default."""
+    payload = _pull_request(body="Closes #12")
+    payload["pull_request"]["base"]["repo"]["full_name"] = "Other/Repo"
+    payload["repository"]["full_name"] = "Other/Repo"
+    _event_env(monkeypatch, _payload(tmp_path, payload), repository=None)
+    seen: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        seen.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 1, "", "HTTP 404")
+
+    monkeypatch.setattr(ref.subprocess, "run", _fake_run)
+    assert ref.main() == 0
+    assert seen and seen[0][-1] == "repos/Other/Repo/issues/12"
+    assert "code=target_missing" in capsys.readouterr().out
+
+
+def test_subprocess_calls_are_bounded_and_utf8(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A hung gh call cannot block the caller, and a payload decodes as utf-8 whatever the locale."""
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), kwargs))
+        if "graphql" in cmd:
+            stdout = json.dumps(
+                {
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "closingIssuesReferences": {
+                                    "nodes": [{"number": 12, "repository": {"nameWithOwner": REPO}}]
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        else:
+            stdout = json.dumps({"state": "OPEN"})
+        return subprocess.CompletedProcess(cmd, 0, stdout, "")
+
+    monkeypatch.setattr(ref.subprocess, "run", _fake_run)
+    _env(monkeypatch, "Closes #12")
+    assert ref.main() == 0
+    assert ref.GITHUB_TIMEOUT_SECONDS > 0
+    for cmd, kwargs in calls:
+        assert kwargs.get("timeout") == ref.GITHUB_TIMEOUT_SECONDS, cmd
+        assert kwargs.get("encoding") == "utf-8", cmd
+    assert any("graphql" in cmd for cmd, _ in calls) and any("graphql" not in cmd for cmd, _ in calls)
+
+
+def test_graphql_timeout_is_a_typed_error(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """A timeout maps to the typed verification error, never a traceback."""
+
+    def _fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if "graphql" in cmd:
+            raise subprocess.TimeoutExpired(cmd, ref.GITHUB_TIMEOUT_SECONDS)
+        return subprocess.CompletedProcess(cmd, 0, json.dumps({"state": "OPEN"}), "")
+
+    monkeypatch.setattr(ref.subprocess, "run", _fake_run)
+    _env(monkeypatch, "Closes #12")
+    assert ref.main() == 2
+    out = capsys.readouterr().out
+    assert "outcome=error code=github_verification_failed" in out
+    assert "Traceback" not in out
+
+
+def test_closes_link_event_path_binds_the_payload_number(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Without --pr-number the identifier comes from the same payload as the metadata."""
+    path = _event_file(
+        tmp_path,
+        {"pull_request": {"number": 7, "title": "feat: x", "body": "no link", "labels": [], "user": {"login": "u"}}},
+    )
+    assert closes.main(["--event-path", path, "--report-only"]) == 0
+    assert "closes-link pr=7 outcome=warning reason=missing_link_no_waiver" in capsys.readouterr().out
+
+
+def test_closes_link_event_path_number_mismatch_is_an_error(tmp_path, capsys: pytest.CaptureFixture[str]) -> None:
+    path = _event_file(
+        tmp_path,
+        {"pull_request": {"number": 7, "title": "feat: x", "body": "no link", "labels": [], "user": {"login": "u"}}},
+    )
+    assert closes.main(["--event-path", path, "--pr-number", "8", "--report-only"]) == 2
+    err = capsys.readouterr().err
+    assert "kind=event_envelope_mismatch" in err
+    assert "pr=7" in err
+
+
+def test_closes_link_event_path_repository_mismatch_is_an_error(
+    tmp_path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("GITHUB_REPOSITORY", raising=False)
+    path = _event_file(
+        tmp_path,
+        {
+            "repository": {"full_name": "other/repo"},
+            "pull_request": {"number": 7, "title": "feat: x", "body": "no link", "labels": [], "user": {"login": "u"}},
+        },
+    )
+    assert closes.main(["--event-path", path, "--report-only"]) == 2
+    assert "kind=event_envelope_mismatch" in capsys.readouterr().err
+
+
+def test_closes_link_contract_error_does_not_interpolate_exception_text(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A contract failure is a fixed kind: exception text can quote the offending value."""
+    assert closes.main(["--title", "feat: x", "--body", "x", "--labels-json", "[1]", "--report-only"]) == 2
+    err = capsys.readouterr().err
+    assert "kind=contract_violation" in err
+    assert "must be str" not in err
