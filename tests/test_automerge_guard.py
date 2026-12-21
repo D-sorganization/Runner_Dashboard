@@ -143,8 +143,12 @@ class FakeGh:
             # Carry the head's git facts (sha/date/tree) so the fail-closed
             # pre-head-approval gate (#4251) can bind the PASS to the head:
             # an early date means any recorded approval postdates the commit.
+            # The head entry names the same head the pull route serves, so a test
+            # that moves ``pull["head"]["sha"]`` does not leave history behind.
             messages = list(self.commit_messages) or [""]
-            prior = [
+            head = self.pull.get("head")
+            head_sha = head.get("sha") if isinstance(head, dict) else HEAD_SHA
+            prior: list[dict[str, object]] = [
                 {
                     "sha": sha,
                     "commit": {
@@ -156,9 +160,9 @@ class FakeGh:
                 }
                 for sha in self.commit_shas
             ]
-            payload = prior + [
+            payload: list[dict[str, object]] = prior + [
                 {
-                    "sha": HEAD_SHA,
+                    "sha": head_sha,
                     "commit": {
                         "message": message,
                         "committer": {"date": "2020-01-01T00:00:00Z"},
