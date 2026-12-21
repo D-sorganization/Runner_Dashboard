@@ -666,7 +666,7 @@ def independent_review_gate_active(
     return False
 
 
-def _parse_stamp(stamp: str) -> datetime | None:
+def parse_utc_stamp(stamp: str) -> datetime | None:
     """Parse an ISO-8601 timestamp; naive or unparseable values return ``None`` (fail closed)."""
     text = (stamp or "").strip()
     if not text:
@@ -704,7 +704,7 @@ def _latest_withdrawals(
     for row in reviews:
         if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
             continue
-        stamp = _parse_stamp(row.created_at)
+        stamp = parse_utc_stamp(row.created_at)
         if stamp is None:
             continue
         key = _publisher_key(row.reviewer_model, row.reviewer_login)
@@ -734,7 +734,7 @@ def _latest_self_approvals(
         login = normalize_model_token(row.reviewer_login)
         if not reviewer_login_family(login):
             continue
-        stamp = _parse_stamp(row.created_at)
+        stamp = parse_utc_stamp(row.created_at)
         if stamp is None:
             continue
         if login not in stamps or stamp > stamps[login]:
@@ -799,7 +799,7 @@ def _veto_is_retired(
     ]
     if not candidates:
         return False
-    veto_stamp = _parse_stamp(row.created_at)
+    veto_stamp = parse_utc_stamp(row.created_at)
     return veto_stamp is not None and veto_stamp < max(candidates)
 
 
@@ -1004,8 +1004,8 @@ def _review_abort_barrier_reason(
     if not aborts:
         return None
     newest_abort = max(aborts, key=lambda row: row.created_at or "")
-    abort_stamp = _parse_stamp(newest_abort.created_at)
-    if abort_stamp is None or any(_parse_stamp(row.created_at) is None for row in aborts):
+    abort_stamp = parse_utc_stamp(newest_abort.created_at)
+    if abort_stamp is None or any(parse_utc_stamp(row.created_at) is None for row in aborts):
         return _format_review_abort_reason(head_sha, newest_abort)
     later_passes = [
         row
@@ -1015,7 +1015,7 @@ def _review_abort_barrier_reason(
         and _pass_clears_review_abort_barrier(
             row, author_model=author_model, author_login=author_login
         )
-        and (stamp := _parse_stamp(row.created_at)) is not None
+        and (stamp := parse_utc_stamp(row.created_at)) is not None
         and stamp > abort_stamp
     ]
     if later_passes:
