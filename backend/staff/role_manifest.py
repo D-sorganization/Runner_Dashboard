@@ -17,8 +17,16 @@ from enum import StrEnum
 
 import yaml
 
+from backend.staff.quota import BILLING
+
+_ROLE_PROVIDER_BILLING_IDS = {
+    "codex-cli": "codex",
+    "claude-cli": "claude",
+    "gemini-cli": "gemini",
+    "cursor-agent": "cursor-agent",
+}
 APPROVED_PROVIDERS: frozenset[str] = frozenset(
-    {"codex-cli", "claude-cli", "gemini-cli", "cursor-agent", "deepseek-approved"}
+    role_id for role_id, provider_id in _ROLE_PROVIDER_BILLING_IDS.items() if BILLING.get(provider_id) == "subscription"
 )
 REQUIRED_HOLD_GUARDS: frozenset[str] = frozenset(
     {"C3", "sidekick-packaging", "assessment-board-gate", "rd-deploy-hold-2657"}
@@ -93,7 +101,7 @@ def _validate_fields(m: RoleManifest) -> None:
         raise RoleManifestError("cron must be a string")
     tokens = m.cron.split()
     if len(tokens) != 5 or any(not _CRON_TOKEN_RE.match(t) for t in tokens) or m.cron != " ".join(tokens):
-        raise RoleManifestError(f"cron must be a canonical 5-field expression: {m.cron!r}")
+        raise RoleManifestError(f"cron must use canonical 5-field syntax: {m.cron!r}")
     if not isinstance(m.reports_to, str) or not m.reports_to.strip():
         raise RoleManifestError("reports_to must be a non-empty string")
     chain = _require_str_tuple("failover_chain", m.failover_chain)
@@ -122,6 +130,8 @@ def _validate_fields(m: RoleManifest) -> None:
         raise RoleManifestError("hold_guards must be a set of strings")
     items = tuple(m.hold_guards)
     if not items or any(not isinstance(g, str) or not g for g in items):
+        raise RoleManifestError("hold_guards must contain only non-empty strings")
+    guards = frozenset(items)
         raise RoleManifestError("hold_guards must contain only non-empty strings")
     guards = frozenset(items)
     if not REQUIRED_HOLD_GUARDS.issubset(guards):

@@ -72,6 +72,46 @@ def test_malformed_yaml_missing_or_extra_keys_and_deferred_linus_fail_closed(
         parse_role_manifest(bad_yaml)
 
 
+def test_non_string_extra_yaml_key_fails_closed_without_sort_type_error() -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml() + "\n1: numeric extra\nzzz: string extra")
+
+
+def test_forged_unhashable_hold_guard_fails_closed() -> None:
+    with pytest.raises(RoleManifestError):
+        RoleManifest(
+            role_id="pm-upstreamdrift",
+            scope=("D-sorganization/UpstreamDrift",),
+            cron="15 * * * *",
+            reports_to="barb",
+            failover_chain=("codex-cli",),
+            allowed_tools=("gh_read",),
+            budget_cap_usd=0.0,
+            budget_cap_calls_per_hour=12,
+            sensitivity=rm.Sensitivity.INTERNAL,
+            privacy_gate_approved=False,
+            hold_guards=[["C3"]],  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("nonsemantic_cron", ['"99 * * * *"', '"1,,2 * * * *"'])
+def test_cron_contract_is_five_field_canonical_syntax_only(nonsemantic_cron: str) -> None:
+    assert parse_role_manifest(_valid_yaml(cron=nonsemantic_cron)).cron == nonsemantic_cron.strip('"')
+
+
+def test_approved_providers_are_subscription_backed_registry_ids() -> None:
+    from backend.staff.quota import BILLING
+
+    role_to_registry = {
+        "claude-cli": "claude",
+        "codex-cli": "codex",
+        "gemini-cli": "gemini",
+        "cursor-agent": "cursor-agent",
+    }
+    expected = {role_id for role_id, provider_id in role_to_registry.items() if BILLING[provider_id] == "subscription"}
+    assert rm.APPROVED_PROVIDERS == expected
+
+
 def test_linus_template_parses_only_with_explicit_dry_run_flag() -> None:
     manifest = parse_role_manifest(_valid_yaml(role_id="linus"), allow_deferred_linus=True)
     assert manifest.role_id == "linus"
