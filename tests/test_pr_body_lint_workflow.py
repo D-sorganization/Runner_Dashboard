@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import yaml
@@ -9,6 +10,21 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-body-lint.yml"
 UNTRUSTED_REFS = ("head.sha", "head.ref", "refs/pull/", "/merge")
+
+# Mirror of the verify-action-pin-uniformity gate in ci-standard.yml (#390):
+# a vendored workflow that copies a stale pin turns ci-health-check red.
+GUARDED_ACTIONS = frozenset(
+    {
+        "checkout",
+        "setup-python",
+        "setup-node",
+        "github-script",
+        "upload-artifact",
+        "download-artifact",
+        "create-github-app-token",
+    }
+)
+_PINNED_ACTION = re.compile(r"uses:\s+actions/([a-z-]+)@([0-9a-f]{40})")
 
 # The closes-waiver label and the PR title/body are both mutable after a PR is
 # opened, so the linter has to re-evaluate on every mutation that can change the
@@ -104,3 +120,19 @@ def test_waiver_label_changes_retrigger_the_lint() -> None:
     """
     types = set(_triggers(_workflow())["pull_request"]["types"])
     assert {"labeled", "unlabeled"} <= types
+
+
+def test_guarded_action_pins_stay_uniform_across_workflows() -> None:
+    """Every guarded action resolves to one SHA fleet-wide, as ci-health-check demands.
+
+    The vendored workflow copies pins from main; a stale copy (e.g. an old
+    setup-python SHA) fails verify-action-pin-uniformity for the whole PR.
+    """
+    pins: dict[str, set[str]] = {action: set() for action in GUARDED_ACTIONS}
+    for workflow_file in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        for line in workflow_file.read_text(encoding="utf-8").splitlines():
+            match = _PINNED_ACTION.search(line)
+            if match and match.group(1) in pins:
+                pins[match.group(1)].add(match.group(2))
+    drifted = {action: sorted(shas) for action, shas in pins.items() if len(shas) > 1}
+    assert not drifted, f"actions/{drifted} carry inconsistent SHA pins across .github/workflows"
