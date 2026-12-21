@@ -16,8 +16,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 import yaml
-
-from backend.staff.quota import BILLING
+from staff.quota import BILLING
 
 _ROLE_PROVIDER_BILLING_IDS = {
     "codex-cli": "codex",
@@ -130,8 +129,6 @@ def _validate_fields(m: RoleManifest) -> None:
         raise RoleManifestError("hold_guards must be a set of strings")
     items = tuple(m.hold_guards)
     if not items or any(not isinstance(g, str) or not g for g in items):
-        raise RoleManifestError("hold_guards must contain only non-empty strings")
-    guards = frozenset(items)
         raise RoleManifestError("hold_guards must contain only non-empty strings")
     guards = frozenset(items)
     if not REQUIRED_HOLD_GUARDS.issubset(guards):
