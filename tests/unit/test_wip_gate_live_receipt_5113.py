@@ -43,6 +43,10 @@ class _FakeGitHub:
         self.deletes: list[str] = []
         self.lock = threading.Lock()
         self.counter = 0
+        # Optional hooks invoked under the lock just before a ref create is applied / a ref
+        # read is served, to interleave a newer host exactly in that window (#5113).
+        self.on_create: object = None
+        self.on_get: object = None
 
     def _descends(self, sha: str, ancestor: str) -> bool:
         seen: set[str] = set()
@@ -81,11 +85,15 @@ class _FakeGitHub:
         if "/git/ref/" in path and method == "GET":
             name = "refs/" + path.rsplit("/git/ref/", 1)[-1]
             with self.lock:
+                if self.on_get is not None:
+                    self.on_get(name)  # type: ignore[operator]
                 sha = self.refs.get(name)
             return done("", 404, "HTTP 404") if sha is None else done(sha + "\n")
         if path.endswith("/git/refs") and method == "POST":
             with self.lock:
                 ref = fields.get("ref", "")
+                if self.on_create is not None:
+                    self.on_create(ref)  # type: ignore[operator]
                 if ref in self.refs:
                     return done("", 422, "Reference already exists")
                 self.refs[ref] = fields.get("sha", "")
@@ -170,6 +178,55 @@ def test_receipt_passes_contention_kill_reacquire_and_scoped_cleanup() -> None:
     for msg in winner_msgs:
         payload = json.loads(msg.splitlines()[-1])
         assert datetime.fromisoformat(payload["expires_at"]) <= T0
+
+
+def test_cleanup_keeps_generation_ref_a_newer_host_created() -> None:
+    """Two-host acceptance (#5113): a generation create that loses is not ours to delete.
+
+    Host B owns ``slot-0-g-<killed winner>`` before our reacquire create; the server refuses
+    ours (422 already exists). Cleanup must leave B's reservation untouched: deleting a ref
+    after merely *attempting* its creation is exactly the check-then-delete window.
+    """
+    server = _FakeGitHub()
+    planted: list[str] = []
+
+    def host_b_takes_over(ref: str) -> None:
+        if "slot-0-g-" in ref and ref not in server.refs:
+            server.refs[ref] = "newer-owner"
+            planted.append(ref)
+
+    server.on_create = host_b_takes_over
+    receipt = _run(server)
+    assert not receipt.ok
+    assert planted, "the newer host never took the generation ref"
+    assert server.refs.get(planted[0]) == "newer-owner", (
+        f"cleanup removed a newer owner's reservation: {server.deletes}"
+    )
+    assert planted[0] not in server.deletes
+
+
+def test_cleanup_keeps_generation_ref_retargeted_in_the_interval() -> None:
+    """Interval acceptance (#5113): a ref moved after our create is retained, never deleted.
+
+    Our reacquire create wins, then host B moves that same ref before cleanup reads it.
+    Cleanup re-verifies the sha it wrote; the newer owner's commit is left in place.
+    """
+    server = _FakeGitHub()
+    reads = 0
+
+    def host_b_retargets(name: str) -> None:
+        nonlocal reads
+        if "slot-0-g-" not in name or name not in server.refs:
+            return
+        reads += 1
+        if reads == 2:  # first read verifies our create; cleanup's read is the second
+            server.refs[name] = "newer-owner"
+
+    server.on_get = host_b_retargets
+    receipt = _run(server)
+    assert reads >= 2, "cleanup never re-read the generation ref"
+    assert "newer-owner" in server.refs.values(), f"cleanup removed the retargeted reservation: {server.deletes}"
+    assert {e["phase"]: e["result"] for e in receipt.events}["cleanup"] == "newer_owner_retained"
 
 
 def test_receipt_refuses_without_live_enablement_and_writes_nothing() -> None:
