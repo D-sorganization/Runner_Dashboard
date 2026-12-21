@@ -120,9 +120,10 @@ def _validate_fields(m: RoleManifest) -> None:
             raise RoleManifestError("SENSITIVE requires privacy_redaction_filter in allowed_tools")
     if isinstance(m.hold_guards, (str, bytes)) or not isinstance(m.hold_guards, (frozenset, set, tuple, list)):
         raise RoleManifestError("hold_guards must be a set of strings")
-    guards = frozenset(m.hold_guards)
-    if not guards or any(not isinstance(g, str) or not g for g in guards):
+    items = tuple(m.hold_guards)
+    if not items or any(not isinstance(g, str) or not g for g in items):
         raise RoleManifestError("hold_guards must contain only non-empty strings")
+    guards = frozenset(items)
     if not REQUIRED_HOLD_GUARDS.issubset(guards):
         raise RoleManifestError("hold_guards must preserve all standing holds")
 
@@ -174,6 +175,8 @@ def parse_role_manifest(raw_yaml: str, *, allow_deferred_linus: bool = False) ->
     if not isinstance(data, dict):
         raise RoleManifestError("manifest root must be a mapping")
     keys = set(data)
+    if any(not isinstance(key, str) for key in keys):
+        raise RoleManifestError("manifest keys must be strings")
     if not _REQUIRED_KEYS.issubset(keys):
         raise RoleManifestError(f"missing required keys: {sorted(_REQUIRED_KEYS - keys)}")
     if not keys.issubset(_ALLOWED_KEYS):

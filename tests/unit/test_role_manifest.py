@@ -271,6 +271,31 @@ def test_oversized_yaml_integer_literal_raises_role_manifest_error() -> None:
         parse_role_manifest(_valid_yaml(budget_cap_usd="1" + "0" * 5000))
 
 
+def test_non_string_extra_manifest_key_rejected_without_type_error() -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml() + "\n1: boom\nzzz: boom")
+
+
+@pytest.mark.parametrize("unhashable", [["C3"], {"C3": True}, ["C3", "sidekick-packaging"]])
+def test_forged_hold_guards_with_unhashable_element_raise_role_manifest_error(
+    unhashable: object,
+) -> None:
+    with pytest.raises(RoleManifestError):
+        RoleManifest(
+            role_id="pm-upstreamdrift",
+            scope=("D-sorganization/UpstreamDrift",),
+            cron="15 * * * *",
+            reports_to="barb",
+            failover_chain=("codex-cli",),
+            allowed_tools=("gh_read",),
+            budget_cap_usd=0.0,
+            budget_cap_calls_per_hour=12,
+            sensitivity=rm.Sensitivity.INTERNAL,
+            privacy_gate_approved=False,
+            hold_guards=[unhashable, *sorted(REQUIRED_HOLD_GUARDS)],  # type: ignore[list-item]
+        )
+
+
 def test_hold_guards_must_preserve_all_standing_holds_and_module_is_assert_free() -> None:
     with pytest.raises(RoleManifestError):
         parse_role_manifest(_valid_yaml(hold_guards='["C3", "sidekick-packaging", "assessment-board-gate"]'))
