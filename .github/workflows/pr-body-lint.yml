@@ -1,11 +1,45 @@
 name: PR Body Lint
 
-# Caller for the fleet reusable PR body linter (RM #2427).
-# pull_request_target runs the trusted default-branch workflow copy and must
-# not check out or execute PR head code in this file.
+# Report-only PR body lint, vendored (RM #2427, RD #5179).
+# Runner_Dashboard is PUBLIC and Repository_Management is INTERNAL: GitHub rejects
+# a public -> internal reusable-workflow call before any job exists (zero-job
+# startup failure). pull_request_target is also restricted by this public repo's
+# Actions policy, so this uses the plain `pull_request` event: read-only token, no
+# secrets, no PR-head checkout. The trusted BASE commit supplies the lint scripts;
+# the PR title/body/labels/author are read inside the step from the runner's own
+# event payload (`GITHUB_EVENT_PATH`) and never exported as step-level `env:`
+# values, because Actions echoes those into the run log preamble. merge_group
+# never triggers this workflow (no PR body to lint).
+#
+# Policy semantics (#5203 review):
+# - Advisory, never a gate: `pull_request` runs this file from the PR's own
+#   revision, so this workflow must NEVER be promoted to a required status check
+#   (config/required_status_checks_policy.json or the ruleset supplement) — a
+#   required check whose YAML the pull request can edit is a gate the PR
+#   controls. Policy verdicts are advisory annotations only and fail nothing.
+# - Three distinct verdicts, one token vocabulary (scripts/check_pr_closes_link.Outcome):
+#     outcome=skipped  prerequisite absent — nothing was evaluated; NOT a pass,
+#                      and not reported as a warning.
+#     outcome=warning  advisory policy verdict, including a closes-waiver.
+#     outcome=error    tool/contract failure (exit 2). `shell: bash` plus
+#                      `set -euo pipefail` make tee steps surface it instead of
+#                      exiting 0 because tee won; an error is never blurred
+#                      with a warning. Even a red step here is health of the
+#                      tooling, not a merge gate.
+# - Logs carry summaries and stable identifiers (check=, pr=, outcome=, code=);
+#   PR title/body/author text is never echoed into logs or the job summary.
+# - Trusted-base capability, not a flag grep (#5203): each step imports the base
+#   module and reads its explicit CONTRACT_VERSION marker, then compares it with
+#   LINT_CONTRACT_VERSION. A base that imports without the marker is an explicit
+#   skip (never assumed compatible); a base that cannot be imported at all is a
+#   red error, so a broken validator is never mistaken for an old repository; a
+#   base that answers a different version is an error, so an incompatible base
+#   can never read as compatible. Probe output is never echoed: failure lines
+#   are fixed strings plus field names. A green run whose log holds no outcome=
+#   line from the scripts is NOT lint evidence - the skip line says so itself.
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -26,18 +60,78 @@ concurrency:
 
 jobs:
   lint:
-    # The verdict reads the PR title/body/labels, all of which change after the
-    # PR is opened — `labeled` is what makes the closes-waiver branch of the
-    # rule reachable, and `synchronize`/`ready_for_review` re-check a PR that was
-    # rebased or taken out of draft. merge_group has no PR body to lint, so it is
-    # guarded off explicitly rather than relying on the trigger list alone.
-    if: github.event_name != 'merge_group'
-    uses: D-sorganization/Repository_Management/.github/workflows/reusable-pr-body-lint.yml@4124237d25c8e16b8a92f1a6243400769b5337fe
-    with:
-      # Report-only rollout for the Closes-link check (RM#3281, #5179):
-      # failures annotate as warnings; required enforcement is a separate
-      # owner-gated step after the baseline is measured.
-      enforce_closes: false
-      pr_number: ${{ github.event.pull_request.number }}
-      repo_owner: ${{ github.event.repository.owner.login }}
-      repo_name: ${{ github.event.repository.name }}
+    name: PR Body Lint
+    # merge_group is guarded off explicitly; fork PRs are skipped (as the reusable
+    # caller did) so the fleet runner never serves fork code. The canonical fleet
+    # fork guard (scripts/fork_pr_runner_guard.py SAME_REPO_GUARD) stays the first
+    # top-level conjunct: a bare same-repo comparison alone is rejected there.
+    if: >-
+      (!github.event.pull_request ||
+      github.event.pull_request.head.repo.full_name == github.repository) &&
+      github.event_name != 'merge_group'
+    runs-on: d-sorg-fleet
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Report closing reference validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LINT_CONTRACT_VERSION: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f shared_scripts/pr_closing_ref.py ]; then
+            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=pr_closing_ref (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          probe_status=0
+          found=$(python -c 'import importlib,sys;m=importlib.import_module(sys.argv[1]);print(getattr(m,"CONTRACT_VERSION",""))' shared_scripts.pr_closing_ref 2>/dev/null) || probe_status=$?
+          if [ "${probe_status}" -ne 0 ]; then
+            echo "::error::check=closing_ref pr=${PR_NUMBER} outcome=error code=probe_failed contract=pr_closing_ref (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          if [ -z "${found}" ]; then
+            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=pr_closing_ref base=unversioned (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${found}" != "${LINT_CONTRACT_VERSION}" ]; then
+            echo "::error::check=closing_ref pr=${PR_NUMBER} outcome=error code=contract_mismatch contract=pr_closing_ref field=contract_version expected=${LINT_CONTRACT_VERSION} (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          python -m shared_scripts.pr_closing_ref | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Report closes-link check (feat/fix PRs)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          LINT_CONTRACT_VERSION: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f scripts/check_pr_closes_link.py ]; then
+            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=check_pr_closes_link (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          probe_status=0
+          found=$(python -c 'import importlib,sys;m=importlib.import_module(sys.argv[1]);print(getattr(m,"CONTRACT_VERSION",""))' scripts.check_pr_closes_link 2>/dev/null) || probe_status=$?
+          if [ "${probe_status}" -ne 0 ]; then
+            echo "::error::closes-link pr=${PR_NUMBER} outcome=error code=probe_failed contract=check_pr_closes_link (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          if [ -z "${found}" ]; then
+            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent contract=check_pr_closes_link base=unversioned (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [ "${found}" != "${LINT_CONTRACT_VERSION}" ]; then
+            echo "::error::closes-link pr=${PR_NUMBER} outcome=error code=contract_mismatch contract=check_pr_closes_link field=contract_version expected=${LINT_CONTRACT_VERSION} (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 2
+          fi
+          python -m scripts.check_pr_closes_link --report-only --pr-number "$PR_NUMBER" --event-path "$GITHUB_EVENT_PATH" | tee -a "$GITHUB_STEP_SUMMARY"
