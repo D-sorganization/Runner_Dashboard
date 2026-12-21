@@ -35,7 +35,9 @@ def _offenses(pairs: Iterable[tuple[str, str | None, str]]) -> list[str]:
 
 
 def test_fable_fallback_does_not_route_opus_sonnet_via_antigravity() -> None:
-    assert FABLE_FALLBACK[1] == ("claude", "claude-opus-5-5")
+    # Board O11(b): Opus is removed from seat fallback entirely (Dieter 2026-12-20).
+    assert ("claude", "claude-opus-5-5") not in FABLE_FALLBACK
+    assert ("claude", "claude-opus-5-5") not in DEFAULT_SEAT_FALLBACK
     assert not _offenses((p, m, "FABLE_FALLBACK") for p, m in FABLE_FALLBACK)
     assert not _offenses((p, m, "DEFAULT_SEAT_FALLBACK") for p, m in DEFAULT_SEAT_FALLBACK)
 
