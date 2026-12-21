@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -109,31 +111,46 @@ def test_hub_fleet_token_does_not_fall_back_to_gh_token(monkeypatch: pytest.Monk
     assert msp.hub_fleet_token_for_holds() == ""
 
 
-def test_fetch_hub_holds_rejects_mixed_valid_and_malformed_rows(monkeypatch: pytest.MonkeyPatch) -> None:
+class _HoldResponse:
+    def __init__(self, payload: object) -> None:
+        self._payload = payload
+
+    def getcode(self) -> int:
+        return 200
+
+    def read(self) -> bytes:
+        return json.dumps(self._payload).encode()
+
+    def __enter__(self) -> _HoldResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def _stub_hub_holds(monkeypatch: pytest.MonkeyPatch, payload: object) -> None:
     import urllib.request
 
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _HoldResponse(payload))
+
+
+def test_fetch_hub_holds_rejects_mixed_valid_and_malformed_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     payload = {
         "holds": [
             {"active": True, "kind": "schedule", "applies_to": ["repo:Runner_Dashboard"], "text": "hold PR #1"},
             "not-a-hold-dict",
         ]
     }
-
-    class _Resp:
-        def getcode(self) -> int:
-            return 200
-
-        def read(self) -> bytes:
-            return json.dumps(payload).encode()
-
-        def __enter__(self) -> _Resp:
-            return self
-
-        def __exit__(self, *_args: object) -> bool:
-            return False
-
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _Resp())
+    _stub_hub_holds(monkeypatch, payload)
     with pytest.raises(OSError, match="hold_row_not_object"):
+        msp._fetch_hub_holds("https://hub.example", "fleet-token")
+
+
+def test_fetch_hub_holds_rejects_a_malformed_but_dict_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A dict row is not an actionable row: without text it would match no PR and read
+    # exactly like a verified empty hold set.
+    _stub_hub_holds(monkeypatch, {"holds": [{"active": True, "kind": "schedule", "applies_to": ["*"]}]})
+    with pytest.raises(OSError, match="hold_row_schema:hold_row_text"):
         msp._fetch_hub_holds("https://hub.example", "fleet-token")
 
 
@@ -151,6 +168,31 @@ def test_resolve_hub_holds_fail_closed_on_malformed_hold_row(monkeypatch: pytest
     )
     assert holds == []
     assert err == "holds_unavailable:unreachable:unparseable:hold_row_not_object"
+
+
+def test_resolve_hub_holds_does_not_retry_a_malformed_but_dict_row() -> None:
+    calls = 0
+
+    def _bad_fetch(_url: str, _token: str) -> list[dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        return [{"active": True, "kind": "schedule", "applies_to": ["*"]}]
+
+    from coordination.merge_shepherd_pass import resolve_hub_holds_policy
+
+    guards: list[dict[str, object]] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="fleet-token",
+        fetch_holds=_bad_fetch,
+        sleep=lambda _seconds: pytest.fail("a schema error must not back off and retry"),
+        guards=guards,
+    )
+    assert calls == 1
+    assert holds == []
+    assert err is not None and "unparseable:hold_row_schema:hold_row_text" in err
+    assert [row["status"] for row in guards if row["guard"] == "holds_read"] == ["unparseable", "holds_unavailable"]
 
 
 # stderr of `gh api graphql` in scheduled run 43363423325 (2026-11-13) for a repo the
@@ -838,3 +880,109 @@ def test_main_arm_failure_takes_precedence_over_partial_coverage(
 
     code = msp.main(["--json"])
     assert code == msp.EXIT_HARD_FAILURE
+
+
+def _inert_holds_main(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    *,
+    fetch: Callable[[str, str], list[dict[str, Any]]],
+    snapshot: Path | None = None,
+) -> tuple[int, dict[str, Any], list[str]]:
+    """Run ``main`` up to a hold-read failure: no repo is scanned, nothing is armed."""
+    from functools import partial
+
+    from coordination.merge_shepherd_pass import HoldReadRateLimiter
+
+    _fresh_run_clock(monkeypatch)
+    monkeypatch.setattr(msp, "_HOLDS_READ_LIMITER", HoldReadRateLimiter())
+    real_policy = msp.resolve_hub_holds_policy
+    monkeypatch.setattr(
+        msp,
+        "resolve_hub_holds_policy",
+        partial(real_policy, max_attempts=3, backoff_sec=(), sleep=lambda _seconds: None),
+    )
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.test")
+    monkeypatch.setenv("HUB_FLEET_TOKEN", "fleet-token")
+    if snapshot is None:
+        monkeypatch.delenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", raising=False)
+    else:
+        monkeypatch.setenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", str(snapshot))
+    monkeypatch.setattr(msp, "_fetch_hub_holds", fetch)
+    monkeypatch.setattr(msp, "_post_isa18_event", lambda _payload: None)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "step_summary.md"))
+    monkeypatch.delenv("MERGE_SHEPHERD_LIVE", raising=False)
+    actions: list[str] = []
+    monkeypatch.setattr(msp, "_arm_via_guard", lambda *a, **k: actions.append("arm"))
+    monkeypatch.setattr(msp, "_disarm_via_guard", lambda *a, **k: actions.append("disarm"))
+    monkeypatch.setattr(msp, "_graphql", lambda *_a, **_k: pytest.fail("no repo may be read after a hold failure"))
+    code = msp.main(["--repo-root", str(tmp_path), "--json"])
+    return code, json.loads(capsys.readouterr().out), actions
+
+
+def _holds_reads(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    return [row for row in payload["guards"] if row["guard"] == "holds_read"]
+
+
+def test_main_holds_receipt_keeps_every_attempt_and_exactly_one_terminal(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    import threading
+
+    from coordination.merge_shepherd_pass import HoldFetchTimeout
+
+    def _timeout(_url: str, _token: str) -> list[dict[str, object]]:
+        raise HoldFetchTimeout(0.5, threading.Event(), {})
+
+    code, payload, actions = _inert_holds_main(monkeypatch, capsys, tmp_path, fetch=_timeout)
+
+    assert code == msp.EXIT_HARD_FAILURE == 1
+    reads = _holds_reads(payload)
+    assert [row.get("attempt") for row in reads if row["status"] == "timeout"] == [1, 2, 3]
+    terminals = [row for row in reads if row["status"] in {"ok", "snapshot", "holds_unavailable"}]
+    assert [row["status"] for row in terminals] == ["holds_unavailable"]
+    assert [row["guard"] for row in payload["guards"]].count("run_age_clock") == 1
+    actions_rows = [row for row in payload["guards"] if row["guard"] == "actions"]
+    assert len(actions_rows) == 1
+    assert actions_rows[0]["status"] == "zero"
+    assert actions == []
+    assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_main_holds_receipt_uses_a_fresh_snapshot_as_the_terminal_state(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    from datetime import UTC, datetime
+
+    from tests.unit.test_merge_shepherd_pass import _holds_row, _write_holds_snapshot
+
+    snapshot = tmp_path / "holds-snapshot.json"
+    _write_holds_snapshot(snapshot, fetched_at=datetime.now(UTC), holds=[_holds_row("cached")])
+
+    def _unreachable(_url: str, _token: str) -> list[dict[str, object]]:
+        raise OSError("network_down")
+
+    code, payload, actions = _inert_holds_main(monkeypatch, capsys, tmp_path, fetch=_unreachable, snapshot=snapshot)
+
+    assert code == msp.EXIT_PARTIAL_COVERAGE == 3
+    reads = _holds_reads(payload)
+    assert [row.get("attempt") for row in reads if row["status"] == "unreachable"] == [1, 2, 3]
+    terminals = [row for row in reads if row["status"] in {"ok", "snapshot", "holds_unavailable"}]
+    assert [row["status"] for row in terminals] == ["snapshot"]
+    assert payload["status"] == "holds_stale"
+    assert actions == []
+    assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_exit_code_6_is_a_named_state_not_success_or_generic_failure() -> None:
+    assert msp.EXIT_CLOCK_FUTURE == 6
+    assert msp.RUN_AGE_EXIT_CODES["clock_future"] == 6
+    assert msp.pass_state_for_exit_code(6) == "clock_future"
+    assert msp.pass_state_for_exit_code(6) not in {"completed", msp.PASS_STATE_HARD_FAILURE}
+    assert msp.pass_state_for_exit_code(0) == "completed"
+    assert msp.pass_state_for_exit_code(1) == msp.PASS_STATE_HARD_FAILURE
+    assert msp.pass_state_for_exit_code(99) == msp.PASS_STATE_HARD_FAILURE
+    assert len(set(msp.RUN_AGE_EXIT_CODES.values())) == len(msp.RUN_AGE_EXIT_CODES)
+    assert msp.EXIT_OK not in msp.RUN_AGE_EXIT_CODES.values()

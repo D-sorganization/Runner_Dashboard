@@ -129,10 +129,30 @@ def test_hub_holds_fail_closed_when_required_but_unreachable():
 
 
 def test_holds_gate_failed_payload_has_no_armed_rows():
-    payload = holds_gate_failed_payload(live=True, reason="holds_unavailable:not_configured")
+    guards: list[dict] = []
+    _, err = resolve_hub_holds_policy(mode="required", dashboard_url="", token="tok", guards=guards)
+    assert err == "holds_unavailable:not_configured"
+    payload = holds_gate_failed_payload(live=True, reason=err, guards=guards)
     assert payload["armed"] == []
     assert payload["holds_unavailable"] == "holds_unavailable:not_configured"
     assert payload["status"] == "holds_unavailable"
+
+
+@pytest.mark.parametrize(
+    "guards",
+    [
+        [{"guard": "holds_read", "status": "timeout", "attempt": 1}],
+        [
+            {"guard": "holds_read", "status": "holds_unavailable"},
+            {"guard": "holds_read", "status": "holds_unavailable"},
+        ],
+        [{"guard": "holds_read", "status": "snapshot"}],
+    ],
+    ids=["no-terminal", "two-terminals", "terminal-disagrees-with-reason"],
+)
+def test_holds_gate_failed_payload_rejects_an_incomplete_receipt(guards):
+    with pytest.raises(ValueError, match="holds receipt"):
+        holds_gate_failed_payload(live=True, reason="holds_unavailable:unreachable:x", guards=guards)
 
 
 def test_resolve_live_arming_scheduled_respects_live_var():
@@ -204,6 +224,21 @@ def test_hub_hold_blocks_named_pr():
     ]
     assert hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=2658, holds=holds) == "hub_hold"
     assert hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=holds) == ""
+
+
+def test_hub_hold_blocks_pr_fails_closed_on_a_malformed_but_dict_row():
+    # A dict row with no text would skip every check and read as "no hold applies".
+    malformed = {"active": True, "kind": "schedule", "applies_to": ["*"]}
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=[malformed])
+        == "hub_hold_unreadable:hold_row_text"
+    )
+    assert (
+        hub_hold_blocks_pr(
+            repo="D-sorganization/Runner_Dashboard", pr_number=999, holds=[{**malformed, "text": "hold PR #1"}]
+        )
+        == ""
+    )
 
 
 def _open_pr_node(number: int, *, review: str = "APPROVED", paths: list[str] | None = None) -> dict:
@@ -831,6 +866,7 @@ def test_hub_holds_three_failures_with_fresh_snapshot_returns_holds_stale_and_no
         raise OSError("network_down")
 
     later = datetime(2026, 12, 21, 6, 30, 0, tzinfo=UTC)
+    stale_guards: list[dict] = []
     stale_holds, stale_err = resolve_hub_holds_policy(
         mode="required",
         dashboard_url="https://hub.example",
@@ -839,11 +875,12 @@ def test_hub_holds_three_failures_with_fresh_snapshot_returns_holds_stale_and_no
         snapshot_path=snap,
         sleep=sleeps.append,
         now=lambda: later,
+        guards=stale_guards,
     )
     assert calls == 3
     assert stale_holds == saved
     assert stale_err is not None and stale_err.startswith("holds_stale:")
-    payload = holds_gate_failed_payload(live=True, reason=stale_err, now=later)
+    payload = holds_gate_failed_payload(live=True, reason=stale_err, now=later, guards=stale_guards)
     assert payload["status"] == "holds_stale"
     assert payload["armed"] == []
     assert payload["executed"] == []
@@ -859,6 +896,7 @@ def test_hub_holds_three_failures_without_snapshot_fails_closed(tmp_path) -> Non
         calls += 1
         raise OSError("unreachable")
 
+    guards: list[dict] = []
     holds, err = resolve_hub_holds_policy(
         mode="required",
         dashboard_url="https://hub.example",
@@ -866,14 +904,41 @@ def test_hub_holds_three_failures_without_snapshot_fails_closed(tmp_path) -> Non
         fetch_holds=_boom,
         snapshot_path=snap,
         sleep=sleeps.append,
+        guards=guards,
     )
     assert calls == 3
     assert sleeps == [2.0, 4.0]
     assert holds == []
     assert err == "holds_unavailable:unreachable:unreachable"
-    payload = holds_gate_failed_payload(live=True, reason=err)
+    payload = holds_gate_failed_payload(live=True, reason=err, guards=guards)
     assert payload["status"] == "holds_unavailable"
     assert payload["armed"] == []
+
+
+def test_holds_snapshot_with_a_malformed_but_dict_row_is_not_a_fallback(tmp_path) -> None:
+    now = datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC)
+    snap = tmp_path / "holds-snapshot.json"
+    _write_holds_snapshot(snap, fetched_at=now, holds=[{"active": True, "kind": "schedule", "applies_to": ["*"]}])
+
+    def _boom(_url: str, _token: str) -> list[dict[str, object]]:
+        raise OSError("unreachable")
+
+    guards: list[dict] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        snapshot_path=snap,
+        sleep=lambda _seconds: None,
+        now=lambda: now,
+        guards=guards,
+    )
+    # The snapshot exists and is fresh, but one unreadable record makes it unusable:
+    # an unreadable record is not a cached hold set.
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:")
+    assert [row["status"] for row in guards if row["guard"] == "holds_read"][-1] == "holds_unavailable"
 
 
 _CLOCK = {"t": 0.0}
@@ -1154,7 +1219,17 @@ def test_main_holds_stale_snapshot_is_telemetry_only(
     _fresh_run_clock(monkeypatch)
     monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
     monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([_holds_row()], "holds_stale:timeout:10s"))
+
+    def _stale_holds(**kwargs: object) -> tuple[list[dict[str, object]], str]:
+        # The receipt is the read's own stream: one timed-out attempt, then the fresh
+        # snapshot that stood in for it.
+        guards = kwargs["guards"]
+        assert isinstance(guards, list)
+        guards.append({"guard": "holds_read", "status": "timeout", "detail": "timeout:10s", "attempt": 1})
+        guards.append({"guard": "holds_read", "status": "snapshot", "detail": "timeout:10s", "holds": 1})
+        return [_holds_row()], "holds_stale:timeout:10s"
+
+    monkeypatch.setattr(msp, "_resolve_hub_holds", _stale_holds)
 
     def _must_not_run(*_a: object, **_k: object) -> object:
         raise AssertionError("a stale holds snapshot must never arm, disarm or rewrite history")

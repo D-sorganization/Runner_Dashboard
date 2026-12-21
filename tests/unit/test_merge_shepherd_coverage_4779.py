@@ -34,6 +34,7 @@ from coordination.merge_shepherd_pass import (
     PassConfig,
     coverage_status_for_ledger,
     holds_gate_failed_payload,
+    resolve_hub_holds_policy,
     run_merge_shepherd_pass,
     scanned_repos_from_ledger,
     summary_to_json,
@@ -182,7 +183,10 @@ def test_all_repos_unreadable_is_partial_and_still_fatal() -> None:
 
 
 def test_holds_gate_failure_reports_partial_coverage() -> None:
-    payload = holds_gate_failed_payload(live=True, reason="holds_unavailable:not_configured")
+    guards: list[dict[str, Any]] = []
+    _, reason = resolve_hub_holds_policy(mode="required", dashboard_url="", token="tok", guards=guards)
+    assert reason == "holds_unavailable:not_configured"
+    payload = holds_gate_failed_payload(live=True, reason=reason, guards=guards)
 
     assert payload["status"] == "holds_unavailable"
     assert payload["coverage_status"] == COVERAGE_PARTIAL

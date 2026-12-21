@@ -177,6 +177,7 @@ HOLDS_FETCH_WALL_BUDGET_SEC = HOLDS_FETCH_ATTEMPTS * HOLDS_FETCH_TIMEOUT_SEC + s
 HOLDS_SNAPSHOT_MAX_AGE_MINUTES = 45.0
 HOLDS_SNAPSHOT_VERSION = 1
 HOLDS_STALE_STATUS = "holds_stale"
+HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
 #: Pass wall-clock budget checked between repositories (#5204).
 PASS_WALL_CLOCK_BUDGET_SEC = 14 * 60
 PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
@@ -194,8 +195,16 @@ RUN_AGE_CLOCK_FUTURE = "clock_future"
 #: ``timeout``: the worker is abandoned, never cancelled, and a late answer is discarded.
 HOLD_READ_UNREACHABLE = "unreachable"
 HOLD_READ_TIMEOUT = "timeout"
+#: A hold row the reader could not interpret (#5205). It is a failed read, never an
+#: empty hold list: an unreadable record must not look like a verified "no hold".
+HOLD_READ_UNPARSEABLE = "unparseable"
 HOLD_TRANSPORT_LATE_IGNORED = "late_response_ignored"
 HOLDS_DUPLICATE_READ = "duplicate_read_suppressed"
+HOLD_READ_OK = "ok"
+HOLD_READ_SNAPSHOT = "snapshot"
+#: Statuses that end a hold read. Every other ``holds_read`` record is an attempt on
+#: the way to one of these, so a receipt carries exactly one of them per pass.
+HOLD_READ_TERMINAL_STATUSES = frozenset({HOLD_READ_OK, HOLD_READ_SNAPSHOT, HOLDS_UNAVAILABLE_PREFIX})
 
 
 def _utc_now() -> datetime:
@@ -878,9 +887,6 @@ def label_blocks_shepherd(node: Mapping[str, Any]) -> str:
     return ""
 
 
-HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
-
-
 class HoldFetchTimeout(OSError):
     """A holds read the caller stopped waiting for (#5205).
 
@@ -907,6 +913,58 @@ class HoldFetchTimeout(OSError):
             return None
         holds = self._outcome.get("holds")
         return list(holds) if isinstance(holds, list) else None
+
+
+class HoldRowSchemaError(OSError):
+    """A hold row whose fields cannot be interpreted (#5205).
+
+    Raised at the read boundary instead of letting a malformed row flow on: a row the
+    reader does not understand must fail the read, not silently match nothing.
+    """
+
+
+def hold_row_problem(row: Any) -> str:
+    """Return why ``row`` is not an actionable hold row, or ``""`` when it is.
+
+    Post: ``""`` exactly when ``row`` is a mapping with a non-empty string ``text``,
+    ``applies_to`` a non-empty list of non-empty strings (when present), ``active`` a
+    bool (when present) and ``kind`` one of ``guardrail``/``schedule`` (when present).
+    """
+    if not isinstance(row, Mapping):
+        return "hold_row_not_object"
+    text = row.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return "hold_row_text"
+    applies_to = row.get("applies_to")
+    if applies_to is not None:
+        if not isinstance(applies_to, list):
+            return "hold_row_applies_to"
+        if any(not isinstance(entry, str) or not entry.strip() for entry in applies_to):
+            return "hold_row_applies_to"
+    active = row.get("active")
+    if active is not None and not isinstance(active, bool):
+        return "hold_row_active"
+    kind = row.get("kind")
+    if kind is not None and kind not in {"guardrail", "schedule"}:
+        return "hold_row_kind"
+    return ""
+
+
+def validate_hold_rows(rows: Sequence[Any]) -> list[dict[str, Any]]:
+    """Every row interpretable, or :class:`HoldRowSchemaError` naming the first bad one.
+
+    Used at each boundary a hold set enters through (the hub body, the snapshot file,
+    an injected fetcher), so no consumer ever sees a row it would read as nonmatching.
+    """
+    validated: list[dict[str, Any]] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            raise HoldRowSchemaError("unparseable:hold_row_not_object")
+        problem = hold_row_problem(row)
+        if problem:
+            raise HoldRowSchemaError(f"unparseable:hold_row_schema:{problem}:index={index}")
+        validated.append(dict(row))
+    return validated
 
 
 class HoldReadRateLimiter:
@@ -1024,7 +1082,7 @@ def _load_fresh_holds_snapshot(
         return None
     fetched_at = _as_utc(str(raw.get("fetched_at") or ""))
     holds = raw.get("holds")
-    if fetched_at is None or not isinstance(holds, list) or not all(isinstance(row, dict) for row in holds):
+    if fetched_at is None or not isinstance(holds, list):
         return None
     now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
     age_seconds = (now_utc - fetched_at).total_seconds()
@@ -1032,7 +1090,12 @@ def _load_fresh_holds_snapshot(
     # only a snapshot strictly younger than the limit may stand in for a live read.
     if age_seconds < 0 or age_seconds >= max_age_minutes * 60.0:
         return None
-    return [dict(row) for row in holds]
+    try:
+        return validate_hold_rows(holds)
+    except HoldRowSchemaError as exc:
+        # An unreadable record is not a cached hold set: fall back to failing closed.
+        log.warning("Merge shepherd ignored holds snapshot %s: %s", path, exc)
+        return None
 
 
 def _record_late_response(
@@ -1079,21 +1142,33 @@ def resolve_hub_holds_policy(
     """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed.
 
     ``guards`` is an optional sink: every transport verdict (``ok``, ``timeout``,
-    ``late_response_ignored``, ``unreachable``, ``duplicate_read_suppressed``) is
-    appended to it, so the payload records *why* a read failed in a vocabulary a
-    consumer can assert on rather than prose to parse (#5205).
-    ``duplicate_guard`` reuses a read of the same endpoint made inside its window.
+    ``late_response_ignored``, ``unreachable``, ``unparseable``,
+    ``duplicate_read_suppressed``) is appended to it, so the payload records *why* a
+    read failed in a vocabulary a consumer can assert on rather than prose to parse
+    (#5205). Every call appends exactly one terminal verdict (``ok``, ``snapshot`` or
+    ``holds_unavailable``): the attempts on the way to it are kept, never dropped.
+    ``duplicate_guard`` reuses a read of the same endpoint made inside its window; the
+    reused read's terminal verdict belongs to the call that made it, so a caller
+    passing a ``duplicate_guard`` must pass the same ``guards`` sink as that call.
     """
     normalized = mode.strip().lower()
     if normalized in {"", "off", "false", "0"}:
+        if guards is not None:
+            guards.append(guard_record("holds_read", HOLD_READ_OK, detail="holds disabled"))
         return [], None
     url = dashboard_url.strip().rstrip("/")
     auth = token.strip()
     if not url or not auth:
         if normalized == "required":
+            if guards is not None:
+                guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail="not_configured"))
             return [], f"{HOLDS_UNAVAILABLE_PREFIX}:not_configured"
+        if guards is not None:
+            guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail="not_configured", required=False))
         return [], None
     if fetch_holds is None:
+        if guards is not None:
+            guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail="fetcher_missing"))
         return [], f"{HOLDS_UNAVAILABLE_PREFIX}:fetcher_missing"
     if duplicate_guard is not None:
         reused = duplicate_guard.cached(url)
@@ -1121,21 +1196,25 @@ def resolve_hub_holds_policy(
         if remaining is not None and (attempt_timeout is None or attempt_timeout > remaining):
             attempt_timeout = remaining
         try:
-            holds = _call_with_timeout(fetch_holds, url, auth, attempt_timeout)
+            holds = validate_hold_rows(_call_with_timeout(fetch_holds, url, auth, attempt_timeout))
         except OSError as exc:
             last_exc = exc
             timeout_exc: HoldFetchTimeout | None = exc if isinstance(exc, HoldFetchTimeout) else None
             if timeout_exc is not None:
                 pending_timeout = timeout_exc
+            schema_exc = isinstance(exc, HoldRowSchemaError)
+            if schema_exc:
+                verdict = HOLD_READ_UNPARSEABLE
+            elif timeout_exc is not None:
+                verdict = HOLD_READ_TIMEOUT
+            else:
+                verdict = HOLD_READ_UNREACHABLE
             if guards is not None:
-                guards.append(
-                    guard_record(
-                        "holds_read",
-                        HOLD_READ_TIMEOUT if timeout_exc is not None else HOLD_READ_UNREACHABLE,
-                        detail=str(exc),
-                        attempt=attempt + 1,
-                    )
-                )
+                guards.append(guard_record("holds_read", verdict, detail=str(exc), attempt=attempt + 1))
+            if schema_exc:
+                # The rows, not the transport, are the problem: a retry reads the same
+                # uninterpretable record again.
+                break
             if attempt + 1 < attempts:
                 delay = backoff_sec[min(attempt, len(backoff_sec) - 1)] if backoff_sec else 0.0
                 if deadline is not None:
@@ -1146,7 +1225,7 @@ def resolve_hub_holds_policy(
                     pending_timeout = None
         else:
             if guards is not None:
-                guards.append(guard_record("holds_read", "ok", holds=len(holds)))
+                guards.append(guard_record("holds_read", HOLD_READ_OK, holds=len(holds)))
             _save_holds_snapshot(snapshot_path, holds, moment=now())
             result: tuple[list[dict[str, Any]], str | None] = (holds, None)
             if duplicate_guard is not None:
@@ -1163,7 +1242,7 @@ def resolve_hub_holds_policy(
         )
         if cached is not None:
             if guards is not None:
-                guards.append(guard_record("holds_read", "snapshot", detail=failure, holds=len(cached)))
+                guards.append(guard_record("holds_read", HOLD_READ_SNAPSHOT, detail=failure, holds=len(cached)))
             result = (cached, f"{HOLDS_STALE_STATUS}:{failure}")
         else:
             if guards is not None:
@@ -1198,26 +1277,62 @@ def resolve_live_arming(
 
 
 def hold_read_transport(reason: str | None) -> str:
-    """The transport verdict behind a hold-read reason: ``timeout``, ``unreachable`` or ``ok``.
+    """The transport verdict behind a hold-read reason: ``timeout``, ``unparseable``, ``unreachable`` or ``ok``.
 
     A read the caller stopped waiting for is a :data:`HOLD_READ_TIMEOUT`. The worker was
-    abandoned, not cancelled, so no read is ever reported as cancelled (#5205).
+    abandoned, not cancelled, so no read is ever reported as cancelled (#5205). A row
+    the reader could not interpret is :data:`HOLD_READ_UNPARSEABLE`: it is a failed
+    read, not an empty hold list.
     """
     text = (reason or "").strip().lower()
     if not text:
-        return "ok"
+        return HOLD_READ_OK
     if HOLD_READ_TIMEOUT in text:
         return HOLD_READ_TIMEOUT
+    if HOLD_READ_UNPARSEABLE in text:
+        return HOLD_READ_UNPARSEABLE
     return HOLD_READ_UNREACHABLE
+
+
+def holds_receipt_contract(guards: Sequence[Mapping[str, Any]], *, reason: str) -> None:
+    """Enforce the receipt shape of a failed hold read (#5205).
+
+    Pre: ``guards`` is the guard stream of one pass and ``reason`` its hold-read
+    failure. Post: returns only when the stream carries every attempt and exactly one
+    terminal ``holds_read`` verdict, and that verdict agrees with ``reason`` (a fresh
+    snapshot for a ``holds_stale`` reason, an unavailable read otherwise). Raises
+    ``ValueError`` otherwise, so a receipt missing its attempts or its terminal state
+    is rejected at assembly instead of being published.
+    """
+    terminals = [
+        record
+        for record in guards
+        if record.get("guard") == "holds_read" and record.get("status") in HOLD_READ_TERMINAL_STATUSES
+    ]
+    if len(terminals) != 1:
+        raise ValueError(f"holds receipt must carry exactly one terminal holds_read verdict, got {len(terminals)}")
+    expected = HOLD_READ_SNAPSHOT if reason.startswith(f"{HOLDS_STALE_STATUS}:") else HOLDS_UNAVAILABLE_PREFIX
+    actual = str(terminals[0].get("status") or "")
+    if actual != expected:
+        raise ValueError(f"holds receipt verdict {actual!r} disagrees with reason {reason!r}")
 
 
 def holds_gate_failed_payload(
     *,
     live: bool,
     reason: str,
+    guards: Sequence[Mapping[str, Any]],
     last_complete_passes: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
+    """The payload for a failed hold read, built from the read's own guard stream.
+
+    Pre: ``guards`` is the stream :func:`resolve_hub_holds_policy` appended to for this
+    pass and satisfies :func:`holds_receipt_contract` for ``reason``. Post: the payload
+    carries that stream unchanged plus the pass's single ``actions`` record, so the
+    attempts are preserved and there is exactly one terminal state per pass.
+    """
+    holds_receipt_contract(guards, reason=reason)
     moment = now or _utc_now()
     stamp = utc_stamp(moment)
     is_stale = reason.startswith(f"{HOLDS_STALE_STATUS}:")
@@ -1237,10 +1352,10 @@ def holds_gate_failed_payload(
     payload["executed_disarms"] = []
     payload["holds_unavailable"] = reason
     payload["status"] = HOLDS_STALE_STATUS if is_stale else HOLDS_UNAVAILABLE_PREFIX
-    payload["guards"] = [
-        guard_record("holds_read", hold_read_transport(reason), detail=reason),
-        guard_record("actions", "zero", armed=0, disarmed=0, executed=0, detail="no work was started"),
-    ]
+    payload["guards"] = [dict(record) for record in guards]
+    payload["guards"].append(
+        guard_record("actions", "zero", armed=0, disarmed=0, executed=0, detail="no work was started")
+    )
     if is_stale:
         payload["holds_stale"] = reason
     return payload
@@ -1761,9 +1876,17 @@ def hub_hold_blocks_pr(
     pr_number: int,
     holds: Sequence[Mapping[str, Any]],
 ) -> str:
-    """Return a reason when an active schedule hold on the hub names this PR."""
+    """Return a reason when an active schedule hold on the hub names this PR.
+
+    Post: a row the reader cannot interpret blocks (``hub_hold_unreadable:<problem>``)
+    instead of reading as "no hold applies": a malformed record and an empty hold set
+    must never look the same.
+    """
     repo_name = repo.rsplit("/", 1)[-1].lower()
     for hold in holds:
+        problem = hold_row_problem(hold)
+        if problem:
+            return f"hub_hold_unreadable:{problem}"
         if not hold.get("active", True):
             continue
         if str(hold.get("kind") or "schedule") != "schedule":

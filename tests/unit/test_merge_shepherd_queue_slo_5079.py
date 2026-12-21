@@ -32,6 +32,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     holds_gate_failed_payload,
     oldest_queued_pr_age_minutes,
     queue_slo_snapshot,
+    resolve_hub_holds_policy,
     scan_row,
     summary_to_json,
 )
@@ -201,10 +202,25 @@ def test_summary_payload_carries_queue_slo_with_oldest_age_and_hold_status() -> 
 
 
 def test_holds_gate_failed_payload_surfaces_stale_hold_read() -> None:
+    def _timeout(_url: str, _token: str) -> list[dict[str, Any]]:
+        raise OSError("unreachable:timeout")
+
+    guards: list[dict[str, Any]] = []
+    _, reason = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_timeout,
+        max_attempts=1,
+        sleep=lambda _seconds: None,
+        guards=guards,
+    )
+    assert reason is not None
     payload = holds_gate_failed_payload(
         live=True,
-        reason="holds_unavailable:unreachable:timeout",
+        reason=reason,
         now=_NOW,
+        guards=guards,
     )
     assert payload["status"] == "holds_unavailable"
     assert payload["queue_slo"]["hold_read"]["status"] == HOLD_READ_STALE

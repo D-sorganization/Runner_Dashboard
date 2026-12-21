@@ -50,6 +50,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     PASS_BUDGET_EXHAUSTED_PREFIX,
     PASS_WALL_CLOCK_BUDGET_SEC,
     QUEUE_BACKOFF_THRESHOLD,
+    QUEUE_STALE_STATUS,
     REMOVAL_CHECKS_QUERY,
     RUN_AGE_CLOCK_FUTURE,
     RUN_AGE_CLOCK_UNKNOWN,
@@ -82,6 +83,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     stitch_connection_pages,
     summary_to_json,
     utc_stamp,
+    validate_hold_rows,
 )
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
     CheckPageBudget,
@@ -131,6 +133,17 @@ EXIT_PARTIAL_COVERAGE = 3
 EXIT_QUEUE_STALE = 4
 EXIT_CLOCK_UNAVAILABLE = 5
 EXIT_CLOCK_FUTURE = 6
+
+#: Process status each run-age refusal exits with (#5205). One table maps a verdict to
+#: its code, and :func:`pass_state_for_exit_code` maps it back, so a consumer that only
+#: sees ``$?`` can name the state instead of guessing.
+RUN_AGE_EXIT_CODES: dict[str, int] = {
+    QUEUE_STALE_STATUS: EXIT_QUEUE_STALE,
+    RUN_AGE_CLOCK_UNKNOWN: EXIT_CLOCK_UNAVAILABLE,
+    RUN_AGE_CLOCK_FUTURE: EXIT_CLOCK_FUTURE,
+}
+PASS_STATE_COMPLETED = "completed"
+PASS_STATE_HARD_FAILURE = "hard_failure"
 
 #: Consecutive per-repo budget cuts within one pass before :meth:`ScanBudget.fetch`
 #: escalates. The pass keeps only in-memory cut state plus the scan-history file
@@ -843,12 +856,7 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
         raise OSError("unparseable:missing_holds_key")
     if not isinstance(holds, list):
         raise OSError("unparseable:holds_not_list")
-    rows: list[dict[str, Any]] = []
-    for h in holds:
-        if not isinstance(h, dict):
-            raise OSError("unparseable:hold_row_not_object")
-        rows.append(dict(h))
-    return rows
+    return validate_hold_rows(holds)
 
 
 def hub_fleet_token_for_holds() -> str:
@@ -923,6 +931,21 @@ def resolve_run_created_at(
 #: One hub endpoint is polled per pass, so a repeated read inside the pass reuses the
 #: first answer instead of paying for a second transport round trip (#5205).
 _HOLDS_READ_LIMITER = HoldReadRateLimiter()
+
+
+def pass_state_for_exit_code(code: int) -> str:
+    """Name the pass state a health consumer should report for process status ``code``.
+
+    Post: the run-age verdict's own state for codes 4/5/6, ``completed`` for 0, and
+    ``hard_failure`` for any other code, including an unknown one. Never returns
+    ``completed`` for a refusal, so a future clock can never read as success.
+    """
+    if code == EXIT_OK:
+        return PASS_STATE_COMPLETED
+    for state, mapped in RUN_AGE_EXIT_CODES.items():
+        if mapped == code:
+            return state
+    return PASS_STATE_HARD_FAILURE
 
 
 def _resolve_hub_holds(
@@ -1178,11 +1201,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
-        if run_age.status == RUN_AGE_CLOCK_UNKNOWN:
-            return EXIT_CLOCK_UNAVAILABLE
-        if run_age.status == RUN_AGE_CLOCK_FUTURE:
-            return EXIT_CLOCK_FUTURE
-        return EXIT_QUEUE_STALE
+        return RUN_AGE_EXIT_CODES.get(run_age.status, EXIT_HARD_FAILURE)
 
     def _hold_reason(repo: str, pr: int) -> str:
         try:
@@ -1223,12 +1242,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path, guards=guards)
     if hold_error:
+        # The receipt is the read's own guard stream (clock verdict, every attempt, one
+        # terminal hold verdict) plus the actions record: never reassembled here (#5205).
         payload = holds_gate_failed_payload(
-            live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
+            live=live,
+            reason=hold_error,
+            guards=guards,
+            last_complete_passes=history,
+            now=observed_at(),
         )
-        # Every payload carries the clock verdict, so a consumer never has to infer it
-        # from the gate that stopped this pass (#5205).
-        payload["guards"] = [run_age.to_guard(), *payload.get("guards", [])]
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
