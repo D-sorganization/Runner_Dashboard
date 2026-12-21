@@ -14,6 +14,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -51,11 +52,12 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     PASS_WALL_CLOCK_BUDGET_SEC,
     QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
+    RUN_AGE_MAX_MINUTES,
     SHEPHERD_REPOS,
     CheckRetrievalProfile,
     PassConfig,
     armed_pull_requests_has_next_page,
-    check_queue_staleness,
+    check_run_age_staleness,
     collect_review_passes_from_store,
     connection_has_next_page,
     enrich_open_pr_nodes,
@@ -66,11 +68,11 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     open_pr_page_query,
     open_pr_snapshot_query,
     plan_repo_disarms,
-    queue_stale_payload,
     resolve_hub_holds_policy,
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
     retry_after_seconds,
+    run_age_stale_payload,
     run_merge_shepherd_pass,
     slimmer_page_size,
     stitch_armed_pull_request_pages,
@@ -120,6 +122,30 @@ EXIT_PARTIAL_COVERAGE = 3
 #: of last-complete timestamps (no persisted cut streaks), so cross-pass
 #: repetition is detected by ``scripts/check_merge_shepherd_24h.py`` instead.
 REPO_CONSECUTIVE_CUT_LIMIT = 3
+
+
+@dataclass(frozen=True)
+class PassDeadlines:
+    """Every deadline of one pass, all derived from the same monotonic origin (#5204)."""
+
+    scan: float
+    action: float
+    budget: float
+
+
+def pass_deadlines(start: float) -> PassDeadlines:
+    """Return the scan, action and wall-clock deadlines for a pass started at ``start``.
+
+    Pre: ``start`` is a :func:`time.monotonic` reading taken before any work.
+    Post: all three deadlines share that origin; the scan and action limits keep
+    their original (stricter) values when the wall-clock budget is looser than them.
+    """
+    shared = start + PASS_WALL_CLOCK_BUDGET_SEC
+    return PassDeadlines(
+        scan=min(shared, start + SCAN_TIMEOUT_SEC),
+        action=min(shared, start + PASS_TIMEOUT_SEC),
+        budget=shared,
+    )
 
 
 def repo_timeout_for_open_prs(open_pr_count: int) -> int:
@@ -804,26 +830,61 @@ def hub_fleet_token_for_holds() -> str:
     return os.environ.get("HUB_FLEET_TOKEN", "").strip()
 
 
-def resolve_queue_enqueued_at() -> str | None:
-    """Return the Actions run enqueue timestamp if explicitly configured or readable via ``gh``."""
-    explicit = (
-        os.environ.get("MERGE_SHEPHERD_ENQUEUED_AT", "").strip() or os.environ.get("GITHUB_RUN_CREATED_AT", "").strip()
-    )
+@dataclass(frozen=True)
+class RunAgeStamp:
+    """Where a run's creation stamp came from, or why it is unknown (#5204/#5205)."""
+
+    stamp: str | None
+    source: str
+    unknown_reason: str = ""
+
+
+#: Attempts and pause for reading the run's creation stamp from the Actions API.
+RUN_AGE_API_ATTEMPTS = 2
+RUN_AGE_API_BACKOFF_SEC = 0.5
+RUN_AGE_API_TIMEOUT_SEC = 10.0
+
+
+def resolve_run_created_at(
+    *,
+    env: Mapping[str, str] | None = None,
+    runner: Callable[[Sequence[str]], subprocess.CompletedProcess[str]] | None = None,
+    attempts: int = RUN_AGE_API_ATTEMPTS,
+    backoff_sec: float = RUN_AGE_API_BACKOFF_SEC,
+    sleep: Callable[[float], None] = time.sleep,
+) -> RunAgeStamp:
+    """Resolve the run's creation stamp from a trusted source, with bounded retries.
+
+    ``MERGE_SHEPHERD_ENQUEUED_AT`` is the explicit operator/test override. Otherwise
+    the stamp comes from the Actions API for this repository and run id; the age is
+    then measured when the check executes, after setup, so callers must present it as
+    an upper bound on queue wait. ``GITHUB_RUN_CREATED_AT`` is deliberately ignored:
+    GitHub does not provide it, so trusting it would accept any caller-supplied time.
+    """
+    source_env = os.environ if env is None else env
+    explicit = source_env.get("MERGE_SHEPHERD_ENQUEUED_AT", "").strip()
     if explicit:
-        return explicit
-    repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
-    run_id = os.environ.get("GITHUB_RUN_ID", "").strip()
+        return RunAgeStamp(explicit, "env")
+    repo = source_env.get("GITHUB_REPOSITORY", "").strip()
+    run_id = source_env.get("GITHUB_RUN_ID", "").strip()
     if not repo or not run_id:
-        return None
-    try:
-        proc = _run_command(["gh", "api", f"repos/{repo}/actions/runs/{run_id}", "--jq", ".created_at"], timeout=10)
-    except OSError as exc:
-        log.warning("Merge shepherd could not read run enqueue timestamp: %s", exc)
-        return None
-    if proc.returncode != 0:
-        return None
-    stamp = proc.stdout.strip()
-    return stamp or None
+        return RunAgeStamp(None, "unknown", "no_run_id")
+    run = runner if runner is not None else lambda cmd: _run_command(cmd, timeout=RUN_AGE_API_TIMEOUT_SEC)
+    cmd = ["gh", "api", f"repos/{repo}/actions/runs/{run_id}", "--jq", ".created_at"]
+    reason = "no_attempt"
+    for attempt in range(max(1, attempts)):
+        try:
+            proc = run(cmd)
+        except OSError as exc:
+            reason = f"gh_api_error:{exc}"
+        else:
+            stamp = proc.stdout.strip()
+            if proc.returncode == 0 and stamp:
+                return RunAgeStamp(stamp, "gh_api")
+            reason = f"gh_api_exit_{proc.returncode}"
+        if attempt + 1 < max(1, attempts) and backoff_sec > 0:
+            sleep(backoff_sec)
+    return RunAgeStamp(None, "unknown", reason)
 
 
 def _resolve_hub_holds(*, snapshot_path: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
@@ -1039,7 +1100,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     _scan_budget.validate_budget_env_overrides()
     start = time.monotonic()
-    budget = ScanBudget(start + SCAN_TIMEOUT_SEC)
+    deadlines = pass_deadlines(start)
+    budget = ScanBudget(deadlines.scan)
     history = _read_scan_history(args.scan_history)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -1050,14 +1112,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         github_event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
     )
 
-    is_queue_stale, wait_minutes = check_queue_staleness(
-        enqueued_at=resolve_queue_enqueued_at(),
+    run_age_stamp = resolve_run_created_at()
+    is_run_stale, run_age_minutes = check_run_age_staleness(
+        enqueued_at=run_age_stamp.stamp,
         now=observed_at(),
     )
-    if is_queue_stale and wait_minutes is not None:
-        payload = queue_stale_payload(
+    if run_age_stamp.stamp is None:
+        log.warning(
+            "Merge shepherd run age unknown (%s); continuing without the staleness guard",
+            run_age_stamp.unknown_reason,
+        )
+    if is_run_stale and run_age_minutes is not None:
+        payload = run_age_stale_payload(
             live=live,
-            wait_minutes=wait_minutes,
+            age_minutes=run_age_minutes,
+            source=run_age_stamp.source,
+            unknown_reason=run_age_stamp.unknown_reason,
             last_complete_passes=history,
             now=observed_at(),
         )
@@ -1090,7 +1160,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
         now=observed_at,
         isa18_observer=_isa18_observer,
-        wall_clock_budget_sec=PASS_WALL_CLOCK_BUDGET_SEC,
+        wall_clock_deadline=deadlines.budget,
+        monotonic=time.monotonic,
     )
     env_snapshot = os.environ.get("MERGE_SHEPHERD_HOLDS_SNAPSHOT", "").strip()
     holds_snapshot_path: Path | None = (
@@ -1102,7 +1173,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (args.scan_history.with_name(".merge-shepherd-holds-snapshot.json") if args.scan_history else None)
         )
     )
-    if holds_snapshot_path is not None and "snapshot_path" in inspect.signature(_resolve_hub_holds).parameters:
+    # Test doubles and embedders may expose the no-argument form; only pass the
+    # snapshot path when the callable accepts it.
+    if "snapshot_path" in inspect.signature(_resolve_hub_holds).parameters:
         holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path)
     else:
         holds, hold_error = _resolve_hub_holds()
@@ -1126,7 +1199,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []
 
-    action_runner = partial(_run_guard_command, deadline=start + PASS_TIMEOUT_SEC)
+    action_runner = partial(_run_guard_command, deadline=deadlines.action)
 
     if live:
         for row in summary.disarmed:
@@ -1211,6 +1284,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     payload = summary_to_json(summary, last_complete_passes=history, now=observed_at())
     payload["live"] = live
+    payload["run_age"] = {
+        "minutes": None if run_age_minutes is None else round(run_age_minutes, 2),
+        "threshold_minutes": RUN_AGE_MAX_MINUTES,
+        "source": run_age_stamp.source,
+        "unknown_reason": run_age_stamp.unknown_reason,
+        "queue_wait_is_upper_bound": True,
+    }
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
     payload["admission_stall"] = alert

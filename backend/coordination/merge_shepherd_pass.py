@@ -9,10 +9,9 @@ import os
 import random
 import re
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -172,14 +171,19 @@ FLEET_SCAN_STALE_MINUTES = 120
 HOLDS_FETCH_ATTEMPTS = 3
 HOLDS_FETCH_BACKOFF_SEC: tuple[float, ...] = (2.0, 4.0)
 HOLDS_FETCH_TIMEOUT_SEC = 10.0
+#: Worst-case wall time one holds read may spend: every attempt times out and every
+#: backoff is paid. The retry loop shortens the last attempt to the remaining budget.
+HOLDS_FETCH_WALL_BUDGET_SEC = HOLDS_FETCH_ATTEMPTS * HOLDS_FETCH_TIMEOUT_SEC + sum(HOLDS_FETCH_BACKOFF_SEC)
 HOLDS_SNAPSHOT_MAX_AGE_MINUTES = 45.0
+HOLDS_SNAPSHOT_VERSION = 1
 HOLDS_STALE_STATUS = "holds_stale"
 #: Pass wall-clock budget checked between repositories (#5204).
 PASS_WALL_CLOCK_BUDGET_SEC = 14 * 60
 PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
-#: Queue-staleness guard threshold before starting work (#5204).
+#: Run-age guard before starting work (#5204). The age is measured from the run's
+#: creation stamp when the check executes, so it is an upper bound on queue wait.
 QUEUE_STALE_STATUS = "queue_stale"
-QUEUE_STALE_MAX_MINUTES = 10.0
+RUN_AGE_MAX_MINUTES = 10.0
 
 
 def _utc_now() -> datetime:
@@ -686,9 +690,9 @@ class PassConfig:
     #: Optional ISA-18.2 observer ``(repo, queue_depth, nodes)`` (#4857). Failures are logged,
     #: never turned into arm, requeue, or hold mutations.
     isa18_observer: Callable[[str, int, Sequence[Mapping[str, Any]]], None] | None = None
-    #: Wall-clock budget checked between repositories so the pass emits a partial payload
-    #: before the workflow job timeout kills it (#5204).
-    wall_clock_budget_sec: float | None = PASS_WALL_CLOCK_BUDGET_SEC
+    #: Absolute monotonic deadline, shared with the scan and action limits so every
+    #: clock in one pass reads from the same origin (#5204). ``None`` disables the check.
+    wall_clock_deadline: float | None = None
     monotonic: Callable[[], float] = time.monotonic
 
 
@@ -856,17 +860,36 @@ def _call_with_timeout(
     token: str,
     timeout_sec: float | None,
 ) -> list[dict[str, Any]]:
+    """Run ``fetch_holds`` and wait at most ``timeout_sec`` for it (#5204).
+
+    Contract: the timeout bounds *the caller's wait*, not the worker. A Python thread
+    blocked in I/O cannot be killed, so a timed-out attempt is abandoned and its late
+    result discarded. The worker is a daemon, so a stuck read can never keep the
+    interpreter alive at exit, and the production fetcher also sets its own urllib
+    socket timeout (:data:`HOLDS_FETCH_TIMEOUT_SEC`) as the real transport bound.
+    Callers must treat a timeout as a failed read, never as an empty hold list.
+    """
     if timeout_sec is None or timeout_sec <= 0:
         return fetch_holds(url, token)
-    executor = ThreadPoolExecutor(max_workers=1)
-    future = executor.submit(fetch_holds, url, token)
-    try:
-        return future.result(timeout=timeout_sec)
-    except FuturesTimeoutError as exc:
-        future.cancel()
-        raise OSError(f"timeout:{timeout_sec:g}s") from exc
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
+    outcome: dict[str, Any] = {}
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            outcome["holds"] = fetch_holds(url, token)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the caller
+            outcome["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_worker, name="holds-fetch", daemon=True)
+    worker.start()
+    if not done.wait(timeout_sec):
+        raise OSError(f"timeout:{timeout_sec:g}s")
+    error = outcome.get("error")
+    if isinstance(error, BaseException):
+        raise error
+    return outcome["holds"]
 
 
 def _save_holds_snapshot(path: Path | None, holds: Sequence[Mapping[str, Any]], *, moment: datetime) -> None:
@@ -876,7 +899,14 @@ def _save_holds_snapshot(path: Path | None, holds: Sequence[Mapping[str, Any]], 
         path.parent.mkdir(parents=True, exist_ok=True)
         pending = path.with_suffix(".tmp")
         pending.write_text(
-            json.dumps({"fetched_at": utc_stamp(moment), "holds": [dict(row) for row in holds]}, sort_keys=True),
+            json.dumps(
+                {
+                    "version": HOLDS_SNAPSHOT_VERSION,
+                    "fetched_at": utc_stamp(moment),
+                    "holds": [dict(row) for row in holds],
+                },
+                sort_keys=True,
+            ),
             encoding="utf-8",
         )
         pending.replace(path)
@@ -896,7 +926,7 @@ def _load_fresh_holds_snapshot(
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (FileNotFoundError, OSError, ValueError):
         return None
-    if not isinstance(raw, Mapping):
+    if not isinstance(raw, Mapping) or raw.get("version") != HOLDS_SNAPSHOT_VERSION:
         return None
     fetched_at = _as_utc(str(raw.get("fetched_at") or ""))
     holds = raw.get("holds")
@@ -904,7 +934,9 @@ def _load_fresh_holds_snapshot(
         return None
     now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
     age_seconds = (now_utc - fetched_at).total_seconds()
-    if age_seconds < 0 or age_seconds > max_age_minutes * 60.0:
+    # A future-dated stamp is not evidence of freshness, and the boundary is stale:
+    # only a snapshot strictly younger than the limit may stand in for a live read.
+    if age_seconds < 0 or age_seconds >= max_age_minutes * 60.0:
         return None
     return [dict(row) for row in holds]
 
@@ -920,7 +952,9 @@ def resolve_hub_holds_policy(
     max_attempts: int = HOLDS_FETCH_ATTEMPTS,
     backoff_sec: Sequence[float] = HOLDS_FETCH_BACKOFF_SEC,
     timeout_sec: float | None = HOLDS_FETCH_TIMEOUT_SEC,
+    wall_budget_sec: float | None = HOLDS_FETCH_WALL_BUDGET_SEC,
     sleep: Callable[[float], None] = time.sleep,
+    monotonic: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] = _utc_now,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed."""
@@ -936,19 +970,29 @@ def resolve_hub_holds_policy(
     if fetch_holds is None:
         return [], f"{HOLDS_UNAVAILABLE_PREFIX}:fetcher_missing"
     attempts = max(1, int(max_attempts))
+    deadline = monotonic() + wall_budget_sec if wall_budget_sec is not None and wall_budget_sec > 0 else None
     last_exc: OSError | None = None
     for attempt in range(attempts):
+        remaining = None if deadline is None else deadline - monotonic()
+        if remaining is not None and remaining <= 0:
+            break
+        attempt_timeout = timeout_sec
+        if remaining is not None and (attempt_timeout is None or attempt_timeout > remaining):
+            attempt_timeout = remaining
         try:
-            holds = _call_with_timeout(fetch_holds, url, auth, timeout_sec)
+            holds = _call_with_timeout(fetch_holds, url, auth, attempt_timeout)
         except OSError as exc:
             last_exc = exc
             if attempt + 1 < attempts:
                 delay = backoff_sec[min(attempt, len(backoff_sec) - 1)] if backoff_sec else 0.0
+                if deadline is not None:
+                    delay = min(delay, max(0.0, deadline - monotonic()))
                 if delay > 0:
                     sleep(delay)
         else:
             _save_holds_snapshot(snapshot_path, holds, moment=now())
             return holds, None
+    failure = str(last_exc) if last_exc is not None else "wall_budget_exhausted"
     if normalized == "required":
         cached = _load_fresh_holds_snapshot(
             snapshot_path,
@@ -956,8 +1000,8 @@ def resolve_hub_holds_policy(
             moment=now(),
         )
         if cached is not None:
-            return cached, f"{HOLDS_STALE_STATUS}:{last_exc}"
-        return [], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{last_exc}"
+            return cached, f"{HOLDS_STALE_STATUS}:{failure}"
+        return [], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{failure}"
     return [], None
 
 
@@ -1002,6 +1046,7 @@ def holds_gate_failed_payload(
     payload["live"] = live
     payload["armed"] = []
     payload["executed"] = []
+    payload["executed_disarms"] = []
     payload["holds_unavailable"] = reason
     payload["status"] = HOLDS_STALE_STATUS if is_stale else HOLDS_UNAVAILABLE_PREFIX
     if is_stale:
@@ -1009,15 +1054,22 @@ def holds_gate_failed_payload(
     return payload
 
 
-def check_queue_staleness(
+def check_run_age_staleness(
     *,
     enqueued_at: str | datetime | None,
     now: datetime | None = None,
-    max_wait_minutes: float = QUEUE_STALE_MAX_MINUTES,
+    max_age_minutes: float = RUN_AGE_MAX_MINUTES,
 ) -> tuple[bool, float | None]:
-    """Return ``(is_stale, wait_minutes)`` when a run sat queued longer than ``max_wait_minutes``."""
-    if max_wait_minutes < 0:
-        raise ValueError(f"max_wait_minutes must be >= 0, got {max_wait_minutes}")
+    """Return ``(is_stale, age_minutes)`` for a run older than ``max_age_minutes``.
+
+    The age is measured from the run's creation stamp when this executes, which is
+    after the workflow's checkout/setup/install steps: it therefore bounds queue wait
+    from above (it also counts setup and execution) rather than measuring it exactly.
+    A future stamp clamps to zero, and an unknown stamp returns ``(False, None)`` so
+    the caller continues and records that the age was unknown.
+    """
+    if max_age_minutes < 0:
+        raise ValueError(f"max_age_minutes must be >= 0, got {max_age_minutes}")
     if enqueued_at is None:
         return False, None
     queued: datetime | None
@@ -1029,22 +1081,24 @@ def check_queue_staleness(
         return False, None
     moment = now or _utc_now()
     now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
-    wait_minutes = max(0.0, (now_utc - queued).total_seconds() / 60.0)
-    return wait_minutes > max_wait_minutes, wait_minutes
+    age_minutes = max(0.0, (now_utc - queued).total_seconds() / 60.0)
+    return age_minutes > max_age_minutes, age_minutes
 
 
-def queue_stale_payload(
+def run_age_stale_payload(
     *,
     live: bool,
-    wait_minutes: float,
-    max_wait_minutes: float = QUEUE_STALE_MAX_MINUTES,
+    age_minutes: float,
+    max_age_minutes: float = RUN_AGE_MAX_MINUTES,
+    source: str = "unknown",
+    unknown_reason: str = "",
     last_complete_passes: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build the early-exit payload for a run that waited too long in the Actions queue (#5204)."""
+    """Build the early-exit payload for a run whose measured age exceeded the guard (#5204)."""
     moment = now or _utc_now()
     stamp = utc_stamp(moment)
-    reason = f"{QUEUE_STALE_STATUS}:{wait_minutes:.1f}m>{max_wait_minutes:.1f}m"
+    reason = f"{QUEUE_STALE_STATUS}:{age_minutes:.1f}m>{max_age_minutes:.1f}m"
     summary = PassSummary(
         errors=[reason],
         scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
@@ -1060,8 +1114,13 @@ def queue_stale_payload(
     payload["executed"] = []
     payload["executed_disarms"] = []
     payload["status"] = QUEUE_STALE_STATUS
-    payload["queue_wait_minutes"] = round(wait_minutes, 2)
-    payload["queue_stale_threshold_minutes"] = max_wait_minutes
+    payload["run_age_minutes"] = round(age_minutes, 2)
+    payload["run_age_threshold_minutes"] = max_age_minutes
+    payload["run_age_source"] = source
+    payload["run_age_unknown_reason"] = unknown_reason
+    # The age is measured after setup, so it is an upper bound on queue wait, never a
+    # claim that the run waited exactly this long before starting.
+    payload["queue_wait_is_upper_bound"] = True
     return payload
 
 
@@ -1909,26 +1968,21 @@ def run_merge_shepherd_pass(
     skip_list = load_skip_list(skip_path)
     hold_rows = list(holds or ())
     summary = PassSummary()
-    started_monotonic = config.monotonic()
     for idx, full in enumerate(SHEPHERD_REPOS):
         now_at = config.now()
         scanned_at = utc_stamp(now_at)
-        if config.wall_clock_budget_sec is not None:
-            elapsed = config.monotonic() - started_monotonic
-            if elapsed >= config.wall_clock_budget_sec:
-                reason = f"{PASS_BUDGET_EXHAUSTED_PREFIX}:{config.wall_clock_budget_sec:.0f}s"
-                log.warning(
-                    "merge shepherd wall-clock budget exhausted before %s (%.1fs >= %.1fs); returning partial payload",
-                    full,
-                    elapsed,
-                    config.wall_clock_budget_sec,
-                )
-                summary.errors.append(reason)
-                summary.partial = True
-                summary.status = "partial"
-                for remaining in SHEPHERD_REPOS[idx:]:
-                    summary.scan_ledger.append(scan_row(remaining, SCAN_BUDGET_EXHAUSTED, scanned_at, reason))
-                break
+        if config.wall_clock_deadline is not None and config.monotonic() >= config.wall_clock_deadline:
+            reason = PASS_BUDGET_EXHAUSTED_PREFIX
+            log.warning(
+                "merge shepherd wall-clock budget exhausted before %s; returning partial payload",
+                full,
+            )
+            summary.errors.append(reason)
+            summary.partial = True
+            summary.status = "partial"
+            for remaining in SHEPHERD_REPOS[idx:]:
+                summary.scan_ledger.append(scan_row(remaining, SCAN_BUDGET_EXHAUSTED, scanned_at, reason))
+            break
         try:
             payload, attempts = _fetch_repo_payload(full, config, fetch_graphql, summary)
         except OSError as exc:
