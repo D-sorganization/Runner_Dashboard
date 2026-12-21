@@ -210,7 +210,7 @@ def test_a_complete_empty_response_is_a_read_and_an_incomplete_one_is_unavailabl
     guards = []
     holds, err = _read(guards)
     assert holds == [] and err is not None and "holds_envelope_missing_holds" in err
-    assert guards[-2]["received"] == "object(keys=['path'])"
+    assert guards[-2]["received"] == "object(fields=1, holds=absent, path=str)"
 
     # Three distinct states, never collapsed: read, unavailable, proven disabled.
     from coordination.merge_shepherd_pass import (
@@ -307,10 +307,133 @@ def test_a_truncated_body_is_still_retried(monkeypatch: pytest.MonkeyPatch) -> N
 def test_received_citation_names_shape_never_body_content() -> None:
     from coordination.merge_shepherd_pass import HoldsEnvelopeError
 
-    wrong_shape = HoldsEnvelopeError("holds_envelope_missing_holds", {"path": "", "secret": "hunter2"})
-    assert wrong_shape.received == "object(keys=['path', 'secret'])"
-    assert "hunter2" not in wrong_shape.received
+    secret_looking = {"path": "", "secret": "hunter2"}  # pragma: allowlist secret
+    wrong_shape = HoldsEnvelopeError("holds_envelope_missing_holds", secret_looking)
+    assert wrong_shape.received == "object(fields=2, holds=absent, path=str)"
+    for raw in ("secret", "hunter2", "keys="):
+        assert raw not in wrong_shape.received
     assert HoldsEnvelopeError("holds_envelope_not_json", b'{"holds": [').received == "bytes(len=11)"
+
+
+def test_a_url_error_never_echoes_the_url_credential_or_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A transport failure is cited by a typed reason, never by urllib's URL text (#5205)."""
+    import urllib.error
+    import urllib.request
+
+    secret_url = "https://svc-user:s3cr3t@hub.example/api?access_token=abc123"  # pragma: allowlist secret
+
+    def _urlopen(*_args: object, **_kwargs: object) -> object:
+        raise urllib.error.URLError(f"<urlopen error {secret_url}>")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    guards: list[dict[str, Any]] = []
+    holds, err = msp.resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=msp._fetch_hub_holds,
+        max_attempts=1,
+        backoff_sec=(0.0,),
+        sleep=lambda _seconds: None,
+        guards=guards,
+    )
+
+    assert holds == [] and err is not None
+    blob = json.dumps({"err": err, "guards": guards})
+    for raw in ("svc-user", "s3cr3t", "access_token", "abc123", "hub.example"):
+        assert raw not in blob
+
+
+def test_an_unknown_mode_value_is_refused_without_being_echoed() -> None:
+    """The refusal is a fixed code: the mode string is caller input, not a citation (#5205)."""
+    calls: list[str] = []
+    guards: list[dict[str, Any]] = []
+
+    def _fetch(url: str, _token: str) -> list[dict[str, Any]]:
+        calls.append(url)
+        return []
+
+    mode = "hunter2-secret-spelling"
+    holds, err = msp.resolve_hub_holds_policy(
+        mode=mode,
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_fetch,
+        guards=guards,
+    )
+
+    assert holds == [] and calls == []
+    assert err == "holds_unavailable:unknown_mode"
+    blob = json.dumps({"err": err, "guards": guards})
+    assert mode not in blob and "hunter2" not in blob
+
+
+def _planned_actions_main(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    *,
+    mode: str,
+) -> tuple[int, dict[str, Any], list[str], list[str]]:
+    """Run ``main`` live with one planned arm; return the executor calls it made."""
+    from coordination.merge_shepherd_pass import PassSummary
+
+    summary = PassSummary()
+    summary.armed = [
+        {
+            "repo": "D-sorganization/Runner_Dashboard",
+            "pr": 42,
+            "head_sha": "abc1234",
+            "dry_run": False,
+            "strategy": "squash",
+        }
+    ]
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **_kw: summary)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kw: ([], None))
+    monkeypatch.setattr(msp, "resolve_live_arming", lambda **_kw: True)
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", mode)
+    monkeypatch.delenv("MERGE_SHEPHERD_ADMISSION_STATE", raising=False)
+    monkeypatch.delenv("RUNNER_TOOL_CACHE", raising=False)
+    _fresh_run_clock(monkeypatch)
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(tmp_path / "step_summary.md"))
+    arms: list[str] = []
+    disarms: list[str] = []
+    monkeypatch.setattr(msp, "_arm_via_guard", lambda *_a, **_k: arms.append("arm") or {"exit_code": 0, "armed": True})
+    monkeypatch.setattr(
+        msp, "_disarm_via_guard", lambda *_a, **_k: disarms.append("disarm") or {"exit_code": 0, "disarmed": True}
+    )
+    code = msp.main(["--repo-root", str(tmp_path), "--json"])
+    return code, json.loads(capsys.readouterr().out), arms, disarms
+
+
+@pytest.mark.parametrize("mode", ["tolerant", "", "off", "false", "0"])
+def test_live_arming_is_limited_to_the_required_holds_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    mode: str,
+) -> None:
+    """Only the fail-closed read may execute: a pass that skipped holds stays dry (#5205)."""
+    _code, payload, arms, disarms = _planned_actions_main(monkeypatch, capsys, tmp_path, mode=mode)
+
+    assert arms == [] and disarms == [], "a mode that does not require a hold read must not execute"
+    assert payload["live"] is False
+    assert payload["executed"] == [] and payload["executed_disarms"] == []
+    live_gate = [row for row in payload["guards"] if row["guard"] == "live_gate"]
+    assert [row["status"] for row in live_gate] == ["dry_run_only"]
+
+
+def test_required_holds_mode_still_executes_exactly_one_action(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Negative control: the required path is not pinned shut by the mode gate (#5205)."""
+    _code, payload, arms, disarms = _planned_actions_main(monkeypatch, capsys, tmp_path, mode="required")
+
+    assert arms == ["arm"] and disarms == []
+    assert payload["live"] is True
+    assert [row for row in payload["guards"] if row["guard"] == "live_gate"] == []
+    actions = [row for row in payload["guards"] if row["guard"] == "actions"]
+    assert len(actions) == 1 and actions[0]["armed"] == 1
 
 
 @pytest.mark.parametrize("mode", ["tolerent", "optional", "yes"])
@@ -332,7 +455,8 @@ def test_an_unknown_hub_holds_mode_is_refused_not_read_as_tolerant(mode: str) ->
     )
 
     assert holds == [] and calls == [], "an unknown mode never reads the hub or scans"
-    assert err is not None and err.startswith("holds_unavailable:unknown_mode:")
+    assert err == "holds_unavailable:unknown_mode"
+    assert mode not in json.dumps({"err": err, "guards": guards})
     terminals = [
         record
         for record in guards
@@ -369,7 +493,9 @@ def test_disabled_mode_aliases_stay_disabled(mode: str) -> None:
 
 def test_resolve_hub_holds_fail_closed_on_malformed_hold_row(monkeypatch: pytest.MonkeyPatch) -> None:
     def _bad_fetch(_url: str, _token: str) -> list[dict[str, str]]:
-        raise OSError("unparseable:hold_row_not_object")
+        from coordination.merge_shepherd_pass import HoldRowSchemaError
+
+        raise HoldRowSchemaError("unparseable:hold_row_schema:hold_row_text:index=0")
 
     from coordination.merge_shepherd_pass import resolve_hub_holds_policy
 
@@ -380,7 +506,7 @@ def test_resolve_hub_holds_fail_closed_on_malformed_hold_row(monkeypatch: pytest
         fetch_holds=_bad_fetch,
     )
     assert holds == []
-    assert err == "holds_unavailable:unreachable:unparseable:hold_row_not_object"
+    assert err == "holds_unavailable:unreachable:unparseable:hold_row_schema:hold_row_text:index=0"
 
 
 def test_resolve_hub_holds_does_not_retry_a_malformed_but_dict_row() -> None:
@@ -1102,6 +1228,7 @@ def _inert_holds_main(
     *,
     fetch: Callable[[str, str], list[dict[str, Any]]],
     snapshot: Path | None = None,
+    mode: str = "required",
 ) -> tuple[int, dict[str, Any], list[str]]:
     """Run ``main`` up to a hold-read failure: no repo is scanned, nothing is armed."""
     from functools import partial
@@ -1116,7 +1243,7 @@ def _inert_holds_main(
         "resolve_hub_holds_policy",
         partial(real_policy, max_attempts=3, backoff_sec=(), sleep=lambda _seconds: None),
     )
-    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", mode)
     monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.test")
     monkeypatch.setenv("HUB_FLEET_TOKEN", "fleet-token")
     if snapshot is None:
@@ -1187,6 +1314,64 @@ def test_main_holds_receipt_uses_a_fresh_snapshot_as_the_terminal_state(
     assert payload["status"] == "holds_stale"
     assert actions == []
     assert payload["armed"] == [] and payload["executed"] == []
+
+
+def test_main_never_publishes_a_mapping_key_from_a_bad_envelope(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """The receipt cites trusted field presence, never the keys a body happened to carry (#5205)."""
+    from coordination.merge_shepherd_pass import HoldsEnvelopeError
+
+    def _bad_envelope(_url: str, _token: str) -> list[dict[str, Any]]:
+        raise HoldsEnvelopeError("holds_envelope_path", {"path": 5, "secret": "hunter2"})  # pragma: allowlist secret
+
+    code, payload, actions = _inert_holds_main(monkeypatch, capsys, tmp_path, fetch=_bad_envelope)
+
+    assert code == msp.EXIT_HARD_FAILURE
+    assert actions == []
+    blob = json.dumps(payload)
+    assert "secret" not in blob and "hunter2" not in blob
+    received = [row["received"] for row in _holds_reads(payload) if row.get("received")]
+    assert received == ["object(fields=2, holds=absent, path=not_str)"]
+
+
+def test_main_never_publishes_a_url_from_a_transport_failure(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """urllib puts the request URL in its message, so only a typed reason is published (#5205)."""
+    import urllib.error
+    import urllib.request
+
+    secret_url = "https://svc-user:s3cr3t@hub.example/api?access_token=abc123"  # pragma: allowlist secret
+
+    def _urlopen(*_args: object, **_kwargs: object) -> object:
+        raise urllib.error.URLError(f"<urlopen error {secret_url}>")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    code, payload, actions = _inert_holds_main(monkeypatch, capsys, tmp_path, fetch=msp._fetch_hub_holds)
+
+    assert code == msp.EXIT_HARD_FAILURE
+    assert actions == []
+    blob = json.dumps(payload)
+    for raw in ("svc-user", "s3cr3t", "access_token", "abc123", "hub.example"):
+        assert raw not in blob
+
+
+def test_main_never_publishes_an_unknown_mode_value(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A typo'd mode is refused as a fixed code; its spelling is not a citation (#5205)."""
+    mode = "hunter2-secret-spelling"
+
+    def _must_not_read(_url: str, _token: str) -> list[dict[str, Any]]:
+        raise AssertionError("an unknown mode must be refused before the hub is read")
+
+    code, payload, actions = _inert_holds_main(monkeypatch, capsys, tmp_path, fetch=_must_not_read, mode=mode)
+
+    assert code == msp.EXIT_HARD_FAILURE
+    assert actions == []
+    assert payload["holds_unavailable"] == "holds_unavailable:unknown_mode"
+    assert mode not in json.dumps(payload)
 
 
 def test_exit_code_6_is_a_named_state_not_success_or_generic_failure() -> None:

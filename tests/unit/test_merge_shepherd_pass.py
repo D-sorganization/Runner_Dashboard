@@ -1396,7 +1396,9 @@ def test_every_hold_refusal_path_calls_no_executor(
     assert len(terminals) == 1, "the receipt keeps exactly one terminal state"
     if fetch is _incomplete_envelope:
         unparseable = next(row for row in payload["guards"] if row.get("status") == "unparseable")
-        assert unparseable["received"] == "object(keys=['path'])", "the receipt still cites what was received"
+        assert unparseable["received"] == "object(fields=1, holds=absent, path=str)", (
+            "the receipt still cites what was received"
+        )
 
 
 def test_pass_deadlines_share_one_origin_and_keep_stricter_limits() -> None:

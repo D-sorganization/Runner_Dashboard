@@ -69,6 +69,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     hold_read_snapshot,
     holds_envelope_problem,
     holds_gate_failed_payload,
+    holds_mode_allows_live,
     holds_read_reason,
     holds_read_state,
     is_retryable_fetch_error,
@@ -839,11 +840,11 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
     import urllib.error
     import urllib.request
 
-    req = urllib.request.Request(
-        f"{url}/api/v1/staff/holds",
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
-    )
     try:
+        req = urllib.request.Request(
+            f"{url}/api/v1/staff/holds",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
+        )
         with urllib.request.urlopen(req, timeout=HOLDS_FETCH_TIMEOUT_SEC) as resp:  # noqa: S310
             code = resp.getcode()
             if code and code >= 400:
@@ -853,10 +854,17 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
         raise OSError(f"http_{exc.code}") from exc
     except http.client.IncompleteRead as exc:
         # A truncated body is a transport fault, retried like any other; when every
-        # attempt is short the read is unavailable, never an empty hold list.
-        raise OSError(f"incomplete_read:{exc}") from exc
+        # attempt is short the read is unavailable, never an empty hold list. The
+        # fixed code says what happened without echoing exception text.
+        raise OSError("incomplete_read") from exc
     except urllib.error.URLError as exc:
-        raise OSError(f"unreachable:{exc}") from exc
+        # urllib's message embeds the request URL, which carries the host and any
+        # credential or query string: only a fixed transport code is kept (#5205).
+        raise OSError("unreachable") from exc
+    except ValueError as exc:
+        # A malformed URL is a configuration fault; its message also carries the
+        # URL, so it is cited by code as well (#5205).
+        raise OSError("invalid_url") from exc
     try:
         body = json.loads(raw.decode("utf-8"))
     except UnicodeDecodeError as exc:
@@ -1186,16 +1194,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     history = _read_scan_history(args.scan_history)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
-    live = resolve_live_arming(
+    holds_mode = os.environ.get("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    live_requested = resolve_live_arming(
         merge_shepherd_live=os.environ.get("MERGE_SHEPHERD_LIVE", ""),
         input_dry_run=os.environ.get("INPUT_DRY_RUN", ""),
         cli_dry_run=bool(args.dry_run),
         github_event_name=os.environ.get("GITHUB_EVENT_NAME", ""),
     )
+    # Live execution needs the fail-closed hold read: a pass running without holds
+    # (tolerant, or a disabled alias) may plan, but must never arm or disarm (#5205).
+    live = live_requested and holds_mode_allows_live(holds_mode)
 
     run_age_stamp = resolve_run_created_at()
     run_age = judge_run_age_clock(enqueued_at=run_age_stamp.stamp, now=observed_at())
     guards: list[dict[str, Any]] = [run_age.to_guard()]
+    if live_requested and not live:
+        log.warning("Merge shepherd live arming needs the required holds mode; running dry-run only")
+        guards.append(guard_record("live_gate", "dry_run_only", detail="holds_mode_not_required"))
     if not run_age.eligible:
         # Unknown or nonsensical time is never "probably fine": the pass does not start,
         # and the exit code says which gate closed (#5205).

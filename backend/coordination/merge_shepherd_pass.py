@@ -183,7 +183,21 @@ HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
 #: prove the read switched off. Anything else is a configuration fault, refused as
 #: unavailable instead of silently taking the tolerant path.
 HUB_HOLDS_MODES_DISABLED: frozenset[str] = frozenset({"", "off", "false", "0"})
-HUB_HOLDS_MODES: frozenset[str] = HUB_HOLDS_MODES_DISABLED | {"required", "tolerant"}
+HUB_HOLDS_MODE_REQUIRED = "required"
+HUB_HOLDS_MODES: frozenset[str] = HUB_HOLDS_MODES_DISABLED | {HUB_HOLDS_MODE_REQUIRED, "tolerant"}
+
+
+def holds_mode_allows_live(mode: str) -> bool:
+    """Whether ``mode`` may execute arm/disarm actions in this pass (#5205).
+
+    Post: True only for :data:`HUB_HOLDS_MODE_REQUIRED`, whose read fails closed before
+    any planning. ``tolerant`` and the disabled aliases deliberately run without a hold
+    set, so they are dry-run only: a pass that did not require its hold read must never
+    execute. An unknown mode is not required either; the read refuses it first.
+    """
+    return mode.strip().lower() == HUB_HOLDS_MODE_REQUIRED
+
+
 #: Pass wall-clock budget checked between repositories (#5204).
 PASS_WALL_CLOCK_BUDGET_SEC = 14 * 60
 PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
@@ -959,12 +973,12 @@ class HoldRowSchemaError(OSError):
 def received_shape(value: Any, *, limit: int = 200) -> str:
     """A bounded structural citation of what a reader received, for the receipt (#5205).
 
-    Post: names the container type, its size and, for a mapping, its sorted keys -
-    never a value carried by the body - so an unavailable read stays citable without
-    echoing response content into a published receipt. At most ``limit`` characters.
+    Post: names the container type and its size - never a key or value carried by the
+    body - so an unavailable read stays citable without echoing response content into
+    a published receipt. At most ``limit`` characters.
     """
     if isinstance(value, Mapping):
-        text = f"object(keys={sorted(str(key) for key in value)})"
+        text = f"object(fields={len(value)})"
     elif isinstance(value, (list, tuple)):
         text = f"list(len={len(value)})"
     elif isinstance(value, (bytes, bytearray)):
@@ -973,6 +987,22 @@ def received_shape(value: Any, *, limit: int = 200) -> str:
         text = f"str(len={len(value)})"
     else:
         text = type(value).__name__
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def holds_envelope_citation(body: Any, *, limit: int = 200) -> str:
+    """A bounded citation of a holds envelope built only from trusted field presence.
+
+    Post: for a mapping, its field count plus whether each field of the v1 contract
+    (``holds``, ``path``) is present and of the expected type - never a key the body
+    happened to carry and never a value. Anything else delegates to
+    :func:`received_shape`. At most ``limit`` characters.
+    """
+    if not isinstance(body, Mapping):
+        return received_shape(body, limit=limit)
+    holds = "absent" if "holds" not in body else ("list" if isinstance(body["holds"], list) else "not_list")
+    path = "absent" if "path" not in body else ("str" if isinstance(body["path"], str) else "not_str")
+    text = f"object(fields={len(body)}, holds={holds}, path={path})"
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
@@ -989,7 +1019,7 @@ class HoldsEnvelopeError(OSError):
     def __init__(self, problem: str, received: Any, *, retryable: bool = False) -> None:
         super().__init__(f"unparseable:{problem}")
         self.problem = problem
-        self.received = received_shape(received)
+        self.received = holds_envelope_citation(received)
         self.retryable = retryable
 
 
@@ -1010,6 +1040,32 @@ def holds_envelope_problem(body: Any) -> str:
     if "path" in body and not isinstance(body["path"], str):
         return "holds_envelope_path"
     return ""
+
+
+#: Leading codes a transport ``OSError`` may already carry: a fixed token or an
+#: integer HTTP status, so keeping one cannot echo caller data (#5205).
+_BOUNDED_TRANSPORT_CODES = frozenset({"unreachable", "incomplete_read", "invalid_url"})
+
+
+def transport_reason(exc: BaseException) -> str:
+    """A bounded, typed reason for a hold-read failure, never the exception's raw text.
+
+    Post: the reader's own errors keep the structured reason they already carry
+    (``timeout:<sec>s``, ``unparseable:<problem>``, a hold-row schema code); any other
+    ``OSError`` becomes a fixed transport code. urllib embeds the request URL - and so
+    any credential or query string in it - in its message, so raw text is never kept.
+    """
+    if isinstance(exc, HoldFetchTimeout):
+        return f"{HOLD_READ_TIMEOUT}:{exc.timeout_sec:g}s"
+    if isinstance(exc, HoldsEnvelopeError):
+        return f"{HOLD_READ_UNPARSEABLE}:{exc.problem}"
+    if isinstance(exc, HoldRowSchemaError):
+        # Already bounded: a fixed problem vocabulary plus an integer row index.
+        return str(exc)
+    code = str(exc).partition(":")[0]
+    if code in _BOUNDED_TRANSPORT_CODES or (code.startswith("http_") and code[5:].isdigit()):
+        return code
+    return HOLD_READ_UNREACHABLE
 
 
 def hold_scope_problem(entry: str) -> str:
@@ -1277,7 +1333,9 @@ def resolve_hub_holds_policy(
     """
     normalized = mode.strip().lower()
     if normalized not in HUB_HOLDS_MODES:
-        detail = f"unknown_mode:{normalized[:40]!r}"
+        # A fixed code, never the caller's spelling: the mode string is configuration
+        # input and may itself be a secret pasted into the wrong variable (#5205).
+        detail = "unknown_mode"
         if guards is not None:
             guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail=detail))
         return [], f"{HOLDS_UNAVAILABLE_PREFIX}:{detail}"
@@ -1343,7 +1401,9 @@ def resolve_hub_holds_policy(
             else:
                 verdict = HOLD_READ_UNREACHABLE
             if guards is not None:
-                record = guard_record("holds_read", verdict, detail=str(exc), attempt=attempt + 1)
+                # A typed reason, never the exception's text: a transport message can
+                # carry the request URL and its credentials (#5205).
+                record = guard_record("holds_read", verdict, detail=transport_reason(exc), attempt=attempt + 1)
                 # An envelope fault is normalised to a bounded reason, but what was
                 # received stays citable on the record (#5205).
                 received = getattr(exc, "received", "")
@@ -1377,7 +1437,7 @@ def resolve_hub_holds_policy(
             return result
     if pending_timeout is not None and _record_late_response(guards, pending_timeout):
         pending_timeout = None
-    failure = str(last_exc) if last_exc is not None else "wall_budget_exhausted"
+    failure = transport_reason(last_exc) if last_exc is not None else "wall_budget_exhausted"
     if normalized == "required":
         cached = _load_fresh_holds_snapshot(
             snapshot_path,

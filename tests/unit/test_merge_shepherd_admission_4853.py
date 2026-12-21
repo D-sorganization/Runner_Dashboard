@@ -55,7 +55,10 @@ def _install(
     queue_depth: int = 0,
     live: bool = True,
 ) -> None:
-    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "off")
+    # Live execution is limited to the required holds mode (#5205), so this
+    # admission test runs there and stubs the hub read it does not exercise.
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true" if live else "false")
     monkeypatch.setenv("GITHUB_EVENT_NAME", "schedule")
     monkeypatch.setenv("MERGE_SHEPHERD_ADMISSION_STATE", str(tmp_path / "admission-state.json"))
