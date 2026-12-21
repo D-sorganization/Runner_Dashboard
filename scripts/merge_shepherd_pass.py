@@ -859,13 +859,16 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
         raise OSError(f"unreachable:{exc}") from exc
     try:
         body = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        # A body cut short is a transport fault (retryable); an undecodable one is not.
-        raise HoldsEnvelopeError("holds_envelope_not_json", raw[:200], retryable=True) from exc
+    except UnicodeDecodeError as exc:
+        # A complete body that is not UTF-8 is the record's fault, not the transport's:
+        # only an IncompleteRead is confirmed truncation, and only it is retried.
+        raise HoldsEnvelopeError("holds_envelope_not_utf8", raw, retryable=False) from exc
+    except ValueError as exc:
+        raise HoldsEnvelopeError("holds_envelope_not_json", raw, retryable=False) from exc
     problem = holds_envelope_problem(body)
     if problem:
         # An incomplete or unrecognised body is not an empty hold set, and the
-        # bounded citation of it rides on the error into the receipt (#5205).
+        # structural citation of it rides on the error into the receipt (#5205).
         raise HoldsEnvelopeError(problem, body)
     return validate_hold_rows(body["holds"])
 

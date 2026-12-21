@@ -178,6 +178,12 @@ HOLDS_SNAPSHOT_MAX_AGE_MINUTES = 45.0
 HOLDS_SNAPSHOT_VERSION = 1
 HOLDS_STALE_STATUS = "holds_stale"
 HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
+#: Accepted values of ``MERGE_SHEPHERD_HUB_HOLDS`` (#5205). ``required`` fails closed on
+#: an unavailable read, ``tolerant`` continues without holds, and the disabled aliases
+#: prove the read switched off. Anything else is a configuration fault, refused as
+#: unavailable instead of silently taking the tolerant path.
+HUB_HOLDS_MODES_DISABLED: frozenset[str] = frozenset({"", "off", "false", "0"})
+HUB_HOLDS_MODES: frozenset[str] = HUB_HOLDS_MODES_DISABLED | {"required", "tolerant"}
 #: Pass wall-clock budget checked between repositories (#5204).
 PASS_WALL_CLOCK_BUDGET_SEC = 14 * 60
 PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
@@ -950,27 +956,32 @@ class HoldRowSchemaError(OSError):
     """
 
 
-def bounded_received(value: Any, *, limit: int = 200) -> str:
-    """A bounded, stable citation of what a reader received, for the receipt (#5205).
+def received_shape(value: Any, *, limit: int = 200) -> str:
+    """A bounded structural citation of what a reader received, for the receipt (#5205).
 
-    Post: one line, at most ``limit`` characters, never raising on an unserialisable
-    value. A consumer holding an unavailable result can cite this instead of the
-    answer being erased by the fault.
+    Post: names the container type, its size and, for a mapping, its sorted keys -
+    never a value carried by the body - so an unavailable read stays citable without
+    echoing response content into a published receipt. At most ``limit`` characters.
     """
-    try:
-        text = json.dumps(value, sort_keys=True, default=str)
-    except (TypeError, ValueError):
-        text = repr(value)
-    text = " ".join(text.split())
+    if isinstance(value, Mapping):
+        text = f"object(keys={sorted(str(key) for key in value)})"
+    elif isinstance(value, (list, tuple)):
+        text = f"list(len={len(value)})"
+    elif isinstance(value, (bytes, bytearray)):
+        text = f"bytes(len={len(value)})"
+    elif isinstance(value, str):
+        text = f"str(len={len(value)})"
+    else:
+        text = type(value).__name__
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 
 class HoldsEnvelopeError(OSError):
     """A hub holds response that is not a complete envelope (#5205).
 
-    The bounded citation of what was received rides on the error, so the guard
-    record that normalises the fault can keep it: an unavailable read must still be
-    citable, and a truncated or unrecognised body must never read as "no holds".
+    The bounded structural citation of what was received rides on the error, so the
+    guard record that normalises the fault can keep it: an unavailable read must still
+    be citable, and a truncated or unrecognised body must never read as "no holds".
     ``retryable`` is True only for a body that was cut short mid-read - a transport
     fault a second attempt can cure - never for a complete body of the wrong shape.
     """
@@ -978,7 +989,7 @@ class HoldsEnvelopeError(OSError):
     def __init__(self, problem: str, received: Any, *, retryable: bool = False) -> None:
         super().__init__(f"unparseable:{problem}")
         self.problem = problem
-        self.received = bounded_received(received)
+        self.received = received_shape(received)
         self.retryable = retryable
 
 
@@ -1119,11 +1130,12 @@ def _call_with_timeout(
 
     Contract: the timeout bounds *the caller's wait*, not the worker. A Python thread
     blocked in I/O cannot be killed, so a timed-out attempt is abandoned, never
-    cancelled: the thread keeps running and a late answer is reported as
-    :data:`HOLD_TRANSPORT_LATE_IGNORED` through :class:`HoldFetchTimeout`, then
-    discarded. The worker is a daemon, so a stuck read can never keep the interpreter
-    alive at exit, and the production fetcher also sets its own urllib socket timeout
-    (:data:`HOLDS_FETCH_TIMEOUT_SEC`) as the real transport bound.
+    cancelled: the thread keeps running and a late answer observed before the read
+    ends is reported as :data:`HOLD_TRANSPORT_LATE_IGNORED` through
+    :class:`HoldFetchTimeout`, then discarded; one arriving after the last check is
+    discarded unrecorded. The worker is a daemon, so a stuck read can never keep the
+    interpreter alive at exit, and the production fetcher also sets its own urllib
+    socket timeout (:data:`HOLDS_FETCH_TIMEOUT_SEC`) as the real transport bound.
     Callers must treat a timeout as a failed read, never as an empty hold list.
     """
     if timeout_sec is None or timeout_sec <= 0:
@@ -1207,10 +1219,12 @@ def _record_late_response(
     guards: list[dict[str, Any]] | None,
     pending: HoldFetchTimeout | None,
 ) -> bool:
-    """Record an abandoned worker's late answer, if one arrived (#5205).
+    """Record an abandoned worker's late answer, when it is observed at this check (#5205).
 
-    Post: True when the answer was observed and recorded, so the caller drops it. The
-    read stays a timeout: a late answer is neither a success nor a cancellation.
+    Post: True when the answer had already arrived and was recorded, so the caller drops
+    it. A worker still running is not recorded: it cannot be joined, so an answer that
+    arrives after the last check is discarded unrecorded. The read stays a timeout: a
+    late answer is neither a success nor a cancellation.
     """
     if pending is None or not pending.arrived_late:
         return False
@@ -1246,6 +1260,11 @@ def resolve_hub_holds_policy(
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed.
 
+    ``mode`` is one of :data:`HUB_HOLDS_MODES`: ``required`` fails closed, ``tolerant``
+    continues without holds, and the disabled aliases prove the read switched off. Any
+    other value is refused as unavailable before the hub is read, so a typo can never
+    silently take the tolerant path (#5205).
+
     ``guards`` is an optional sink: every transport verdict (``ok``, ``timeout``,
     ``late_response_ignored``, ``unreachable``, ``unparseable``,
     ``duplicate_read_suppressed``) is appended to it, so the payload records *why* a
@@ -1257,7 +1276,12 @@ def resolve_hub_holds_policy(
     passing a ``duplicate_guard`` must pass the same ``guards`` sink as that call.
     """
     normalized = mode.strip().lower()
-    if normalized in {"", "off", "false", "0"}:
+    if normalized not in HUB_HOLDS_MODES:
+        detail = f"unknown_mode:{normalized[:40]!r}"
+        if guards is not None:
+            guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail=detail))
+        return [], f"{HOLDS_UNAVAILABLE_PREFIX}:{detail}"
+    if normalized in HUB_HOLDS_MODES_DISABLED:
         if guards is not None:
             # Its own terminal, not ``ok``: a proven-disabled read is a third state,
             # not a successful hold set (#5205).

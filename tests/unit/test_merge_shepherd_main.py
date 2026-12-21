@@ -210,7 +210,7 @@ def test_a_complete_empty_response_is_a_read_and_an_incomplete_one_is_unavailabl
     guards = []
     holds, err = _read(guards)
     assert holds == [] and err is not None and "holds_envelope_missing_holds" in err
-    assert guards[-2]["received"] == '{"path": ""}'
+    assert guards[-2]["received"] == "object(keys=['path'])"
 
     # Three distinct states, never collapsed: read, unavailable, proven disabled.
     from coordination.merge_shepherd_pass import (
@@ -228,6 +228,143 @@ def test_a_complete_empty_response_is_a_read_and_an_incomplete_one_is_unavailabl
     disabled: list[dict[str, Any]] = []
     assert msp.resolve_hub_holds_policy(mode="off", dashboard_url="", token="", guards=disabled) == ([], None)
     assert holds_read_state(disabled) == HOLDS_STATE_DISABLED
+
+
+class _RawHoldResponse:
+    """A hub response with an exact body, including one that is not valid JSON."""
+
+    def __init__(self, raw: bytes) -> None:
+        self._raw = raw
+
+    def getcode(self) -> int:
+        return 200
+
+    def read(self) -> bytes:
+        return self._raw
+
+    def __enter__(self) -> _RawHoldResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def _read_hub_holds(
+    monkeypatch: pytest.MonkeyPatch, *, max_attempts: int = 3
+) -> tuple[list[dict[str, Any]], str | None, list[dict[str, Any]]]:
+    guards: list[dict[str, Any]] = []
+    holds, err = msp.resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=msp._fetch_hub_holds,
+        max_attempts=max_attempts,
+        backoff_sec=(0.0,),
+        sleep=lambda _seconds: None,
+        guards=guards,
+    )
+    return holds, err, guards
+
+
+@pytest.mark.parametrize("raw", [b'{"holds": [', b"\xff\xfe\x00"], ids=["not-json", "not-utf8"])
+def test_a_complete_wrong_body_is_not_retried(monkeypatch: pytest.MonkeyPatch, raw: bytes) -> None:
+    """Only a confirmed truncation is retryable; a complete wrong body is not (#5205)."""
+    import urllib.request
+
+    reads: list[bytes] = []
+
+    def _urlopen(*_args: object, **_kwargs: object) -> _RawHoldResponse:
+        reads.append(raw)
+        return _RawHoldResponse(raw)
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    holds, err, guards = _read_hub_holds(monkeypatch)
+
+    assert holds == []
+    assert err is not None and "holds_unavailable" in err
+    assert len(reads) == 1, "a complete body of the wrong shape is the record's fault, not the transport's"
+    unparseable = [record for record in guards if record["status"] == "unparseable"]
+    assert len(unparseable) == 1
+    assert unparseable[0]["received"] == f"bytes(len={len(raw)})"
+
+
+def test_a_truncated_body_is_still_retried(monkeypatch: pytest.MonkeyPatch) -> None:
+    import urllib.request
+
+    reads: list[int] = []
+
+    def _urlopen(*_args: object, **_kwargs: object) -> _TruncatedHoldResponse:
+        reads.append(1)
+        return _TruncatedHoldResponse()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _urlopen)
+    holds, err, _guards = _read_hub_holds(monkeypatch)
+
+    assert holds == [] and err is not None and "incomplete_read" in err
+    assert len(reads) == 3, "a body cut short mid-read is a transport fault a retry can cure"
+
+
+def test_received_citation_names_shape_never_body_content() -> None:
+    from coordination.merge_shepherd_pass import HoldsEnvelopeError
+
+    wrong_shape = HoldsEnvelopeError("holds_envelope_missing_holds", {"path": "", "secret": "hunter2"})
+    assert wrong_shape.received == "object(keys=['path', 'secret'])"
+    assert "hunter2" not in wrong_shape.received
+    assert HoldsEnvelopeError("holds_envelope_not_json", b'{"holds": [').received == "bytes(len=11)"
+
+
+@pytest.mark.parametrize("mode", ["tolerent", "optional", "yes"])
+def test_an_unknown_hub_holds_mode_is_refused_not_read_as_tolerant(mode: str) -> None:
+    """Only a named mode is honoured: a typo must not silently disable holds (#5205)."""
+    calls: list[str] = []
+    guards: list[dict[str, Any]] = []
+
+    def _fetch(url: str, _token: str) -> list[dict[str, Any]]:
+        calls.append(url)
+        return []
+
+    holds, err = msp.resolve_hub_holds_policy(
+        mode=mode,
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_fetch,
+        guards=guards,
+    )
+
+    assert holds == [] and calls == [], "an unknown mode never reads the hub or scans"
+    assert err is not None and err.startswith("holds_unavailable:unknown_mode:")
+    terminals = [
+        record
+        for record in guards
+        if record["guard"] == "holds_read" and record["status"] in {"ok", "snapshot", "holds_unavailable", "disabled"}
+    ]
+    assert len(terminals) == 1 and terminals[0]["status"] == "holds_unavailable"
+
+
+def test_the_named_tolerant_mode_still_tolerates_a_failure() -> None:
+    from coordination.merge_shepherd_pass import resolve_hub_holds_policy
+
+    def _boom(_url: str, _token: str) -> list[dict[str, Any]]:
+        raise OSError("timeout")
+
+    guards: list[dict[str, Any]] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="tolerant",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_boom,
+        sleep=lambda _seconds: None,
+        guards=guards,
+    )
+    assert holds == [] and err is None
+    assert guards[-1]["status"] == "holds_unavailable" and guards[-1].get("required") is False
+
+
+@pytest.mark.parametrize("mode", ["", "off", "false", "0"])
+def test_disabled_mode_aliases_stay_disabled(mode: str) -> None:
+    guards: list[dict[str, Any]] = []
+    assert msp.resolve_hub_holds_policy(mode=mode, dashboard_url="", token="", guards=guards) == ([], None)
+    assert guards[-1]["status"] == "disabled"
 
 
 def test_resolve_hub_holds_fail_closed_on_malformed_hold_row(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1396,7 +1396,7 @@ def test_every_hold_refusal_path_calls_no_executor(
     assert len(terminals) == 1, "the receipt keeps exactly one terminal state"
     if fetch is _incomplete_envelope:
         unparseable = next(row for row in payload["guards"] if row.get("status") == "unparseable")
-        assert unparseable["received"] == '{"path": ""}', "the receipt still cites what was received"
+        assert unparseable["received"] == "object(keys=['path'])", "the receipt still cites what was received"
 
 
 def test_pass_deadlines_share_one_origin_and_keep_stricter_limits() -> None:
@@ -1566,6 +1566,24 @@ def test_timed_out_holds_read_is_recorded_as_a_timeout_not_a_cancellation() -> N
     hold_read = backend.hold_read_snapshot(err, checked_at="2026-12-21T06:00:00Z")
     assert hold_read["transport"] == "timeout"
     assert "cancel" not in json.dumps(hold_read).lower()
+
+
+def test_a_late_answer_is_recorded_only_when_observed_at_a_check() -> None:
+    """The receipt records a late answer observed at a check, not one still in flight.
+
+    The abandoned worker cannot be joined, so an answer that arrives after the last
+    check is discarded unrecorded; nothing may claim a complete late-answer telemetry.
+    """
+    from coordination.merge_shepherd_pass import HoldFetchTimeout, _record_late_response
+
+    done = threading.Event()
+    pending = HoldFetchTimeout(1.0, done, {"holds": [{"text": "late answer"}]})
+    guards: list[dict[str, object]] = []
+    assert _record_late_response(guards, pending) is False
+    assert guards == [], "a still-running worker has not answered, so nothing is recorded"
+    done.set()
+    assert _record_late_response(guards, pending) is True
+    assert [record["status"] for record in guards] == ["late_response_ignored"]
 
 
 def test_repeated_holds_poll_reuses_the_first_read() -> None:
