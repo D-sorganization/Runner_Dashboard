@@ -58,6 +58,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     SHEPHERD_REPOS,
     CheckRetrievalProfile,
     HoldReadRateLimiter,
+    HoldsEnvelopeError,
     PassConfig,
     armed_pull_requests_has_next_page,
     collect_review_passes_from_store,
@@ -66,7 +67,10 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     graphql_nodes,
     guard_record,
     hold_read_snapshot,
+    holds_envelope_problem,
     holds_gate_failed_payload,
+    holds_read_reason,
+    holds_read_state,
     is_retryable_fetch_error,
     judge_run_age_clock,
     open_pr_page_query,
@@ -831,6 +835,7 @@ def _check_runs_page(node_block: Mapping[str, Any]) -> Mapping[str, Any]:
 
 
 def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
+    import http.client
     import urllib.error
     import urllib.request
 
@@ -843,20 +848,26 @@ def _fetch_hub_holds(url: str, token: str) -> list[dict[str, Any]]:
             code = resp.getcode()
             if code and code >= 400:
                 raise OSError(f"http_{code}")
-            raw = resp.read().decode("utf-8")
-            body = json.loads(raw)
+            raw = resp.read()
     except urllib.error.HTTPError as exc:
         raise OSError(f"http_{exc.code}") from exc
-    except (urllib.error.URLError, json.JSONDecodeError, ValueError) as exc:
-        raise OSError(f"unparseable:{exc}") from exc
-    if not isinstance(body, dict):
-        raise OSError("unparseable:not_object")
-    holds = body.get("holds")
-    if holds is None:
-        raise OSError("unparseable:missing_holds_key")
-    if not isinstance(holds, list):
-        raise OSError("unparseable:holds_not_list")
-    return validate_hold_rows(holds)
+    except http.client.IncompleteRead as exc:
+        # A truncated body is a transport fault, retried like any other; when every
+        # attempt is short the read is unavailable, never an empty hold list.
+        raise OSError(f"incomplete_read:{exc}") from exc
+    except urllib.error.URLError as exc:
+        raise OSError(f"unreachable:{exc}") from exc
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        # A body cut short is a transport fault (retryable); an undecodable one is not.
+        raise HoldsEnvelopeError("holds_envelope_not_json", raw[:200], retryable=True) from exc
+    problem = holds_envelope_problem(body)
+    if problem:
+        # An incomplete or unrecognised body is not an empty hold set, and the
+        # bounded citation of it rides on the error into the receipt (#5205).
+        raise HoldsEnvelopeError(problem, body)
+    return validate_hold_rows(body["holds"])
 
 
 def hub_fleet_token_for_holds() -> str:
@@ -1262,7 +1273,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         fetch_graphql=budget.fetch,
         holds=holds,
     )
-    summary.hold_read = hold_read_snapshot(None, checked_at=utc_stamp(observed_at()))
+    summary.hold_read = hold_read_snapshot(
+        hold_error or holds_read_reason(guards),
+        checked_at=utc_stamp(observed_at()),
+        state=holds_read_state(guards),
+    )
     _save_scan_history(args.scan_history, {**history, **summary.completed_scans})
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []

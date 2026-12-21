@@ -98,6 +98,7 @@ def test_hold_read_ok_when_the_hub_answered() -> None:
     assert hold_read_snapshot(None, checked_at=_STAMP) == {
         "available": True,
         "status": HOLD_READ_OK,
+        "state": "read",
         "transport": "ok",
         "reason": "",
         "checked_at": _STAMP,

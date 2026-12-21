@@ -195,6 +195,10 @@ RUN_AGE_CLOCK_FUTURE = "clock_future"
 #: ``timeout``: the worker is abandoned, never cancelled, and a late answer is discarded.
 HOLD_READ_UNREACHABLE = "unreachable"
 HOLD_READ_TIMEOUT = "timeout"
+#: Transport verdicts for a read that never hit the wire (disabled) or whose verdict
+#: was not handed to the consumer (#5205); neither is ever reported as ``ok``.
+HOLD_TRANSPORT_NONE = "none"
+HOLD_TRANSPORT_UNKNOWN = "unknown"
 #: A hold row the reader could not interpret (#5205). It is a failed read, never an
 #: empty hold list: an unreadable record must not look like a verified "no hold".
 HOLD_READ_UNPARSEABLE = "unparseable"
@@ -202,9 +206,32 @@ HOLD_TRANSPORT_LATE_IGNORED = "late_response_ignored"
 HOLDS_DUPLICATE_READ = "duplicate_read_suppressed"
 HOLD_READ_OK = "ok"
 HOLD_READ_SNAPSHOT = "snapshot"
+#: A hold read proven switched off by configuration (#5205). It is its own terminal:
+#: "nobody asked for holds" is neither a successful read nor an outage.
+HOLD_READ_DISABLED = "disabled"
+#: The three states a health consumer may report for the hold read (#5205). A pass
+#: that collapses any two of them can present an outage as a clean bill of health.
+HOLDS_STATE_READ = "read"
+HOLDS_STATE_DISABLED = "disabled"
+HOLDS_STATE_UNAVAILABLE = "unavailable"
+#: Terminal ``holds_read`` status -> health state. Every terminal maps, so a state is
+#: never guessed from prose.
+HOLDS_STATE_BY_TERMINAL: dict[str, str] = {
+    HOLD_READ_OK: HOLDS_STATE_READ,
+    HOLD_READ_SNAPSHOT: HOLDS_STATE_READ,
+    HOLD_READ_DISABLED: HOLDS_STATE_DISABLED,
+    HOLDS_UNAVAILABLE_PREFIX: HOLDS_STATE_UNAVAILABLE,
+}
 #: Statuses that end a hold read. Every other ``holds_read`` record is an attempt on
 #: the way to one of these, so a receipt carries exactly one of them per pass.
-HOLD_READ_TERMINAL_STATUSES = frozenset({HOLD_READ_OK, HOLD_READ_SNAPSHOT, HOLDS_UNAVAILABLE_PREFIX})
+HOLD_READ_TERMINAL_STATUSES = frozenset(HOLDS_STATE_BY_TERMINAL)
+#: Canonical hub hold-row vocabulary (#5205), matching ``backend/staff/holds.py``:
+#: ``applies_to`` holds role names, ``*`` or ``repo:<name>``, and ``kind`` is one of two.
+HOLD_KINDS: frozenset[str] = frozenset({"guardrail", "schedule"})
+HOLD_SCOPE_ALL = "*"
+HOLD_SCOPE_REPO_PREFIX = "repo:"
+#: One canonical scope token: a hub role name, a repo name or ``*``. No spaces/colons.
+_HOLD_SCOPE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
 
 
 def _utc_now() -> datetime:
@@ -923,29 +950,107 @@ class HoldRowSchemaError(OSError):
     """
 
 
+def bounded_received(value: Any, *, limit: int = 200) -> str:
+    """A bounded, stable citation of what a reader received, for the receipt (#5205).
+
+    Post: one line, at most ``limit`` characters, never raising on an unserialisable
+    value. A consumer holding an unavailable result can cite this instead of the
+    answer being erased by the fault.
+    """
+    try:
+        text = json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        text = repr(value)
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+class HoldsEnvelopeError(OSError):
+    """A hub holds response that is not a complete envelope (#5205).
+
+    The bounded citation of what was received rides on the error, so the guard
+    record that normalises the fault can keep it: an unavailable read must still be
+    citable, and a truncated or unrecognised body must never read as "no holds".
+    ``retryable`` is True only for a body that was cut short mid-read - a transport
+    fault a second attempt can cure - never for a complete body of the wrong shape.
+    """
+
+    def __init__(self, problem: str, received: Any, *, retryable: bool = False) -> None:
+        super().__init__(f"unparseable:{problem}")
+        self.problem = problem
+        self.received = bounded_received(received)
+        self.retryable = retryable
+
+
+def holds_envelope_problem(body: Any) -> str:
+    """Why ``body`` is not a complete hub holds response, or ``""`` when it is.
+
+    The v1 contract (``backend/staff/models.py`` ``StaffHoldsResponse``) is a JSON
+    object carrying an explicit ``holds`` list and, when present, a string ``path``.
+    An absent key is not an empty list: an incomplete or unrecognised body is
+    unavailable, never a verified empty hold set.
+    """
+    if not isinstance(body, Mapping):
+        return "holds_envelope_not_object"
+    if "holds" not in body:
+        return "holds_envelope_missing_holds"
+    if not isinstance(body["holds"], list):
+        return "holds_envelope_holds_not_list"
+    if "path" in body and not isinstance(body["path"], str):
+        return "holds_envelope_path"
+    return ""
+
+
+def hold_scope_problem(entry: str) -> str:
+    """Why ``entry`` is not a canonical hub ``applies_to`` scope, or ``""`` when it is.
+
+    The hub vocabulary (``backend/staff/holds.py``) is a role name, ``*`` or
+    ``repo:<name>``. A prefixed scope outside it (``repo:`` with no name, ``env:prod``)
+    would match nothing while still reading as a successful lookup, so it is refused
+    as a schema fault instead.
+    """
+    if entry == HOLD_SCOPE_ALL:
+        return ""
+    if entry.startswith(HOLD_SCOPE_REPO_PREFIX):
+        repo_name = entry[len(HOLD_SCOPE_REPO_PREFIX) :]
+        return "" if _HOLD_SCOPE_NAME_RE.match(repo_name) else "hold_row_scope_repo"
+    if ":" in entry:
+        return "hold_row_scope_unsupported"
+    return "" if _HOLD_SCOPE_NAME_RE.match(entry) else "hold_row_scope"
+
+
 def hold_row_problem(row: Any) -> str:
     """Return why ``row`` is not an actionable hold row, or ``""`` when it is.
 
     Post: ``""`` exactly when ``row`` is a mapping with a non-empty string ``text``,
-    ``applies_to`` a non-empty list of non-empty strings (when present), ``active`` a
-    bool (when present) and ``kind`` one of ``guardrail``/``schedule`` (when present).
+    an explicitly present non-empty ``applies_to`` of canonical scopes, ``active`` a
+    bool (when present) and ``kind`` a string in :data:`HOLD_KINDS`. An absent field
+    is not an empty one: the hub always serialises ``applies_to`` and ``kind``, so a
+    row without them is unreadable, never "applies to nothing".
     """
     if not isinstance(row, Mapping):
         return "hold_row_not_object"
     text = row.get("text")
     if not isinstance(text, str) or not text.strip():
         return "hold_row_text"
+    if "applies_to" not in row:
+        return "hold_row_applies_to_absent"
     applies_to = row.get("applies_to")
-    if applies_to is not None:
-        if not isinstance(applies_to, list):
+    if not isinstance(applies_to, list) or not applies_to:
+        return "hold_row_applies_to"
+    for entry in applies_to:
+        if not isinstance(entry, str) or not entry.strip():
             return "hold_row_applies_to"
-        if any(not isinstance(entry, str) or not entry.strip() for entry in applies_to):
-            return "hold_row_applies_to"
+        problem = hold_scope_problem(entry.strip())
+        if problem:
+            return problem
     active = row.get("active")
     if active is not None and not isinstance(active, bool):
         return "hold_row_active"
     kind = row.get("kind")
-    if kind is not None and kind not in {"guardrail", "schedule"}:
+    # Type before membership: a list kind is unhashable and would escape the set
+    # test as a raw TypeError instead of a structured schema reason (#5205).
+    if not isinstance(kind, str) or kind not in HOLD_KINDS:
         return "hold_row_kind"
     return ""
 
@@ -1154,7 +1259,9 @@ def resolve_hub_holds_policy(
     normalized = mode.strip().lower()
     if normalized in {"", "off", "false", "0"}:
         if guards is not None:
-            guards.append(guard_record("holds_read", HOLD_READ_OK, detail="holds disabled"))
+            # Its own terminal, not ``ok``: a proven-disabled read is a third state,
+            # not a successful hold set (#5205).
+            guards.append(guard_record("holds_read", HOLD_READ_DISABLED, detail="holds disabled"))
         return [], None
     url = dashboard_url.strip().rstrip("/")
     auth = token.strip()
@@ -1202,18 +1309,26 @@ def resolve_hub_holds_policy(
             timeout_exc: HoldFetchTimeout | None = exc if isinstance(exc, HoldFetchTimeout) else None
             if timeout_exc is not None:
                 pending_timeout = timeout_exc
-            schema_exc = isinstance(exc, HoldRowSchemaError)
-            if schema_exc:
+            record_exc = isinstance(exc, HoldRowSchemaError) or (
+                isinstance(exc, HoldsEnvelopeError) and not exc.retryable
+            )
+            if record_exc:
                 verdict = HOLD_READ_UNPARSEABLE
             elif timeout_exc is not None:
                 verdict = HOLD_READ_TIMEOUT
             else:
                 verdict = HOLD_READ_UNREACHABLE
             if guards is not None:
-                guards.append(guard_record("holds_read", verdict, detail=str(exc), attempt=attempt + 1))
-            if schema_exc:
-                # The rows, not the transport, are the problem: a retry reads the same
-                # uninterpretable record again.
+                record = guard_record("holds_read", verdict, detail=str(exc), attempt=attempt + 1)
+                # An envelope fault is normalised to a bounded reason, but what was
+                # received stays citable on the record (#5205).
+                received = getattr(exc, "received", "")
+                if received:
+                    record["received"] = received
+                guards.append(record)
+            if record_exc:
+                # The record, not the transport, is the problem: a retry reads the
+                # same uninterpretable answer again.
                 break
             if attempt + 1 < attempts:
                 delay = backoff_sec[min(attempt, len(backoff_sec) - 1)] if backoff_sec else 0.0
@@ -1225,7 +1340,12 @@ def resolve_hub_holds_policy(
                     pending_timeout = None
         else:
             if guards is not None:
-                guards.append(guard_record("holds_read", HOLD_READ_OK, holds=len(holds)))
+                # The row count says the response was non-empty even when no hold
+                # matches a PR, so a match-less answer never looks like "no holds".
+                schedule_holds = sum(
+                    1 for row in holds if row.get("active", True) and str(row.get("kind") or "") == "schedule"
+                )
+                guards.append(guard_record("holds_read", HOLD_READ_OK, holds=len(holds), schedule_holds=schedule_holds))
             _save_holds_snapshot(snapshot_path, holds, moment=now())
             result: tuple[list[dict[str, Any]], str | None] = (holds, None)
             if duplicate_guard is not None:
@@ -1344,7 +1464,7 @@ def holds_gate_failed_payload(
         summary,
         last_complete_passes=last_complete_passes,
         now=moment,
-        hold_read=hold_read_snapshot(reason, checked_at=stamp),
+        hold_read=hold_read_snapshot(reason, checked_at=stamp, state=holds_read_state(guards)),
     )
     payload["live"] = live
     payload["armed"] = []
@@ -1698,17 +1818,80 @@ def oldest_queued_pr_age_minutes(nodes: Sequence[Mapping[str, Any]], *, now: dat
     return max(ages) if ages else None
 
 
-def hold_read_snapshot(reason: str | None, *, checked_at: str) -> dict[str, Any]:
+def holds_read_terminal(guards: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """The last terminal ``holds_read`` record of a pass, or ``None`` when none reported."""
+    terminal: Mapping[str, Any] | None = None
+    for record in guards:
+        if record.get("guard") == "holds_read" and record.get("status") in HOLD_READ_TERMINAL_STATUSES:
+            terminal = record
+    return terminal
+
+
+def holds_read_state(guards: Sequence[Mapping[str, Any]]) -> str:
+    """The pass's hold-read state: ``read``, ``disabled`` or ``unavailable`` (#5205).
+
+    Post: the state of the last terminal record, from :data:`HOLDS_STATE_BY_TERMINAL`;
+    ``unavailable`` when there is none. A read that never reported cannot prove a
+    clean hold set, and is never reported as disabled either - those two collapses
+    are what make an outage look like a bill of health.
+    """
+    terminal = holds_read_terminal(guards)
+    if terminal is None:
+        return HOLDS_STATE_UNAVAILABLE
+    return HOLDS_STATE_BY_TERMINAL[str(terminal.get("status"))]
+
+
+def holds_read_reason(guards: Sequence[Mapping[str, Any]]) -> str | None:
+    """The bounded reason of an unavailable hold read, from its terminal record.
+
+    Post: ``None`` for a read or a proven-disabled read; otherwise the terminal
+    record's own detail behind the :data:`HOLDS_UNAVAILABLE_PREFIX`, so a mode that
+    tolerates the failure can still cite it.
+    """
+    terminal = holds_read_terminal(guards)
+    if terminal is None or str(terminal.get("status")) != HOLDS_UNAVAILABLE_PREFIX:
+        return None
+    detail = str(terminal.get("detail") or "")
+    return f"{HOLDS_UNAVAILABLE_PREFIX}:{detail}" if detail else HOLDS_UNAVAILABLE_PREFIX
+
+
+def hold_read_snapshot(reason: str | None, *, checked_at: str, state: str | None = None) -> dict[str, Any]:
     """Availability of the hub hold read (#5079).
 
-    Post: ``ok`` only with no error. A failed read is ``stale`` when it was a
-    timeout/unreachable attempt, ``missing`` when it was never configured or recorded.
+    Post: ``ok`` only for a read with no error. A failed read is ``stale`` when it was
+    a timeout/unreachable attempt, ``missing`` when it was never configured or
+    recorded, and ``disabled`` when holds are proven switched off. ``state`` is one of
+    :data:`HOLDS_STATE_READ` / :data:`HOLDS_STATE_DISABLED` /
+    :data:`HOLDS_STATE_UNAVAILABLE`, never inferred from silence when the caller knows
+    it (#5205).
     """
     text = (reason or "").strip()
+    resolved = state or (HOLDS_STATE_UNAVAILABLE if text else HOLDS_STATE_READ)
+    if resolved == HOLDS_STATE_DISABLED:
+        return {
+            "available": False,
+            "status": HOLD_READ_DISABLED,
+            "state": resolved,
+            "transport": HOLD_TRANSPORT_NONE,
+            "reason": "",
+            "checked_at": checked_at,
+        }
     if not text:
+        if resolved == HOLDS_STATE_UNAVAILABLE:
+            # Known unavailable, but the reason was not handed to this consumer: say
+            # so instead of presenting an outage as a clean read.
+            return {
+                "available": False,
+                "status": HOLD_READ_MISSING,
+                "state": resolved,
+                "transport": HOLD_TRANSPORT_UNKNOWN,
+                "reason": "",
+                "checked_at": checked_at,
+            }
         return {
             "available": True,
             "status": HOLD_READ_OK,
+            "state": resolved,
             "transport": "ok",
             "reason": "",
             "checked_at": checked_at,
@@ -1723,6 +1906,7 @@ def hold_read_snapshot(reason: str | None, *, checked_at: str) -> dict[str, Any]
     return {
         "available": False,
         "status": status,
+        "state": resolved,
         "transport": hold_read_transport(text),
         "reason": text,
         "checked_at": checked_at,
@@ -1889,9 +2073,11 @@ def hub_hold_blocks_pr(
             return f"hub_hold_unreadable:{problem}"
         if not hold.get("active", True):
             continue
-        if str(hold.get("kind") or "schedule") != "schedule":
+        # No default: the row contract above already refused an absent or unknown kind,
+        # so an unreadable kind can never be silently read as a schedule hold.
+        if hold.get("kind") != "schedule":
             continue
-        applies = [str(a).strip() for a in (hold.get("applies_to") or [])]
+        applies = [str(a).strip() for a in hold["applies_to"]]
         if not any(a == "*" or a.lower() == f"repo:{repo_name}" for a in applies):
             continue
         text = str(hold.get("text") or "")

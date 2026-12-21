@@ -154,6 +154,82 @@ def test_fetch_hub_holds_rejects_a_malformed_but_dict_row(monkeypatch: pytest.Mo
         msp._fetch_hub_holds("https://hub.example", "fleet-token")
 
 
+class _TruncatedHoldResponse:
+    def getcode(self) -> int:
+        return 200
+
+    def read(self) -> bytes:
+        import http.client
+
+        raise http.client.IncompleteRead(b'{"holds": [', 20)
+
+    def __enter__(self) -> _TruncatedHoldResponse:
+        return self
+
+    def __exit__(self, *_args: object) -> bool:
+        return False
+
+
+def test_a_complete_empty_response_is_a_read_and_an_incomplete_one_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only a complete, explicitly valid empty response means "no holds" (#5205)."""
+    import urllib.request
+
+    def _read(guards: list[dict[str, Any]]):
+        return msp.resolve_hub_holds_policy(
+            mode="required",
+            dashboard_url="https://hub.example",
+            token="tok",
+            fetch_holds=msp._fetch_hub_holds,
+            sleep=lambda _seconds: None,
+            backoff_sec=(0.0,),
+            guards=guards,
+        )
+
+    # Complete and explicitly empty: a read, with a 0-row receipt that says so.
+    _stub_hub_holds(monkeypatch, {"holds": [], "path": ""})
+    guards: list[dict[str, Any]] = []
+    assert _read(guards) == ([], None)
+
+    # An empty list under an unrecognised envelope is not an explicitly valid
+    # response: it is unavailable, never a verified empty hold set.
+    _stub_hub_holds(monkeypatch, {"holds": [], "path": 5})
+    guards = []
+    holds, err = _read(guards)
+    assert holds == [] and err is not None and "holds_envelope_path" in err
+
+    # A truncated body is unavailable too, and the receipt still cites what arrived.
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *_a, **_k: _TruncatedHoldResponse())
+    guards = []
+    holds, err = _read(guards)
+    assert holds == [] and err is not None and "incomplete_read" in err
+
+    # What a read of nothing is not: a missing key is unavailable and citable.
+    _stub_hub_holds(monkeypatch, {"path": ""})
+    guards = []
+    holds, err = _read(guards)
+    assert holds == [] and err is not None and "holds_envelope_missing_holds" in err
+    assert guards[-2]["received"] == '{"path": ""}'
+
+    # Three distinct states, never collapsed: read, unavailable, proven disabled.
+    from coordination.merge_shepherd_pass import (
+        HOLDS_STATE_DISABLED,
+        HOLDS_STATE_READ,
+        HOLDS_STATE_UNAVAILABLE,
+        holds_read_state,
+    )
+
+    assert holds_read_state(guards) == HOLDS_STATE_UNAVAILABLE
+    read_guards: list[dict[str, Any]] = []
+    _stub_hub_holds(monkeypatch, {"holds": [], "path": ""})
+    _read(read_guards)
+    assert holds_read_state(read_guards) == HOLDS_STATE_READ
+    disabled: list[dict[str, Any]] = []
+    assert msp.resolve_hub_holds_policy(mode="off", dashboard_url="", token="", guards=disabled) == ([], None)
+    assert holds_read_state(disabled) == HOLDS_STATE_DISABLED
+
+
 def test_resolve_hub_holds_fail_closed_on_malformed_hold_row(monkeypatch: pytest.MonkeyPatch) -> None:
     def _bad_fetch(_url: str, _token: str) -> list[dict[str, str]]:
         raise OSError("unparseable:hold_row_not_object")

@@ -241,6 +241,72 @@ def test_hub_hold_blocks_pr_fails_closed_on_a_malformed_but_dict_row():
     )
 
 
+@pytest.mark.parametrize(
+    ("row", "problem"),
+    [
+        ({"active": True, "kind": "schedule", "text": "absent"}, "hold_row_applies_to_absent"),
+        ({"active": True, "kind": "schedule", "applies_to": None, "text": "null"}, "hold_row_applies_to"),
+        ({"active": True, "kind": "schedule", "applies_to": [], "text": "empty"}, "hold_row_applies_to"),
+    ],
+    ids=["absent", "null", "empty"],
+)
+def test_hold_row_without_a_scope_is_unreadable(row: dict[str, object], problem: str) -> None:
+    """Absent is not empty: a scopeless row matches nothing and would read as 'no holds'."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    assert hold_row_problem(row) == problem
+    with pytest.raises(HoldRowSchemaError, match=f"hold_row_schema:{problem}"):
+        validate_hold_rows([row])
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=1, holds=[row])
+        == f"hub_hold_unreadable:{problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("entry", "problem"),
+    [
+        ("*", ""),
+        ("repo:Runner_Dashboard", ""),
+        ("barb", ""),
+        ("repo:", "hold_row_scope_repo"),
+        ("env:prod", "hold_row_scope_unsupported"),
+        ("bad scope", "hold_row_scope"),
+    ],
+    ids=["all", "repo", "role", "repo-empty", "unsupported-prefix", "malformed"],
+)
+def test_hold_row_scope_must_match_the_hub_vocabulary(entry: str, problem: str) -> None:
+    """A scope outside the hub vocabulary matches nothing; refuse it instead of reading it."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    row = {"active": True, "kind": "schedule", "applies_to": [entry], "text": "hold PR #1"}
+    assert hold_row_problem(row) == problem
+    if not problem:
+        assert len(validate_hold_rows([row])) == 1
+        return
+    with pytest.raises(HoldRowSchemaError, match=problem):
+        validate_hold_rows([row])
+    assert (
+        hub_hold_blocks_pr(repo="D-sorganization/Runner_Dashboard", pr_number=1, holds=[row])
+        == f"hub_hold_unreadable:{problem}"
+    )
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [["schedule"], {"kind": "schedule"}, 1, None],
+    ids=["unhashable-list", "dict", "int", "absent"],
+)
+def test_hold_row_with_a_non_string_kind_is_a_structured_fault(kind: object) -> None:
+    """The type is checked before set membership, so an unhashable kind is a schema reason."""
+    from coordination.merge_shepherd_pass import HoldRowSchemaError, hold_row_problem, validate_hold_rows
+
+    row = {"active": True, "kind": kind, "applies_to": ["*"], "text": "hold"}
+    assert hold_row_problem(row) == "hold_row_kind"
+    with pytest.raises(HoldRowSchemaError, match="hold_row_kind"):
+        validate_hold_rows([row])
+
+
 def _open_pr_node(number: int, *, review: str = "APPROVED", paths: list[str] | None = None) -> dict:
     file_paths = paths or ["docs/agents/x.md"]
     return {
@@ -1253,6 +1319,86 @@ def test_main_holds_stale_snapshot_is_telemetry_only(
     assert "cancel" not in json.dumps(payload["guards"]).lower()
 
 
+def _incomplete_envelope(_url: str, _token: str) -> list[dict[str, object]]:
+    from coordination.merge_shepherd_pass import HoldsEnvelopeError
+
+    raise HoldsEnvelopeError("holds_envelope_missing_holds", {"path": ""})
+
+
+@pytest.mark.parametrize(
+    ("configured", "fetch", "snapshot", "expected_code", "expected_state", "expected_status"),
+    [
+        (False, None, False, 1, "unavailable", "missing"),
+        (True, _unreachable, False, 1, "unavailable", "stale"),
+        (True, _incomplete_envelope, False, 1, "unavailable", "stale"),
+        (True, _unreachable, True, 3, "read", "stale"),
+    ],
+    ids=["not-configured", "unreachable", "incomplete-envelope", "snapshot-fallback"],
+)
+def test_every_hold_refusal_path_calls_no_executor(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    configured: bool,
+    fetch: object,
+    snapshot: bool,
+    expected_code: int,
+    expected_state: str,
+    expected_status: str,
+) -> None:
+    """Every refusal keeps its receipt and starts no work, in a tolerant mode too."""
+    import scripts.merge_shepherd_pass as msp
+
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
+    _fresh_run_clock(monkeypatch)
+    monkeypatch.setenv("MERGE_SHEPHERD_LIVE", "true")
+    monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
+    for name, value in (("RUNNER_DASHBOARD_URL", "https://hub.example"), ("HUB_FLEET_TOKEN", "tok")):
+        if configured:
+            monkeypatch.setenv(name, value)
+        else:
+            monkeypatch.delenv(name, raising=False)
+    if snapshot:
+        snap = tmp_path / "holds-snapshot.json"
+        _write_holds_snapshot(snap, fetched_at=datetime.now(UTC), holds=[_holds_row()])
+        monkeypatch.setenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", str(snap))
+    else:
+        monkeypatch.delenv("MERGE_SHEPHERD_HOLDS_SNAPSHOT", raising=False)
+    if fetch is not None:
+        monkeypatch.setattr(msp, "_fetch_hub_holds", fetch)
+    # The retry defaults are bound at import, so wrap the policy call to skip the backoff.
+    real_policy = msp.resolve_hub_holds_policy
+    monkeypatch.setattr(
+        msp,
+        "resolve_hub_holds_policy",
+        lambda **kwargs: real_policy(**{**kwargs, "sleep": lambda _seconds: None, "backoff_sec": (0.0,)}),
+    )
+    msp._HOLDS_READ_LIMITER.clear()
+
+    def _must_not_run(*_a: object, **_k: object) -> object:
+        raise AssertionError("a refused hold read must never arm, disarm or scan")
+
+    monkeypatch.setattr(msp, "_arm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "_disarm_via_guard", _must_not_run)
+    monkeypatch.setattr(msp, "run_merge_shepherd_pass", _must_not_run)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json"]) == expected_code
+    payload = json.loads(capsys.readouterr().out)
+    hold_read = payload["queue_slo"]["hold_read"]
+    assert hold_read["state"] == expected_state
+    assert hold_read["status"] == expected_status
+    assert payload["armed"] == [] and payload["executed"] == [] and payload["executed_disarms"] == []
+    terminals = [
+        row
+        for row in payload["guards"]
+        if row["guard"] == "holds_read" and row["status"] in {"ok", "snapshot", "holds_unavailable", "disabled"}
+    ]
+    assert len(terminals) == 1, "the receipt keeps exactly one terminal state"
+    if fetch is _incomplete_envelope:
+        unparseable = next(row for row in payload["guards"] if row.get("status") == "unparseable")
+        assert unparseable["received"] == '{"path": ""}', "the receipt still cites what was received"
+
+
 def test_pass_deadlines_share_one_origin_and_keep_stricter_limits() -> None:
     import scripts.merge_shepherd_pass as msp
 
@@ -1300,6 +1446,51 @@ def test_hub_holds_retry_wall_time_is_bounded(monkeypatch: pytest.MonkeyPatch) -
     assert err is not None and err.startswith("holds_unavailable:unreachable:")
     assert timeouts == [10.0, 8.0]
     assert clock["t"] <= 20.0
+
+
+def test_a_late_answer_after_the_deadline_is_recorded_and_never_used(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The retry wall budget ends the read; a worker answering afterwards is receipt-only.
+
+    The abandoned worker cannot be cancelled, so the answer it eventually produces
+    must be recorded as ignored and discarded - never returned as the hold set, and
+    never turned into a successful read just because it arrived.
+    """
+    import coordination.merge_shepherd_pass as backend
+
+    clock = {"t": 0.0}
+    timeouts: list[float] = []
+
+    def _times_out_then_answers(_fetch, _url, _token, timeout_sec):
+        timeouts.append(timeout_sec)
+        clock["t"] += timeout_sec
+        done = threading.Event()
+        done.set()
+        raise backend.HoldFetchTimeout(timeout_sec, done, {"holds": [{"text": "late answer"}]})
+
+    monkeypatch.setattr(backend, "_call_with_timeout", _times_out_then_answers)
+    guards: list[dict[str, object]] = []
+    holds, err = resolve_hub_holds_policy(
+        mode="required",
+        dashboard_url="https://hub.example",
+        token="tok",
+        fetch_holds=_unreachable,
+        max_attempts=3,
+        timeout_sec=1.0,
+        wall_budget_sec=1.5,
+        backoff_sec=(0.2,),
+        sleep=lambda seconds: clock.__setitem__("t", clock["t"] + seconds),
+        monotonic=lambda: clock["t"],
+        guards=guards,
+    )
+
+    assert timeouts == pytest.approx([1.0, 0.3]), "the second attempt is shortened to the remaining budget"
+    assert clock["t"] == pytest.approx(1.5), "the read never runs past its wall budget"
+    statuses = [str(record["status"]) for record in guards if record["guard"] == "holds_read"]
+    assert statuses.count("timeout") == 2
+    assert "late_response_ignored" in statuses
+    # The late data is discarded: the result is a failure with no holds, not the answer.
+    assert holds == []
+    assert err is not None and err.startswith("holds_unavailable:")
 
 
 def test_call_with_timeout_abandons_a_stuck_worker_without_blocking_exit() -> None:
@@ -1386,7 +1577,7 @@ def test_repeated_holds_poll_reuses_the_first_read() -> None:
 
     def _counting(url: str, _token: str) -> list[dict[str, object]]:
         reads.append(url)
-        return [{"text": "held"}]
+        return [_holds_row("held")]
 
     limiter = HoldReadRateLimiter(window_sec=30.0, monotonic=lambda: clock["t"])
     first_guards: list[dict[str, object]] = []
