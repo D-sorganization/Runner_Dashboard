@@ -37,6 +37,8 @@ BOT_AUTHORS = {"dependabot[bot]", "github-actions[bot]"}
 
 # The capability the workflow's trusted-base probe compares: the base checkout must
 # declare this exact version, or the step skips (unversioned) or errors (mismatch).
+# The probe imports this module and reads the attribute, so a base that cannot be
+# imported is a distinct error, never an "unversioned" skip.
 # Bump it whenever the emission/input contract below changes incompatibly.
 CONTRACT_VERSION = 1
 CONTRACT_VERSION_FLAG = "--contract-version"
@@ -90,10 +92,11 @@ class Envelope:
 class EnvelopeError(ValueError):
     """A malformed or self-inconsistent event envelope, carrying a fixed emission code."""
 
-    def __init__(self, code: str, ident: str = "") -> None:
+    def __init__(self, code: str, ident: str = "", file: str = "") -> None:
         super().__init__(code)
         self.code = code
         self.ident = ident
+        self.file = file
 
 
 Lookup = Callable[[str, int], dict[str, str] | None]
@@ -220,10 +223,20 @@ def _emit(line: str) -> None:
     sys.stdout.write(line + "\n")
 
 
-def _emit_error(pr_ident: str, code: str) -> int:
+def _emit_error(pr_ident: str, code: str, file: str = "") -> int:
     """Emit one typed ERROR state: fixed code plus the PR number, never payload text."""
-    _emit(f"::error::check=closing_ref pr={pr_ident} outcome=error code={code}")
+    suffix = f" file={file}" if file else ""
+    _emit(f"::error::check=closing_ref pr={pr_ident} outcome=error code={code}{suffix}")
     return 2
+
+
+_SAFE_FILE_IDENT = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def _file_ident(path: str) -> str:
+    """The basename of a local file, safe to log: never its directory."""
+    name = os.path.basename(path)
+    return name if _SAFE_FILE_IDENT.fullmatch(name) else "redacted"
 
 
 def _env_pr_ident() -> str:
@@ -280,6 +293,10 @@ def _event_payload() -> dict[str, object]:
     try:
         with open(event_path, encoding="utf-8") as handle:
             event = json.load(handle)
+    except UnicodeDecodeError:
+        # A decode failure is a contract error, not a crash: the escaping
+        # traceback would print the full local path, so only the basename is named.
+        raise EnvelopeError("malformed_envelope", _env_pr_ident(), file=_file_ident(event_path)) from None
     except (OSError, json.JSONDecodeError) as exc:
         raise EnvelopeError("malformed_envelope", _env_pr_ident()) from exc
     if not isinstance(event, dict):
@@ -432,7 +449,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         envelope = _envelope()
     except EnvelopeError as exc:
-        return _emit_error(exc.ident or _env_pr_ident(), exc.code)
+        return _emit_error(exc.ident or _env_pr_ident(), exc.code, exc.file)
     try:
         result = validate_closing_reference(
             envelope.body,

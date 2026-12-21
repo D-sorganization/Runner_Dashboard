@@ -152,40 +152,47 @@ def test_base_probe_compares_an_explicit_contract_version() -> None:
     """The probe asks the base for a declared capability, not for flag substrings.
 
     A flag grep only checks the direction it enumerates: a base that has every
-    flag with different semantics looks compatible. One exact version comparison
-    is symmetric, and the expected version here is the modules' own.
+    flag with different semantics looks compatible. The probe imports the base
+    module and reads its explicit ``CONTRACT_VERSION`` marker, so a base that
+    cannot be imported is an error rather than a silent "old base" skip; the
+    expected version here is the modules' own.
     """
     for part in ("closing reference", "closes-link"):
         step = _step(part)
         run = str(step["run"])
-        assert "--contract-version" in run
+        assert "importlib.import_module" in run  # the marker is read from the module
+        assert "CONTRACT_VERSION" in run
         assert "grep -q" not in run  # the asymmetric flag probe is gone
+        assert "found=${found}" not in run  # captured stdout is never interpolated
         expected = str((step.get("env") or {}).get("LINT_CONTRACT_VERSION", ""))
         assert expected == str(pr_closing_ref.CONTRACT_VERSION) == str(check_pr_closes_link.CONTRACT_VERSION)
 
 
-_UNVERSIONED_BASE = """
-import sys
-if "--contract-version" in sys.argv:
-    sys.stderr.write("usage: lint\\nerror: unrecognized arguments: --contract-version\\n")
-    raise SystemExit(2)
-print("REAL-LINT-RAN")
+# An old trusted base: the module imports, but it predates the capability marker.
+_UNVERSIONED_BASE = """import sys  # old base: no CONTRACT_VERSION marker
 """
 
-_MISMATCHED_BASE = """
-import sys
-if "--contract-version" in sys.argv:
-    print(999)
-    raise SystemExit(0)
-print("REAL-LINT-RAN")
+# A base that answers the probe with a different contract version.
+_MISMATCHED_BASE = """CONTRACT_VERSION = 999
 """
 
-_MATCHING_BASE = """
-import sys
-if "--contract-version" in sys.argv:
-    print(1)
-    raise SystemExit(0)
-print("REAL-LINT-RAN")
+# A broken base: it cannot even be imported, so it must not be mistaken for an
+# old one. The quoted text is what an escaping traceback would have leaked.
+_BROKEN_BASE = """raise RuntimeError("SENTINEL-BROKEN-BASE /private/checkout/path")
+"""
+
+# A base whose probe output is arbitrary text; none of it may reach the log.
+_NOISY_BASE = """import sys
+print("SENTINEL-RAW-PROBE-STDOUT /private/checkout/path")
+raise SystemExit(7)
+"""
+
+_NOISY_VERSION_BASE = """CONTRACT_VERSION = "999 SENTINEL-RAW-PROBE-VERSION"
+"""
+
+_MATCHING_BASE = """CONTRACT_VERSION = 1
+if __name__ == "__main__":
+    print("REAL-LINT-RAN")
 """
 
 
@@ -196,28 +203,8 @@ def _fake_base_module(root: Path, module: str, source: str) -> None:
     path.write_text(source, encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    ("part", "module"),
-    [("closing reference", "shared_scripts.pr_closing_ref"), ("closes-link", "scripts.check_pr_closes_link")],
-)
-@pytest.mark.parametrize(
-    ("source", "expected_exit", "expected_text"),
-    [
-        (None, 0, "outcome=skipped code=prereq_absent"),
-        (_UNVERSIONED_BASE, 0, "base=unversioned"),
-        (_MISMATCHED_BASE, 2, "outcome=error code=contract_mismatch"),
-        (_MATCHING_BASE, 0, "REAL-LINT-RAN"),
-    ],
-)
-def test_base_probe_reads_the_contract_version(
-    tmp_path: Path, part: str, module: str, source: str | None, expected_exit: int, expected_text: str
-) -> None:
-    """Execute the real step script against a fabricated trusted base.
-
-    An unversioned base must skip explicitly (never assumed compatible), a base
-    declaring another version must be a red error, and only a matching base may
-    reach the lint command.
-    """
+def _run_step(tmp_path: Path, part: str, module: str, source: str | None) -> subprocess.CompletedProcess[str]:
+    """Execute one real step script under bash against a fabricated trusted base."""
     step = _step(part)
     if source is not None:
         _fake_base_module(tmp_path, module, source)
@@ -231,7 +218,7 @@ def test_base_probe_reads_the_contract_version(
         "PR_NUMBER": "5203",
         "LINT_CONTRACT_VERSION": str((step.get("env") or {}).get("LINT_CONTRACT_VERSION", "")),
     }
-    completed = subprocess.run(
+    return subprocess.run(
         [require_bash(), "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", str(step["run"])],
         cwd=tmp_path,
         env=env,
@@ -240,10 +227,69 @@ def test_base_probe_reads_the_contract_version(
         timeout=120,
         check=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("part", "module"),
+    [("closing reference", "shared_scripts.pr_closing_ref"), ("closes-link", "scripts.check_pr_closes_link")],
+)
+@pytest.mark.parametrize(
+    ("source", "expected_exit", "expected_text"),
+    [
+        (None, 0, "outcome=skipped code=prereq_absent"),
+        (_UNVERSIONED_BASE, 0, "base=unversioned"),
+        (_BROKEN_BASE, 2, "outcome=error code=probe_failed"),
+        (_MISMATCHED_BASE, 2, "outcome=error code=contract_mismatch"),
+        (_MATCHING_BASE, 0, "REAL-LINT-RAN"),
+    ],
+)
+def test_base_probe_reads_the_contract_version(
+    tmp_path: Path, part: str, module: str, source: str | None, expected_exit: int, expected_text: str
+) -> None:
+    """Execute the real step script against a fabricated trusted base.
+
+    An unversioned base must skip explicitly (never assumed compatible), a base
+    that cannot be imported must be a red error (not the same skip), a base
+    declaring another version must be a red error, and only a matching base may
+    reach the lint command.
+    """
+    completed = _run_step(tmp_path, part, module, source)
     assert completed.returncode == expected_exit, completed.stderr
     assert expected_text in completed.stdout, completed.stdout
     if source is not _MATCHING_BASE:
         assert "REAL-LINT-RAN" not in completed.stdout
+
+
+def test_broken_qualified_base_is_distinct_from_a_known_old_base(tmp_path: Path) -> None:
+    """A base that cannot be imported is an error; only an importable base
+    without the marker is an "unversioned" skip.
+
+    Both states used to collapse into the same empty-result skip, so a broken
+    validator looked exactly like a repository that predates the marker.
+    """
+    old = _run_step(tmp_path, "closing reference", "shared_scripts.pr_closing_ref", _UNVERSIONED_BASE)
+    assert old.returncode == 0
+    assert "base=unversioned" in old.stdout
+
+    broken = _run_step(tmp_path, "closing reference", "shared_scripts.pr_closing_ref", _BROKEN_BASE)
+    assert broken.returncode == 2
+    assert "outcome=error code=probe_failed" in broken.stdout
+    assert "base=unversioned" not in broken.stdout
+
+
+def test_probe_diagnostics_never_echo_captured_output(tmp_path: Path) -> None:
+    """A failure line is a fixed string plus field names, never the probe's stdout."""
+    broken = _run_step(tmp_path, "closing reference", "shared_scripts.pr_closing_ref", _NOISY_BASE)
+    assert broken.returncode == 2
+    assert "code=probe_failed" in broken.stdout
+    assert "SENTINEL-RAW" not in broken.stdout + broken.stderr
+
+    mismatched = _run_step(tmp_path, "closing reference", "shared_scripts.pr_closing_ref", _NOISY_VERSION_BASE)
+    assert mismatched.returncode == 2
+    assert "code=contract_mismatch" in mismatched.stdout
+    assert "field=contract_version" in mismatched.stdout
+    assert "expected=1" in mismatched.stdout
+    assert "SENTINEL-RAW" not in mismatched.stdout + mismatched.stderr
 
 
 def test_pr_body_lint_does_not_trigger_on_merge_group() -> None:

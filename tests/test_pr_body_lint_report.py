@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -167,6 +168,28 @@ def test_main_malformed_event_payload_emits_error_state(
     monkeypatch.setenv("PR_NUMBER", "9")
     assert ref.main() == 2
     assert "outcome=error code=malformed_envelope" in capsys.readouterr().out
+
+
+def test_main_non_utf8_event_payload_is_a_typed_redacted_error(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A non-UTF-8 payload is the module's own error, named by basename only.
+
+    An escaping ``UnicodeDecodeError`` would print a traceback whose frame line
+    carries the full local checkout path.
+    """
+    event = tmp_path / "private-checkout" / "event.json"
+    event.parent.mkdir()
+    event.write_bytes(b'{"pull_request": {"number": 9, "body": "\xff"}}')
+    monkeypatch.delenv("PR_BODY_JSON", raising=False)
+    monkeypatch.setenv("GITHUB_REPOSITORY", REPO)
+    monkeypatch.setenv("GITHUB_EVENT_PATH", str(event))
+    monkeypatch.setenv("PR_NUMBER", "9")
+    assert ref.main() == 2
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    assert "check=closing_ref pr=9 outcome=error code=malformed_envelope file=event.json" in captured.out
+    assert str(event.parent) not in captured.out
 
 
 def _event_file(tmp_path, payload: dict) -> str:
