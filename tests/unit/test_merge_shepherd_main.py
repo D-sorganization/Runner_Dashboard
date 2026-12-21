@@ -187,7 +187,7 @@ def _run_main_with_gh_failures(
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
     monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)
     monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(step_summary))
     monkeypatch.delenv("MERGE_SHEPHERD_LIVE", raising=False)
@@ -389,7 +389,7 @@ def test_main_exits_nonzero_when_arm_fails_silent_green_prevention(
     summary.armed = [{"repo": "D-sorganization/Runner_Dashboard", "pr": 42, "head_sha": "abc1234", "dry_run": False}]
 
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
     # Simulate arm via guard failing (exit_code=1, armed=False, e.g. 403)
     monkeypatch.setattr(
@@ -474,7 +474,7 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
     monkeypatch.setattr(msp, "_run_command", run)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
     # Budget-partial only: other repos scanned, but partial coverage is never
@@ -485,6 +485,32 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     assert rows["UpstreamDrift"]["reason"] == "repo_scan_budget_exhausted"
     assert rows["AffineDrift"]["scan_complete"] is True
     assert max(timeouts) == 5
+
+
+def test_main_does_not_probe_run_age_from_ambient_ci_env(monkeypatch, tmp_path, capsys) -> None:
+    import subprocess
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "D-sorganization/Runner_Dashboard")
+    monkeypatch.setenv("GITHUB_RUN_ID", "4242")
+    monkeypatch.delenv("MERGE_SHEPHERD_ENQUEUED_AT", raising=False)
+    monkeypatch.delenv("MERGE_SHEPHERD_RUN_AGE_GUARD", raising=False)
+    calls = []
+
+    def run(cmd, *, timeout, **kwargs):
+        calls.append(list(cmd))
+        assert "actions/runs" not in " ".join(cmd)
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp, "_run_command", run)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_OK
+    assert calls  # the repo scan itself did run
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_age"]["source"] == "unknown"
+    assert payload["run_age"]["unknown_reason"] == "guard_disabled"
+    assert payload["run_age"]["queue_wait_is_upper_bound"] is False
 
 
 def test_repo_scan_budget_is_renewed_once_when_the_fleet_budget_allows(monkeypatch) -> None:
@@ -562,7 +588,7 @@ def test_repo_scan_budget_does_not_retry_a_real_fetch_error(monkeypatch) -> None
 def test_last_complete_pass_survives_a_later_failed_scan(monkeypatch, tmp_path, capsys) -> None:
     history = tmp_path / "history.json"
     args = ["--repo-root", str(tmp_path), "--json", "--dry-run", "--scan-history", str(history)]
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
     monkeypatch.setattr(msp, "_graphql", lambda *args, **kw: json.loads(_EMPTY_REPO_STDOUT)["data"])
 
@@ -654,7 +680,7 @@ def test_main_exits_partial_when_only_a_budget_partial_scan_failed(monkeypatch, 
     monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
     monkeypatch.setattr(msp, "_run_command", run)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
     assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_PARTIAL_COVERAGE == 3
@@ -753,7 +779,7 @@ def test_main_arm_failure_takes_precedence_over_partial_coverage(
     summary.errors = ["D-sorganization/UpstreamDrift: repo_scan_budget_exhausted"]
 
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
     monkeypatch.setattr(
         msp,

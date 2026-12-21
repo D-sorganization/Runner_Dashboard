@@ -72,6 +72,9 @@ jobs:
           RUNNER_DASHBOARD_URL: ${{ secrets.RUNNER_DASHBOARD_URL }}
           HUB_FLEET_TOKEN: ${{ secrets.HUB_FLEET_TOKEN }}
           MERGE_SHEPHERD_HUB_HOLDS: required
+          # Opt-in for the run-age guard: the script never infers it from the
+          # ambient GITHUB_* variables that every Actions job carries.
+          MERGE_SHEPHERD_RUN_AGE_GUARD: "1"
           MERGE_SHEPHERD_LIVE: ${{ vars.MERGE_SHEPHERD_LIVE }}
           INPUT_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run || '' }}
           PYTHONPATH: backend

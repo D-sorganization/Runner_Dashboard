@@ -162,7 +162,7 @@ def test_main_executes_planned_disarm_with_detail(
         }
 
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
-    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda: ([], None))
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
     monkeypatch.setattr(msp, "_disarm_via_guard", _fake_disarm)
 

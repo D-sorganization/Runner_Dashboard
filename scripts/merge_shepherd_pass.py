@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import inspect
 import json
 import logging
 import os
@@ -839,6 +838,8 @@ class RunAgeStamp:
     unknown_reason: str = ""
 
 
+#: Explicit opt-in for the Actions API lookup of this run's creation stamp.
+RUN_AGE_GUARD_ENV = "MERGE_SHEPHERD_RUN_AGE_GUARD"
 #: Attempts and pause for reading the run's creation stamp from the Actions API.
 RUN_AGE_API_ATTEMPTS = 2
 RUN_AGE_API_BACKOFF_SEC = 0.5
@@ -869,6 +870,11 @@ def resolve_run_created_at(
     run_id = source_env.get("GITHUB_RUN_ID", "").strip()
     if not repo or not run_id:
         return RunAgeStamp(None, "unknown", "no_run_id")
+    # Ambient GITHUB_* variables are present in every Actions job, including the
+    # test job, so the API lookup is never inferred from them: it needs this
+    # explicit opt-in (set by merge-shepherd.yml) or the operator override above.
+    if source_env.get(RUN_AGE_GUARD_ENV, "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return RunAgeStamp(None, "unknown", "guard_disabled")
     run = runner if runner is not None else lambda cmd: _run_command(cmd, timeout=RUN_AGE_API_TIMEOUT_SEC)
     cmd = ["gh", "api", f"repos/{repo}/actions/runs/{run_id}", "--jq", ".created_at"]
     reason = "no_attempt"
@@ -881,7 +887,7 @@ def resolve_run_created_at(
             stamp = proc.stdout.strip()
             if proc.returncode == 0 and stamp:
                 return RunAgeStamp(stamp, "gh_api")
-            reason = f"gh_api_exit_{proc.returncode}"
+            reason = f"gh_api_exit_{proc.returncode}" if proc.returncode else "gh_api_empty"
         if attempt + 1 < max(1, attempts) and backoff_sec > 0:
             sleep(backoff_sec)
     return RunAgeStamp(None, "unknown", reason)
@@ -1173,12 +1179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (args.scan_history.with_name(".merge-shepherd-holds-snapshot.json") if args.scan_history else None)
         )
     )
-    # Test doubles and embedders may expose the no-argument form; only pass the
-    # snapshot path when the callable accepts it.
-    if "snapshot_path" in inspect.signature(_resolve_hub_holds).parameters:
-        holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path)
-    else:
-        holds, hold_error = _resolve_hub_holds()
+    holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path)
     if hold_error:
         payload = holds_gate_failed_payload(
             live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
@@ -1289,7 +1290,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "threshold_minutes": RUN_AGE_MAX_MINUTES,
         "source": run_age_stamp.source,
         "unknown_reason": run_age_stamp.unknown_reason,
-        "queue_wait_is_upper_bound": True,
+        # Nothing was measured when the clock is unknown, so no bound is claimed.
+        "queue_wait_is_upper_bound": run_age_minutes is not None,
     }
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms

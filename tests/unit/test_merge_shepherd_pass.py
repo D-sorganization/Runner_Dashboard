@@ -123,6 +123,7 @@ def test_hub_holds_fail_closed_when_required_but_unreachable():
         dashboard_url="https://hub.example",
         token="tok",
         fetch_holds=_boom,
+        sleep=lambda _seconds: None,
     )
     assert holds == [] and err and err.startswith("holds_unavailable:")
 
@@ -1186,7 +1187,11 @@ def test_resolve_run_created_at_retries_then_succeeds() -> None:
         return subprocess.CompletedProcess(cmd, 0, "2026-12-21T05:40:00Z\n", "")
 
     stamp = msp.resolve_run_created_at(
-        env={"GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard", "GITHUB_RUN_ID": "77"},
+        env={
+            "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+            "GITHUB_RUN_ID": "77",
+            "MERGE_SHEPHERD_RUN_AGE_GUARD": "1",
+        },
         runner=_runner,
         sleep=lambda _seconds: None,
     )
@@ -1205,7 +1210,11 @@ def test_resolve_run_created_at_reports_unknown_after_bounded_retries() -> None:
         raise OSError("GitHub command timed out")
 
     stamp = msp.resolve_run_created_at(
-        env={"GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard", "GITHUB_RUN_ID": "77"},
+        env={
+            "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+            "GITHUB_RUN_ID": "77",
+            "MERGE_SHEPHERD_RUN_AGE_GUARD": "1",
+        },
         runner=_runner,
         attempts=2,
         sleep=lambda _seconds: None,
@@ -1227,6 +1236,17 @@ def test_resolve_run_created_at_never_trusts_a_non_github_env_stamp() -> None:
     assert stamp.stamp is None
     assert stamp.source == "unknown"
     assert stamp.unknown_reason
+
+
+def test_resolve_run_created_at_does_not_probe_the_api_without_the_guard() -> None:
+    import scripts.merge_shepherd_pass as msp
+
+    stamp = msp.resolve_run_created_at(
+        env={"GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard", "GITHUB_RUN_ID": "77"},
+        runner=lambda _cmd: (_ for _ in ()).throw(AssertionError("the run-age guard must be opted in")),
+        sleep=lambda _seconds: None,
+    )
+    assert (stamp.stamp, stamp.source, stamp.unknown_reason) == (None, "unknown", "guard_disabled")
 
 
 def test_resolve_run_created_at_prefers_the_explicit_override() -> None:
