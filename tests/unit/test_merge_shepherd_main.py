@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,7 @@ def test_main_exits_nonzero_and_skips_graphql_when_hub_holds_unavailable(
     monkeypatch.delenv("RUNNER_DASHBOARD_URL", raising=False)
     monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
     monkeypatch.setenv("GH_TOKEN", "github-app-token")
+    _fresh_run_clock(monkeypatch)
 
     def _should_not_run(*_a: object, **_k: object) -> None:
         raise AssertionError("graphql must not run when holds are unavailable")
@@ -169,6 +171,16 @@ _EMPTY_REPO_STDOUT = json.dumps(
 )
 
 
+def _fresh_run_clock(monkeypatch: pytest.MonkeyPatch, *, minutes: float = 1.0) -> None:
+    """Give ``main`` a known, fresh run clock so the eligibility gate passes (#5205).
+
+    Eligibility now requires a trusted clock, so a test that wants the pass to do work
+    must supply one rather than rely on the absence of a run id. The explicit operator
+    override is the production seam, and it works whichever module object runs ``main``.
+    """
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", msp.utc_stamp(datetime.now(UTC) - timedelta(minutes=minutes)))
+
+
 def _run_main_with_gh_failures(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -186,6 +198,7 @@ def _run_main_with_gh_failures(
 
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)
@@ -388,6 +401,7 @@ def test_main_exits_nonzero_when_arm_fails_silent_green_prevention(
     summary = PassSummary()
     summary.armed = [{"repo": "D-sorganization/Runner_Dashboard", "pr": 42, "head_sha": "abc1234", "dry_run": False}]
 
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
@@ -474,6 +488,7 @@ def test_slow_repo_times_out_and_the_next_repo_is_scanned(monkeypatch, tmp_path,
     monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
     monkeypatch.setattr(msp, "_run_command", run)
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
@@ -505,12 +520,43 @@ def test_main_does_not_probe_run_age_from_ambient_ci_env(monkeypatch, tmp_path, 
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
-    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_OK
-    assert calls  # the repo scan itself did run
+    # Ambient GITHUB_* alone is not a clock: no Actions API probe happens, and the
+    # missing clock is now refused instead of being treated as "probably fresh".
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_CLOCK_UNAVAILABLE == 5
+    assert calls == []
     payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "clock_unknown"
     assert payload["run_age"]["source"] == "unknown"
     assert payload["run_age"]["unknown_reason"] == "guard_disabled"
     assert payload["run_age"]["queue_wait_is_upper_bound"] is False
+
+
+def test_main_scans_with_a_known_fresh_clock_and_never_probes_the_api(monkeypatch, tmp_path, capsys) -> None:
+    import subprocess
+
+    monkeypatch.setenv("GITHUB_REPOSITORY", "D-sorganization/Runner_Dashboard")
+    monkeypatch.setenv("GITHUB_RUN_ID", "4242")
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:59:00Z")
+    monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, tzinfo=UTC))
+    calls: list[list[str]] = []
+
+    def run(cmd, *, timeout, **kwargs):
+        calls.append(list(cmd))
+        assert "actions/runs" not in " ".join(cmd), "the explicit override must not hit the API"
+        return subprocess.CompletedProcess(cmd, 0, _EMPTY_REPO_STDOUT, "")
+
+    monkeypatch.setattr(msp, "_run_command", run)
+    monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
+    monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
+
+    assert msp.main(["--repo-root", str(tmp_path), "--json", "--dry-run"]) == msp.EXIT_OK
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["run_age"]["eligible"] is True
+    assert payload["run_age"]["minutes"] == 1.0
+    assert payload["run_age"]["source"] == "env"
+    guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
+    assert guard["status"] == "eligible"
+    assert calls  # the repo scan itself did run
 
 
 def test_repo_scan_budget_is_renewed_once_when_the_fleet_budget_allows(monkeypatch) -> None:
@@ -588,6 +634,7 @@ def test_repo_scan_budget_does_not_retry_a_real_fetch_error(monkeypatch) -> None
 def test_last_complete_pass_survives_a_later_failed_scan(monkeypatch, tmp_path, capsys) -> None:
     history = tmp_path / "history.json"
     args = ["--repo-root", str(tmp_path), "--json", "--dry-run", "--scan-history", str(history)]
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
     monkeypatch.setattr(msp, "_graphql", lambda *args, **kw: json.loads(_EMPTY_REPO_STDOUT)["data"])
@@ -680,6 +727,7 @@ def test_main_exits_partial_when_only_a_budget_partial_scan_failed(monkeypatch, 
     monkeypatch.setattr(msp.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(msp, "REPO_TIMEOUT_SEC", 5, raising=False)
     monkeypatch.setattr(msp, "_run_command", run)
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **kw: None)
 
@@ -779,6 +827,7 @@ def test_main_arm_failure_takes_precedence_over_partial_coverage(
     summary.errors = ["D-sorganization/UpstreamDrift: repo_scan_budget_exhausted"]
 
     monkeypatch.setattr(msp, "run_merge_shepherd_pass", lambda **kw: summary)
+    _fresh_run_clock(monkeypatch)
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_live_arming", lambda **kw: True)
     monkeypatch.setattr(

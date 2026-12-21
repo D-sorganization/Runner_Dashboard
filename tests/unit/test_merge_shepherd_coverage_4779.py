@@ -226,6 +226,8 @@ def _run_main(
 
     real_graphql = msp._graphql
     step_summary = tmp_path / "step_summary.md"
+    # Eligibility needs a trusted clock, so a pass test supplies a fresh one (#5205).
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", msp.utc_stamp(datetime.now(UTC) - timedelta(minutes=1)))
     monkeypatch.setattr(msp, "_graphql", lambda o, n, **kw: real_graphql(o, n, runner=runner))
     monkeypatch.setattr(msp, "_resolve_hub_holds", lambda **_kwargs: ([], None))
     monkeypatch.setattr(msp, "resolve_merge_shepherd_review_store", lambda **_k: None)

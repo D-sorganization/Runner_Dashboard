@@ -51,19 +51,23 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     PASS_WALL_CLOCK_BUDGET_SEC,
     QUEUE_BACKOFF_THRESHOLD,
     REMOVAL_CHECKS_QUERY,
+    RUN_AGE_CLOCK_FUTURE,
+    RUN_AGE_CLOCK_UNKNOWN,
     RUN_AGE_MAX_MINUTES,
     SHEPHERD_REPOS,
     CheckRetrievalProfile,
+    HoldReadRateLimiter,
     PassConfig,
     armed_pull_requests_has_next_page,
-    check_run_age_staleness,
     collect_review_passes_from_store,
     connection_has_next_page,
     enrich_open_pr_nodes,
     graphql_nodes,
+    guard_record,
     hold_read_snapshot,
     holds_gate_failed_payload,
     is_retryable_fetch_error,
+    judge_run_age_clock,
     open_pr_page_query,
     open_pr_snapshot_query,
     plan_repo_disarms,
@@ -71,7 +75,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     resolve_live_arming,
     resolve_merge_shepherd_review_store,
     retry_after_seconds,
-    run_age_stale_payload,
+    run_age_blocked_payload,
     run_merge_shepherd_pass,
     slimmer_page_size,
     stitch_armed_pull_request_pages,
@@ -111,10 +115,20 @@ CONSECUTIVE_CUTS_MARKER = "consecutive_cuts"
 #: stall, then arm failure (also :data:`EXIT_HARD_FAILURE`), then partial
 #: coverage. A stall caused by repeatedly failing arms still exits
 #: :data:`EXIT_ADMISSION_STALL`.
+#:
+#: The two pre-work gates run before any repo is read and never report success:
+#: :data:`EXIT_QUEUE_STALE` when the measured clock says this run waited too long, and
+#: :data:`EXIT_CLOCK_UNAVAILABLE` when the clock is unknown or nonsensical. They are
+#: distinct from each other and from the holds gate (:data:`EXIT_PARTIAL_COVERAGE`
+#: when a fresh snapshot stood in, :data:`EXIT_HARD_FAILURE` when it did not), because
+#: a health consumer must be able to tell a stale queue from an unreadable clock from
+#: a failed hub read (#5205).
 EXIT_OK = 0
 EXIT_HARD_FAILURE = 1
 EXIT_ADMISSION_STALL = 2
 EXIT_PARTIAL_COVERAGE = 3
+EXIT_QUEUE_STALE = 4
+EXIT_CLOCK_UNAVAILABLE = 5
 
 #: Consecutive per-repo budget cuts within one pass before :meth:`ScanBudget.fetch`
 #: escalates. The pass keeps only in-memory cut state plus the scan-history file
@@ -306,15 +320,26 @@ class ScanBudget:
     A repo cut by its own window is renewed while elapsed time is under that cap and
     the fleet deadline still leaves a window for a later repo. Unknown counts keep
     the legacy cap of two base windows (one renewal).
+
+    ``pass_deadline`` is the wall-clock deadline of the whole pass, from the same
+    :func:`pass_deadlines` origin as ``deadline``. This adapter — the one that also
+    sets every subprocess timeout — is what :meth:`pass_exhausted` reports, so the
+    last-repo check and the scan deadline can never be read from two different clocks
+    (#5205).
     """
 
-    def __init__(self, deadline: float) -> None:
+    def __init__(self, deadline: float, *, pass_deadline: float | None = None) -> None:
         self.deadline = deadline
+        self.pass_deadline = pass_deadline
         self.repo = ""
         self.repo_deadline = deadline
         self._repo_started = deadline
         self._open_pr_count: int | None = None
         self._repo_cuts = 0
+
+    def pass_exhausted(self) -> bool:
+        """True once the pass wall-clock deadline of this same adapter has passed."""
+        return self.pass_deadline is not None and time.monotonic() >= self.pass_deadline
 
     def _cap_sec(self) -> float:
         if self._open_pr_count is None:
@@ -893,7 +918,16 @@ def resolve_run_created_at(
     return RunAgeStamp(None, "unknown", reason)
 
 
-def _resolve_hub_holds(*, snapshot_path: Path | None = None) -> tuple[list[dict[str, Any]], str | None]:
+#: One hub endpoint is polled per pass, so a repeated read inside the pass reuses the
+#: first answer instead of paying for a second transport round trip (#5205).
+_HOLDS_READ_LIMITER = HoldReadRateLimiter()
+
+
+def _resolve_hub_holds(
+    *,
+    snapshot_path: Path | None = None,
+    guards: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], str | None]:
     token = hub_fleet_token_for_holds()
     return resolve_hub_holds_policy(
         mode=os.environ.get("MERGE_SHEPHERD_HUB_HOLDS", "required"),
@@ -901,6 +935,8 @@ def _resolve_hub_holds(*, snapshot_path: Path | None = None) -> tuple[list[dict[
         token=token,
         fetch_holds=_fetch_hub_holds,
         snapshot_path=snapshot_path,
+        guards=guards,
+        duplicate_guard=_HOLDS_READ_LIMITER,
     )
 
 
@@ -1107,7 +1143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _scan_budget.validate_budget_env_overrides()
     start = time.monotonic()
     deadlines = pass_deadlines(start)
-    budget = ScanBudget(deadlines.scan)
+    budget = ScanBudget(deadlines.scan, pass_deadline=deadlines.budget)
     history = _read_scan_history(args.scan_history)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -1119,19 +1155,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
 
     run_age_stamp = resolve_run_created_at()
-    is_run_stale, run_age_minutes = check_run_age_staleness(
-        enqueued_at=run_age_stamp.stamp,
-        now=observed_at(),
-    )
-    if run_age_stamp.stamp is None:
+    run_age = judge_run_age_clock(enqueued_at=run_age_stamp.stamp, now=observed_at())
+    guards: list[dict[str, Any]] = [run_age.to_guard()]
+    if not run_age.eligible:
+        # Unknown or nonsensical time is never "probably fine": the pass does not start,
+        # and the exit code says which gate closed (#5205).
         log.warning(
-            "Merge shepherd run age unknown (%s); continuing without the staleness guard",
-            run_age_stamp.unknown_reason,
+            "Merge shepherd not eligible to run (%s: %s); starting no work",
+            run_age.status,
+            run_age.reason,
         )
-    if is_run_stale and run_age_minutes is not None:
-        payload = run_age_stale_payload(
+        payload = run_age_blocked_payload(
             live=live,
-            age_minutes=run_age_minutes,
+            verdict=run_age,
             source=run_age_stamp.source,
             unknown_reason=run_age_stamp.unknown_reason,
             last_complete_passes=history,
@@ -1140,7 +1176,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
-        return EXIT_OK
+        if run_age.status == RUN_AGE_CLOCK_UNKNOWN or run_age.status == RUN_AGE_CLOCK_FUTURE:
+            return EXIT_CLOCK_UNAVAILABLE
+        return EXIT_QUEUE_STALE
 
     def _hold_reason(repo: str, pr: int) -> str:
         try:
@@ -1166,8 +1204,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         review_store=resolve_merge_shepherd_review_store(repo_root=repo_root),
         now=observed_at,
         isa18_observer=_isa18_observer,
-        wall_clock_deadline=deadlines.budget,
-        monotonic=time.monotonic,
+        # The same adapter that enforces the scan deadline reads the pass deadline.
+        pass_budget=budget,
     )
     env_snapshot = os.environ.get("MERGE_SHEPHERD_HOLDS_SNAPSHOT", "").strip()
     holds_snapshot_path: Path | None = (
@@ -1179,11 +1217,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (args.scan_history.with_name(".merge-shepherd-holds-snapshot.json") if args.scan_history else None)
         )
     )
-    holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path)
+    holds, hold_error = _resolve_hub_holds(snapshot_path=holds_snapshot_path, guards=guards)
     if hold_error:
         payload = holds_gate_failed_payload(
             live=live, reason=hold_error, last_complete_passes=history, now=observed_at()
         )
+        # Every payload carries the clock verdict, so a consumer never has to infer it
+        # from the gate that stopped this pass (#5205).
+        payload["guards"] = [run_age.to_guard(), *payload.get("guards", [])]
         _write_step_summary(payload)
         if args.json:
             print(json.dumps(payload, indent=2, sort_keys=True))
@@ -1286,16 +1327,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     payload = summary_to_json(summary, last_complete_passes=history, now=observed_at())
     payload["live"] = live
     payload["run_age"] = {
-        "minutes": None if run_age_minutes is None else round(run_age_minutes, 2),
+        "status": run_age.status,
+        "eligible": run_age.eligible,
+        "minutes": None if run_age.age_minutes is None else round(run_age.age_minutes, 2),
         "threshold_minutes": RUN_AGE_MAX_MINUTES,
+        "at_boundary": run_age.at_boundary,
         "source": run_age_stamp.source,
         "unknown_reason": run_age_stamp.unknown_reason,
         # Nothing was measured when the clock is unknown, so no bound is claimed.
-        "queue_wait_is_upper_bound": run_age_minutes is not None,
+        "queue_wait_is_upper_bound": run_age.age_minutes is not None,
     }
     payload["executed"] = executed
     payload["executed_disarms"] = executed_disarms
     payload["admission_stall"] = alert
+    actions_taken = len(executed) + len(executed_disarms)
+    guards.append(
+        guard_record(
+            "actions",
+            "zero" if actions_taken == 0 else "taken",
+            armed=len(executed),
+            disarmed=len(executed_disarms),
+            planned_armed=len(summary.armed),
+            planned_disarmed=len(summary.disarmed),
+        )
+    )
+    payload["guards"] = guards
     _write_step_summary(payload)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))

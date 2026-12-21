@@ -15,7 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from coordination.drain_directive_gate import (
     classify_pr_create_exemption,
@@ -184,6 +184,18 @@ PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
 #: creation stamp when the check executes, so it is an upper bound on queue wait.
 QUEUE_STALE_STATUS = "queue_stale"
 RUN_AGE_MAX_MINUTES = 10.0
+#: Run-age eligibility verdicts (#5205). Only :data:`RUN_AGE_ELIGIBLE` may start a pass:
+#: an unknown or nonsensical clock is not evidence of a young run, so it blocks work
+#: instead of continuing on a guess ("probably fine" is never an eligibility verdict).
+RUN_AGE_ELIGIBLE = "eligible"
+RUN_AGE_CLOCK_UNKNOWN = "clock_unknown"
+RUN_AGE_CLOCK_FUTURE = "clock_future"
+#: Hold-read transport verdicts (#5205). A read the caller stopped waiting for is a
+#: ``timeout``: the worker is abandoned, never cancelled, and a late answer is discarded.
+HOLD_READ_UNREACHABLE = "unreachable"
+HOLD_READ_TIMEOUT = "timeout"
+HOLD_TRANSPORT_LATE_IGNORED = "late_response_ignored"
+HOLDS_DUPLICATE_READ = "duplicate_read_suppressed"
 
 
 def _utc_now() -> datetime:
@@ -664,6 +676,19 @@ class SkipPr:
     number: int
 
 
+class PassBudget(Protocol):
+    """The clock a pass asks between repositories (#5205).
+
+    Production is ``scripts.merge_shepherd_pass.ScanBudget`` — the same adapter that
+    enforces the per-repo and scan deadlines — so one object owns every deadline of a
+    pass and a test cannot prove the wiring with a double the script never uses.
+    """
+
+    def pass_exhausted(self) -> bool:
+        """True once the pass wall-clock deadline has passed."""
+        ...
+
+
 @dataclass
 class PassConfig:
     live: bool = False
@@ -690,10 +715,10 @@ class PassConfig:
     #: Optional ISA-18.2 observer ``(repo, queue_depth, nodes)`` (#4857). Failures are logged,
     #: never turned into arm, requeue, or hold mutations.
     isa18_observer: Callable[[str, int, Sequence[Mapping[str, Any]]], None] | None = None
-    #: Absolute monotonic deadline, shared with the scan and action limits so every
-    #: clock in one pass reads from the same origin (#5204). ``None`` disables the check.
-    wall_clock_deadline: float | None = None
-    monotonic: Callable[[], float] = time.monotonic
+    #: The pass clock, asked between repositories (#5204/#5205). Production passes the
+    #: same ``ScanBudget`` that enforces the scan deadline, so the last-repo and scan
+    #: limits are read from one adapter and one monotonic origin. ``None`` disables it.
+    pass_budget: PassBudget | None = None
 
 
 #: Set to 1/true/yes/on to stop the shepherd arming non-exempt PRs in a drained repository.
@@ -749,6 +774,8 @@ class PassSummary:
     #: True when the pass stopped early at its wall-clock budget (#5204).
     partial: bool = False
     status: str | None = None
+    #: Recorded guard verdicts for this pass, each a :func:`guard_record` mapping (#5205).
+    guards: list[dict[str, Any]] = field(default_factory=list)
 
 
 def default_skip_path(repo_root: Path) -> Path:
@@ -854,6 +881,71 @@ def label_blocks_shepherd(node: Mapping[str, Any]) -> str:
 HOLDS_UNAVAILABLE_PREFIX = "holds_unavailable"
 
 
+class HoldFetchTimeout(OSError):
+    """A holds read the caller stopped waiting for (#5205).
+
+    The worker was abandoned, not cancelled: it can still answer after this is raised.
+    :attr:`arrived_late` says whether it did, and :meth:`late_result` discards such an
+    answer — a late response never turns a timeout into a successful read, and the
+    recorded status stays ``timeout`` so a consumer can tell it from a cancellation.
+    """
+
+    def __init__(self, timeout_sec: float, done: threading.Event, outcome: dict[str, Any]) -> None:
+        super().__init__(f"timeout:{timeout_sec:g}s")
+        self.timeout_sec = timeout_sec
+        self._done = done
+        self._outcome = outcome
+
+    @property
+    def arrived_late(self) -> bool:
+        """True once the abandoned worker has finished after the timeout."""
+        return self._done.is_set()
+
+    def late_result(self) -> list[dict[str, Any]] | None:
+        """The late answer, when one arrived; always discarded by the caller."""
+        if not self._done.is_set():
+            return None
+        holds = self._outcome.get("holds")
+        return list(holds) if isinstance(holds, list) else None
+
+
+class HoldReadRateLimiter:
+    """Refuse a duplicate transport read of the same endpoint inside one window (#5205).
+
+    A pass polls one hub endpoint, and a repeated poll of the same data must reuse the
+    first answer instead of paying for a second read: the retry loop inside
+    :func:`resolve_hub_holds_policy` already bounds one read, so this bounds *repeats*.
+    The window is the wall budget of one read, i.e. the longest a single read may take,
+    which makes the reuse interval as long as the read it replaces.
+    """
+
+    def __init__(
+        self,
+        *,
+        window_sec: float = HOLDS_FETCH_WALL_BUDGET_SEC,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self.window_sec = window_sec
+        self._monotonic = monotonic
+        self._last: dict[str, tuple[float, list[dict[str, Any]], str | None]] = {}
+
+    def cached(self, key: str) -> tuple[list[dict[str, Any]], str | None] | None:
+        """The first read's result while it is still inside the window, else ``None``."""
+        entry = self._last.get(key)
+        if entry is None:
+            return None
+        recorded_at, holds, error = entry
+        if self._monotonic() - recorded_at >= self.window_sec:
+            return None
+        return [dict(row) for row in holds], error
+
+    def record(self, key: str, holds: Sequence[Mapping[str, Any]], error: str | None) -> None:
+        self._last[key] = (self._monotonic(), [dict(row) for row in holds], error)
+
+    def clear(self) -> None:
+        self._last.clear()
+
+
 def _call_with_timeout(
     fetch_holds: Callable[[str, str], list[dict[str, Any]]],
     url: str,
@@ -863,10 +955,12 @@ def _call_with_timeout(
     """Run ``fetch_holds`` and wait at most ``timeout_sec`` for it (#5204).
 
     Contract: the timeout bounds *the caller's wait*, not the worker. A Python thread
-    blocked in I/O cannot be killed, so a timed-out attempt is abandoned and its late
-    result discarded. The worker is a daemon, so a stuck read can never keep the
-    interpreter alive at exit, and the production fetcher also sets its own urllib
-    socket timeout (:data:`HOLDS_FETCH_TIMEOUT_SEC`) as the real transport bound.
+    blocked in I/O cannot be killed, so a timed-out attempt is abandoned, never
+    cancelled: the thread keeps running and a late answer is reported as
+    :data:`HOLD_TRANSPORT_LATE_IGNORED` through :class:`HoldFetchTimeout`, then
+    discarded. The worker is a daemon, so a stuck read can never keep the interpreter
+    alive at exit, and the production fetcher also sets its own urllib socket timeout
+    (:data:`HOLDS_FETCH_TIMEOUT_SEC`) as the real transport bound.
     Callers must treat a timeout as a failed read, never as an empty hold list.
     """
     if timeout_sec is None or timeout_sec <= 0:
@@ -885,7 +979,7 @@ def _call_with_timeout(
     worker = threading.Thread(target=_worker, name="holds-fetch", daemon=True)
     worker.start()
     if not done.wait(timeout_sec):
-        raise OSError(f"timeout:{timeout_sec:g}s")
+        raise HoldFetchTimeout(timeout_sec, done, outcome)
     error = outcome.get("error")
     if isinstance(error, BaseException):
         raise error
@@ -941,6 +1035,29 @@ def _load_fresh_holds_snapshot(
     return [dict(row) for row in holds]
 
 
+def _record_late_response(
+    guards: list[dict[str, Any]] | None,
+    pending: HoldFetchTimeout | None,
+) -> bool:
+    """Record an abandoned worker's late answer, if one arrived (#5205).
+
+    Post: True when the answer was observed and recorded, so the caller drops it. The
+    read stays a timeout: a late answer is neither a success nor a cancellation.
+    """
+    if pending is None or not pending.arrived_late:
+        return False
+    if guards is not None:
+        guards.append(
+            guard_record(
+                "holds_read",
+                HOLD_TRANSPORT_LATE_IGNORED,
+                detail=str(pending),
+                holds=len(pending.late_result() or ()),
+            )
+        )
+    return True
+
+
 def resolve_hub_holds_policy(
     *,
     mode: str,
@@ -956,8 +1073,17 @@ def resolve_hub_holds_policy(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     now: Callable[[], datetime] = _utc_now,
+    guards: list[dict[str, Any]] | None = None,
+    duplicate_guard: HoldReadRateLimiter | None = None,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed."""
+    """Hub schedule holds are required in production; retry then fall back to fresh snapshot or fail closed.
+
+    ``guards`` is an optional sink: every transport verdict (``ok``, ``timeout``,
+    ``late_response_ignored``, ``unreachable``, ``duplicate_read_suppressed``) is
+    appended to it, so the payload records *why* a read failed in a vocabulary a
+    consumer can assert on rather than prose to parse (#5205).
+    ``duplicate_guard`` reuses a read of the same endpoint made inside its window.
+    """
     normalized = mode.strip().lower()
     if normalized in {"", "off", "false", "0"}:
         return [], None
@@ -969,9 +1095,24 @@ def resolve_hub_holds_policy(
         return [], None
     if fetch_holds is None:
         return [], f"{HOLDS_UNAVAILABLE_PREFIX}:fetcher_missing"
+    if duplicate_guard is not None:
+        reused = duplicate_guard.cached(url)
+        if reused is not None:
+            prior_holds, prior_error = reused
+            if guards is not None:
+                guards.append(
+                    guard_record(
+                        "holds_read",
+                        HOLDS_DUPLICATE_READ,
+                        detail="reused the read made inside this pass",
+                        error=prior_error or "",
+                    )
+                )
+            return prior_holds, prior_error
     attempts = max(1, int(max_attempts))
     deadline = monotonic() + wall_budget_sec if wall_budget_sec is not None and wall_budget_sec > 0 else None
     last_exc: OSError | None = None
+    pending_timeout: HoldFetchTimeout | None = None
     for attempt in range(attempts):
         remaining = None if deadline is None else deadline - monotonic()
         if remaining is not None and remaining <= 0:
@@ -983,15 +1124,36 @@ def resolve_hub_holds_policy(
             holds = _call_with_timeout(fetch_holds, url, auth, attempt_timeout)
         except OSError as exc:
             last_exc = exc
+            timed_out = isinstance(exc, HoldFetchTimeout)
+            if timed_out:
+                pending_timeout = exc
+            if guards is not None:
+                guards.append(
+                    guard_record(
+                        "holds_read",
+                        HOLD_READ_TIMEOUT if timed_out else HOLD_READ_UNREACHABLE,
+                        detail=str(exc),
+                        attempt=attempt + 1,
+                    )
+                )
             if attempt + 1 < attempts:
                 delay = backoff_sec[min(attempt, len(backoff_sec) - 1)] if backoff_sec else 0.0
                 if deadline is not None:
                     delay = min(delay, max(0.0, deadline - monotonic()))
                 if delay > 0:
                     sleep(delay)
+                if timed_out and _record_late_response(guards, pending_timeout):
+                    pending_timeout = None
         else:
+            if guards is not None:
+                guards.append(guard_record("holds_read", "ok", holds=len(holds)))
             _save_holds_snapshot(snapshot_path, holds, moment=now())
-            return holds, None
+            result: tuple[list[dict[str, Any]], str | None] = (holds, None)
+            if duplicate_guard is not None:
+                duplicate_guard.record(url, holds, None)
+            return result
+    if pending_timeout is not None and _record_late_response(guards, pending_timeout):
+        pending_timeout = None
     failure = str(last_exc) if last_exc is not None else "wall_budget_exhausted"
     if normalized == "required":
         cached = _load_fresh_holds_snapshot(
@@ -1000,8 +1162,20 @@ def resolve_hub_holds_policy(
             moment=now(),
         )
         if cached is not None:
-            return cached, f"{HOLDS_STALE_STATUS}:{failure}"
-        return [], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{failure}"
+            if guards is not None:
+                guards.append(guard_record("holds_read", "snapshot", detail=failure, holds=len(cached)))
+            result = (cached, f"{HOLDS_STALE_STATUS}:{failure}")
+        else:
+            if guards is not None:
+                guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail=failure))
+            result = ([], f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable:{failure}")
+        if duplicate_guard is not None:
+            duplicate_guard.record(url, result[0], result[1])
+        return result
+    if guards is not None:
+        guards.append(guard_record("holds_read", HOLDS_UNAVAILABLE_PREFIX, detail=failure, required=False))
+    if duplicate_guard is not None:
+        duplicate_guard.record(url, [], None)
     return [], None
 
 
@@ -1021,6 +1195,20 @@ def resolve_live_arming(
     if dry_input.strip().lower() in {"true", "1", "yes"}:
         return False
     return merge_shepherd_live.strip().lower() == "true"
+
+
+def hold_read_transport(reason: str | None) -> str:
+    """The transport verdict behind a hold-read reason: ``timeout``, ``unreachable`` or ``ok``.
+
+    A read the caller stopped waiting for is a :data:`HOLD_READ_TIMEOUT`. The worker was
+    abandoned, not cancelled, so no read is ever reported as cancelled (#5205).
+    """
+    text = (reason or "").strip().lower()
+    if not text:
+        return "ok"
+    if HOLD_READ_TIMEOUT in text:
+        return HOLD_READ_TIMEOUT
+    return HOLD_READ_UNREACHABLE
 
 
 def holds_gate_failed_payload(
@@ -1049,56 +1237,129 @@ def holds_gate_failed_payload(
     payload["executed_disarms"] = []
     payload["holds_unavailable"] = reason
     payload["status"] = HOLDS_STALE_STATUS if is_stale else HOLDS_UNAVAILABLE_PREFIX
+    payload["guards"] = [
+        guard_record("holds_read", hold_read_transport(reason), detail=reason),
+        guard_record("actions", "zero", armed=0, disarmed=0, executed=0, detail="no work was started"),
+    ]
     if is_stale:
         payload["holds_stale"] = reason
     return payload
 
 
-def check_run_age_staleness(
+def guard_record(name: str, status: str, *, detail: str = "", **fields: Any) -> dict[str, Any]:
+    """One recorded guard decision, for health consumers reading the pass payload (#5205).
+
+    Pre: ``name`` is the guard, ``status`` its verdict, both from the vocabularies above.
+    Post: a plain mapping a consumer can assert on without parsing prose, and without
+    mistaking "nothing to do" for "could not decide".
+    """
+    record: dict[str, Any] = {"guard": name, "status": status}
+    if detail:
+        record["detail"] = detail
+    for key, value in fields.items():
+        record[key] = value
+    return record
+
+
+@dataclass(frozen=True)
+class RunAgeVerdict:
+    """Whether this run may start work, from its creation stamp (#5205).
+
+    Post: ``eligible`` is True only for a clock that was read, is not future-dated and
+    is strictly younger than the limit. The boundary value itself is *not* eligible,
+    matching the holds-snapshot rule in :func:`_load_fresh_holds_snapshot`, so the two
+    fail-closed clocks of one pass cannot disagree about which side of a limit is safe.
+    """
+
+    status: str
+    age_minutes: float | None
+    max_age_minutes: float
+    at_boundary: bool = False
+    reason: str = ""
+
+    @property
+    def eligible(self) -> bool:
+        return self.status == RUN_AGE_ELIGIBLE
+
+    def to_guard(self) -> dict[str, Any]:
+        return guard_record(
+            "run_age_clock",
+            self.status,
+            detail=self.reason,
+            age_minutes=None if self.age_minutes is None else round(self.age_minutes, 2),
+            max_age_minutes=self.max_age_minutes,
+            at_boundary=self.at_boundary,
+        )
+
+
+def judge_run_age_clock(
     *,
     enqueued_at: str | datetime | None,
     now: datetime | None = None,
     max_age_minutes: float = RUN_AGE_MAX_MINUTES,
-) -> tuple[bool, float | None]:
-    """Return ``(is_stale, age_minutes)`` for a run older than ``max_age_minutes``.
+) -> RunAgeVerdict:
+    """Judge run age against ``max_age_minutes`` and return the eligibility verdict.
 
     The age is measured from the run's creation stamp when this executes, which is
     after the workflow's checkout/setup/install steps: it therefore bounds queue wait
     from above (it also counts setup and execution) rather than measuring it exactly.
-    A future stamp clamps to zero, and an unknown stamp returns ``(False, None)`` so
-    the caller continues and records that the age was unknown.
+    A stamp in the future is nonsensical — a clock we cannot trust is not a young run —
+    so it is a verdict of its own rather than a clamped zero.
     """
     if max_age_minutes < 0:
         raise ValueError(f"max_age_minutes must be >= 0, got {max_age_minutes}")
     if enqueued_at is None:
-        return False, None
+        return RunAgeVerdict(RUN_AGE_CLOCK_UNKNOWN, None, max_age_minutes, reason="no_stamp")
     queued: datetime | None
     if isinstance(enqueued_at, datetime):
         queued = enqueued_at if enqueued_at.tzinfo else enqueued_at.replace(tzinfo=UTC)
     else:
         queued = _as_utc(str(enqueued_at))
     if queued is None:
-        return False, None
+        return RunAgeVerdict(RUN_AGE_CLOCK_UNKNOWN, None, max_age_minutes, reason="unparseable_stamp")
     moment = now or _utc_now()
     now_utc = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
-    age_minutes = max(0.0, (now_utc - queued).total_seconds() / 60.0)
-    return age_minutes > max_age_minutes, age_minutes
+    age_minutes = (now_utc - queued).total_seconds() / 60.0
+    if age_minutes < 0:
+        return RunAgeVerdict(
+            RUN_AGE_CLOCK_FUTURE,
+            None,
+            max_age_minutes,
+            reason=f"stamp_ahead_of_clock:{abs(age_minutes):.1f}m",
+        )
+    if age_minutes >= max_age_minutes:
+        return RunAgeVerdict(
+            QUEUE_STALE_STATUS,
+            age_minutes,
+            max_age_minutes,
+            at_boundary=math.isclose(age_minutes, max_age_minutes, abs_tol=1e-9),
+            reason=f"{age_minutes:.1f}m>={max_age_minutes:.1f}m",
+        )
+    return RunAgeVerdict(RUN_AGE_ELIGIBLE, age_minutes, max_age_minutes)
 
 
-def run_age_stale_payload(
+def run_age_blocked_payload(
     *,
     live: bool,
-    age_minutes: float,
-    max_age_minutes: float = RUN_AGE_MAX_MINUTES,
+    verdict: RunAgeVerdict,
     source: str = "unknown",
     unknown_reason: str = "",
     last_complete_passes: Mapping[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Build the early-exit payload for a run whose measured age exceeded the guard (#5204)."""
+    """Build the early exit for a run that is *not eligible* to start work (#5204/#5205).
+
+    Pre: ``verdict.eligible`` is False. Post: the payload's ``status`` is the verdict's
+    own status — ``queue_stale`` for a measured over-age clock, ``clock_unknown`` or
+    ``clock_future`` for a clock that could not be trusted — so a health consumer can
+    tell a stale queue from an unreadable clock instead of reading one generic result
+    that looks like a successful pass.
+    """
+    if verdict.eligible:
+        raise ValueError("run_age_blocked_payload requires a verdict that is not eligible")
     moment = now or _utc_now()
     stamp = utc_stamp(moment)
-    reason = f"{QUEUE_STALE_STATUS}:{age_minutes:.1f}m>{max_age_minutes:.1f}m"
+    reason = f"{verdict.status}:{verdict.reason}" if verdict.reason else verdict.status
     summary = PassSummary(
         errors=[reason],
         scan_ledger=[scan_row(repo, SCAN_FETCH_ERROR, stamp, reason) for repo in SHEPHERD_REPOS],
@@ -1107,20 +1368,30 @@ def run_age_stale_payload(
         summary,
         last_complete_passes=last_complete_passes,
         now=moment,
-        hold_read=hold_read_snapshot(f"{HOLDS_UNAVAILABLE_PREFIX}:skipped_queue_stale", checked_at=stamp),
+        hold_read=hold_read_snapshot(f"{HOLDS_UNAVAILABLE_PREFIX}:skipped_run_age_blocked", checked_at=stamp),
     )
     payload["live"] = live
     payload["armed"] = []
     payload["executed"] = []
     payload["executed_disarms"] = []
-    payload["status"] = QUEUE_STALE_STATUS
-    payload["run_age_minutes"] = round(age_minutes, 2)
-    payload["run_age_threshold_minutes"] = max_age_minutes
-    payload["run_age_source"] = source
-    payload["run_age_unknown_reason"] = unknown_reason
-    # The age is measured after setup, so it is an upper bound on queue wait, never a
-    # claim that the run waited exactly this long before starting.
-    payload["queue_wait_is_upper_bound"] = True
+    payload["status"] = verdict.status
+    payload["guards"] = [
+        verdict.to_guard(),
+        guard_record("actions", "zero", armed=0, disarmed=0, executed=0, detail="no work was started"),
+    ]
+    payload["run_age"] = {
+        "status": verdict.status,
+        "eligible": False,
+        "minutes": None if verdict.age_minutes is None else round(verdict.age_minutes, 2),
+        "threshold_minutes": verdict.max_age_minutes,
+        "at_boundary": verdict.at_boundary,
+        "source": source,
+        "unknown_reason": unknown_reason,
+        # The age is measured after setup, so it is an upper bound on queue wait, never
+        # a claim that the run waited exactly this long — and an unmeasured clock
+        # claims no bound at all.
+        "queue_wait_is_upper_bound": verdict.age_minutes is not None,
+    }
     return payload
 
 
@@ -1320,13 +1591,27 @@ def hold_read_snapshot(reason: str | None, *, checked_at: str) -> dict[str, Any]
     """
     text = (reason or "").strip()
     if not text:
-        return {"available": True, "status": HOLD_READ_OK, "reason": "", "checked_at": checked_at}
+        return {
+            "available": True,
+            "status": HOLD_READ_OK,
+            "transport": "ok",
+            "reason": "",
+            "checked_at": checked_at,
+        }
     status = (
         HOLD_READ_STALE
         if text.startswith((f"{HOLDS_UNAVAILABLE_PREFIX}:unreachable", f"{HOLDS_STALE_STATUS}:"))
         else HOLD_READ_MISSING
     )
-    return {"available": False, "status": status, "reason": text, "checked_at": checked_at}
+    # ``transport`` names how the read itself ended, so a consumer can tell a timeout
+    # from any other staleness without parsing the reason string (#5205).
+    return {
+        "available": False,
+        "status": status,
+        "transport": hold_read_transport(text),
+        "reason": text,
+        "checked_at": checked_at,
+    }
 
 
 def fleet_scan_snapshot(
@@ -1971,7 +2256,7 @@ def run_merge_shepherd_pass(
     for idx, full in enumerate(SHEPHERD_REPOS):
         now_at = config.now()
         scanned_at = utc_stamp(now_at)
-        if config.wall_clock_deadline is not None and config.monotonic() >= config.wall_clock_deadline:
+        if config.pass_budget is not None and config.pass_budget.pass_exhausted():
             reason = PASS_BUDGET_EXHAUSTED_PREFIX
             log.warning(
                 "merge shepherd wall-clock budget exhausted before %s; returning partial payload",
@@ -2161,4 +2446,6 @@ def summary_to_json(
         payload["partial"] = True
     if summary.status:
         payload["status"] = summary.status
+    if summary.guards:
+        payload["guards"] = summary.guards
     return payload
