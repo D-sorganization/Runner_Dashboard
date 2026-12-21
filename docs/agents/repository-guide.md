@@ -233,7 +233,9 @@ All PRs run the **CI Standard** workflow (`ci-standard.yml`), which enforces:
 
 - `quality-gate`: ruff lint, ruff format, mypy type check, no placeholders,
   pip-audit (non-blocking)
-- `security-scan`: pip-audit on requirements.txt
+- `security-scan`: pip-audit on an exact `uv export --frozen` of `uv.lock`
+  (the shipped set; `requirements.txt` is a stale snapshot audited only when
+  no lock exists)
 - `tests`: pytest suite (after quality-gate passes)
 
 PRs also run **Spec Check** (`ci-spec-check.yml`) — if backend source files

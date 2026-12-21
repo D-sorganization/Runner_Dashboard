@@ -150,8 +150,32 @@ def test_security_scan_uses_isolated_no_cache_pip_audit() -> None:
 
     assert 'PIP_NO_CACHE_DIR: "1"' in scan_job
     assert "--no-cache-dir pip-audit" in scan_job
-    assert "-r requirements.txt" in scan_job
     assert "./.venv/bin/python -m pip_audit" not in scan_job
+
+
+def test_security_scan_audits_the_uv_lock_not_the_stale_requirements_export() -> None:
+    """#5206: the audited set must be the shipped lock, not a hand-maintained export.
+
+    ``requirements.txt`` is a ``uv export`` snapshot committed months ago; at 37c09b0e
+    17 of its 41 pins already differed from the lock (jiter 0.14.0 vs 0.21.0,
+    urllib3 2.8.0 vs 2.8.1, cryptography 50.0.0 vs 51.0.1), so a gate reading it audits
+    versions that never ship. With a ``uv.lock`` present the export must be produced
+    from the lock at audit time and consumed by pip-audit.
+    """
+    text = _workflow_text()
+    scan_idx = text.find("security-scan:")
+    tests_idx = text.find("\n  tests:", scan_idx)
+    assert scan_idx != -1, "security-scan job not found in ci-standard.yml"
+    assert tests_idx != -1, "tests job not found after security-scan in ci-standard.yml"
+    scan_job = text[scan_idx:tests_idx]
+
+    assert "uv export" in scan_job, "security-scan must export the dependency set from uv.lock"
+    assert "--frozen" in scan_job, "the export must read the committed lock, never re-resolve it"
+    assert "-r requirements.txt" not in scan_job, (
+        "security-scan still audits the stale requirements.txt export instead of the uv.lock it ships"
+    )
+    assert "pip_audit -r" in scan_job or "pip_audit -r " in scan_job, "pip-audit must still audit a file"
+    assert "requirements-audit-ignore.txt" in scan_job
 
 
 # ---------------------------------------------------------------------------
