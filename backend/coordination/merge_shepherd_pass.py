@@ -1124,14 +1124,14 @@ def resolve_hub_holds_policy(
             holds = _call_with_timeout(fetch_holds, url, auth, attempt_timeout)
         except OSError as exc:
             last_exc = exc
-            timed_out = isinstance(exc, HoldFetchTimeout)
-            if timed_out:
-                pending_timeout = exc
+            timeout_exc: HoldFetchTimeout | None = exc if isinstance(exc, HoldFetchTimeout) else None
+            if timeout_exc is not None:
+                pending_timeout = timeout_exc
             if guards is not None:
                 guards.append(
                     guard_record(
                         "holds_read",
-                        HOLD_READ_TIMEOUT if timed_out else HOLD_READ_UNREACHABLE,
+                        HOLD_READ_TIMEOUT if timeout_exc is not None else HOLD_READ_UNREACHABLE,
                         detail=str(exc),
                         attempt=attempt + 1,
                     )
@@ -1142,7 +1142,7 @@ def resolve_hub_holds_policy(
                     delay = min(delay, max(0.0, deadline - monotonic()))
                 if delay > 0:
                     sleep(delay)
-                if timed_out and _record_late_response(guards, pending_timeout):
+                if timeout_exc is not None and _record_late_response(guards, pending_timeout):
                     pending_timeout = None
         else:
             if guards is not None:
