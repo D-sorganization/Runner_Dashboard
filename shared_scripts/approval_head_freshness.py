@@ -12,9 +12,12 @@ The rule has two parts:
 
 1. An approval counts for the current head only when it was submitted at or after that
    commit's committer date.
-2. An older approval still counts when the commit it judged is an ancestor of the head and the
-   head's tree equals that commit's tree, so the advance commit added no content (Board RM#3258
-   O1: ancestry plus empty diff).
+2. An older approval still counts only when the caller names the actual commit it judged,
+   that commit is an ancestor of the head committed at or before the approval, and the head's
+   tree equals its tree, so the advance commit added no content (Board RM#3258 O1: ancestry
+   plus empty diff). A commit inferred from timestamps alone never clears the gate.
+
+Unreadable history or stamps fail closed: they refuse rather than allow.
 
 Everything else refuses with :data:`REFUSAL_PREFIX`. Only git objects are read — commit SHA,
 committer date, tree SHA, parents — never a commit message, so prose claiming "no functional
@@ -156,7 +159,12 @@ def reviewed_commit_sha(
     head_sha: str,
     submitted_at: str,
 ) -> str:
-    """The commit that was head when ``submitted_at`` was filed, recovered from the graph.
+    """Diagnostic only: the newest ancestor at or before ``submitted_at``.
+
+    This infers a candidate from timestamps, so it must never clear the gate on
+    its own — :func:`pre_head_approval_reason` requires the caller to name the
+    actual reviewed revision. Ties on the committer date break by SHA so the
+    answer is deterministic over the ancestor frozenset.
 
     Post: the newest ancestor of ``head_sha`` whose committer date is not after the approval, or
     ``""`` when the known ancestry holds none — including when either stamp will not parse.
@@ -167,11 +175,11 @@ def reviewed_commit_sha(
         return ""
     best = ""
     best_stamp = None
-    for key in ancestors_of(head, facts):
+    for key in sorted(ancestors_of(head, facts)):
         stamped = parse_utc_stamp(facts[key].committed_at)
         if stamped is None or stamped > approval:
             continue
-        if best_stamp is None or stamped > best_stamp:
+        if best_stamp is None or stamped > best_stamp or (stamped == best_stamp and key > best):
             best, best_stamp = key, stamped
     return best
 
@@ -200,27 +208,41 @@ def pre_head_approval_reason(
     facts: Mapping[str, CommitFact],
     head_sha: str,
     submitted_at: str,
+    *,
+    reviewed_sha: str = "",
 ) -> str:
     """Why the approval behind ``submitted_at`` does not bind ``head_sha``, or ``""``.
 
     Pre: ``facts`` come from :func:`commit_facts` and ``submitted_at`` is that approval's own
-    ``submitted_at`` / ``created_at`` stamp.
-    Post: ``""`` when the approval postdates the head commit, when the advance commit added no
-    content, or when the facts cannot answer at all — an unreadable head commit or an
-    unparseable stamp proves no violation, the same treatment an unreadable commit history gets
-    in ``scripts/automerge_guard._independent_review_state``. Otherwise a :data:`REFUSAL_PREFIX`
-    reason naming both stamps and the tree comparison.
+    ``submitted_at`` / ``created_at`` stamp. ``reviewed_sha`` is the actual commit the
+    reviewer judged, when the caller can name it from the review record itself.
+    Post: ``""`` only when the approval postdates the head commit, or when ``reviewed_sha``
+    names a verified ancestor — committed at or before the approval, with a tree identical
+    to the head's. Fail closed otherwise: missing history, an unknown head, an unreadable
+    committer date, or an unparseable approval stamp all refuse (Barb matrix (a)), and a
+    timestamp-inferred ancestor never clears the gate (matrix (d)). Otherwise a
+    :data:`REFUSAL_PREFIX` reason naming both stamps and the tree comparison.
     """
     head = _resolve(facts, head_sha)
-    head_stamp = parse_utc_stamp(facts[head].committed_at) if head else None
-    approval = parse_utc_stamp(submitted_at)
-    if not head or head_stamp is None or approval is None:
-        return ""
+    if not head:
+        return f"{REFUSAL_PREFIX} commit history does not name the head commit"
+    head_stamp = parse_utc_stamp(facts[head].committed_at)
+    if head_stamp is None:
+        return f"{REFUSAL_PREFIX} head commit has no readable committer date"
+    approval = parse_utc_stamp(submitted_at) if isinstance(submitted_at, str) else None
+    if approval is None:
+        return f"{REFUSAL_PREFIX} approval stamp is missing or unreadable"
     if approval >= head_stamp:
         return ""
-    reviewed = reviewed_commit_sha(facts, head, submitted_at)
-    if reviewed and content_free_advance(facts, head, reviewed):
-        return ""
-    detail = _TREE_DIFFERS if reviewed else _NO_PREDECESSOR
+    reviewed = _resolve(facts, reviewed_sha) if isinstance(reviewed_sha, str) and reviewed_sha.strip() else ""
+    if reviewed and reviewed != head:
+        reviewed_stamp = parse_utc_stamp(facts[reviewed].committed_at)
+        if reviewed_stamp is not None and reviewed_stamp <= approval and content_free_advance(facts, head, reviewed):
+            return ""
+    if reviewed_sha.strip() if isinstance(reviewed_sha, str) else False:
+        detail = "actual reviewed commit is not a verified ancestor with an identical tree"
+    else:
+        inferred = reviewed_commit_sha(facts, head, submitted_at)
+        detail = _TREE_DIFFERS if inferred else _NO_PREDECESSOR
     recorded_at = facts[head].committed_at
     return f"{REFUSAL_PREFIX} approval submitted {submitted_at.strip()} predates head commit {recorded_at} and {detail}"

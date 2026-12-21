@@ -118,12 +118,15 @@ def test_entrypoint_refuses_and_reports_the_reason_code(
 # ---------------------------------------------------------------------------
 
 
-def test_arm_allows_when_the_advance_commit_added_no_content() -> None:
-    """Same stamps as the refusal above; only the head's tree differs."""
+def test_arm_refuses_pre_head_approval_even_when_the_tree_matches() -> None:
+    """Same stamps as the refusal above; only the head's tree differs. The PASS
+    declares the head itself, not a verified ancestor, so tree identity alone
+    cannot clear a pre-head approval at the arm seam (Barb matrix (d))."""
     fake = _fake(approved_at=PRE_HEAD_AT, head_tree=REVIEWED_TREE)
     result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
-    assert result.armed is True, result.detail
-    assert fake.armed is True
+    assert result.armed is False, result.detail
+    assert "REFUSED pre_head_approval:" in result.detail
+    assert fake.armed is False
 
 
 def test_arm_allows_when_the_approval_postdates_the_head() -> None:
@@ -135,15 +138,39 @@ def test_arm_allows_when_the_approval_postdates_the_head() -> None:
 
 
 # ---------------------------------------------------------------------------
-# (d) additive strictness: an unreadable history disables the new check only
+# (a) fail closed: unreadable history or stamp refuses (Barb matrix (a))
 # ---------------------------------------------------------------------------
 
 
-def test_arm_proceeds_when_the_history_rows_carry_no_git_facts() -> None:
-    """``FakeGh``'s default commits payload names neither SHA nor tree, so nothing new holds."""
+def test_arm_refuses_when_the_history_rows_carry_no_git_facts() -> None:
+    """An empty/unreadable commit history must refuse, never silently allow."""
     fake = _fake(approved_at=PRE_HEAD_AT, history=False)
     result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
-    assert result.armed is True, result.detail
+    assert result.armed is False, result.detail
+    assert "REFUSED pre_head_approval:" in result.detail
+    assert fake.armed is False
+
+
+def test_pre_head_refusal_when_the_pass_stamp_is_missing() -> None:
+    verdict = automerge_guard.HoldVerdict(held=False, head_sha=HEAD_SHA, pass_head_sha=HEAD_SHA, pass_created_at="")
+    reason = automerge_guard._pre_head_approval_refusal("o/r", 1, verdict, _fake(approved_at=PRE_HEAD_AT))
+    assert reason.startswith("REFUSED pre_head_approval:")
+
+
+def test_pre_head_refusal_when_the_history_read_fails() -> None:
+    class _BoomGh(_HistoryGh):
+        def __call__(self, cmd: list[str]) -> subprocess.CompletedProcess[str]:
+            joined = " ".join(cmd)
+            if "/pulls/" in joined and "/commits" in joined:
+                raise RuntimeError("commits boom")
+            return super().__call__(cmd)
+
+    verdict = automerge_guard.HoldVerdict(
+        held=False, head_sha=HEAD_SHA, pass_head_sha=HEAD_SHA, pass_created_at=PRE_HEAD_AT
+    )
+    fake = _BoomGh(commit_rows=[], labels=[AUTHOR_LABEL], reviews=[_pass_review(CLAUDE_BOT, PRE_HEAD_AT)])
+    reason = automerge_guard._pre_head_approval_refusal("o/r", 1, verdict, fake)
+    assert reason.startswith("REFUSED pre_head_approval:")
 
 
 def test_guard_reads_the_commit_history_the_rule_needs() -> None:

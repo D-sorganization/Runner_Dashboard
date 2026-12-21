@@ -67,6 +67,7 @@ class FakeGh:
         review_pages: Sequence[Sequence[dict[str, object]]] | None = None,
         reviews_returncode: int = 0,
         commit_messages: Sequence[str] = (),
+        commit_shas: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
         author_login: str = "",
@@ -99,6 +100,7 @@ class FakeGh:
         self.review_pages = [list(page) for page in review_pages] if review_pages is not None else None
         self.reviews_returncode = reviews_returncode
         self.commit_messages = list(commit_messages)
+        self.commit_shas = list(commit_shas)
         self.disarm_on_delete = disarm_on_delete
         self.in_queue = in_queue
         self.calls: list[list[str]] = []
@@ -138,7 +140,34 @@ class FakeGh:
         if "/issues/" in joined and "/comments" in joined:
             return _completed(json.dumps(self.issue_comments))
         if "/pulls/" in joined and "/commits" in joined:
-            payload = [{"commit": {"message": message}} for message in self.commit_messages]
+            # Carry the head's git facts (sha/date/tree) so the fail-closed
+            # pre-head-approval gate (#4251) can bind the PASS to the head:
+            # an early date means any recorded approval postdates the commit.
+            messages = list(self.commit_messages) or [""]
+            prior = [
+                {
+                    "sha": sha,
+                    "commit": {
+                        "message": "",
+                        "committer": {"date": "2020-01-01T00:00:00Z"},
+                        "tree": {"sha": "f" * 40},
+                    },
+                    "parents": [],
+                }
+                for sha in self.commit_shas
+            ]
+            payload = prior + [
+                {
+                    "sha": HEAD_SHA,
+                    "commit": {
+                        "message": message,
+                        "committer": {"date": "2020-01-01T00:00:00Z"},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [],
+                }
+                for message in messages
+            ]
             return _completed(json.dumps(payload))
         if "/pulls/" in joined and "/reviews" in joined:
             if self.reviews_returncode:
@@ -1151,6 +1180,7 @@ def test_stale_fix_needed_does_not_hold_when_pass_at_head() -> None:
     fake = CleanGh(
         queue=False,
         labels=["agent-model:agy-desk-001"],
+        commit_shas=[other],
         issue_comments=[
             _independent_fix_needed_comment(other),
             _independent_pass_comment(HEAD_SHA),

@@ -19,6 +19,7 @@ from shared_scripts import approval_head_freshness as freshness
 
 pytestmark = pytest.mark.unit
 
+
 def _oid(prefix: str) -> str:
     """A 40-character object id: a real #16967 prefix plus obvious padding.
 
@@ -129,11 +130,55 @@ def test_live_replay_of_upstreamdrift_16967_is_refused() -> None:
 
 
 def test_ancestor_with_an_identical_tree_still_counts() -> None:
-    """Shape (b) from the brief: the advance commit added no content -> ALLOW."""
+    """Shape (b): the *actual* reviewed commit is an ancestor with an identical tree -> ALLOW."""
     facts = _history(head_tree=REVIEWED_TREE)
     assert freshness.reviewed_commit_sha(facts, HEAD, APPROVED_AT) == REVIEWED
     assert freshness.content_free_advance(facts, HEAD, REVIEWED) is True
-    assert freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT) == ""
+    assert freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT, reviewed_sha=REVIEWED) == ""
+
+
+def test_identical_tree_without_the_actual_reviewed_sha_is_refused() -> None:
+    """Timestamp inference must not clear an approval: without the actual reviewed
+    revision, an identical-tree ancestor proves nothing about what was judged."""
+    facts = _history(head_tree=REVIEWED_TREE)
+    reason = freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT)
+    assert reason.startswith("REFUSED pre_head_approval:")
+
+
+def test_dropped_reviewed_commit_is_refused_even_if_an_older_ancestor_matches() -> None:
+    """Force-push shape: the approved commit left the ancestry, but an older ancestor
+    carries the head's tree. Only the actual reviewed SHA may clear the gate."""
+    dropped = _oid("11111111")
+    facts = freshness.commit_facts(
+        [
+            _row(GRANDPARENT, "2026-12-21T10:00:00Z", HEAD_TREE),
+            _row(_oid("22222222"), "2026-12-21T11:00:00Z", HEAD_TREE, (GRANDPARENT,)),
+            _row(HEAD, HEAD_AT, HEAD_TREE, (_oid("22222222"),)),
+        ]
+    )
+    reason = freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT, reviewed_sha=dropped)
+    assert reason.startswith("REFUSED pre_head_approval:")
+
+
+def test_reviewed_sha_naming_the_head_itself_does_not_clear_a_pre_head_approval() -> None:
+    facts = _history(head_tree=HEAD_TREE)
+    reason = freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT, reviewed_sha=HEAD)
+    assert reason.startswith("REFUSED pre_head_approval:")
+
+
+def test_reviewed_sha_committed_after_the_approval_does_not_clear_it() -> None:
+    """The named reviewed commit must itself predate the approval."""
+    facts = _history(head_tree=REVIEWED_TREE)
+    late = _oid("33333333")
+    facts = freshness.commit_facts(
+        [
+            _row(REVIEWED, REVIEWED_AT, REVIEWED_TREE),
+            _row(late, "2026-12-21T14:00:00Z", REVIEWED_TREE, (REVIEWED,)),
+            _row(HEAD, HEAD_AT, REVIEWED_TREE, (late,)),
+        ]
+    )
+    reason = freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT, reviewed_sha=late)
+    assert reason.startswith("REFUSED pre_head_approval:")
 
 
 def test_reviewed_commit_is_the_newest_ancestor_at_or_before_the_approval() -> None:
@@ -183,23 +228,33 @@ def test_advance_with_no_ancestor_that_predates_the_approval_is_refused() -> Non
 
 
 # ---------------------------------------------------------------------------
-# Rule 4 — additive strictness only
+# Rule 4 — fail closed on unreadable history or stamps (Barb matrix (a))
 # ---------------------------------------------------------------------------
 
 
-def test_missing_history_disables_the_check() -> None:
-    """An unreadable commit list proves nothing, matching the ``_commit_shas`` precedent (#5126)."""
-    assert freshness.pre_head_approval_reason({}, HEAD, APPROVED_AT) == ""
+def test_missing_history_is_refused() -> None:
+    """Unavailable history must refuse, not silently allow the arm."""
+    assert freshness.pre_head_approval_reason({}, HEAD, APPROVED_AT).startswith("REFUSED pre_head_approval:")
 
 
-def test_head_missing_from_the_history_disables_the_check() -> None:
+def test_head_missing_from_the_history_is_refused() -> None:
     facts = freshness.commit_facts([_row(REVIEWED, REVIEWED_AT, REVIEWED_TREE)])
-    assert freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT) == ""
+    assert freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT).startswith("REFUSED pre_head_approval:")
 
 
-@pytest.mark.parametrize("stamp", ["", "   ", "not-a-timestamp"])
-def test_unusable_approval_stamp_disables_the_check(stamp: str) -> None:
-    assert freshness.pre_head_approval_reason(_history(), HEAD, stamp) == ""
+def test_head_without_a_committer_date_is_refused() -> None:
+    facts = freshness.commit_facts(
+        [
+            _row(REVIEWED, REVIEWED_AT, REVIEWED_TREE),
+            _row(HEAD, "", HEAD_TREE, (REVIEWED,)),
+        ]
+    )
+    assert freshness.pre_head_approval_reason(facts, HEAD, APPROVED_AT).startswith("REFUSED pre_head_approval:")
+
+
+@pytest.mark.parametrize("stamp", ["", "   ", "not-a-timestamp", "2026-13-45T99:99:99Z", "2026-12-21"])
+def test_unusable_approval_stamp_is_refused(stamp: str) -> None:
+    assert freshness.pre_head_approval_reason(_history(), HEAD, stamp).startswith("REFUSED pre_head_approval:")
 
 
 def test_offsets_and_fractional_seconds_compare_as_instants() -> None:
