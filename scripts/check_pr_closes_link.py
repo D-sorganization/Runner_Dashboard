@@ -5,13 +5,31 @@ Contract: title/body/labels/author/event in, verdict out. Non-string or
 bool inputs are rejected with TypeError. merge_group is a no-op pass.
 Only text that asserts a link counts: fenced blocks, HTML comments and inline
 code spans are masked out first, so quoting the PR template does not pass.
-Rollout is report-only: the workflow passes --report-only so a failing
-verdict annotates instead of blocking.
+
+Verdict semantics (#5203). Each situation maps to exactly one Outcome; an
+unmapped situation is an ERROR, never a default:
+
+- PASS    — the closes-link rule is satisfied outright.
+- WARNING — advisory outcome: a report-only violation, or a closes-waiver.
+            A waiver is honoured (exit 0) but reported as a warning, never as
+            a silent pass.
+- SKIPPED — prerequisite absent. Emitted by the workflow, not by this script;
+            the token lives here so both sides pin one vocabulary.
+- ERROR   — tool/contract failure (exit 2). Never blurred with a warning.
+
+Rollout is report-only and advisory by design: the workflow passes
+--report-only, and because `pull_request` runs the workflow file from the PR's
+own revision, this check must never be promoted to a required status check.
+
+Log lines carry a stable identifier and a summary (pr=, outcome=, reason=) —
+never PR title/body/author text. Exit codes: 0 advisory/pass, 1 policy
+violation in enforced mode, 2 tool error.
 """
 
 from __future__ import annotations
 
 import argparse
+import enum
 import json
 import re
 import sys
@@ -61,6 +79,40 @@ class Verdict:
     reason: str
     has_closing_link: bool = False
     has_refs_link: bool = False
+
+
+class Outcome(enum.Enum):
+    """The three reportable verdicts plus pass (#5203); values are the wire tokens."""
+
+    PASS = "pass"
+    WARNING = "warning"
+    SKIPPED = "skipped"
+    ERROR = "error"
+
+
+class UnknownVerdictReason(ValueError):
+    """Raised when a reason token has no Outcome: an error, never a default."""
+
+
+# Total map: every reason `evaluate_pr_closes_link` can emit appears exactly once.
+OUTCOME_BY_REASON: dict[str, Outcome] = {
+    "merge_group": Outcome.PASS,
+    "bot": Outcome.PASS,
+    "exempt_prefix": Outcome.PASS,
+    "not_gated": Outcome.PASS,
+    "closing_link": Outcome.PASS,
+    "closes_waiver": Outcome.WARNING,
+    "refs_only_no_waiver": Outcome.WARNING,
+    "missing_link_no_waiver": Outcome.WARNING,
+}
+
+
+def outcome_for_reason(reason: str) -> Outcome:
+    """Map one verdict reason to exactly one Outcome; unmapped is an error."""
+    try:
+        return OUTCOME_BY_REASON[reason]
+    except KeyError as exc:
+        raise UnknownVerdictReason(f"unmapped closes-link reason: {reason!r}") from exc
 
 
 def _require_str(value: object, name: str) -> str:
@@ -171,6 +223,12 @@ def evaluate_pr_closes_link(
     return Verdict(False, reason, has_closing, has_refs)
 
 
+def _error(ident: str, kind: str) -> int:
+    """One payload-free error line; a tool error is an error, never a warning."""
+    print(f"::error::closes-link {ident} outcome={Outcome.ERROR.value} kind={kind}", file=sys.stderr)
+    return 2
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--title", default="")
@@ -180,9 +238,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--labels-json", default=None, help="JSON list of label names (workflow env input)")
     parser.add_argument("--author", default=None)
     parser.add_argument("--event-name", default=None)
+    parser.add_argument("--pr-number", type=int, default=None, help="stable identifier for log lines")
     parser.add_argument("--report-only", action="store_true")
     args = parser.parse_args(argv)
 
+    ident = f"pr={args.pr_number}" if args.pr_number is not None else "pr=unknown"
     body = args.body
     if args.body_file is not None:
         with open(args.body_file, encoding="utf-8") as handle:
@@ -191,24 +251,28 @@ def main(argv: list[str] | None = None) -> int:
     if args.labels_json is not None:
         try:
             parsed = json.loads(args.labels_json)
-        except json.JSONDecodeError as exc:
-            print(f"::error::--labels-json is not valid JSON: {exc}", file=sys.stderr)
-            return 2
+        except json.JSONDecodeError:
+            return _error(ident, "labels_json_invalid")
         if not isinstance(parsed, list):
-            print("::error::--labels-json must be a JSON list", file=sys.stderr)
-            return 2
+            return _error(ident, "labels_json_shape")
         labels.extend(parsed)
     try:
         verdict = evaluate_pr_closes_link(args.title, body, labels, args.author, args.event_name)
     except TypeError as exc:
-        print(f"::error::{exc}", file=sys.stderr)
-        return 2
-    message = f"closes-link verdict={verdict.passed} reason={verdict.reason}"
-    if verdict.passed:
+        return _error(ident, f"contract:{exc}")
+    try:
+        outcome = outcome_for_reason(verdict.reason)
+    except UnknownVerdictReason:
+        return _error(ident, "unmapped_reason")
+    message = f"closes-link {ident} outcome={outcome.value} reason={verdict.reason}"
+    if outcome is Outcome.PASS:
         print(message)
         return 0
     if args.report_only:
-        print(f"::warning::{message} (report-only)")
+        print(f"::warning::{message} (report-only advisory, not a merge gate)")
+        return 0
+    if verdict.passed:  # waiver honoured: the gate passes, the report still says warning
+        print(f"::notice::{message} (waiver honoured)")
         return 0
     print(f"::error::{message}", file=sys.stderr)
     return 1

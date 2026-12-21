@@ -7,8 +7,25 @@ name: PR Body Lint
 # Actions policy, so this uses the plain `pull_request` event: read-only token, no
 # secrets, no PR-head checkout. The trusted BASE commit supplies the lint scripts;
 # the PR title/body/labels are read as data from the event payload via `env:` and
-# never executed. Every verdict is a ::warning:: plus a job summary, never a failing
-# check. merge_group never triggers this workflow (no PR body to lint).
+# never executed. merge_group never triggers this workflow (no PR body to lint).
+#
+# Policy semantics (#5203 review):
+# - Advisory, never a gate: `pull_request` runs this file from the PR's own
+#   revision, so this workflow must NEVER be promoted to a required status check
+#   (config/required_status_checks_policy.json or the ruleset supplement) — a
+#   required check whose YAML the pull request can edit is a gate the PR
+#   controls. Policy verdicts are advisory annotations only and fail nothing.
+# - Three distinct verdicts, one token vocabulary (scripts/check_pr_closes_link.Outcome):
+#     outcome=skipped  prerequisite absent — nothing was evaluated; NOT a pass,
+#                      and not reported as a warning.
+#     outcome=warning  advisory policy verdict, including a closes-waiver.
+#     outcome=error    tool/contract failure (exit 2). `shell: bash` plus
+#                      `set -euo pipefail` make tee steps surface it instead of
+#                      exiting 0 because tee won; an error is never blurred
+#                      with a warning. Even a red step here is health of the
+#                      tooling, not a merge gate.
+# - Logs carry summaries and stable identifiers (check=, pr=, outcome=, code=);
+#   PR title/body/author text is never echoed into logs or the job summary.
 
 on:
   pull_request:
@@ -61,9 +78,11 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        shell: bash
         run: |
+          set -euo pipefail
           if [ ! -f shared_scripts/pr_closing_ref.py ]; then
-            echo "::warning::pr_closing_ref.py not on the base branch yet; report-only skip" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::notice::check=closing_ref pr=${PR_NUMBER} outcome=skipped code=prereq_absent (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           python -m shared_scripts.pr_closing_ref | tee -a "$GITHUB_STEP_SUMMARY"
@@ -73,9 +92,12 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
         run: |
+          set -euo pipefail
           if ! grep -q -e '--labels-json' scripts/check_pr_closes_link.py; then
-            echo "::warning::--labels-json not on the base branch yet; report-only skip" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "::notice::closes-link pr=${PR_NUMBER} outcome=skipped code=prereq_absent (not a pass)" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          python -m scripts.check_pr_closes_link --report-only --title "$PR_TITLE" --body "$PR_BODY" --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR" | tee -a "$GITHUB_STEP_SUMMARY"
+          python -m scripts.check_pr_closes_link --report-only --pr-number "$PR_NUMBER" --title "$PR_TITLE" --body "$PR_BODY" --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from typing import Any
 
 import yaml
 
+from scripts.check_pr_closes_link import Outcome
 from scripts.fork_pr_runner_guard import (
     SAME_REPO_GUARD,
     dotted,
@@ -93,11 +95,23 @@ def test_pull_request_event_only_checks_out_the_trusted_base() -> None:
     assert "secrets." not in WORKFLOW.read_text(encoding="utf-8")
 
 
-def test_lint_scripts_are_skipped_with_a_warning_until_they_reach_base() -> None:
-    """Bootstrap: base has no vendored script before this change merges; report-only must not fail."""
-    run = _step("closing reference")["run"]
-    assert "::warning::" in run
-    assert "GITHUB_STEP_SUMMARY" in run
+def test_absent_prerequisite_reports_skipped_not_warning() -> None:
+    """Bootstrap: a skipped prerequisite is its own verdict (#5203 policy).
+
+    The three reportable outcomes must not blur: ``skipped`` (prerequisite
+    absent — nothing was evaluated, so NOT a pass), ``warning`` (advisory
+    policy verdict, incl. a closes-waiver) and ``error`` (tool failure). The
+    skip branches therefore carry the contract's ``outcome=skipped`` token,
+    record it in the job summary, and must not reuse ``::warning::``.
+    """
+    for part in ("closing reference", "closes-link"):
+        run = _step(part)["run"]
+        skip_lines = [line for line in run.splitlines() if "outcome=skipped" in line or "skip" in line]
+        assert skip_lines, f"{part}: no prerequisite-skip branch"
+        for line in skip_lines:
+            assert f"outcome={Outcome.SKIPPED.value}" in line, f"{part}: skip verdict token missing"
+            assert "GITHUB_STEP_SUMMARY" in line, f"{part}: skipped verdict must be recorded, not silent"
+            assert "::warning::" not in line, f"{part}: a skip is not a warning"
 
 
 def test_pr_metadata_reaches_scripts_through_env_not_shell_interpolation() -> None:
@@ -152,6 +166,66 @@ def test_guarded_action_pins_stay_uniform_across_workflows() -> None:
                 pins[match.group(1)].add(match.group(2))
     drifted = {action: sorted(shas) for action, shas in pins.items() if len(shas) > 1}
     assert not drifted, f"actions/{drifted} carry inconsistent SHA pins across .github/workflows"
+
+
+def test_tee_steps_run_under_explicit_bash_with_pipefail() -> None:
+    """A command failing inside `cmd | tee` must not exit 0 because tee won (#5203).
+
+    Actions' bare `run:` default on Linux is `bash -e` *without* pipefail, so a
+    tool error (exit 2) would vanish into a green step — blurring an error with
+    a pass. Every tee step needs the explicit bash shell and its own
+    `set -euo pipefail`.
+    """
+    tee_steps = [step for step in _steps() if "| tee" in str(step.get("run", ""))]
+    assert tee_steps, "pr-body-lint lost its tee steps — keep this pin meaningful"
+    for step in tee_steps:
+        name = str(step.get("name", ""))
+        assert step.get("shell") == "bash", f"{name}: tee step needs shell: bash"
+        run = str(step.get("run", ""))
+        assert re.search(r"^set -euo pipefail$", run, re.MULTILINE), f"{name}: tee step missing pipefail"
+
+
+def test_pr_body_lint_is_advisory_and_never_a_required_check() -> None:
+    """A workflow the PR itself can edit must never gate merging (#5203 policy).
+
+    `pull_request` runs this file from the PR's own revision, so as a required
+    status check it would be a gate the PR controls — it could weaken or fake
+    its own verdict. The disposition is pinned three ways: the check name is
+    absent from every required-context registry in the repo, and the workflow
+    documents the prohibition so a reader cannot mistake it for a gate.
+    """
+    policy = json.loads((REPO_ROOT / "config" / "required_status_checks_policy.json").read_text(encoding="utf-8"))
+    supplement = json.loads(
+        (REPO_ROOT / "config" / "repository_rulesets" / "required-status-checks-supplement.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    contexts = {entry["context"] for entry in policy["required_contexts"]}
+    contexts |= {
+        check["context"]
+        for rule in supplement["rules"]
+        for check in (rule.get("parameters") or {}).get("required_status_checks") or []
+    }
+    assert "PR Body Lint" not in contexts
+    assert not any("pr-body-lint" in context.lower().replace(" ", "-") for context in contexts)
+    text = WORKFLOW.read_text(encoding="utf-8")
+    assert "required status check" in text  # the documented prohibition
+    assert "never" in text.lower()
+    assert "--report-only" in text  # the policy verdict itself stays advisory
+
+
+def test_verdict_lines_carry_a_stable_identifier() -> None:
+    """Every verdict line the workflow itself prints identifies the PR (#5203 item 4).
+
+    Log noise and injection surface both vanish when lines carry stable ids
+    (pr=…, check=…, outcome=…) instead of echoing contributor text.
+    """
+    for part in ("closing reference", "closes-link"):
+        run = _step(part)["run"]
+        verdict_lines = [line for line in run.splitlines() if "outcome=" in line]
+        assert verdict_lines, f"{part}: no verdict line"
+        for line in verdict_lines:
+            assert "pr=" in line and "${PR_NUMBER}" in line, f"{part}: verdict line lacks a stable identifier"
 
 
 # --- fork-guard behavioural contract (#5203) ------------------------------------

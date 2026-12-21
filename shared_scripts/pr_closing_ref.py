@@ -1,7 +1,12 @@
 """Validate one GitHub issue closing reference before PR handoff.
 
 Vendored from Repository_Management (validator ref 385c85bc): this public repo cannot call
-RM's internal reusable workflow. Report-only: ``main`` always exits 0, emitting ``::warning::``.
+RM's internal reusable workflow. Report-only: policy verdicts always exit 0, emitting
+``::warning::``. Divergence from the RM copy (#5203, RD-only): the ``main`` emission layer
+logs a payload-free summary — ``check=closing_ref pr=<n> outcome=<pass|warning> code=<token>``
+— instead of the human message, because the message can quote body-derived text. Every
+``ValidationResult`` therefore carries a fixed ``code``; an unknown situation is reported
+as ``outcome=error`` and exits 2, never as a default. Validation rules are unchanged.
 """
 
 from __future__ import annotations
@@ -22,12 +27,31 @@ CLOSING_KEYWORD = re.compile(r"\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b", r
 ALLOWED_CROSS_REPO = {"D-sorganization/Tools_Private": "D-sorganization/Tools"}
 BOT_AUTHORS = {"dependabot[bot]", "github-actions[bot]"}
 
+# One fixed code per situation (#5203). The emission layer only ever logs these
+# tokens plus numeric ids, so contributor-derived message text never reaches logs.
+VALIDATION_CODES = frozenset(
+    {
+        "bot_no_issue_exempt",
+        "single_closing_ref_required",
+        "self_target",
+        "cross_repo_not_allowed",
+        "lookup_failed",
+        "target_missing",
+        "target_is_pull",
+        "target_not_open",
+        "target_open",
+        "github_closing_ref_unrecognized",
+        "github_verification_failed",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ValidationResult:
     valid: bool
     message: str
     retry: bool = False
+    code: str = ""
 
 
 Lookup = Callable[[str, int], dict[str, str] | None]
@@ -117,28 +141,34 @@ def validate_closing_reference(
     if not repo or "/" not in repo or pr_number < 1:
         raise ValueError("repo must be Owner/Repo and pr_number must be positive")
     if "no-issue" in labels and author in BOT_AUTHORS:
-        return ValidationResult(True, "Exempt bot PR labeled no-issue.")
+        return ValidationResult(True, "Exempt bot PR labeled no-issue.", code="bot_no_issue_exempt")
     refs = list(CLOSING_REF.finditer(body))
     if len(refs) != 1 or len(CLOSING_KEYWORD.findall(body)) != 1:
-        return ValidationResult(False, "PR body must contain exactly one closing reference.")
+        return ValidationResult(
+            False, "PR body must contain exactly one closing reference.", code="single_closing_ref_required"
+        )
     match = refs[0]
     target_repo = f"{match.group('owner')}/{match.group('repo')}" if match.group("owner") else repo
     number = int(match.group("number"))
     if target_repo == repo and number == pr_number:
-        return ValidationResult(False, "Closing reference targets this PR's own number.")
+        return ValidationResult(False, "Closing reference targets this PR's own number.", code="self_target")
     if target_repo != repo and ALLOWED_CROSS_REPO.get(repo) != target_repo:
-        return ValidationResult(False, f"Cross-repo closing reference to {target_repo} is not allowed.")
+        return ValidationResult(
+            False,
+            f"Cross-repo closing reference to {target_repo} is not allowed.",
+            code="cross_repo_not_allowed",
+        )
     try:
         target = lookup(target_repo, number)
     except Exception:
-        return ValidationResult(False, "GitHub lookup failed; retry validation.", retry=True)
+        return ValidationResult(False, "GitHub lookup failed; retry validation.", retry=True, code="lookup_failed")
     if target is None:
-        return ValidationResult(False, f"Target #{number} does not exist.")
+        return ValidationResult(False, f"Target #{number} does not exist.", code="target_missing")
     if target.get("kind") != "issue":
-        return ValidationResult(False, f"Target #{number} is a pull request, not an issue.")
+        return ValidationResult(False, f"Target #{number} is a pull request, not an issue.", code="target_is_pull")
     if target.get("state") != "OPEN":
-        return ValidationResult(False, f"Target issue #{number} is not open.")
-    return ValidationResult(True, f"Closing reference targets open issue #{number}.")
+        return ValidationResult(False, f"Target issue #{number} is not open.", code="target_not_open")
+    return ValidationResult(True, f"Closing reference targets open issue #{number}.", code="target_open")
 
 
 def _emit(line: str) -> None:
@@ -169,7 +199,7 @@ def main() -> int:
         labels=labels,
         author=os.environ.get("PR_AUTHOR", ""),
     )
-    if result.valid and result.message.startswith("Closing reference"):
+    if result.valid and result.code == "target_open":
         owner, name = repo.split("/", maxsplit=1)
         query = (
             "query($owner:String!,$repo:String!,$number:Int!){repository(owner:$owner,name:$repo){"
@@ -187,15 +217,26 @@ def main() -> int:
                 for item in references
             ):
                 result = ValidationResult(
-                    False, "GitHub does not recognize the same-repo closing reference; check syntax."
+                    False,
+                    "GitHub does not recognize the same-repo closing reference; check syntax.",
+                    code="github_closing_ref_unrecognized",
                 )
         except Exception:
             result = ValidationResult(
-                False, "GitHub closing-reference verification failed; retry validation.", retry=True
+                False,
+                "GitHub closing-reference verification failed; retry validation.",
+                retry=True,
+                code="github_verification_failed",
             )
-    _emit(("PASS: " if result.valid else "REPORT: ") + result.message)
+    if result.code not in VALIDATION_CODES:
+        # Design by Contract: an unknown situation is an error, never a default.
+        _emit(f"::error::check=closing_ref pr={pr_number} outcome=error code=unmapped_verdict")
+        return 2
+    outcome = "pass" if result.valid else "warning"
+    line = f"check=closing_ref pr={pr_number} outcome={outcome} code={result.code}"
+    _emit(line)
     if result.retry or not result.valid:
-        _emit("::warning::" + result.message)
+        _emit("::warning::" + line)
     return 0
 
 
