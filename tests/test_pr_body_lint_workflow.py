@@ -12,6 +12,7 @@ from typing import Any
 
 import pytest
 import yaml
+from bash_host import require_bash
 
 from scripts import check_pr_closes_link
 from scripts.check_pr_closes_link import Outcome
@@ -231,7 +232,7 @@ def test_base_probe_reads_the_contract_version(
         "LINT_CONTRACT_VERSION": str((step.get("env") or {}).get("LINT_CONTRACT_VERSION", "")),
     }
     completed = subprocess.run(
-        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", str(step["run"])],
+        [require_bash(), "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", str(step["run"])],
         cwd=tmp_path,
         env=env,
         capture_output=True,
