@@ -3,14 +3,15 @@ name: PR Body Lint
 # Report-only PR body lint, vendored (RM #2427, RD #5179).
 # Runner_Dashboard is PUBLIC and Repository_Management is INTERNAL: GitHub rejects
 # a public -> internal reusable-workflow call before any job exists (zero-job
-# startup failure), and the old pin's validator ref also lacked pr_closes_check.py.
-# The logic now runs from this repo's tree. pull_request_target checks out the
-# TRUSTED BASE commit only (never the PR head); PR text reaches scripts via `env:`.
-# The `pull_request` smoke path is path-filtered and same-repo only. Report-only
-# (::warning::, never a failing check); merge_group never triggers.
+# startup failure). pull_request_target is also restricted by this public repo's
+# Actions policy, so this uses the plain `pull_request` event: read-only token, no
+# secrets, no PR-head checkout. The trusted BASE commit supplies the lint scripts;
+# the PR title/body/labels are read as data from the event payload via `env:` and
+# never executed. Every verdict is a ::warning:: plus a job summary, never a failing
+# check. merge_group never triggers this workflow (no PR body to lint).
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
       - edited
@@ -19,11 +20,6 @@ on:
       - labeled
       - unlabeled
       - ready_for_review
-  pull_request:
-    paths:
-      - ".github/workflows/pr-body-lint.yml"
-      - "shared_scripts/pr_closing_ref.py"
-      - "scripts/check_pr_closes_link.py"
 
 permissions:
   contents: read
@@ -31,7 +27,7 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: pr-body-lint-${{ github.event_name }}-${{ github.event.pull_request.number }}
+  group: pr-body-lint-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
@@ -46,15 +42,9 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout trusted base
-        if: github.event_name == 'pull_request_target'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.pull_request.base.sha }}
-          persist-credentials: false
-      - name: Checkout PR revision for smoke
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
           persist-credentials: false
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
@@ -68,14 +58,21 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: python -m shared_scripts.pr_closing_ref
+        run: |
+          if [ ! -f shared_scripts/pr_closing_ref.py ]; then
+            echo "::warning::pr_closing_ref.py not on the base branch yet; report-only skip" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python -m shared_scripts.pr_closing_ref | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Report closes-link check (feat/fix PRs)
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
-        run: >-
-          python -m scripts.check_pr_closes_link --report-only
-          --title "$PR_TITLE" --body "$PR_BODY"
-          --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR"
+        run: |
+          if ! grep -q -e '--labels-json' scripts/check_pr_closes_link.py; then
+            echo "::warning::--labels-json not on the base branch yet; report-only skip" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          python -m scripts.check_pr_closes_link --report-only --title "$PR_TITLE" --body "$PR_BODY" --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR" | tee -a "$GITHUB_STEP_SUMMARY"

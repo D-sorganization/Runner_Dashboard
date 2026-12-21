@@ -44,7 +44,7 @@ def _step(name_part: str) -> dict:
 
 def test_pr_body_lint_is_vendored_report_only_on_the_fleet_label() -> None:
     workflow = _workflow()
-    assert set(_triggers(workflow)["pull_request_target"]["types"]) == REQUIRED_TRIGGER_TYPES
+    assert set(_triggers(workflow)["pull_request"]["types"]) == REQUIRED_TRIGGER_TYPES
     assert workflow["permissions"] == {"contents": "read", "issues": "read", "pull-requests": "read"}
     job = workflow["jobs"]["lint"]
     assert job["runs-on"] == "d-sorg-fleet"
@@ -57,15 +57,21 @@ def test_pr_body_lint_is_vendored_report_only_on_the_fleet_label() -> None:
     assert (REPO_ROOT / "shared_scripts" / "pr_closing_ref.py").is_file()
 
 
-def test_pull_request_target_checks_out_the_trusted_base_only() -> None:
-    step = _step("trusted base")
-    assert step["if"] == "github.event_name == 'pull_request_target'"
+def test_pull_request_event_only_checks_out_the_trusted_base() -> None:
+    """pull_request_target is restricted on public repos; no PR-head checkout, no secrets."""
+    assert "pull_request_target" not in _triggers(_workflow())
+    (step,) = [s for s in _steps() if str(s.get("uses", "")).startswith("actions/checkout@")]
     assert step["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
     assert step["with"]["persist-credentials"] is False
-    smoke = _step("smoke")
-    assert smoke["if"] == "github.event_name == 'pull_request'"
-    assert "ref" not in smoke["with"]
-    assert not any(marker in str(s) for s in _steps() if s is not smoke for marker in UNTRUSTED_REFS)
+    assert not any(marker in str(s) for s in _steps() for marker in UNTRUSTED_REFS)
+    assert "secrets." not in WORKFLOW.read_text(encoding="utf-8")
+
+
+def test_lint_scripts_are_skipped_with_a_warning_until_they_reach_base() -> None:
+    """Bootstrap: base has no vendored script before this change merges; report-only must not fail."""
+    run = _step("closing reference")["run"]
+    assert "::warning::" in run
+    assert "GITHUB_STEP_SUMMARY" in run
 
 
 def test_pr_metadata_reaches_scripts_through_env_not_shell_interpolation() -> None:
@@ -96,5 +102,5 @@ def test_waiver_label_changes_retrigger_the_lint() -> None:
     Without it a waived PR can never turn its failing verdict into a passing
     one, which makes the waiver branch of the #5179 rule unreachable in CI.
     """
-    types = set(_triggers(_workflow())["pull_request_target"]["types"])
+    types = set(_triggers(_workflow())["pull_request"]["types"])
     assert {"labeled", "unlabeled"} <= types

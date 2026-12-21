@@ -124,7 +124,8 @@ def test_workflow_triggers_exclude_merge_group() -> None:
     data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     triggers = data.get("on") or data.get(True) or {}
     assert "merge_group" not in triggers
-    assert "pull_request_target" in triggers
+    assert "pull_request" in triggers
+    assert "pull_request_target" not in triggers  # restricted by the public-repo Actions policy
 
 
 def test_workflow_enables_closes_link_report_only() -> None:
