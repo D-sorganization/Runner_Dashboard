@@ -1,8 +1,13 @@
 name: PR Body Lint
 
-# Caller for the fleet reusable PR body linter (RM #2427).
-# pull_request_target runs the trusted default-branch workflow copy and must
-# not check out or execute PR head code in this file.
+# Report-only PR body lint, vendored (RM #2427, RD #5179).
+# Runner_Dashboard is PUBLIC and Repository_Management is INTERNAL: GitHub rejects
+# a public -> internal reusable-workflow call before any job exists (zero-job
+# startup failure), and the old pin's validator ref also lacked pr_closes_check.py.
+# The logic now runs from this repo's tree. pull_request_target checks out the
+# TRUSTED BASE commit only (never the PR head); PR text reaches scripts via `env:`.
+# The `pull_request` smoke path is path-filtered and same-repo only. Report-only
+# (::warning::, never a failing check); merge_group never triggers.
 
 on:
   pull_request_target:
@@ -14,6 +19,11 @@ on:
       - labeled
       - unlabeled
       - ready_for_review
+  pull_request:
+    paths:
+      - ".github/workflows/pr-body-lint.yml"
+      - "shared_scripts/pr_closing_ref.py"
+      - "scripts/check_pr_closes_link.py"
 
 permissions:
   contents: read
@@ -21,23 +31,51 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: pr-body-lint-${{ github.event.pull_request.number }}
+  group: pr-body-lint-${{ github.event_name }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
   lint:
-    # The verdict reads the PR title/body/labels, all of which change after the
-    # PR is opened — `labeled` is what makes the closes-waiver branch of the
-    # rule reachable, and `synchronize`/`ready_for_review` re-check a PR that was
-    # rebased or taken out of draft. merge_group has no PR body to lint, so it is
-    # guarded off explicitly rather than relying on the trigger list alone.
-    if: github.event_name != 'merge_group'
-    uses: D-sorganization/Repository_Management/.github/workflows/reusable-pr-body-lint.yml@4124237d25c8e16b8a92f1a6243400769b5337fe
-    with:
-      # Report-only rollout for the Closes-link check (RM#3281, #5179):
-      # failures annotate as warnings; required enforcement is a separate
-      # owner-gated step after the baseline is measured.
-      enforce_closes: false
-      pr_number: ${{ github.event.pull_request.number }}
-      repo_owner: ${{ github.event.repository.owner.login }}
-      repo_name: ${{ github.event.repository.name }}
+    name: PR Body Lint
+    # merge_group is guarded off explicitly; fork PRs are skipped (as the reusable
+    # caller did) so the fleet runner never serves fork code.
+    if: >-
+      github.event_name != 'merge_group' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: d-sorg-fleet
+    timeout-minutes: 5
+    steps:
+      - name: Checkout trusted base
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: Checkout PR revision for smoke
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Report closing reference validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_BODY_JSON: ${{ toJSON(github.event.pull_request.body || '') }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python -m shared_scripts.pr_closing_ref
+      - name: Report closes-link check (feat/fix PRs)
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_LABELS_JSON: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: >-
+          python -m scripts.check_pr_closes_link --report-only
+          --title "$PR_TITLE" --body "$PR_BODY"
+          --labels-json "$PR_LABELS_JSON" --author "$PR_AUTHOR"

@@ -12,6 +12,7 @@ verdict annotates instead of blocking.
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from dataclasses import dataclass
@@ -176,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--body", default="")
     parser.add_argument("--body-file", default=None)
     parser.add_argument("--label", action="append", default=[])
+    parser.add_argument("--labels-json", default=None, help="JSON list of label names (workflow env input)")
     parser.add_argument("--author", default=None)
     parser.add_argument("--event-name", default=None)
     parser.add_argument("--report-only", action="store_true")
@@ -185,8 +187,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.body_file is not None:
         with open(args.body_file, encoding="utf-8") as handle:
             body = handle.read()
+    labels = list(args.label)
+    if args.labels_json is not None:
+        try:
+            parsed = json.loads(args.labels_json)
+        except json.JSONDecodeError as exc:
+            print(f"::error::--labels-json is not valid JSON: {exc}", file=sys.stderr)
+            return 2
+        if not isinstance(parsed, list):
+            print("::error::--labels-json must be a JSON list", file=sys.stderr)
+            return 2
+        labels.extend(parsed)
     try:
-        verdict = evaluate_pr_closes_link(args.title, body, args.label, args.author, args.event_name)
+        verdict = evaluate_pr_closes_link(args.title, body, labels, args.author, args.event_name)
     except TypeError as exc:
         print(f"::error::{exc}", file=sys.stderr)
         return 2

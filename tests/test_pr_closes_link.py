@@ -130,10 +130,10 @@ def test_workflow_triggers_exclude_merge_group() -> None:
 def test_workflow_enables_closes_link_report_only() -> None:
     data = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
     job = data["jobs"]["lint"]
-    uses = job["uses"]
-    pin = uses.rsplit("@", 1)[1]
-    assert len(pin) == 40 and all(c in "0123456789abcdef" for c in pin)
-    assert job["with"]["enforce_closes"] is False
+    assert "uses" not in job  # vendored: no cross-visibility reusable call
+    runs = [str(step.get("run", "")) for step in job["steps"]]
+    closes = next(run for run in runs if "scripts.check_pr_closes_link" in run)
+    assert "--report-only" in closes
 
 
 @pytest.mark.parametrize(

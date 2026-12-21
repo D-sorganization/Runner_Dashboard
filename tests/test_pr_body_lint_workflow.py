@@ -1,4 +1,4 @@
-"""Contracts for the PR body lint reusable caller (RM #2427)."""
+"""Contracts for the vendored, report-only PR body lint (public repo: no internal reusable call)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "pr-body-lint.yml"
-PINNED_SHA = "4124237d25c8e16b8a92f1a6243400769b5337fe"  # pragma: allowlist secret
+UNTRUSTED_REFS = ("head.sha", "head.ref", "refs/pull/", "/merge")
 
 # The closes-waiver label and the PR title/body are both mutable after a PR is
 # opened, so the linter has to re-evaluate on every mutation that can change the
@@ -34,24 +34,42 @@ def _triggers(workflow: dict) -> dict:
     return on
 
 
-def test_pr_body_lint_is_a_pull_request_target_caller() -> None:
+def _steps() -> list[dict]:
+    return list(_workflow()["jobs"]["lint"]["steps"])
+
+
+def _step(name_part: str) -> dict:
+    return next(step for step in _steps() if name_part in str(step.get("name", "")))
+
+
+def test_pr_body_lint_is_vendored_report_only_on_the_fleet_label() -> None:
     workflow = _workflow()
-    on = _triggers(workflow)
-    target = on["pull_request_target"]
-    assert set(target["types"]) == REQUIRED_TRIGGER_TYPES
-    assert workflow["permissions"] == {
-        "contents": "read",
-        "issues": "read",
-        "pull-requests": "read",
-    }
+    assert set(_triggers(workflow)["pull_request_target"]["types"]) == REQUIRED_TRIGGER_TYPES
+    assert workflow["permissions"] == {"contents": "read", "issues": "read", "pull-requests": "read"}
     job = workflow["jobs"]["lint"]
-    assert "runs-on" not in job
-    uses = str(job["uses"])
-    assert PINNED_SHA in uses
-    assert set(job["with"].keys()) == {"enforce_closes", "pr_number", "repo_owner", "repo_name"}
-    assert job["with"]["enforce_closes"] is False
-    assert "report_only" not in job["with"]
-    assert "checkout" not in WORKFLOW.read_text(encoding="utf-8").lower()
+    assert job["runs-on"] == "d-sorg-fleet"
+    assert "uses" not in job  # a public repo cannot call an internal reusable workflow
+    assert all("Repository_Management" not in str(step.get("uses", "")) for step in job["steps"])
+    commands = "\n".join(str(step.get("run", "")) for step in job["steps"])
+    assert "python -m shared_scripts.pr_closing_ref" in commands
+    assert "python -m scripts.check_pr_closes_link --report-only" in commands
+    assert "continue-on-error" not in WORKFLOW.read_text(encoding="utf-8")
+    assert (REPO_ROOT / "shared_scripts" / "pr_closing_ref.py").is_file()
+
+
+def test_pull_request_target_checks_out_the_trusted_base_only() -> None:
+    step = _step("trusted base")
+    assert step["if"] == "github.event_name == 'pull_request_target'"
+    assert step["with"]["ref"] == "${{ github.event.pull_request.base.sha }}"
+    assert step["with"]["persist-credentials"] is False
+    smoke = _step("smoke")
+    assert smoke["if"] == "github.event_name == 'pull_request'"
+    assert "ref" not in smoke["with"]
+    assert not any(marker in str(s) for s in _steps() if s is not smoke for marker in UNTRUSTED_REFS)
+
+
+def test_pr_metadata_reaches_scripts_through_env_not_shell_interpolation() -> None:
+    assert all("github.event.pull_request" not in str(step.get("run", "")) for step in _steps())
 
 
 def test_pr_body_lint_does_not_trigger_on_merge_group() -> None:
@@ -69,6 +87,7 @@ def test_lint_job_guarded_against_merge_group_event() -> None:
     job = _workflow()["jobs"]["lint"]
     guard = str(job.get("if", ""))
     assert "github.event_name != 'merge_group'" in guard
+    assert "github.event.pull_request.head.repo.full_name == github.repository" in guard  # forks skipped
 
 
 def test_waiver_label_changes_retrigger_the_lint() -> None:
