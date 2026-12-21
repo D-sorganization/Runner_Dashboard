@@ -229,6 +229,43 @@ def test_cleanup_keeps_generation_ref_retargeted_in_the_interval() -> None:
     assert {e["phase"]: e["result"] for e in receipt.events}["cleanup"] == "newer_owner_retained"
 
 
+def test_abandoned_contention_cleans_the_slot_this_run_created() -> None:
+    """A slot-0 create that landed under a lost worker report is still ours to delete.
+
+    ``_process_contention`` synthesises rc -1 / sha "" when a worker's JSON report is
+    missing or truncated, so ``passed`` is False even though the ref now points at one of
+    this run's commits. Cleanup must delete it against that sha, never report
+    ``own_refs_deleted`` while leaking it, and the receipt must stay not-ok.
+    """
+    server = _FakeGitHub()
+
+    def lost_report(  # type: ignore[no-untyped-def]
+        *, repo: str, ref: str, shas: dict[str, str], run, env
+    ) -> list[CreateOutcome]:
+        run(
+            ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas['host-a']}"],
+            capture_output=True,
+            text=True,
+            env=dict(env),
+        )
+        return [CreateOutcome(worker=w, hostname="", pid=0, rc=-1, sha="") for w in ("host-a", "host-b")]
+
+    receipt = run_receipt(
+        repo=REPO,
+        run_id="receipt-test-1",
+        gh="gh",
+        env={},
+        run=server.runner,
+        contention=lost_report,
+        now=T0,
+        enable_live=True,
+    )
+    slot0 = slot_ref("receipt-test-1", 0)
+    assert not receipt.ok
+    assert slot0 in server.deletes, f"leaked a slot this run created: {receipt.to_dict()}"
+    assert slot0 not in server.refs
+
+
 def test_receipt_refuses_without_live_enablement_and_writes_nothing() -> None:
     server = _FakeGitHub()
     with pytest.raises(LiveReceiptRefused, match="disabled"):

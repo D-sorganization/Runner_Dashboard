@@ -401,6 +401,12 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
     )
     receipt.event("contention", "one_winner" if passed else "failed", outcomes=[o.__dict__ for o in outcomes])
     if not passed:
+        # A worker's create can land while its report is lost (rc -1, sha ""), so ``owned`` is
+        # still empty here. The ref is ours only when it points at a sha this run wrote;
+        # record that evidence so cleanup deletes it instead of reporting success over a leak.
+        current = _ref_sha(gh, run, env, repo, ref0)
+        if current in shas.values():
+            owned[ref0] = current
         _cleanup(gh, run, env, repo, receipt, owned)
         return False
     winner = winners[0]
