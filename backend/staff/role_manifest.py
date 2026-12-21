@@ -92,8 +92,8 @@ def _validate_fields(m: RoleManifest) -> None:
     if not isinstance(m.cron, str):
         raise RoleManifestError("cron must be a string")
     tokens = m.cron.split()
-    if len(tokens) != 5 or any(not _CRON_TOKEN_RE.match(t) for t in tokens):
-        raise RoleManifestError(f"cron must be a 5-field expression: {m.cron!r}")
+    if len(tokens) != 5 or any(not _CRON_TOKEN_RE.match(t) for t in tokens) or m.cron != " ".join(tokens):
+        raise RoleManifestError(f"cron must be a canonical 5-field expression: {m.cron!r}")
     if not isinstance(m.reports_to, str) or not m.reports_to.strip():
         raise RoleManifestError("reports_to must be a non-empty string")
     chain = _require_str_tuple("failover_chain", m.failover_chain)
@@ -166,6 +166,10 @@ def parse_role_manifest(raw_yaml: str, *, allow_deferred_linus: bool = False) ->
     try:
         data = yaml.safe_load(raw_yaml)
     except yaml.YAMLError as exc:
+        raise RoleManifestError(f"malformed YAML: {exc}") from exc
+    except ValueError as exc:
+        # PyYAML's int constructor leaks a raw ValueError for literals over
+        # sys.int_max_str_digits (4300); keep the contract fail-closed.
         raise RoleManifestError(f"malformed YAML: {exc}") from exc
     if not isinstance(data, dict):
         raise RoleManifestError("manifest root must be a mapping")

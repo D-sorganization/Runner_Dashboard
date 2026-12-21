@@ -222,6 +222,55 @@ def test_role_id_trailing_newline_rejected_quoted_and_block_scalar() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "bad_cron",
+    [
+        '"15 * * * *\\n"',
+        '"15\\n*\\n*\\n*\\n*"',
+        '"15\\t* * * *"',
+        '"15 * * * *\\x0b"',
+        '" 15 * * * *"',
+        '"15 * * * * "',
+    ],
+)
+def test_cron_non_canonical_whitespace_rejected(bad_cron: str) -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml(cron=bad_cron))
+
+
+def test_cron_block_scalar_rejected() -> None:
+    block = _valid_yaml().replace('cron: "15 * * * *"', "cron: |\n  15 * * * *")
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(block)
+
+
+def test_cron_trailing_newlines_direct_construction_rejected() -> None:
+    with pytest.raises(RoleManifestError):
+        RoleManifest(
+            role_id="pm-upstreamdrift",
+            scope=("D-sorganization/UpstreamDrift",),
+            cron="15 * * * *\n\n",
+            reports_to="barb",
+            failover_chain=("codex-cli",),
+            allowed_tools=("gh_read",),
+            budget_cap_usd=0.0,
+            budget_cap_calls_per_hour=12,
+            sensitivity=rm.Sensitivity.INTERNAL,
+            privacy_gate_approved=False,
+            hold_guards=REQUIRED_HOLD_GUARDS,
+        )
+
+
+def test_cron_step_expression_still_accepted() -> None:
+    manifest = parse_role_manifest(_valid_yaml(cron='"0 */2 * * 1-5"'))
+    assert manifest.cron == "0 */2 * * 1-5"
+
+
+def test_oversized_yaml_integer_literal_raises_role_manifest_error() -> None:
+    with pytest.raises(RoleManifestError):
+        parse_role_manifest(_valid_yaml(budget_cap_usd="1" + "0" * 5000))
+
+
 def test_hold_guards_must_preserve_all_standing_holds_and_module_is_assert_free() -> None:
     with pytest.raises(RoleManifestError):
         parse_role_manifest(_valid_yaml(hold_guards='["C3", "sidekick-packaging", "assessment-board-gate"]'))
