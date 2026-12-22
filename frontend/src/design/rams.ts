@@ -3,7 +3,7 @@ import rams from '../../../docs/design/rams-editorial/tokens.json'
 export { rams }
 type Mode = keyof typeof rams
 
-// The pre-React stylesheet and the fleet theme engine share the same source.
+// The initial stylesheet and the fleet theme engine share the same source.
 export function ramsVars(mode: Mode): Record<string, string> {
   return Object.fromEntries(Object.entries(rams[mode]).map(([key, value]) => ['--' + key, String(value)]))
 }
