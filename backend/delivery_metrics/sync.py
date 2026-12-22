@@ -20,6 +20,7 @@ from delivery_metrics.db import (
     upsert_check_run,
     upsert_pull,
 )
+from delivery_metrics.hourly import rebuild_hourly_buckets
 from delivery_metrics.models import CheckRunSnapshot, PrSnapshot
 from delivery_metrics.ports import GitHubDeliveryCollectorPort
 from gh_client import GhRateLimited
@@ -28,6 +29,8 @@ log = logging.getLogger("dashboard.delivery_metrics.sync")
 
 _DEFAULT_LOOKBACK = timedelta(days=30)
 _POLL_INTERVAL_S = float(os.environ.get("DELIVERY_METRICS_SYNC_INTERVAL_S", "900"))
+# Check runs cost one request per pull; a fleet-wide backfill must not drain the shared quota.
+_MAX_CHECK_FETCHES_PER_REPO = 25
 
 
 @dataclass(frozen=True)
@@ -64,12 +67,14 @@ async def _fetch_repo(
         return ([], None, True)
     bundles: list[tuple[PrSnapshot, tuple[CheckRunSnapshot, ...]]] = []
     max_updated = since
+    check_fetches = 0
     for pr in pulls:
         if pr.updated_at > max_updated:
             max_updated = pr.updated_at
-        if not pr.head_sha:
+        if not pr.head_sha or check_fetches >= _MAX_CHECK_FETCHES_PER_REPO:
             bundles.append((pr, ()))
             continue
+        check_fetches += 1
         try:
             runs = await collector.list_check_runs(repo_full, pr.head_sha)
         except GhRateLimited:
@@ -141,12 +146,17 @@ async def collect_delivery_metrics_once(
     rate_limited = False
     try:
         for repo in repos:
-            p, c, limited = await sync_repo(collector, conn, repo, now=now)
+            try:
+                p, c, limited = await sync_repo(collector, conn, repo, now=now)
+            except Exception as exc:  # noqa: BLE001 - one unreadable repo must not stop the fleet
+                log.warning("delivery_metrics: sync failed for %s: %s", repo, exc)
+                continue
             pulls_total += p
             checks_total += c
             if limited:
                 rate_limited = True
                 break
+        rebuild_hourly_buckets(conn)
     finally:
         if owns_conn:
             conn.close()
@@ -157,15 +167,15 @@ async def collect_delivery_metrics_once(
 
 async def delivery_metrics_sync_loop(
     collector_factory: Callable[[], GitHubDeliveryCollectorPort],
-    repos: list[str],
+    repos_factory: Callable[[], list[str]],
 ) -> None:
-    """Background loop; no-op when the feature flag is off."""
+    """Background loop; no-op when the feature flag is off. Repos are resolved on every tick."""
     while True:
         if not delivery_metrics_enabled():
             await asyncio.sleep(_POLL_INTERVAL_S)
             continue
         try:
-            await collect_delivery_metrics_once(collector_factory(), repos)
+            await collect_delivery_metrics_once(collector_factory(), repos_factory())
         except Exception as exc:  # noqa: BLE001
             log.warning("delivery_metrics sync tick failed: %s", exc)
         await asyncio.sleep(_POLL_INTERVAL_S)
@@ -173,7 +183,7 @@ async def delivery_metrics_sync_loop(
 
 def start_delivery_metrics_sync_loop(
     collector_factory: Callable[[], GitHubDeliveryCollectorPort],
-    repos: list[str],
+    repos_factory: Callable[[], list[str]],
 ) -> None:
     """Schedule the sync loop (server startup)."""
-    asyncio.create_task(delivery_metrics_sync_loop(collector_factory, repos))
+    asyncio.create_task(delivery_metrics_sync_loop(collector_factory, repos_factory))

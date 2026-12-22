@@ -22,12 +22,13 @@ def parse_pr_snapshot(repo_full: str, payload: dict[str, Any]) -> PrSnapshot:
     updated = parse_github_ts(payload.get("updated_at"))
     if created is None or updated is None:
         raise ValueError("pull payload missing created_at or updated_at")
+    merged_at = parse_github_ts(payload.get("merged_at"))
     return PrSnapshot(
         repo_full=repo_full,
         number=int(payload["number"]),
         title=str(payload.get("title") or ""),
         state=str(payload.get("state") or "open"),
-        merged=bool(payload.get("merged")),
+        merged=bool(payload.get("merged")) or merged_at is not None,  # list items carry only merged_at
         draft=bool(payload.get("draft")),
         head_sha=str(head.get("sha") or ""),
         base_ref=str(base.get("ref") or "main"),
@@ -35,7 +36,7 @@ def parse_pr_snapshot(repo_full: str, payload: dict[str, Any]) -> PrSnapshot:
         created_at=created,
         updated_at=updated,
         closed_at=parse_github_ts(payload.get("closed_at")),
-        merged_at=parse_github_ts(payload.get("merged_at")),
+        merged_at=merged_at,
         additions=int(payload.get("additions") or 0),
         deletions=int(payload.get("deletions") or 0),
         changed_files=int(payload.get("changed_files") or 0),

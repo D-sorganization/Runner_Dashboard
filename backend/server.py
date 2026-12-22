@@ -3104,11 +3104,12 @@ async def _startup_background() -> None:
 
     start_weekly_usage_report_loop(get_session_telemetry_store())
 
-    from delivery_metrics.adapters.github import GhClientDeliveryCollector  # noqa: PLC0415
-    from delivery_metrics.config import delivery_metrics_repos  # noqa: PLC0415
-    from delivery_metrics.sync import start_delivery_metrics_sync_loop  # noqa: PLC0415
+    if MACHINE_ROLE == "hub":  # one fleet-wide collector; every node syncing would multiply GitHub calls (#5218)
+        from delivery_metrics.adapters.github import GhClientDeliveryCollector  # noqa: PLC0415
+        from delivery_metrics.config import delivery_metrics_repos  # noqa: PLC0415
+        from delivery_metrics.sync import start_delivery_metrics_sync_loop  # noqa: PLC0415
 
-    start_delivery_metrics_sync_loop(GhClientDeliveryCollector, delivery_metrics_repos())
+        start_delivery_metrics_sync_loop(GhClientDeliveryCollector, delivery_metrics_repos)
 
     from library.ingest import start_library_ingest_loop  # noqa: PLC0415
 
