@@ -268,3 +268,21 @@ describe("FleetMobile", () => {
     });
   });
 });
+
+describe("Mobile fleet signals", () => {
+  it("reports missing counts and keeps the last sample age out of the live region", async () => {
+    const timestamp = new Date(Date.now() - 840_000).toISOString();
+    const nodes = [{ name: "Sample", online: true, system: { timestamp, cpu: { percent: 95 } } }];
+    globalThis.fetch = vi.fn(async (url) => String(url).startsWith("/api/fleet/nodes")
+      ? new Response(JSON.stringify({ nodes }))
+      : new Response(null, { status: 503 }));
+    render(<FleetMobile />);
+    const status = await screen.findByRole("status", { name: "Fleet signals" });
+    await waitFor(() => expect(status).toHaveTextContent("Pending unknown"));
+    expect(status).toHaveTextContent("Paused unknown");
+    expect(status).toHaveTextContent("Stale 1");
+    expect(status).toHaveTextContent("Attention 0");
+    expect(status).not.toHaveTextContent("14m");
+    expect(screen.getByText(/last sample 14m ago/)).toBeVisible();
+  });
+});
