@@ -57,6 +57,7 @@ export function FleetMobile() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterStatus>("all");
+  const [lastSuccess, setLastSuccess] = useState<number>();
   const [refreshing, setRefreshing] = useState(false);
 
   const fetchFleet = useCallback(async () => {
@@ -73,6 +74,7 @@ export function FleetMobile() {
       for (const node of nodeList) {
         if (node?.name) byName[node.name] = toFleetNode(node);
       }
+      setLastSuccess(Date.now());
       setData(byName);
       setRawNodes(nodeList);
       setCliInventory(json?.cli_inventory ?? null);
@@ -163,7 +165,8 @@ export function FleetMobile() {
 
   return (
     <section aria-label="Fleet" className="fleet-mobile" style={{ padding: "0 12px 24px" }}>
-      <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+      <KpiHeader total={total} online={online} busy={busy} offline={offline} stale={!!error}
+        ageMinutes={lastSuccess === undefined ? undefined : Math.floor((Date.now() - lastSuccess) / 60_000)} />
       <div
         className="status-pills"
         role="group"
