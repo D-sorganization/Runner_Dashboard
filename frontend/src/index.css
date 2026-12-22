@@ -2110,6 +2110,11 @@ table, .tabular {
   grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 12px;
 }
+/* Keep success labels legible over the nested Fleet card and pill fills. */
+.fleet-mobile {
+  --badge-success-fg: var(--text-primary);
+}
+
 .runner-card {
   background: var(--bg-tertiary);
   border: 1px solid var(--border);

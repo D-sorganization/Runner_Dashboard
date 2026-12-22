@@ -127,17 +127,17 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           fontSize: 12,
         }}
       >
-        <span style={{ color: "var(--text-muted, #8b949e)", fontWeight: 500 }}>Jump to:</span>
-        <a href="#machines" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <span style={{ color: "var(--text-secondary, #c9d1d9)", fontWeight: 500 }}>Jump to:</span>
+        <a href="#machines" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Machines
         </a>
-        <a href="#runners" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#runners" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Runners
         </a>
-        <a href="#alerts" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#alerts" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Alerts & Audit
         </a>
-        <a href="#events" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#events" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Event Log
         </a>
       </div>
