@@ -21,11 +21,12 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, TypedDict
+from typing import Any
 
 from config_schema import atomic_write_json, safe_read_json
 from fleet_status_cache import format_sampled_at, host_sampled_at, parse_sampled_at
-from host_metrics_cache import cache_file_path
+from host_metrics_cache import state_dir
+from typing_extensions import TypedDict
 
 logger = logging.getLogger(__name__)
 
@@ -160,7 +161,7 @@ class HostMetricHistory:
 def get_history() -> HostMetricHistory:
     """Return the process-wide history, configured from the environment on first use."""
     return HostMetricHistory(
-        cache_file_path().with_name(HISTORY_BASENAME),
+        state_dir() / HISTORY_BASENAME,
         window_s=float(os.environ.get("RUNNER_DASHBOARD_HOST_HISTORY_WINDOW_S", DEFAULT_WINDOW_S)),
         interval_s=float(os.environ.get("RUNNER_DASHBOARD_HOST_HISTORY_INTERVAL_S", DEFAULT_INTERVAL_S)),
     )
