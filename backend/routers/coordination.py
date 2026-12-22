@@ -20,6 +20,7 @@ Routes (all under ``/api/coordination``):
   POST /jobs/release        Release a job-board claim (current fence required, #2784).
   POST /jobs/heartbeat      Renew a job-board claim TTL (#2785).
   GET  /jobs/releases       Recent job-board claim releases (activity projection; slice toward #2785).
+  GET  /host-lanes          Fleet Home rows: host > repo > lane > PR, plus Unattributed work (#5217).
   GET  /briefing            Priorities, holds, sessions, staff runs, claim protocol and fleet rules.
   GET  /related             Open PR/issue overlap for one assigned issue; header-only on a repeat (#4947).
   GET  /postman/reports     Newest postman dry-run reports (what it would deliver; nothing is sent).
@@ -47,6 +48,7 @@ from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from coordination import claim_telemetry, claims_shadow, postman_runner, pr_duplicates, related_issues, service
+from coordination import host_lanes as host_lanes_mod
 from coordination import job_releases as job_releases_mod
 from coordination import jobs as jobs_mod
 from coordination import lane_prompts as lane_prompts_mod
@@ -289,6 +291,12 @@ async def get_fleet_efficiency(
     from coordination.service import now_iso
 
     return {**fleet_efficiency_metadata(), "generated_at": now_iso()}
+
+
+@router.get("/host-lanes")
+async def get_host_lanes(_peer: str = Depends(require_coordination_reader)) -> dict[str, Any]:
+    """Fleet Home rows: host > repo > lane > PR, plus Unattributed work (#5217)."""
+    return await host_lanes_mod.host_lanes()
 
 
 @router.get("/briefing")

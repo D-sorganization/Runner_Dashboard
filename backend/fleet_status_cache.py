@@ -22,6 +22,13 @@ FLEET_STATUS_WAIT_TIMEOUT_S = float(
 HOST_TELEMETRY_STALE_AFTER_S = float(os.environ.get("RUNNER_DASHBOARD_HOST_TELEMETRY_STALE_S", "90"))
 
 FLEET_STATUS_CACHE_PREFIX = "fleet:status:v1"
+# Newest sample time seen per host since this hub started; one entry per fleet host.
+_last_samples: dict[str, str] = {}
+
+
+def reset_last_samples() -> None:
+    """Forget every remembered sample time (tests)."""
+    _last_samples.clear()
 
 
 def fleet_status_cache_key(*, exclude_pools: bool) -> str:
@@ -87,6 +94,22 @@ def with_host_telemetry_freshness(
     return out
 
 
+def _with_last_known_samples(body: dict[str, Any]) -> dict[str, Any]:
+    """Give a host without a sample time the last one this hub saw (#5217).
+
+    An offline probe carries no timestamp. ``stale`` stays true for such a host: only the
+    age becomes known. A host never sampled since hub start keeps ``None``.
+    """
+    for host, record in body.items():
+        if str(host).startswith("_") or not isinstance(record, dict):
+            continue
+        if record["_sampled_at"] is None:
+            record["_sampled_at"] = _last_samples.get(host)
+        else:
+            _last_samples[host] = max(record["_sampled_at"], _last_samples.get(host, ""))
+    return body
+
+
 def _finalize_fleet_status(
     payload: dict[str, Any],
     *,
@@ -98,7 +121,7 @@ def _finalize_fleet_status(
     ``_cache_stale`` names cache age only. The legacy ``_stale`` key is removed so
     consumers do not treat a cache hit as every host being unknown.
     """
-    body = with_host_telemetry_freshness(payload, now=now)
+    body = _with_last_known_samples(with_host_telemetry_freshness(payload, now=now))
     body.pop("_stale", None)
     if cache_stale:
         body["_cache_stale"] = True
