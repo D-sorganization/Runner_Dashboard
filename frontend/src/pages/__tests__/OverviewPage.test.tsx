@@ -360,11 +360,24 @@ describe("OverviewPage", () => {
 
   it("renders Fleet Home host > repo > lane > PR rows from /api/coordination/host-lanes (#5217)", async () => {
     mockOverviewFetch();
+    // The lanes region is mounted before its source answers, so a row read that
+    // runs the moment the region appears can still see the pending state.
+    // Answer this one source a tick later to pin that ordering.
+    const immediate = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+      if (String(input) === "/api/coordination/host-lanes") {
+        const body = endpointPayload("/api/coordination/host-lanes");
+        return new Promise<Response>((resolve) =>
+          setTimeout(() => resolve(jsonResponse(body)), 25),
+        );
+      }
+      return immediate(input, init);
+    });
 
     renderOverview();
 
     await screen.findByRole("region", { name: "Fleet Host Lanes" });
-    expect(screen.getByText("deskcomputer")).toBeInTheDocument();
+    expect(await screen.findByText("deskcomputer")).toBeInTheDocument();
     expect(screen.getByText("Last sampled 2026-12-22T09:55:04Z")).toBeInTheDocument();
     const prLink = screen.getByRole("link", { name: /#5227/ });
     expect(prLink).toHaveAttribute(
