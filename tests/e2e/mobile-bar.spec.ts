@@ -1,6 +1,9 @@
 import { expect, test } from "@playwright/test";
 import { overviewResponses } from "./fakes/rams";
 
+// The PWA worker would otherwise answer requests before page.route can fake them.
+test.use({ serviceWorkers: "block" });
+
 test("phone bar keeps actions clear of Fleet and locks the drawer background", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   const data = overviewResponses("healthy");

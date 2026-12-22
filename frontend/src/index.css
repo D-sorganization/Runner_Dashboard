@@ -5125,6 +5125,8 @@ th.sortable.active .sort-indicator {
   .mobile-shell__nav { flex-basis: 100%; margin: 0; border: 0; height: auto; }
   .mobile-shell__tablist { flex-wrap: wrap; }
   .mobile-shell__tab { min-width: 44px; min-height: 44px; }
+  /* 100% of an auto-height wrapped bar overflows onto the page below. */
+  .mobile-shell__ask, .mobile-shell__ask-barb { height: 44px; }
   .mobile-shell__drawer-header strong { display: none; }
 }
 
