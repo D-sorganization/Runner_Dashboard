@@ -22,8 +22,10 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setattr(cache_utils, "_main_cache", cache_utils.Cache("host-lanes-unit"))
     monkeypatch.setattr(cache_utils, "_swr_refreshes", {})
     hub_sessions.reset_hub_sessions()
+    fsc.reset_last_samples()
     yield
     hub_sessions.reset_hub_sessions()
+    fsc.reset_last_samples()
 
 
 def _pr(number: int, *, repo: str = "org/Tools", head_ref: str = "", issues: tuple[int, ...] = ()) -> dict[str, Any]:

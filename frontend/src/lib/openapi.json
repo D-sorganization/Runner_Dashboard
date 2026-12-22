@@ -15411,6 +15411,36 @@
         "tags": ["coordination", "auto-arm"]
       }
     },
+    "/api/coordination/host-lanes": {
+      "get": {
+        "description": "Fleet Home rows: host > repo > lane > PR, plus Unattributed work (#5217).",
+        "operationId": "get_host_lanes_api_coordination_host_lanes_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host Lanes Api Coordination Host Lanes Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Host Lanes",
+        "tags": ["coordination"]
+      }
+    },
     "/api/coordination/inbox": {
       "get": {
         "operationId": "get_inbox_api_coordination_inbox_get",
