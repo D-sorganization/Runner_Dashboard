@@ -1,4 +1,5 @@
 import { defineConfig } from 'vite'
+import { ramsStyleSheet } from './frontend/src/design/rams'
 import react from '@vitejs/plugin-react'
 import { execSync } from 'node:child_process'
 import { resolveBuildId } from './frontend/src/lib/buildId'
@@ -27,7 +28,12 @@ const offlineDemoPlugin = {
 
 // https://vitejs.dev/config/
 export default defineConfig({
-  plugins: [react(), offlineDemoPlugin],
+  plugins: [react(), offlineDemoPlugin, {
+    name: 'rams-theme',
+    transformIndexHtml() {
+      return [{ tag: 'style', attrs: { id: 'rams-theme' }, children: ramsStyleSheet(), injectTo: 'head-prepend' }]
+    },
+  }],
   define: {
     'import.meta.env.VITE_BUILD_ID': JSON.stringify(buildId),
   },
