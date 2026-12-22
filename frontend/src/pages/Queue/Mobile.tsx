@@ -23,7 +23,9 @@ import {
   POLL_INTERVAL_MS,
   elapsedLabel,
   formatAgeMinutes,
+  runKey,
   runRepo,
+  visibleRuns,
 } from "./mobileTypes";
 
 export function QueueMobile() {
@@ -170,11 +172,11 @@ export function QueueMobile() {
     return [...inProgress, ...queued, ...stale];
   }, [queueData, staleData]);
 
-  const filtered = useMemo(() => {
-    if (filter === "all") return allRuns;
-    if (filter === "failed") return []; // not in this endpoint's data
-    return allRuns.filter((item) => item.status === filter);
-  }, [allRuns, filter]);
+  const distinctRuns = useMemo(() => visibleRuns(allRuns, "all"), [allRuns]);
+  const filtered = useMemo(
+    () => filter === "all" ? distinctRuns : visibleRuns(allRuns, filter),
+    [allRuns, distinctRuns, filter],
+  );
 
   const handleCancelRun = useCallback(
     async (detail: RunDetail) => {
@@ -300,7 +302,7 @@ export function QueueMobile() {
           },
           {
             label: "Total",
-            value: queueData.total ?? (allRuns.length - staleData.length),
+            value: distinctRuns.length,
             color: "var(--text-secondary)",
           },
         ].map(({ label, value, color }) => (
@@ -464,7 +466,7 @@ export function QueueMobile() {
           ) : (
             filtered.map((item) => (
               <MobileRunCard
-                key={`${item.repo}/${item.run.id}`}
+                key={runKey(item)}
                 elapsed={item.elapsed}
                 repo={item.repo}
                 run={item.run}
