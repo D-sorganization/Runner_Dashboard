@@ -12,6 +12,7 @@
 import "@testing-library/jest-dom/vitest";
 import React from "react";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -159,6 +160,40 @@ describe("QueueMobile", () => {
 
     // Queued run should be hidden.
     expect(screen.queryByText("Deploy Staging")).not.toBeInTheDocument();
+  });
+
+  it("keeps overlapping stale candidates out of other filters after a refresh", async () => {
+    const stale = {
+      workflow: "Deploy Staging", repo: "runner-dashboard", run_id: 200,
+      branch: "main", age_minutes: 90, reason: "superseded", safe_to_cancel: false,
+    };
+    const queue = {
+      ...MOCK_QUEUE_DATA,
+      queued: [{ ...MOCK_QUEUE_DATA.queued[0], id: "200" }],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => ({
+      ok: true,
+      json: async () => url.includes("/stale")
+        ? { runs: [stale, { ...stale, run_id: 300, workflow: "Old build" }] }
+        : queue,
+    })));
+    render(<QueueMobile />);
+    await screen.findByText("Old build");
+    expect(screen.getAllByText("Deploy Staging")).toHaveLength(1);
+    expect(screen.getByLabelText("Queue health summary")).toHaveTextContent(/3\s*Total/);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    const select = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
+    select("Running");
+    expect(screen.getByText("CI Build")).toBeInTheDocument();
+    expect(screen.queryByText("Deploy Staging")).not.toBeInTheDocument();
+    select("Failed");
+    expect(screen.queryByText("Deploy Staging")).not.toBeInTheDocument();
+    select("Queued");
+    expect(screen.getAllByText("Deploy Staging")).toHaveLength(1);
+    select("Stale");
+    fireEvent.click(screen.getByText("Deploy Staging"));
+    expect(screen.getByText("Safe to Cancel")).toBeInTheDocument();
+    expect(screen.getByText("No")).toBeInTheDocument();
   });
 
   it("filter tabs: switching to Queued shows only queued runs", async () => {
