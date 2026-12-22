@@ -312,8 +312,9 @@ export function getFleetThemeIds(): FleetThemeId[] {
 }
 
 /** Get theme display name from ID. */
-export function getFleetThemeDisplayName(themeId: FleetThemeId): string {
-  return FLEET_THEMES[themeId]?.name ?? themeId;
+export function getFleetThemeDisplayName(themeId: string): string {
+  return Object.prototype.hasOwnProperty.call(FLEET_THEMES, themeId)
+    ? FLEET_THEMES[themeId as FleetThemeId].name : themeId;
 }
 
 /** Check if a fleet theme is dark. */

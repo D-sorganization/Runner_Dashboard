@@ -16,6 +16,7 @@ const STATIC_ASSETS = [
   '/index.html',
   OFFLINE_URL,
   '/icon.svg',
+  '/assets/theme-start.js',
 ];
 
 // Install — cache static shell
