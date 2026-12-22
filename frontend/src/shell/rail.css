@@ -1,0 +1,65 @@
+.desktop-rail { --dn-w: 224px; color: var(--ink, var(--text-primary)); }
+@media (max-width: 1279px) { .desktop-rail { --dn-w: 204px; } }
+.desktop-rail [data-nav-item] { background: transparent; color: var(--text-secondary); }
+.desktop-rail [data-nav-item]:hover, .desktop-rail [aria-current] {
+  color: inherit;
+  background: var(--rule2, var(--bg-tertiary));
+}
+.desktop-rail [data-active] {
+  margin-top: 6px;
+  min-height: 28px;
+}
+.desktop-rail [data-depth]::after {
+  margin-left: auto;
+  content: attr(data-depth);
+  background: var(--plate, var(--bg-tertiary));
+  padding: 2px 7px;
+  border-radius: 12px;
+  color: var(--ink, var(--text-primary));
+}
+.desktop-rail[data-compact=true] [data-depth]::after {
+  margin: auto;
+  padding: 6px 1px;
+  width: 30px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.rail-tools {
+  display: flex;
+  flex: none;
+  justify-content: space-between;
+  align-items: center;
+  border-top: 1px solid var(--rule, var(--border));
+  padding: 10px 12px;
+  gap: 6px;
+}
+[data-compact=true] .rail-tools { flex-direction: column; padding-inline: 0; }
+.rail-tools button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 32px;
+  min-width: 32px;
+  gap: 6px;
+  padding-inline: 7px;
+  border: 1px solid var(--rule, var(--border));
+  border-radius: 18px;
+  background: var(--sf, var(--bg-secondary));
+  color: inherit;
+  cursor: pointer;
+  text-transform: capitalize;
+  max-width: 128px;
+  overflow-wrap: anywhere;
+}
+.rail-mode {
+  width: 14px;
+  height: 14px;
+  border: 1px solid;
+  border-radius: 50%;
+  background: linear-gradient(to right, currentColor 50%, transparent 50%);
+}
+.desktop-rail[data-compact=false] [data-depth]::after {
+  width: 5ch;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
