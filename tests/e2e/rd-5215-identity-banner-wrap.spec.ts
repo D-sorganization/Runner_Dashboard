@@ -98,6 +98,28 @@ test.describe("identity banner inside the desktop top bar (#5215)", () => {
       await assertNoHorizontalPageScroll(page);
     });
   }
+
+  for (const width of [820, 1440]) {
+    test(`open Ask Barb drawer starts below the top bar at ${width}px`, async ({ page }) => {
+      await stubLoopbackSession(page);
+      await page.setViewportSize({ width, height: 800 });
+      await page.goto("/");
+      await expect(page.locator(IDENTITY)).toBeVisible();
+
+      await page.getByTestId("ask-barb-toggle").click();
+      const drawer = page.locator("#barb-sidebar");
+      await expect(drawer).toBeVisible();
+
+      // Poll: the drawer slides in, and the bar is measured after layout.
+      await expect
+        .poll(async () => {
+          const bar = await page.locator(TOPBAR).boundingBox();
+          const panel = await drawer.boundingBox();
+          return bar && panel ? panel.y - (bar.y + bar.height) : null;
+        }, { message: `drawer overlaps the top bar at ${width}px` })
+        .toBeGreaterThanOrEqual(-0.5);
+    });
+  }
 });
 
 test.describe("mobile header stays intact (#5215)", () => {
