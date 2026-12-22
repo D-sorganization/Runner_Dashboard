@@ -5,6 +5,7 @@ Enforces fleet coordination invariants:
 - Claim check (check_agent_claim): skip held issues, never touch issues held by
   higher-priority agents.
 - Never touch issues with `do-not-automate` label (humans only).
+- Never dispatch issues carrying `board:deferred` (the Board deferred them).
 - Post lease (post_agent_lease, TTL 2 h) and label `claim:<agent>`.
 - Require PR body to contain `Fixes #N` / `Closes #N` and `agent:<agent>` label.
 """
@@ -64,6 +65,10 @@ def can_dispatch_child(
     # 1. Never touch do-not-automate issues
     if labels and "do-not-automate" in labels:
         return False, "do-not-automate: humans only, never touch"
+
+    # 1b. Never dispatch board-deferred issues (same verdict as board_gate)
+    if labels and "board:deferred" in labels:
+        return False, "board:deferred: deferred by the Board, not dispatchable"
 
     # If no issue number assigned yet, coordination check is deferred to filing
     if not child.issue_number:
