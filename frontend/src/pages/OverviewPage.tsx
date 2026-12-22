@@ -69,6 +69,34 @@ function normalizeNodesPayload(payload: unknown): { nodes: any[]; cli_inventory?
   };
 }
 
+type OverviewSourceKey = keyof OverviewState | "github";
+
+function applyOverviewPayload(
+  prev: OverviewState,
+  key: OverviewSourceKey,
+  data: unknown,
+): OverviewState {
+  switch (key) {
+    case "runners":
+      return { ...prev, runners: normalizeArrayPayload(data, "runners") };
+    case "runs":
+      return { ...prev, runs: normalizeArrayPayload(data, "runs") };
+    case "machinesData":
+      return { ...prev, machinesData: normalizeNodesPayload(data) };
+    case "stats":
+    case "system":
+    case "queue":
+    case "watchdog":
+    case "deployment":
+    case "runnerAudit":
+      return { ...prev, [key]: normalizeObjectPayload(data) };
+    case "driftInfo":
+      return { ...prev, driftInfo: normalizeObjectPayload(data) };
+    default:
+      return prev;
+  }
+}
+
 function telemetryAlert(
   id: "telemetry-degraded" | "github-api",
   level: "warning" | "critical",
@@ -134,11 +162,29 @@ function getJson(url: string, signal?: AbortSignal): Promise<unknown> {
   });
 }
 
+const OVERVIEW_ENDPOINTS: Array<{ key: OverviewSourceKey; url: string }> = [
+  { key: "stats", url: "/api/stats" },
+  { key: "runners", url: "/api/runners" },
+  { key: "runs", url: "/api/runs?per_page=30" },
+  { key: "system", url: "/api/system" },
+  { key: "queue", url: "/api/queue" },
+  { key: "machinesData", url: "/api/fleet/nodes" },
+  { key: "watchdog", url: "/api/watchdog" },
+  { key: "deployment", url: "/api/deployment" },
+  { key: "runnerAudit", url: "/api/runner-routing-audit" },
+  { key: "github", url: "/api/github/status" },
+  { key: "driftInfo", url: "/api/deployment/git-drift" },
+];
+
 export function OverviewPage(): React.ReactElement {
   const navigate = useNavigate();
   const [state, setState] = useState<OverviewState>(EMPTY_STATE);
   const [githubStatus, setGithubStatus] = useState<Record<string, any>>({});
-  const [loading, setLoading] = useState(true);
+  // Per-source in-flight keys (#5216): one stalled telemetry call must not
+  // hold the readiness of sections whose own source has already answered.
+  const [pendingSources, setPendingSources] = useState<string[]>(() =>
+    OVERVIEW_ENDPOINTS.map((ep) => ep.key),
+  );
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [runnersLoaded, setRunnersLoaded] = useState(false);
@@ -180,111 +226,59 @@ export function OverviewPage(): React.ReactElement {
   }, []);
 
   const refresh = useCallback((signal?: AbortSignal) => {
-    setLoading(true);
     setError(null);
+    setFailedSources([]);
     setMachinesError(null);
     setRunnersError(null);
     setAuditError(null);
+    setPendingSources(OVERVIEW_ENDPOINTS.map((ep) => ep.key));
 
-    const endpoints: Array<{ key: keyof OverviewState | "github"; url: string }> = [
-      { key: "stats", url: "/api/stats" },
-      { key: "runners", url: "/api/runners" },
-      { key: "runs", url: "/api/runs?per_page=30" },
-      { key: "system", url: "/api/system" },
-      { key: "queue", url: "/api/queue" },
-      { key: "machinesData", url: "/api/fleet/nodes" },
-      { key: "watchdog", url: "/api/watchdog" },
-      { key: "deployment", url: "/api/deployment" },
-      { key: "runnerAudit", url: "/api/runner-routing-audit" },
-      { key: "github", url: "/api/github/status" },
-      { key: "driftInfo", url: "/api/deployment/git-drift" },
-    ];
+    const failures: string[] = [];
+    const coreLoaded = { runners: false, machines: false };
 
-    Promise.allSettled(
-      endpoints.map((ep) =>
-        getJson(ep.url, signal).then((data) => ({ key: ep.key, url: ep.url, data })),
-      ),
-    )
-      .then((results) => {
-        if (signal?.aborted) return;
-        const failed: string[] = [];
-        let rLoaded = false;
-        let nLoaded = false;
-        const updates: Partial<OverviewState> = {};
-        let githubPayload: Record<string, any> = {};
-
-        results.forEach((res, idx) => {
-          const ep = endpoints[idx];
-          if (res.status === "fulfilled") {
-            const data = res.value.data;
-            if (ep.key === "runners") {
-              updates.runners = normalizeArrayPayload(data, "runners");
-              rLoaded = true;
-            } else if (ep.key === "machinesData") {
-              updates.machinesData = normalizeNodesPayload(data);
-              nLoaded = true;
-            } else if (ep.key === "runs") {
-              updates.runs = normalizeArrayPayload(data, "runs");
-            } else if (ep.key === "stats") {
-              updates.stats = normalizeObjectPayload(data);
-            } else if (ep.key === "system") {
-              updates.system = normalizeObjectPayload(data);
-            } else if (ep.key === "queue") {
-              updates.queue = normalizeObjectPayload(data);
-            } else if (ep.key === "watchdog") {
-              updates.watchdog = normalizeObjectPayload(data);
-            } else if (ep.key === "deployment") {
-              updates.deployment = normalizeObjectPayload(data);
-            } else if (ep.key === "runnerAudit") {
-              updates.runnerAudit = normalizeObjectPayload(data);
-            } else if (ep.key === "github") {
-              githubPayload = normalizeObjectPayload(data);
-            } else if (ep.key === "driftInfo") {
-              updates.driftInfo = normalizeObjectPayload(data);
-            }
+    OVERVIEW_ENDPOINTS.forEach((ep) => {
+      getJson(ep.url, signal)
+        .then((data) => {
+          if (signal?.aborted) return;
+          if (ep.key === "github") {
+            setGithubStatus(normalizeObjectPayload(data));
           } else {
-            const err = res.reason;
-            if (err instanceof DOMException && err.name === "AbortError") return;
-            const errMsg = err instanceof Error ? err.message : String(err);
-            const formatted = errMsg.includes(ep.url) ? errMsg : `${ep.url}: ${errMsg}`;
-            failed.push(formatted);
-
-            // Per-section error classification
-            if (ep.key === "machinesData") setMachinesError(formatted);
-            if (ep.key === "runners") setRunnersError(formatted);
-            if (ep.key === "runnerAudit") setAuditError(formatted);
+            setState((prev) => applyOverviewPayload(prev, ep.key, data));
           }
-        });
+          if (ep.key === "runners") {
+            setRunnersLoaded(true);
+            coreLoaded.runners = true;
+          }
+          if (ep.key === "machinesData") {
+            setNodesLoaded(true);
+            coreLoaded.machines = true;
+          }
+          // Only a core sample refreshes freshness; a late diagnostic must not.
+          const isCoreSource = ep.key === "runners" || ep.key === "machinesData";
+          if (isCoreSource && coreLoaded.runners && coreLoaded.machines) {
+            setLastSuccessAt(Date.now());
+            setIsStale(false);
+          }
+        })
+        .catch((err: unknown) => {
+          if (signal?.aborted) return;
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const formatted = errMsg.includes(ep.url) ? errMsg : `${ep.url}: ${errMsg}`;
+          failures.push(formatted);
+          setFailedSources(failures.slice());
+          setError(failures.join("; "));
 
-        setState((prev) => ({
-          ...prev,
-          ...updates,
-        }));
-        setGithubStatus(githubPayload);
-        setRunnersLoaded((prev) => prev || rLoaded);
-        setNodesLoaded((prev) => prev || nLoaded);
-        setFailedSources(failed);
-        if (failed.length > 0) {
-          setError(failed.join("; "));
-        } else {
-          setError(null);
-        }
-        if (rLoaded && nLoaded) {
-          setLastSuccessAt(Date.now());
-          setIsStale(false);
-        }
-      })
-      .catch((err: unknown) => {
-        if (err instanceof DOMException && err.name === "AbortError") return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : "Failed to load overview data.",
-        );
-      })
-      .finally(() => {
-        if (!signal?.aborted) setLoading(false);
-      });
+          // Per-section error classification
+          if (ep.key === "machinesData") setMachinesError(formatted);
+          if (ep.key === "runners") setRunnersError(formatted);
+          if (ep.key === "runnerAudit") setAuditError(formatted);
+        })
+        .finally(() => {
+          if (signal?.aborted) return;
+          setPendingSources((prev) => prev.filter((key) => key !== ep.key));
+        });
+    });
   }, []);
 
   useEffect(() => {
@@ -404,11 +398,13 @@ export function OverviewPage(): React.ReactElement {
     [state, githubStatus, error, failedSources, isStale, runnersLoaded, nodesLoaded],
   );
 
+  const sourcePending = (key: OverviewSourceKey): boolean => pendingSources.includes(key);
+
   return (
     <div className="overview-page" style={{ padding: "0.5rem" }}>
       {/* 1. Status Banner: tri-state health honesty (SC-A2) and jump anchors */}
       <FleetStatusBanner
-        loading={loading}
+        loading={pendingSources.length > 0}
         runnersLoaded={runnersLoaded}
         nodesLoaded={nodesLoaded}
         failedSources={failedSources}
@@ -426,14 +422,14 @@ export function OverviewPage(): React.ReactElement {
         nodes={state.machinesData?.nodes || []}
         runners={state.runners}
         cliInventory={state.machinesData?.cli_inventory ?? null}
-        loading={loading}
+        loading={sourcePending("machinesData") || sourcePending("runners")}
       />
 
       {/* 2. Machines Section: single unified machines table with expandable telemetry */}
       <FleetMachinesSection
         nodes={state.machinesData?.nodes || []}
         runners={state.runners}
-        loading={loading}
+        loading={sourcePending("machinesData")}
         error={machinesError}
         onRetry={() => refresh()}
         onAskMaintenance={onAskMaintenance}
@@ -444,7 +440,7 @@ export function OverviewPage(): React.ReactElement {
       <FleetRunnersSection
         runners={state.runners}
         runs={state.runs}
-        loading={loading || actionLoading}
+        loading={sourcePending("runners") || actionLoading}
         error={runnersError}
         onRetry={() => refresh()}
         onFleet={onFleet}
@@ -457,7 +453,7 @@ export function OverviewPage(): React.ReactElement {
       <FleetAlertsSection
         alerts={appAlerts}
         runnerAudit={state.runnerAudit}
-        loading={loading}
+        loading={sourcePending("runnerAudit")}
         error={auditError}
         onRefreshAudit={onRefreshAudit}
         onRetry={() => refresh()}

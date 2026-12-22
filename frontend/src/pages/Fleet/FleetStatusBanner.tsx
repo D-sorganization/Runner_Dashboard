@@ -2,7 +2,12 @@ import React from "react";
 import { ServerGlyph, AlertGlyph } from "../decompIcons";
 
 export interface FleetStatusBannerProps {
-  loading: boolean;
+  /**
+   * Page-wide refresh in flight. Since #5216 the banner's readiness is derived
+   * from its own inputs (runners/nodes/failedSources), never from this flag —
+   * one stalled telemetry source must not blank the KPI boxes.
+   */
+  loading?: boolean;
   runnersLoaded: boolean;
   nodesLoaded: boolean;
   failedSources?: string[];
@@ -17,7 +22,6 @@ export interface FleetStatusBannerProps {
 }
 
 export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
-  loading,
   runnersLoaded,
   nodesLoaded,
   failedSources = [],
@@ -29,7 +33,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
   onRetry,
   onOpenDeployment,
 }) => {
-  const isReady = !loading && runnersLoaded && nodesLoaded && failedSources.length === 0 && !error;
+  const isReady = runnersLoaded && nodesLoaded && failedSources.length === 0 && !error;
 
   const onlineCount = runners.filter((r) => r.status === "online").length;
   const busyCount = runners.filter((r) => r.busy).length;
@@ -52,7 +56,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
     statusBg = "rgba(248, 81, 73, 0.15)";
     statusBorder = "var(--border-red, #da3633)";
     statusText = "var(--accent-red, #f85149)";
-  } else if (!runnersLoaded || !nodesLoaded || loading) {
+  } else if (!runnersLoaded || !nodesLoaded) {
     statusTitle = "Fleet Unknown";
     statusSummary = "Checking fleet…";
     statusClass = "status-banner--unknown";
