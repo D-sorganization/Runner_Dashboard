@@ -286,6 +286,27 @@ function LogoutIcon({ className }: { className?: string }): React.ReactElement {
   );
 }
 
+/**
+ * Publishes the top bar's rendered height as `--desktop-topbar-height`, so the
+ * Barb drawer starts below the bar even when the bar wraps and grows (#5215).
+ */
+function useTopbarHeightVar(): React.RefObject<HTMLElement> {
+  const topbarRef = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const topbar = topbarRef.current;
+    const shell = topbar?.closest<HTMLElement>(".desktop-shell");
+    if (!topbar || !shell || typeof ResizeObserver === "undefined") return;
+    const publish = () => {
+      shell.style.setProperty("--desktop-topbar-height", `${topbar.offsetHeight}px`);
+    };
+    publish();
+    const observer = new ResizeObserver(publish);
+    observer.observe(topbar);
+    return () => observer.disconnect();
+  }, []);
+  return topbarRef;
+}
+
 function assertActions(actions: ShellAction[]): void {
   for (const a of actions) {
     if (!a.id || !a.label || !a.tooltip || a.tooltip.trim().length === 0) {
@@ -356,6 +377,7 @@ export function DesktopShell({
   const [barbMounted, setBarbMounted] = useState(false);
   const [barbOpen, setBarbOpen] = useState(false);
   const barbToggleRef = useRef<HTMLButtonElement>(null);
+  const topbarRef = useTopbarHeightVar();
 
   const openBarb = () => {
     setBarbMounted(true);
@@ -388,7 +410,7 @@ export function DesktopShell({
     <div className={`desktop-shell${barbOpen ? " desktop-shell--barb-open" : ""}`}>
       <Sidebar activeTabId={activeTabId} onSelect={onSelect} />
       <div className="desktop-shell__body">
-        <header className="desktop-shell__topbar" role="banner">
+        <header ref={topbarRef} className="desktop-shell__topbar" role="banner">
           <a className="skip-link" href="#main-content">
             Skip to main content
           </a>
