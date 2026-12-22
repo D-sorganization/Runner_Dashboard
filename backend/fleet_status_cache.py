@@ -28,7 +28,7 @@ def fleet_status_cache_key(*, exclude_pools: bool) -> str:
     return f"{FLEET_STATUS_CACHE_PREFIX}:exclude_pools={int(exclude_pools)}"
 
 
-def _parse_sampled_at(raw: object) -> datetime | None:
+def parse_sampled_at(raw: object) -> datetime | None:
     """Return an aware UTC instant, or ``None`` when the sample time cannot be trusted."""
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -44,8 +44,13 @@ def _parse_sampled_at(raw: object) -> datetime | None:
     return parsed.astimezone(UTC)
 
 
-def _format_sampled_at(moment: datetime) -> str:
+def format_sampled_at(moment: datetime) -> str:
     return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def host_sampled_at(record: dict[str, Any]) -> datetime | None:
+    """Return when a host record was sampled, or ``None`` when it does not say."""
+    return parse_sampled_at(record.get("_sampled_at")) or parse_sampled_at(record.get("timestamp"))
 
 
 def with_host_telemetry_freshness(
@@ -75,14 +80,12 @@ def with_host_telemetry_freshness(
     for key, value in out.items():
         if str(key).startswith("_") or not isinstance(value, dict):
             continue
-        sampled = _parse_sampled_at(value.get("_sampled_at"))
-        if sampled is None:
-            sampled = _parse_sampled_at(value.get("timestamp"))
+        sampled = host_sampled_at(value)
         if sampled is None:
             value["stale"] = True
             value["_sampled_at"] = None
             continue
-        value["_sampled_at"] = _format_sampled_at(sampled)
+        value["_sampled_at"] = format_sampled_at(sampled)
         value["stale"] = (moment - sampled).total_seconds() > limit
     return out
 

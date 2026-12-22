@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable
+from datetime import UTC, datetime
 from typing import Any
 
+import host_metric_history
 import httpx
 from dashboard_config import (
     DEPLOYMENT_FILE,
@@ -288,6 +290,7 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
         responses.update(updates)
 
     _record_fleet_events(responses)
+    await asyncio.to_thread(host_metric_history.record_fleet_status, responses)
     return responses
 
 
@@ -319,6 +322,45 @@ async def get_fleet_status(request: Request, response: Response, exclude_pools: 
     except Exception as exc:  # pragma: no cover - observability only
         log.debug("email intake status skipped: %s", exc)
     return responses
+
+
+class HostHistoryResponse(BaseModel):
+    """CPU/RAM/disk samples per host, oldest first (#5220)."""
+
+    window_seconds: float
+    interval_seconds: float
+    hosts: dict[str, list[host_metric_history.HostMetricSample]]
+
+
+# Kept out of the published OpenAPI snapshot until the sparkline UI consumes it (#5220).
+@router.get(
+    "/api/fleet/host-history",
+    dependencies=[Depends(require_fleet_peer)],
+    response_model=HostHistoryResponse,
+    include_in_schema=False,
+)
+async def get_host_history(request: Request, host: str | None = None) -> Any:
+    """Return the bounded CPU/RAM/disk history of every fleet host, or of ``host`` only."""
+    if should_proxy_fleet_to_hub(request):
+        return await proxy_to_hub(request)
+    history = await asyncio.to_thread(host_metric_history.get_history)
+    hosts = await asyncio.to_thread(history.snapshot, now=datetime.now(UTC))
+    if host is not None:
+        hosts = {name: samples for name, samples in hosts.items() if name == host}
+    return HostHistoryResponse(window_seconds=history.window_s, interval_seconds=history.interval_s, hosts=hosts)
+
+
+async def host_history_loop() -> None:
+    """Refresh the fleet aggregate on a timer; each collection records host history (#5220)."""
+
+    async def collect() -> dict[str, Any]:
+        return await _collect_fleet_status(exclude_pools=False)
+
+    async def refresh() -> dict[str, Any]:
+        return await serve_fleet_status(fleet_status_cache_key(exclude_pools=False), collect)
+
+    history = await asyncio.to_thread(host_metric_history.get_history)
+    await host_metric_history.poll_loop(refresh, interval_s=history.interval_s)
 
 
 class _DrillFailureBody(BaseModel):
