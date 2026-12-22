@@ -11,7 +11,7 @@ vi.mock('../../hooks/useBreakpoint', () => ({
   useBreakpoint: () => breakpointMock.value,
 }))
 
-// The mobile shell is registry-driven (issue #821): its bottom bar renders the
+// The mobile shell is registry-driven (issue #821): its top bar renders the
 // mobilePrimary items + a trailing "More" trigger, and the drawer renders the
 // mobileDrawer items. Derive expectations from the single source of truth so
 // the test cannot drift from the registry.
@@ -44,7 +44,7 @@ describe('MobileShell', () => {
     cleanup()
   })
 
-  it('renders every mobilePrimary item plus a More trigger as bottom tabs', () => {
+  it('renders every mobilePrimary item plus a More trigger as header tabs', () => {
     render(
       <MobileShell currentTab={FIRST.tabId} onTabChange={vi.fn()}>
         <div>Test Content</div>
@@ -306,6 +306,21 @@ describe('MobileShell', () => {
 
     expect(screen.getByText('Native fleet content')).toBeInTheDocument()
     expect(screen.queryByText('Legacy polling app')).not.toBeInTheDocument()
+  })
+
+  it('isolates the drawer and returns focus to More after Escape', () => {
+    render(<MobileShell currentTab="overview" onTabChange={vi.fn()} />)
+    const more = screen.getByRole('tab', { name: 'More' })
+    const main = screen.getByRole('main')
+    const header = screen.getByRole('banner')
+    fireEvent.click(more)
+    expect(header).toHaveAttribute('inert')
+    expect(main).toHaveAttribute('inert')
+    expect(screen.getByRole('button', { name: 'Close drawer' })).toHaveFocus()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(main).not.toHaveAttribute('inert')
+    expect(header).not.toHaveAttribute('inert')
+    expect(more).toHaveFocus()
   })
 
   it('closes drawer when backdrop is clicked', async () => {

@@ -1,9 +1,4 @@
-/**
- * The FAB floats above the scroll area (#1718), but the scroll area itself
- * never reserved room for it, so the last Fleet/Queue card sat underneath
- * the FAB with no way to tap it (#3751). The content area now adds FAB
- * clearance on exactly the tabs where the FAB is visible.
- */
+// Keep the Ask action outside the scroll area so it cannot cover the last card (#3751).
 import React from "react";
 import { describe, it, expect, afterEach, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
@@ -21,22 +16,24 @@ afterEach(() => {
 });
 
 describe("MobileShell — content FAB clearance (#3751)", () => {
-  it("adds FAB clearance on a tab where the Ask FAB is visible (queue)", () => {
+  it("keeps Ask in the header and clear of the content (queue)", () => {
     render(
       <MobileShell currentTab="queue" onTabChange={vi.fn()}>
         <div>Queue page</div>
       </MobileShell>,
     );
-    expect(screen.getByRole("main")).toHaveClass("mobile-shell__content--fab-clearance");
+    expect(screen.getByRole("banner")).toContainElement(screen.getByTestId("ask-fab"));
+    expect(screen.getByRole("main")).not.toContainElement(screen.getByTestId("ask-fab"));
   });
 
-  it("adds FAB clearance on a tab where the Ask FAB is visible (overview/Fleet)", () => {
+  it("keeps Ask in the header and clear of the content (overview/Fleet)", () => {
     render(
       <MobileShell currentTab="overview" onTabChange={vi.fn()}>
         <div>Fleet page</div>
       </MobileShell>,
     );
-    expect(screen.getByRole("main")).toHaveClass("mobile-shell__content--fab-clearance");
+    expect(screen.getByRole("banner")).toContainElement(screen.getByTestId("ask-fab"));
+    expect(screen.getByRole("main")).not.toContainElement(screen.getByTestId("ask-fab"));
   });
 
   it("omits FAB clearance on a tab with no FAB (staff)", () => {
@@ -45,6 +42,6 @@ describe("MobileShell — content FAB clearance (#3751)", () => {
         <div>Staff page</div>
       </MobileShell>,
     );
-    expect(screen.getByRole("main")).not.toHaveClass("mobile-shell__content--fab-clearance");
+    expect(screen.queryByTestId("ask-fab")).not.toBeInTheDocument();
   });
 });
