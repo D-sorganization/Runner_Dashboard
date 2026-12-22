@@ -28,3 +28,12 @@ export const fontStacks = {
   ui: '-apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif',
   mono: '"SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace',
 } as const;
+
+// Pair alerts with a visible icon and label in the consuming KPI component.
+const hero = { fontSize: typeScale.display, fontWeight: 300, color: 'var(--ink)' } as const
+export const editorialType = {
+  h1: { fontSize: '40px', lineHeight: lineHeights.tight, fontWeight: 500 },
+  eyebrow: { fontSize: typeScale.micro, letterSpacing: '0.085em', textTransform: 'uppercase' },
+  hero,
+  alert: { ...hero, fontWeight: 400 },
+} as const
