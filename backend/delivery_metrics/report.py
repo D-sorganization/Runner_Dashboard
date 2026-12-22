@@ -13,6 +13,7 @@ from delivery_metrics.attribution import (
     dimension_groups,
     load_attribution_runs,
 )
+from delivery_metrics.hourly import list_hourly_buckets
 from delivery_metrics.load import check_runs_for_heads, get_pull, list_pulls_between
 from delivery_metrics.rollup import aggregate_window, build_pr_rollup, weekly_trends
 from delivery_metrics.workflow_runs import build_workflow_run_drill_down
@@ -68,6 +69,7 @@ def build_metrics_report(
         "repo_full": repo_full,
         "summary": {k: v for k, v in summary.items() if k != "pr_drill_down"},
         "weekly_trends": trends,
+        "hourly_buckets": list_hourly_buckets(conn, since=since, until=until, repo_full=repo_full),
         "groupings": dimension_groups(pr_drill_down),
         "pr_drill_down": pr_drill_down,
     }
