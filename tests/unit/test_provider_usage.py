@@ -89,6 +89,29 @@ def test_usage_tracker_fills_providers_without_a_local_reader() -> None:
 
 
 @pytest.mark.unit
+def test_known_reset_survives_an_unknown_used_percent() -> None:
+    fleet = {
+        "snapshot_stale": False,
+        "providers": [{"provider": "grok", "quota_used_pct": None, "reset_at": RESET.isoformat()}],
+    }
+    row = _rows(fleet=fleet)["grok"]
+    assert row["used_percent"] is None and row["limit_label"] == "Unknown"
+    assert row["resets_at"] == row["reset_label"] == "2026-12-21T21:00:00Z"
+    assert row["limit_source"] == "usage-tracker"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("reset_only_first", [True, False], ids=["reset-only-first", "known-limit-first"])
+def test_known_limit_outranks_a_reset_only_reading_of_the_same_row(reset_only_first: bool) -> None:
+    reset_only = {"provider": "gemini", "quota_used_pct": None, "reset_at": RESET.isoformat()}
+    known = {"provider": "antigravity", "quota_used_pct": 12.0, "reset_at": None}
+    providers = [reset_only, known] if reset_only_first else [known, reset_only]
+    row = _rows(fleet={"snapshot_stale": False, "providers": providers})["antigravity"]
+    assert row["used_percent"] == 12.0 and row["limit_label"] == "100% of plan quota"
+    assert row["resets_at"] == row["reset_label"] == "2026-12-21T21:00:00Z"
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize(
     "fleet",
     [_fleet("grok", stale=True), _fleet("grok", reset_at=NOW - timedelta(minutes=1)), _fleet("not-a-provider")],

@@ -73,6 +73,12 @@ def _plan_limit(snapshot: quota.QuotaSnapshot) -> dict[str, Any] | None:
     return _limit(window["used_percent"], window["resets_at"], snapshot.source, f"100% of {peak.name} window")
 
 
+def _relayed(used_percent: float | None, resets_at: str | None) -> dict[str, Any]:
+    """A Usage-Tracker reading: the reset stays known even when the limit is not."""
+    label = UNKNOWN if used_percent is None else "100% of plan quota"
+    return _limit(used_percent, resets_at, "usage-tracker", label)
+
+
 def _fleet_limits(fleet: Mapping[str, Any], now: datetime) -> dict[str, dict[str, Any]]:
     """Limits relayed by Usage-Tracker; stale or already-reset readings are dropped."""
     if fleet.get("snapshot_stale"):
@@ -80,15 +86,22 @@ def _fleet_limits(fleet: Mapping[str, Any], now: datetime) -> dict[str, dict[str
     limits: dict[str, dict[str, Any]] = {}
     for entry in fleet["providers"]:
         row_id, used, reset = _row_id(entry["provider"]), entry["quota_used_pct"], entry["reset_at"]
-        if row_id is None or used is None:
+        if row_id is None or (used is None and reset is None):
             continue
         resets_at = datetime.fromisoformat(reset).astimezone(UTC) if reset else None
         if resets_at is not None and resets_at <= now:
             continue
-        # Two ids can share a row (agy, gemini): show the fuller plan.
-        if row_id not in limits or used > limits[row_id]["used_percent"]:
-            iso = resets_at.isoformat().replace("+00:00", "Z") if resets_at else None
-            limits[row_id] = _limit(used, iso, "usage-tracker", "100% of plan quota")
+        iso = resets_at.isoformat().replace("+00:00", "Z") if resets_at else None
+        held = limits.get(row_id)
+        # Two ids can share a row (agy, gemini): a known limit outranks a known reset
+        # alone, the fuller plan wins between limits, and a surviving reset fills in
+        # only where the winner has none.
+        if held is None:
+            limits[row_id] = _relayed(used, iso)
+        elif used is not None and (held["used_percent"] is None or used > held["used_percent"]):
+            limits[row_id] = _relayed(used, held["resets_at"] or iso)
+        elif held["resets_at"] is None and iso is not None:
+            held["resets_at"] = held["reset_label"] = iso
     return limits
 
 
