@@ -63,13 +63,24 @@ fi
 
 # 2. Prune stale unactivated release directories (>15 min old) when auto-deploy is idle
 RELEASES_DIR="${BASE_DIR}/dashboard-releases"
-auto_deploy_busy=0
-if systemctl is-active runner-dashboard-auto-deploy.service &>/dev/null || \
-   systemctl --user is-active runner-dashboard-auto-deploy.service &>/dev/null 2>&1; then
-  auto_deploy_busy=1
-fi
+# A Type=oneshot service stays "activating" while its health probes run.
+# is-active misses that interval, and previous_commit still describes the prior cycle.
+deploy_unit_busy() {
+  local state scope
+  for scope in --user --system; do
+    state="$(systemctl "${scope}" show -p ActiveState --value runner-dashboard-auto-deploy.service 2>/dev/null || true)"
+    case "${state}" in
+      activating|active|reloading|deactivating|refreshing) return 0 ;;
+    esac
+  done
+  return 1
+}
 
-if [[ "${auto_deploy_busy}" -eq 0 && -d "${RELEASES_DIR}" && -L "${DEPLOY_DIR}" ]]; then
+deploy_busy() {
+  deploy_unit_busy || [[ -e "${RELEASES_DIR}/.node-auto-deploy.lock" ]]
+}
+
+if [[ -d "${RELEASES_DIR}" && -L "${DEPLOY_DIR}" ]] && ! deploy_busy; then
   live_target="$(realpath "${DEPLOY_DIR}" 2>/dev/null || true)"
   prev_commit="$("${PYTHON_BIN}" -c 'import json, os, sys; p = os.path.expanduser("~/.config/runner-dashboard/auto_deploy_state.json"); d = json.load(open(p)) if os.path.isfile(p) else {}; print(d.get("previous_commit") or "")' 2>/dev/null || true)"
   prev_target=""
@@ -81,6 +92,10 @@ if [[ "${auto_deploy_busy}" -eq 0 && -d "${RELEASES_DIR}" && -L "${DEPLOY_DIR}" 
     [[ -z "${cand_real}" ]] && continue
     [[ "${cand_real}" == "${live_target}" ]] && continue
     [[ -n "${prev_target}" && "${cand_real}" == "${prev_target}" ]] && continue
+    # Recheck after enumeration. A new transaction may have taken the lock.
+    if deploy_busy || [[ "$(realpath "${DEPLOY_DIR}" 2>/dev/null || true)" != "${live_target}" ]]; then
+      break
+    fi
     rm -rf "${cand_real}" 2>/dev/null || true
     healed_actions+=("pruned_stale_release:$(basename "${cand_real}")")
   done < <(find "${RELEASES_DIR}" -mindepth 1 -maxdepth 1 -type d -mmin +15 -print0 2>/dev/null || true)
@@ -108,7 +123,7 @@ for _ in 1 2; do
   sleep 2
 done
 
-if [[ "${health_ok}" -eq 0 && "${auto_deploy_busy}" -eq 0 && "${env_file_ok}" -eq 1 ]]; then
+if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 ]] && ! deploy_unit_busy; then
   LOOPBACK_GUARD="${SCRIPT_DIR}/loopback_bind_guard.py"
   if [[ ! -f "${LOOPBACK_GUARD}" && -f "${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py" ]]; then
     LOOPBACK_GUARD="${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py"
