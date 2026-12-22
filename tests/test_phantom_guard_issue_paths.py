@@ -95,6 +95,53 @@ def test_config_paths_are_repo_paths() -> None:
     assert issue_body_repo_paths(body) == ["config/agent_principals.yml"]
 
 
+def test_extensionless_code_span_path_is_a_repo_path() -> None:
+    """#5212: ``backend/staff/wrappers/gh`` has no extension, so Rule 3 dropped it.
+
+    The wrapper ships as an extensionless executable, which made Rule 3 unsatisfiable for
+    any PR touching it: the issue names the file, the PR changes the file, and the extractor
+    returned nothing to compare against the PR's file list.
+    """
+    body = "The wrapper `backend/staff/wrappers/gh` must refuse an empty path."
+    assert issue_body_repo_paths(body) == ["backend/staff/wrappers/gh"]
+
+
+def test_extensionless_tokens_outside_a_code_span_stay_out() -> None:
+    """#5212: depth alone is not proof — the author must mark the token as code.
+
+    A bare word, a single-segment slash-pair, a URL route literal and an unquoted mention of
+    the same nested path are all prose; only the fenced reference counts.
+    """
+    body = (
+        "A bare `gh` and `main` are words; `tests/gates` is a slash-pair;\n"
+        "`/backend/api/v1/metrics/weekly-summary` is a URL route;\n"
+        "and an unquoted mention of backend/staff/wrappers/gh is prose.\n"
+        "The code span `backend/staff/gh_wip_gate_guard.py` still counts."
+    )
+    assert issue_body_repo_paths(body) == ["backend/staff/gh_wip_gate_guard.py"]
+
+
+def test_unmatched_backtick_run_does_not_quote_a_path() -> None:
+    """#5214 review: a stray backtick must not turn unquoted prose into a quoted path.
+
+    Opening and closing backtick runs of different lengths were treated as one span, so
+    the span opened by the stray backtick swallowed ``backend/a/b`` and containment
+    counted it as quoted. Quoting is exact span equality, so nothing is extracted here.
+    """
+    body = "press the ` key, edit backend/a/b, then run `x`"
+    assert issue_body_repo_paths(body) == []
+
+
+def test_path_inside_a_longer_code_span_is_not_quoted() -> None:
+    """#5214 review: quoting is exact-span equality, not containment.
+
+    ```ls backend/a/b``` and ```GET /api backend/a/b``` mention the path only as part of a
+    longer command span; the author did not quote the path itself, so it stays prose.
+    """
+    assert issue_body_repo_paths("`ls backend/a/b`") == []
+    assert issue_body_repo_paths("`GET /api backend/a/b`") == []
+
+
 def test_local_src_path_still_detected() -> None:
     assert issue_body_repo_paths("see `src/tools/fleet_routine_gate.py`") == ["src/tools/fleet_routine_gate.py"]
 
