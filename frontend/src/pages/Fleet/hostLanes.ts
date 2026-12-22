@@ -96,15 +96,15 @@ function normalizeLane(raw: unknown): HostLanesLane | null {
 
 function normalizeRepoRow(raw: unknown): HostLanesRepoRow | null {
   if (!isRecord(raw)) return null;
-  const repo = asString(raw.repo);
-  if (!repo) return null;
-  return {
-    repo,
+  // The hub allows a session without a repo; its lanes group under repo "".
+  const row = {
+    repo: asString(raw.repo),
     lanes: Array.isArray(raw.lanes)
       ? (raw.lanes.map(normalizeLane).filter(Boolean) as HostLanesLane[])
       : [],
     prs: normalizePrs(raw.prs),
   };
+  return row.repo || row.lanes.length > 0 || row.prs.length > 0 ? row : null;
 }
 
 function normalizeRepoRows(raw: unknown): HostLanesRepoRow[] {

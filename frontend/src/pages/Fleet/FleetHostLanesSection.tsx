@@ -195,7 +195,9 @@ function HostRow({ host }: { host: HostLanesHostRow }) {
 function RepoRow({ row }: { row: HostLanesRepoRow }) {
   return (
     <div style={{ marginTop: 8 }}>
-      <span style={{ ...HOST_TEXT, fontWeight: 500 }}>{row.repo}</span>
+      <span style={{ ...HOST_TEXT, fontWeight: 500 }}>
+        {row.repo || "No repo"}
+      </span>
       {row.lanes.map((lane) => (
         <div key={lane.session} style={{ marginLeft: 12, marginTop: 4 }}>
           <span style={{ fontSize: 12, color: "var(--text-primary, #c9d1d9)" }}>

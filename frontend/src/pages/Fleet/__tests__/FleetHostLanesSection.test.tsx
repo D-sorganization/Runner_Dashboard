@@ -203,6 +203,28 @@ describe("FleetHostLanesSection (#5217)", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("keeps lanes that registered without a repo, on a host and Unattributed", () => {
+    const repoless = (session: string) => ({
+      repo: "",
+      lanes: [{ session, agent: "claude", status: "running", repo: "" }],
+      prs: [],
+    });
+    render(
+      <FleetHostLanesSection
+        payload={payload({
+          hosts: [hostRow({ repos: [repoless("on-host")] })],
+          unattributed: { repos: [repoless("no-host")] },
+        })}
+      />,
+    );
+
+    expect(screen.getByText(/on-host/)).toBeInTheDocument();
+    expect(screen.getByText(/no-host/)).toBeInTheDocument();
+    expect(screen.getAllByText("No repo")).toHaveLength(2);
+    expect(screen.queryByText(/No active lanes/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/No unattributed work/)).not.toBeInTheDocument();
+  });
+
   it("reports its own failure with a retry and keeps the Unattributed row", () => {
     const onRetry = vi.fn();
     render(
