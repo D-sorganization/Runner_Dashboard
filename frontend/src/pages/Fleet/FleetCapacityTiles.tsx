@@ -1,4 +1,5 @@
-import React, { useMemo } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import "./phone.css";
 import { Badge } from "../../primitives/Badge";
 import {
   extractHostCapacity,
@@ -42,6 +43,35 @@ function barColor(pct: number | null, kind: "default" | "io" = "default"): strin
   return "var(--accent-green, #3fb950)";
 }
 
+function DetailLabel({ label, detail }: { label: string; detail?: string }) {
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const [below, setBelow] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    function outside(event: PointerEvent) {
+      if (!root.current?.contains(event.target as Node)) setOpen(false);
+    }
+    document.addEventListener("pointerdown", outside);
+    return () => document.removeEventListener("pointerdown", outside);
+  }, [open]);
+  return (
+    <span ref={root} className="capacity-label" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
+      {label}
+      {detail && <button type="button" aria-label={label + " details"} aria-expanded={open}
+        aria-describedby={open ? id : undefined} onClick={event => {
+          setBelow(event.currentTarget.getBoundingClientRect().top < 180);
+          setOpen(!open);
+        }}
+        onBlur={() => setOpen(false)} onKeyDown={e => { if (e.key === "Escape") setOpen(false); }}>
+        ⓘ
+      </button>}
+      {open && <span id={id} role="tooltip" data-below={below}>{detail}</span>}
+    </span>
+  );
+}
+
 function MetricBarRow({
   label,
   valueText,
@@ -69,7 +99,7 @@ function MetricBarRow({
           marginBottom: 3,
         }}
       >
-        <span style={{ color: "var(--text-muted, #8b949e)", fontWeight: 500 }}>{label}</span>
+        <DetailLabel label={label} detail={title} />
         <span
           style={{
             color: muted ? "var(--text-muted, #8b949e)" : "var(--text-primary, #c9d1d9)",
@@ -235,7 +265,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           </strong>
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
-          <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
+          <DetailLabel label="CLI sessions" detail={tile.cliDetail} />
           <strong
             style={{
               color: cliAllUnknown

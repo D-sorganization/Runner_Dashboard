@@ -298,8 +298,12 @@ export function extractHostCapacity(
       finiteNumber(cpuObj?.percent_1m_avg) ??
       finiteNumber(cpuObj?.percent))
     : null;
+  const total = finiteNumber(memObj?.total_gb);
+  const available = finiteNumber(memObj?.available_gb);
+  const derivedMemoryPercent = total !== null && total > 0 && available !== null && available >= 0 && available <= total
+    ? (1 - available / total) * 100 : null;
   const memoryPercent = trustLoad
-    ? (finiteNumber(hostHealth?.memory_percent) ?? finiteNumber(memObj?.percent))
+    ? (finiteNumber(hostHealth?.memory_percent) ?? finiteNumber(memObj?.percent) ?? derivedMemoryPercent)
     : null;
   const ioPressurePercent = online && !stale ? extractIoPressure(sys.io_pressure as IoPressureSnapshot | number | null) : null;
   const gpu = !online

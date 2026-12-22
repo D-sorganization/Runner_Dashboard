@@ -1,0 +1,80 @@
+.capacity-label button { display: none; }
+.fleet-mobile { overflow-wrap: anywhere; }
+.fleet-mobile .fleet-readouts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding-bottom: 12px;
+}
+.fleet-mobile .fleet-readouts h1 { grid-column: 1 / -1; }
+.fleet-mobile .fleet-readouts > div { min-width: 0; }
+.fleet-mobile .status-pills {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin-block: 12px 20px;
+  overflow: visible;
+}
+.fleet-mobile .fleet-capacity-section {
+  padding: 0 !important;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0 !important;
+  box-shadow: none;
+}
+.fleet-mobile .fleet-capacity-section h2 {
+  border-top: 2px solid;
+  padding-block: 10px 4px;
+}
+.fleet-mobile .fleet-capacity-section [role=list] { gap: 0 !important; }
+.fleet-mobile .fleet-capacity-section [role=listitem] {
+  flex-wrap: wrap;
+  width: 100%;
+  padding-inline: 0 !important;
+  border-width: 0 0 1px !important;
+  border-radius: 0 !important;
+}
+.fleet-mobile .fleet-capacity-section [role=listitem] strong { margin-right: auto; }
+.fleet-mobile .fleet-capacity-section h3 { white-space: normal !important; }
+.fleet-mobile article {
+  min-width: 0;
+  color: var(--text-primary);
+  background: var(--bg-secondary) !important;
+  border: 1px solid var(--border);
+  border-radius: 4px !important;
+  opacity: 1 !important;
+}
+.fleet-mobile .runner-card { font-size: 12px; }
+.fleet-mobile .runner-card > div:first-child { flex-wrap: wrap; }
+.fleet-mobile .capacity-label { position: relative; }
+.fleet-mobile .capacity-label button {
+  display: inline-block;
+  width: 44px;
+  height: 44px;
+  font-size: 16px;
+  color: var(--text-primary);
+  background: none;
+  border: none;
+}
+.fleet-mobile [role=tooltip] {
+  position: absolute;
+  z-index: 2;
+  left: 0;
+  bottom: 100%;
+  padding: 12px;
+  width: min(230px, 65vw);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--tip-bg, var(--bg-secondary));
+  color: var(--text-primary);
+  box-shadow: var(--tip-shadow);
+}
+.fleet-mobile :focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: 2px;
+}
+.fleet-mobile .status-pill-active { box-shadow: none; }
+.fleet-mobile .capacity-label [data-below=true] { bottom: auto; top: 100%; }
+@media (prefers-reduced-motion: reduce) {
+  .fleet-mobile :is(.runner-card, .status-pill) { transition: none; transform: none; }
+}
