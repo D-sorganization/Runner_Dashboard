@@ -95,6 +95,32 @@ def test_config_paths_are_repo_paths() -> None:
     assert issue_body_repo_paths(body) == ["config/agent_principals.yml"]
 
 
+def test_extensionless_code_span_path_is_a_repo_path() -> None:
+    """#5212: ``backend/staff/wrappers/gh`` has no extension, so Rule 3 dropped it.
+
+    The wrapper ships as an extensionless executable, which made Rule 3 unsatisfiable for
+    any PR touching it: the issue names the file, the PR changes the file, and the extractor
+    returned nothing to compare against the PR's file list.
+    """
+    body = "The wrapper `backend/staff/wrappers/gh` must refuse an empty path."
+    assert issue_body_repo_paths(body) == ["backend/staff/wrappers/gh"]
+
+
+def test_extensionless_tokens_outside_a_code_span_stay_out() -> None:
+    """#5212: depth alone is not proof — the author must mark the token as code.
+
+    A bare word, a single-segment slash-pair, a URL route literal and an unquoted mention of
+    the same nested path are all prose; only the fenced reference counts.
+    """
+    body = (
+        "A bare `gh` and `main` are words; `tests/gates` is a slash-pair;\n"
+        "`/backend/api/v1/metrics/weekly-summary` is a URL route;\n"
+        "and an unquoted mention of backend/staff/wrappers/gh is prose.\n"
+        "The code span `backend/staff/gh_wip_gate_guard.py` still counts."
+    )
+    assert issue_body_repo_paths(body) == ["backend/staff/gh_wip_gate_guard.py"]
+
+
 def test_local_src_path_still_detected() -> None:
     assert issue_body_repo_paths("see `src/tools/fleet_routine_gate.py`") == ["src/tools/fleet_routine_gate.py"]
 
