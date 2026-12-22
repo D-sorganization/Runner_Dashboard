@@ -9,8 +9,9 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from staff import quota, usage_snapshot
 from staff.store import RunRecord, RunStore
+
+from staff import quota, usage_snapshot
 
 NOW = datetime(2026, 12, 21, 18, 0, tzinfo=UTC)
 RESET = NOW + timedelta(hours=3)
@@ -101,6 +102,7 @@ def test_outdated_usage_tracker_reading_stays_unknown(fleet: dict[str, Any]) -> 
 def test_usage_route_returns_a_row_for_every_provider(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import usage_monitoring
     from routers import repos, repos_stats
+
     from staff import runner_registry
 
     store = RunStore(tmp_path / "runs.sqlite3")

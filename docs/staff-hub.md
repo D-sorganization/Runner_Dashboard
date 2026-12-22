@@ -647,6 +647,11 @@ Include the Windows interactive Codex log directory (`/mnt/c/Users/<user>/.codex
 in `STAFF_CODEX_SESSION_DIRS` when Codex is also used from Windows. Windows past their reset
 are dropped. `quota: null` means no source has been seen yet, not zero usage.
 
+`GET /api/usage` also returns `providers` (#5221): one row each for Claude, Codex, Antigravity/Gemini,
+Cursor, Grok, Qwen and Muse. `observed` is today's staff runs on the node in `observed_scope`, so
+interactive and launcher-lane use is not counted. The limit and reset come from the local plan reader,
+else a fresh Usage-Tracker snapshot; otherwise `limit_label` and `reset_label` read `Unknown`.
+
 `GET /api/usage` now lists each known plan as a `<provider>_plan` percent source. The
 April placeholder figures in `config/usage_sources.json` were removed (it is now an empty list).
 `cost_usd` stays a list-price-equivalent effort figure for comparing runs; it is not a bill.

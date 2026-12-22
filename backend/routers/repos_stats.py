@@ -244,9 +244,12 @@ async def get_usage_monitoring(request: Request) -> dict:
 
     from staff.adapters import ADAPTERS  # noqa: PLC0415
 
-    from staff import quota  # noqa: PLC0415
+    from staff import provider_usage, quota  # noqa: PLC0415
 
-    live = usage_monitoring.quota_usage_sources(quota.report(ADAPTERS, datetime.now(UTC)))
+    now = datetime.now(UTC)
+    quota_report = quota.report(ADAPTERS, now)
+    live = usage_monitoring.quota_usage_sources(quota_report)
     summary = usage_monitoring.normalize_usage_summary([*usage_monitoring.load_usage_sources_config(), *live])
+    summary.update(provider_usage.report(quota_report, now))
     cache_set("usage_monitoring", summary)
     return summary
