@@ -304,7 +304,7 @@ export const FleetMachinesSection: React.FC<FleetMachinesSectionProps> = ({
                               padding: "2px 8px",
                               background: "rgba(56, 139, 253, 0.12)",
                               border: "1px solid var(--border-blue, #1f6feb)",
-                              color: "var(--accent-blue, #58a6ff)",
+                              color: "var(--text-primary, #c9d1d9)",
                               cursor: "pointer",
                               borderRadius: 4,
                             }}
