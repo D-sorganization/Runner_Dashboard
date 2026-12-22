@@ -8,7 +8,8 @@
  * - PullToRefresh
  * - Empty state if no reports
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { SubTabs } from "../../components/SubTabs";
 import { SkeletonCard, SkeletonLine } from "../../primitives/Skeleton";
 import { PullToRefresh } from "../../primitives/PullToRefresh";
 import { BottomSheet } from "../../primitives/BottomSheet";
@@ -209,7 +210,20 @@ function ReportDetailSheet({ report, onClose }: ReportDetailSheetProps) {
   );
 }
 
+const Delivery = lazy(() => import("../DeliveryMetrics/DeliveryMetricsPanel").then(m => ({ default: m.DeliveryMetricsPanel })));
+
 export function ReportsMobile() {
+  const [tab, select] = useState("reports");
+  return (
+    <div className="mobile-insights">
+      <SubTabs tabs={[{ key: "reports", label: "Reports" }, { key: "delivery", label: "Delivery" }]}
+        activeKey={tab} onChange={select} ariaLabel="Insights" />
+      {tab === "reports" ? <ReportList /> : <Suspense fallback={<SkeletonLine />}><Delivery /></Suspense>}
+    </div>
+  );
+}
+
+function ReportList() {
   const [reports, setReports] = useState<ReportFile[]>([]);
   const [loading, setLoading] = useState(true);
   // #837: keep the structured failure (status + error) so we can map it to

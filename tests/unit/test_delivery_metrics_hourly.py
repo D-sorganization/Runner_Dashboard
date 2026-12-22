@@ -104,6 +104,8 @@ async def test_sync_stores_hourly_merges_and_median_cycle_time(tmp_path: Path) -
     hour = "2026-12-20T09:00:00Z"
     fleet = _report(db)
     assert fleet["summary"]["merged"] == 3
+    assert fleet["hourly_repos"] == {hour: {REPO_A: 2, REPO_B: 1}}
+    assert _report(db, REPO_A)["hourly_repos"] == {hour: {REPO_A: 2}}
     assert fleet["hourly_buckets"] == [{"hour_start": hour, "merges": 3, "median_cycle_seconds": 3 * 3600.0}]
     assert _report(db, REPO_A)["hourly_buckets"] == [
         {"hour_start": hour, "merges": 2, "median_cycle_seconds": 2 * 3600.0}

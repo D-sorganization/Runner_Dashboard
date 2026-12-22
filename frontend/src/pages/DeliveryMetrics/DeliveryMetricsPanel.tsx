@@ -1,5 +1,6 @@
 /** Delivery metrics — weekly trends and PR drill-down (#2122). */
 import React from "react";
+import { DeliveryCharts } from "./DeliveryCharts";
 import { EmptyState } from "../../primitives/EmptyState";
 import { TouchButton } from "../../primitives/TouchButton";
 import { formatDuration, uniqueField, uniqueRepos } from "./deliveryMetricsApi";
@@ -66,7 +67,8 @@ export function DeliveryMetricsPanel(): React.ReactElement {
   });
 
   return (
-    <div data-testid="delivery-metrics-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    <div className="delivery-insights" data-testid="delivery-metrics-panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <DeliveryCharts hourly_buckets={data.hourly_buckets} hourly_repos={data.hourly_repos} />
       <p className="staff-muted" data-testid="delivery-metrics-posture">
         Weekly delivery trends — not leaderboards. Filter by repo, staff role, agent (provider), or model.
       </p>

@@ -5,7 +5,17 @@ export interface DimensionBucket {
   median_ci_rounds: number | null;
 }
 
-export interface DeliveryMetricsSummary {
+export interface HourlyDelivery {
+  hourly_buckets?: {
+    hour_start: string;
+    merges: number;
+    median_cycle_seconds: number | null;
+    stage_seconds?: Record<number, number | null>;
+  }[];
+  hourly_repos?: Record<string, Record<string, number>>;
+}
+
+export interface DeliveryMetricsSummary extends HourlyDelivery {
   since: string;
   until: string;
   repo_full: string | null;
