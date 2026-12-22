@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import {
   FleetStatusBanner,
   FleetCapacityTiles,
+  FleetHostLanesSection,
   FleetMachinesSection,
   FleetRunnersSection,
   FleetAlertsSection,
@@ -32,6 +33,7 @@ interface OverviewState {
   watchdog: Record<string, any>;
   deployment: Record<string, any>;
   runnerAudit: { violations?: any[]; last_checked?: string | null; error?: string | null };
+  hostLanes: Record<string, any>;
   driftInfo: { is_drifted?: boolean; summary?: string } | null;
 }
 
@@ -45,6 +47,7 @@ const EMPTY_STATE: OverviewState = {
   watchdog: {},
   deployment: {},
   runnerAudit: { violations: [] },
+  hostLanes: {},
   driftInfo: null,
 };
 
@@ -89,6 +92,7 @@ function applyOverviewPayload(
     case "watchdog":
     case "deployment":
     case "runnerAudit":
+    case "hostLanes":
       return { ...prev, [key]: normalizeObjectPayload(data) };
     case "driftInfo":
       return { ...prev, driftInfo: normalizeObjectPayload(data) };
@@ -172,6 +176,7 @@ const OVERVIEW_ENDPOINTS: Array<{ key: OverviewSourceKey; url: string }> = [
   { key: "watchdog", url: "/api/watchdog" },
   { key: "deployment", url: "/api/deployment" },
   { key: "runnerAudit", url: "/api/runner-routing-audit" },
+  { key: "hostLanes", url: "/api/coordination/host-lanes" },
   { key: "github", url: "/api/github/status" },
   { key: "driftInfo", url: "/api/deployment/git-drift" },
 ];
@@ -197,6 +202,7 @@ export function OverviewPage(): React.ReactElement {
   const [machinesError, setMachinesError] = useState<string | null>(null);
   const [runnersError, setRunnersError] = useState<string | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
+  const [hostLanesError, setHostLanesError] = useState<string | null>(null);
 
   const {
     events,
@@ -231,6 +237,7 @@ export function OverviewPage(): React.ReactElement {
     setMachinesError(null);
     setRunnersError(null);
     setAuditError(null);
+    setHostLanesError(null);
     setPendingSources(OVERVIEW_ENDPOINTS.map((ep) => ep.key));
 
     const failures: string[] = [];
@@ -273,6 +280,7 @@ export function OverviewPage(): React.ReactElement {
           if (ep.key === "machinesData") setMachinesError(formatted);
           if (ep.key === "runners") setRunnersError(formatted);
           if (ep.key === "runnerAudit") setAuditError(formatted);
+          if (ep.key === "hostLanes") setHostLanesError(formatted);
         })
         .finally(() => {
           if (signal?.aborted) return;
@@ -425,7 +433,15 @@ export function OverviewPage(): React.ReactElement {
         loading={sourcePending("machinesData") || sourcePending("runners")}
       />
 
-      {/* 2. Machines Section: single unified machines table with expandable telemetry */}
+      {/* 1c. Fleet Host Lanes: host > repo > lane > PR rows with Unattributed work (#5217) */}
+      <FleetHostLanesSection
+        payload={state.hostLanes}
+        loading={sourcePending("hostLanes")}
+        error={hostLanesError}
+        onRetry={() => refresh()}
+      />
+
+      {/* 3. Machines Section: single unified machines table with expandable telemetry */}
       <FleetMachinesSection
         nodes={state.machinesData?.nodes || []}
         runners={state.runners}

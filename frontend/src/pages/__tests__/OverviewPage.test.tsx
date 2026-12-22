@@ -92,6 +92,51 @@ function endpointPayload(url: string): unknown {
       return { status: "ok" };
     case "/api/deployment/git-drift":
       return { is_drifted: false };
+    case "/api/coordination/host-lanes":
+      return {
+        hosts: [
+          {
+            host: "hub-a",
+            online: true,
+            stale: false,
+            _sampled_at: "2026-12-22T09:55:04Z",
+            sample_label: "Last sampled 2026-12-22T09:55:04Z",
+            repos: [
+              {
+                repo: "Runner_Dashboard",
+                lanes: [
+                  {
+                    session: "claude-rd-1",
+                    agent: "claude",
+                    provider: "anthropic",
+                    machine: "hub-a",
+                    source: "hub",
+                    status: "running",
+                    issue: 5217,
+                    branch: "hitman/ud-5217",
+                    target: "Closes #5217",
+                    repo: "Runner_Dashboard",
+                    prs: [
+                      {
+                        number: 5227,
+                        title: "feat(fleet-home): serve host rows",
+                        url: "https://github.com/D-sorganization/Runner_Dashboard/pull/5227",
+                        draft: false,
+                        head_ref: "hitman/ud-5217",
+                      },
+                    ],
+                  },
+                ],
+                prs: [],
+              },
+            ],
+          },
+        ],
+        unattributed: { repos: [] },
+        prs_available: true,
+        warnings: [],
+        generated_at: "2026-12-22T10:00:00Z",
+      };
     default:
       throw new Error("unexpected GET " + url);
   }
@@ -311,6 +356,60 @@ describe("OverviewPage", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("renders Fleet Home host > repo > lane > PR rows from /api/coordination/host-lanes (#5217)", async () => {
+    mockOverviewFetch();
+    // The lanes region is mounted before its source answers, so a row read that
+    // runs the moment the region appears can still see the pending state.
+    // Answer this one source a tick later to pin that ordering.
+    const immediate = vi.mocked(globalThis.fetch).getMockImplementation()!;
+    vi.mocked(globalThis.fetch).mockImplementation((input, init) => {
+      if (String(input) === "/api/coordination/host-lanes") {
+        const body = endpointPayload("/api/coordination/host-lanes");
+        return new Promise<Response>((resolve) =>
+          setTimeout(() => resolve(jsonResponse(body)), 25),
+        );
+      }
+      return immediate(input, init);
+    });
+
+    renderOverview();
+
+    await screen.findByRole("region", { name: "Fleet Host Lanes" });
+    expect(await screen.findByText("hub-a")).toBeInTheDocument();
+    expect(screen.getByText("Last sampled 2026-12-22T09:55:04Z")).toBeInTheDocument();
+    const prLink = screen.getByRole("link", { name: /#5227/ });
+    expect(prLink).toHaveAttribute(
+      "href",
+      "https://github.com/D-sorganization/Runner_Dashboard/pull/5227",
+    );
+    expect(screen.getByText("Unattributed")).toBeInTheDocument();
+  });
+
+  it("holds only the lanes panel pending while the host-lanes source stalls (#5217)", async () => {
+    let releaseLanes!: (value: Response) => void;
+    const lanesStalled = new Promise<Response>((resolve) => {
+      releaseLanes = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/coordination/host-lanes") return lanesStalled;
+      return Promise.resolve(jsonResponse(endpointPayload(url)));
+    });
+
+    renderOverview();
+
+    // Other sections answer from their own sources while the lanes call is outstanding.
+    expect(
+      await screen.findByRole("button", { name: "expand node-a telemetry" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Loading host lanes…/)).toBeInTheDocument();
+
+    // When the stalled source lands, its rows replace the pending state.
+    releaseLanes(jsonResponse(endpointPayload("/api/coordination/host-lanes")));
+    expect(await screen.findByText("hub-a")).toBeInTheDocument();
+    expect(screen.queryByText(/Loading host lanes…/)).not.toBeInTheDocument();
   });
 
   it("opens Maintenance action modal with dry-run on 'Take offline', executes upon approval, and verifies (SC-E6)", async () => {
