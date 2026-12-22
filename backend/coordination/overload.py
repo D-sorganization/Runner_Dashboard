@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from coordination.queue_batching import (
 from coordination.queue_batching import (
     ensure_repo_slug as _ensure_repo_slug,
 )
+from coordination.queue_depth_history import QueueDepthHistory
 from delivery_metrics.adapters.github import GhClientDeliveryCollector
 from delivery_metrics.models import PrSnapshot
 
@@ -43,6 +45,7 @@ DEFAULT_DRAIN_EXCEPTIONS: tuple[str, ...] = ("ci-unblock", "runner-unblock", "se
 _HISTORY_HOURS = max(max(WINDOW_HOURS), CONSECUTIVE_WINDOWS_THRESHOLD)
 _MERGE_QUEUE_RULE_TYPE = "merge_queue"
 _MAX_QUEUE_RUNS_SCANNED = 300
+QUEUE_DEPTH_SAMPLE_INTERVAL_S = 300.0
 _drain_latched_since: dict[str, str] = {}
 
 
@@ -122,6 +125,47 @@ async def _fetch_queue_depth(repo: str) -> tuple[int, str | None]:
     except Exception as exc:  # noqa: BLE001
         return 0, f"merge-queue depth unavailable: {exc}"
     return depth, None
+
+
+async def sample_merge_queue_depth(
+    repos: Sequence[str], history: QueueDepthHistory, *, now: datetime | None = None
+) -> list[str]:
+    """Store one timestamped depth per repo and return the fetch warnings (#5219).
+
+    A failed fetch stores nothing for that repo: the gap must never read as an empty queue.
+    """
+    warnings: list[str] = []
+    for repo in repos:
+        depth, err = await _fetch_queue_depth(repo)
+        if err:
+            warnings.append(f"{repo}: {err}")
+            continue
+        await asyncio.to_thread(
+            history.record,
+            repo,
+            depth,
+            sampled_at=now or datetime.now(UTC),
+            capped=depth >= _MAX_QUEUE_RUNS_SCANNED,
+        )
+    return warnings
+
+
+async def merge_queue_depth_loop(
+    repos: Sequence[str],
+    history_factory: Callable[[], QueueDepthHistory] = QueueDepthHistory,
+    *,
+    interval: float = QUEUE_DEPTH_SAMPLE_INTERVAL_S,
+) -> None:
+    """Hub background task: sample every repo's merge-queue depth each ``interval`` seconds."""
+    if interval <= 0:
+        raise ValueError(f"interval must be positive, got {interval!r}")
+    while True:
+        try:
+            for warning in await sample_merge_queue_depth(repos, await asyncio.to_thread(history_factory)):
+                log.warning("merge-queue depth sample skipped: %s", warning)
+        except Exception:  # noqa: BLE001 — loop must survive a bad tick
+            log.exception("merge-queue depth sampling tick failed")
+        await asyncio.sleep(interval)
 
 
 async def _fetch_dispatch_queue_depth() -> tuple[int | None, str | None]:

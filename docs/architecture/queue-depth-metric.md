@@ -100,6 +100,13 @@ Deprecate bare `merge_queue_depth` alias → same value as `github_merge_queue_r
 - Staff board: reuse coordination degrade paths; **null depth + warning** rather than guessing zero.
 - Document staleness: overload snapshot `generated_at` remains authoritative; consumers must not assume sub-second freshness.
 
+## Depth history (#5219)
+
+The hub samples `github_merge_queue_run_depth` for each fleet repo every 5 minutes into `queue_depth.sqlite3`
+(under `DASHBOARD_STATE_DIR`; override with `DASHBOARD_QUEUE_DEPTH_DB_PATH`) and keeps 30 days. A failed or missed
+sample stores no row, so readers must show the gap and never interpolate or fill it with zero. `capped` marks a depth
+that hit the scan limit and is only a lower bound.
+
 ## Security & holds
 
 - No new secrets; hub token scopes unchanged.

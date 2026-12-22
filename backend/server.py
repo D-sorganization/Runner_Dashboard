@@ -3166,6 +3166,11 @@ async def _startup_background() -> None:
         asyncio.create_task(periodic_provider_marker_restore_loop(node=HOSTNAME))
         asyncio.create_task(_fleet_router.host_history_loop())
 
+        from coordination.overload import merge_queue_depth_loop  # noqa: PLC0415
+        from staff.review_arm.policy import DEFAULT_REPOS  # noqa: PLC0415
+
+        asyncio.create_task(merge_queue_depth_loop([f"{ORG}/{name}" for name in DEFAULT_REPOS]))  # #5219
+
     # Inject org into the audit router so it can query GitHub (issue #298)
     _runner_audit_router.set_org(ORG)
 
