@@ -96,7 +96,7 @@ function endpointPayload(url: string): unknown {
       return {
         hosts: [
           {
-            host: "deskcomputer",
+            host: "hub-a",
             online: true,
             stale: false,
             _sampled_at: "2026-12-22T09:55:04Z",
@@ -109,7 +109,7 @@ function endpointPayload(url: string): unknown {
                     session: "claude-rd-1",
                     agent: "claude",
                     provider: "anthropic",
-                    machine: "deskcomputer",
+                    machine: "hub-a",
                     source: "hub",
                     status: "running",
                     issue: 5217,
@@ -377,7 +377,7 @@ describe("OverviewPage", () => {
     renderOverview();
 
     await screen.findByRole("region", { name: "Fleet Host Lanes" });
-    expect(await screen.findByText("deskcomputer")).toBeInTheDocument();
+    expect(await screen.findByText("hub-a")).toBeInTheDocument();
     expect(screen.getByText("Last sampled 2026-12-22T09:55:04Z")).toBeInTheDocument();
     const prLink = screen.getByRole("link", { name: /#5227/ });
     expect(prLink).toHaveAttribute(
@@ -408,7 +408,7 @@ describe("OverviewPage", () => {
 
     // When the stalled source lands, its rows replace the pending state.
     releaseLanes(jsonResponse(endpointPayload("/api/coordination/host-lanes")));
-    expect(await screen.findByText("deskcomputer")).toBeInTheDocument();
+    expect(await screen.findByText("hub-a")).toBeInTheDocument();
     expect(screen.queryByText(/Loading host lanes…/)).not.toBeInTheDocument();
   });
 

@@ -8,7 +8,7 @@ const PR_LINK = "https://github.com/D-sorganization/Runner_Dashboard/pull/5227";
 
 function hostRow(overrides: Record<string, unknown> = {}) {
   return {
-    host: "deskcomputer",
+    host: "hub-a",
     online: true,
     stale: false,
     _sampled_at: "2026-12-22T09:55:04Z",
@@ -21,7 +21,7 @@ function hostRow(overrides: Record<string, unknown> = {}) {
             session: "claude-rd-1",
             agent: "claude",
             provider: "anthropic",
-            machine: "deskcomputer",
+            machine: "hub-a",
             source: "hub",
             status: "running",
             issue: 5217,
@@ -79,7 +79,7 @@ describe("FleetHostLanesSection (#5217)", () => {
 
     const region = screen.getByRole("region", { name: "Fleet Host Lanes" });
     expect(region).toBeInTheDocument();
-    expect(screen.getByText("deskcomputer")).toBeInTheDocument();
+    expect(screen.getByText("hub-a")).toBeInTheDocument();
     expect(screen.getByText("Runner_Dashboard")).toBeInTheDocument();
     expect(screen.getByText(/claude-rd-1/)).toBeInTheDocument();
     const prLink = screen.getByRole("link", { name: /#5227/ });
