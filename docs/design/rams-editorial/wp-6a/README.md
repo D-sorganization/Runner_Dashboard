@@ -16,3 +16,14 @@ Work opens the queue directly. Ask opens the composer and the speech bubble
 opens Barb. More locks the background and returns focus on close. The CPU
 reading stays visible at the bottom of the phone. Run the interaction test with
 `npm run test:e2e -- --project=chromium-iphone-12 mobile-bar.spec.ts`.
+
+## Isolated change on main
+
+These comparisons use only this branch against its base. The production build
+keeps all six desktop captures identical to the baseline.
+
+| Width | Baseline | Phone bar branch |
+| --- | --- | --- |
+| 390 | [Before](390-light-standalone-before.png) | [After](390-light-standalone-after.png) |
+| 1280 | [Before](1280-light-standalone-before.png) | [After](1280-light-standalone-after.png) |
+| 1440 | [Before](1440-light-standalone-before.png) | [After](1440-light-standalone-after.png) |
