@@ -321,6 +321,15 @@ def _no_real_plan_quota(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_host_metric_history(tmp_path, monkeypatch):
+    """Fleet collections record host history (#5220); keep it out of the node's real state dir."""
+    import host_metric_history  # noqa: PLC0415
+
+    history = host_metric_history.HostMetricHistory(tmp_path / "host_metric_history.json", window_s=3600, interval_s=60)
+    monkeypatch.setattr(host_metric_history, "get_history", lambda: history)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_isa18_state(tmp_path, monkeypatch):
     monkeypatch.setenv("ISA18_STATE_DIR", str(tmp_path / "isa18"))
 

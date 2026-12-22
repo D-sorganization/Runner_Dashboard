@@ -37,7 +37,8 @@ DEFAULT_STALE_AFTER_S = float(os.environ.get("RUNNER_HOST_METRICS_STALE_S", "90"
 CacheStatus = Literal["fresh", "stale", "missing"]
 
 
-def _default_state_dir() -> Path:
+def state_dir() -> Path:
+    """Return the dashboard state directory shared by the host metric files."""
     override = os.environ.get("RUNNER_DASHBOARD_STATE_DIR", "").strip()
     if override:
         return Path(override)
@@ -46,7 +47,7 @@ def _default_state_dir() -> Path:
 
 def cache_file_path() -> Path:
     """Return the canonical host-metrics cache path for this node."""
-    return _default_state_dir() / CACHE_BASENAME
+    return state_dir() / CACHE_BASENAME
 
 
 def dashboard_service_present() -> bool:
