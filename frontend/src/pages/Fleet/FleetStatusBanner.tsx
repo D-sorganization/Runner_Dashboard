@@ -126,12 +126,16 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
               Deployment state
             </button>
           )}
-          {onRetry && (failedSources.length > 0 || error || isStale) && (
+          {onRetry && (
             <button
               type="button"
               onClick={onRetry}
               className="btn"
-              style={{ fontSize: 12, padding: "4px 10px" }}
+              style={{
+                fontSize: 12, padding: "4px 10px",
+                // Reserve the retry slot so a stale sample never moves its sibling.
+                visibility: failedSources.length || error || isStale ? "visible" : "hidden",
+              }}
             >
               Retry Check
             </button>

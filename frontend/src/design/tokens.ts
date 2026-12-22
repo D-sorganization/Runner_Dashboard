@@ -1,66 +1,68 @@
+import { rams } from './rams'
+
 // Design Tokens
 export const darkColorTokens = {
-  bgPrimary: "#111113",
-  bgSecondary: "#18181b",
-  bgTertiary: "#1f1f23",
-  bgCard: "#18181b",
-  bgHover: "#26262b",
-  border: "#2a2a30",
-  borderLight: "#34343b",
-  textPrimary: "#ececef",
-  textSecondary: "#a1a1aa",
-  textMuted: "#8a8a93",
+  bgPrimary: rams.dark.bg,
+  bgSecondary: rams.dark.sf,
+  bgTertiary: rams.dark.plate,
+  bgCard: rams.dark.sf,
+  bgHover: rams.dark.plate,
+  border: rams.dark.rule,
+  borderLight: rams.dark.rule2,
+  textPrimary: rams.dark.ink,
+  textSecondary: rams.dark.ink2,
+  textMuted: rams.dark.ink3,
   accentBlue: "#58a6ff",
   accentGreen: "#3fb950",
   accentRed: "#f85149",
-  accentYellow: "#d29922",
+  accentYellow: rams.dark.acc,
   accentPurple: "#bc8cff",
-  accentOrange: "#f0883e",
+  accentOrange: rams.dark.acc,
 } as const;
 
 export const lightColorTokens = {
-  bgPrimary: "#ffffff",
-  bgSecondary: "#fafafa",
-  bgTertiary: "#f4f4f5",
-  bgCard: "#ffffff",
-  bgHover: "#f4f4f5",
-  border: "#e4e4e7",
-  borderLight: "#ececef",
-  textPrimary: "#18181b",
-  textSecondary: "#52525b",
-  textMuted: "#6b6b74",
+  bgPrimary: rams.light.bg,
+  bgSecondary: rams.light.sf,
+  bgTertiary: rams.light.plate,
+  bgCard: rams.light.sf,
+  bgHover: rams.light.plate,
+  border: rams.light.rule,
+  borderLight: rams.light.rule2,
+  textPrimary: rams.light.ink,
+  textSecondary: rams.light.ink2,
+  textMuted: rams.light.ink3,
   accentBlue: "#0969da",
   accentGreen: "#1a7f37",
   accentRed: "#cf222e",
-  accentYellow: "#9a6700",
+  accentYellow: rams.light.acc,
   accentPurple: "#8250df",
-  accentOrange: "#bc4c00",
+  accentOrange: rams.light.acc,
 } as const;
 
 export const colorTokens = darkColorTokens;
 
 export const darkBadgeTokens = {
-  successBg: "rgba(66, 168, 95, 0.15)",
-  successFg: "#42a85f",
-  warningBg: "rgba(226, 179, 64, 0.15)",
-  warningFg: "#e2b340",
-  dangerBg: "rgba(248, 113, 113, 0.15)",
-  dangerFg: "#f87171",
-  infoBg: "rgba(96, 165, 250, 0.15)",
-  infoFg: "#60a5fa",
+  successBg: "rgba(99, 196, 132, 0.15)",
+  successFg: "#63c484",
+  warningBg: "rgba(255, 205, 90, 0.15)",
+  warningFg: rams.dark.acc,
+  dangerBg: "rgba(255, 146, 146, 0.15)",
+  dangerFg: "#ff9292",
+  infoBg: "rgba(118, 185, 255, 0.15)",
+  infoFg: "#76b9ff",
   neutralBg: "rgba(161, 161, 170, 0.15)",
   neutralFg: "#a1a1aa",
 } as const;
 
 export const lightBadgeTokens = {
-  successBg: "rgba(27, 114, 47, 0.12)",
-  successFg: "#1b722f",
-  warningBg: "rgba(127, 95, 0, 0.12)",
-  warningFg: "#7f5f00",
-  dangerBg: "rgba(184, 29, 44, 0.12)",
-  dangerFg: "#b81d2c",
-  infoBg: "rgba(16, 110, 125, 0.12)",
-  infoFg: "#106e7d",
+  successBg: "rgba(18, 96, 42, 0.12)",
+  successFg: "#12602a",
+  warningBg: "rgba(128, 80, 0, 0.12)",
+  warningFg: rams.light.acc,
+  dangerBg: "rgba(161, 25, 41, 0.12)",
+  dangerFg: "#a11929",
+  infoBg: "rgba(6, 94, 106, 0.12)",
+  infoFg: "#065e6a",
   neutralBg: "rgba(82, 82, 91, 0.12)",
   neutralFg: "#52525b",
 } as const;
@@ -287,19 +289,19 @@ export function toCssVariables(theme: "dark" | "light" = "dark"): string {
 // ---- Semantic status tokens (D5 / issue #724) --------------------------------
 
 export const statusTokens = {
-  healthy:  { bg: "rgba(66, 168, 95, 0.15)",   fg: "#42a85f" },
-  warning:  { bg: "rgba(226, 179, 64, 0.15)",  fg: "#e2b340" },
-  critical: { bg: "rgba(248, 113, 113, 0.15)", fg: "#f87171" },
+  healthy:  { bg: darkBadgeTokens.successBg, fg: darkBadgeTokens.successFg },
+  warning:  { bg: darkBadgeTokens.warningBg, fg: darkBadgeTokens.warningFg },
+  critical: { bg: darkBadgeTokens.dangerBg, fg: darkBadgeTokens.dangerFg },
   unknown:  { bg: "rgba(161, 161, 170, 0.15)", fg: "#a1a1aa" },
-  info:     { bg: "rgba(96, 165, 250, 0.15)",  fg: "#60a5fa" },
+  info:     { bg: darkBadgeTokens.infoBg, fg: darkBadgeTokens.infoFg },
 } as const;
 
 export type StatusVariant = keyof typeof statusTokens;
 
 export const radii = {
-  sm:   "6px",
-  md:   "10px",
-  lg:   "14px",
+  sm:   "4px",
+  md:   "4px",
+  lg:   "4px",
   pill: "9999px",
 } as const;
 
