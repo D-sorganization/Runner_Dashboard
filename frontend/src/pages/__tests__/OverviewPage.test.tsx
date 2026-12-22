@@ -313,6 +313,61 @@ describe("OverviewPage", () => {
     }
   });
 
+  it("ignores callbacks from a superseded refresh (#5216)", async () => {
+    let rejectAudit!: (reason: Error) => void;
+    const oldAudit = new Promise<Response>((_resolve, reject) => {
+      rejectAudit = reject;
+    });
+    let runnersCalls = 0;
+    let auditCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/runners" && ++runnersCalls === 1) {
+        return Promise.reject(new Error("boom"));
+      }
+      if (url === "/api/runner-routing-audit" && ++auditCalls === 1) return oldAudit;
+      return Promise.resolve(jsonResponse(endpointPayload(url)));
+    });
+
+    renderOverview();
+    fireEvent.click(await screen.findByRole("button", { name: "Retry Check" }));
+    await waitFor(() =>
+      expect(screen.queryByText(/Fleet status unknown/)).not.toBeInTheDocument(),
+    );
+
+    await act(async () => rejectAudit(new Error("late audit failure")));
+    expect(screen.queryByText(/Fleet status unknown/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/late audit failure/)).not.toBeInTheDocument();
+  });
+
+  it("keeps a known failure until that source answers again (#5216)", async () => {
+    let runnersCalls = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/fleet/control/all-up") {
+        return Promise.resolve(jsonResponse({ ok: true }));
+      }
+      if (url === "/api/runners") {
+        runnersCalls += 1;
+        if (runnersCalls === 2) return Promise.reject(new Error("boom"));
+        if (runnersCalls > 2) return new Promise<Response>(() => {});
+      }
+      return Promise.resolve(jsonResponse(endpointPayload(url)));
+    });
+
+    renderOverview();
+    const startAll = screen.getByRole("button", { name: /Start All/ });
+    await waitFor(() => expect(startAll).not.toBeDisabled());
+    fireEvent.click(startAll);
+    fireEvent.click(await screen.findByRole("button", { name: "Retry Check" }));
+    await waitFor(() => expect(runnersCalls).toBe(3));
+
+    expect(screen.getByText(/Fleet status unknown — \/api\/runners: boom/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Retry Check" })).toBeInTheDocument();
+    expect(screen.queryByText("Fleet Operational")).not.toBeInTheDocument();
+    expect(screen.queryByText("Fleet Degraded")).not.toBeInTheDocument();
+  });
+
   it("opens Maintenance action modal with dry-run on 'Take offline', executes upon approval, and verifies (SC-E6)", async () => {
     const fetchMock = mockOverviewFetch();
 

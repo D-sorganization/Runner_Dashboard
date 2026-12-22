@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- OverviewPage adapts heterogeneous fleet payloads into typed sections. */
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   FleetStatusBanner,
@@ -189,14 +189,30 @@ export function OverviewPage(): React.ReactElement {
   const [error, setError] = useState<string | null>(null);
   const [runnersLoaded, setRunnersLoaded] = useState(false);
   const [nodesLoaded, setNodesLoaded] = useState(false);
-  const [failedSources, setFailedSources] = useState<string[]>([]);
+  // Failures are keyed by source and survive a refresh until that source answers.
+  const [sourceFailures, setSourceFailures] = useState<
+    Partial<Record<OverviewSourceKey, string>>
+  >({});
+  const refreshGeneration = useRef(0);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
   const [isStale, setIsStale] = useState(false);
 
   // Independent error states per section (SC-G2 failure mode isolation)
-  const [machinesError, setMachinesError] = useState<string | null>(null);
-  const [runnersError, setRunnersError] = useState<string | null>(null);
-  const [auditError, setAuditError] = useState<string | null>(null);
+  const [auditActionError, setAuditActionError] = useState<string | null>(null);
+  const failedSources = useMemo(() => Object.values(sourceFailures), [sourceFailures]);
+  const bannerError = failedSources.length > 0 ? failedSources.join("; ") : error;
+  const machinesError = sourceFailures.machinesData ?? null;
+  const runnersError = sourceFailures.runners ?? null;
+  const auditError = sourceFailures.runnerAudit ?? auditActionError;
+
+  const clearSourceFailure = useCallback((key: OverviewSourceKey) => {
+    setSourceFailures((prev) => {
+      if (!(key in prev)) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  }, []);
 
   const {
     events,
@@ -227,19 +243,20 @@ export function OverviewPage(): React.ReactElement {
 
   const refresh = useCallback((signal?: AbortSignal) => {
     setError(null);
-    setFailedSources([]);
-    setMachinesError(null);
-    setRunnersError(null);
-    setAuditError(null);
+    setAuditActionError(null);
     setPendingSources(OVERVIEW_ENDPOINTS.map((ep) => ep.key));
 
-    const failures: string[] = [];
+    // A newer refresh owns the page: callbacks from an older one are ignored.
+    const generation = ++refreshGeneration.current;
+    const isSuperseded = () =>
+      Boolean(signal?.aborted) || generation !== refreshGeneration.current;
     const coreLoaded = { runners: false, machines: false };
 
     OVERVIEW_ENDPOINTS.forEach((ep) => {
       getJson(ep.url, signal)
         .then((data) => {
-          if (signal?.aborted) return;
+          if (isSuperseded()) return;
+          clearSourceFailure(ep.key);
           if (ep.key === "github") {
             setGithubStatus(normalizeObjectPayload(data));
           } else {
@@ -261,25 +278,18 @@ export function OverviewPage(): React.ReactElement {
           }
         })
         .catch((err: unknown) => {
-          if (signal?.aborted) return;
+          if (isSuperseded()) return;
           if (err instanceof DOMException && err.name === "AbortError") return;
           const errMsg = err instanceof Error ? err.message : String(err);
           const formatted = errMsg.includes(ep.url) ? errMsg : `${ep.url}: ${errMsg}`;
-          failures.push(formatted);
-          setFailedSources(failures.slice());
-          setError(failures.join("; "));
-
-          // Per-section error classification
-          if (ep.key === "machinesData") setMachinesError(formatted);
-          if (ep.key === "runners") setRunnersError(formatted);
-          if (ep.key === "runnerAudit") setAuditError(formatted);
+          setSourceFailures((prev) => ({ ...prev, [ep.key]: formatted }));
         })
         .finally(() => {
-          if (signal?.aborted) return;
+          if (isSuperseded()) return;
           setPendingSources((prev) => prev.filter((key) => key !== ep.key));
         });
     });
-  }, []);
+  }, [clearSourceFailure]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -329,17 +339,18 @@ export function OverviewPage(): React.ReactElement {
                 ...prev,
                 runnerAudit: normalizeObjectPayload(data),
               }));
-              setAuditError(null);
+              setAuditActionError(null);
+              clearSourceFailure("runnerAudit");
             })
             .catch((e: unknown) => {
-              setAuditError(e instanceof Error ? e.message : "Failed to refresh audit");
+              setAuditActionError(e instanceof Error ? e.message : "Failed to refresh audit");
             });
         }, 1500);
       })
       .catch((e: unknown) => {
-        setAuditError(e instanceof Error ? e.message : "Failed to trigger audit refresh");
+        setAuditActionError(e instanceof Error ? e.message : "Failed to trigger audit refresh");
       });
-  }, []);
+  }, [clearSourceFailure]);
 
   const [modalState, setModalState] = useState<{
     isOpen: boolean;
@@ -389,13 +400,13 @@ export function OverviewPage(): React.ReactElement {
       buildOverviewAlerts(
         state,
         githubStatus,
-        error,
+        bannerError,
         failedSources,
         isStale,
         runnersLoaded,
         nodesLoaded,
       ),
-    [state, githubStatus, error, failedSources, isStale, runnersLoaded, nodesLoaded],
+    [state, githubStatus, bannerError, failedSources, isStale, runnersLoaded, nodesLoaded],
   );
 
   const sourcePending = (key: OverviewSourceKey): boolean => pendingSources.includes(key);
@@ -409,7 +420,7 @@ export function OverviewPage(): React.ReactElement {
         nodesLoaded={nodesLoaded}
         failedSources={failedSources}
         isStale={isStale}
-        error={error}
+        error={bannerError}
         runners={state.runners}
         stats={state.stats}
         driftInfo={state.driftInfo}
