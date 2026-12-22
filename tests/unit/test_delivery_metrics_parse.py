@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from delivery_metrics.config import delivery_metrics_enabled
 from delivery_metrics.parse import parse_check_runs, parse_pr_snapshot
 
