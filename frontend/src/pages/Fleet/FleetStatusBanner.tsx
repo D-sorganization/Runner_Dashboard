@@ -151,7 +151,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
         }}
       >
         <div>
-          <div style={{ fontSize: 11, color: "var(--text-muted, #8b949e)", textTransform: "uppercase", fontWeight: 600 }}>
+          <div style={{ fontSize: 11, color: "var(--text-secondary, #c9d1d9)", textTransform: "uppercase", fontWeight: 600 }}>
             Online
           </div>
           <div style={{ fontSize: 20, fontWeight: 700, color: "var(--accent-green, #3fb950)" }}>
@@ -159,7 +159,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           </div>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: "var(--text-muted, #8b949e)", textTransform: "uppercase", fontWeight: 600 }}>
+          <div style={{ fontSize: 11, color: "var(--text-secondary, #c9d1d9)", textTransform: "uppercase", fontWeight: 600 }}>
             Busy
           </div>
           <div style={{ fontSize: 20, fontWeight: 700, color: "var(--accent-blue, #58a6ff)" }}>
@@ -167,7 +167,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           </div>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: "var(--text-muted, #8b949e)", textTransform: "uppercase", fontWeight: 600 }}>
+          <div style={{ fontSize: 11, color: "var(--text-secondary, #c9d1d9)", textTransform: "uppercase", fontWeight: 600 }}>
             Offline
           </div>
           <div style={{ fontSize: 20, fontWeight: 700, color: offlineCount > 0 ? "var(--accent-red, #f85149)" : "var(--text-secondary, #c9d1d9)" }}>
@@ -175,7 +175,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           </div>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: "var(--text-muted, #8b949e)", textTransform: "uppercase", fontWeight: 600 }}>
+          <div style={{ fontSize: 11, color: "var(--text-secondary, #c9d1d9)", textTransform: "uppercase", fontWeight: 600 }}>
             Queued
           </div>
           <div style={{ fontSize: 20, fontWeight: 700, color: "var(--text-primary, #c9d1d9)" }}>
@@ -183,7 +183,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           </div>
         </div>
         <div>
-          <div style={{ fontSize: 11, color: "var(--text-muted, #8b949e)", textTransform: "uppercase", fontWeight: 600 }}>
+          <div style={{ fontSize: 11, color: "var(--text-secondary, #c9d1d9)", textTransform: "uppercase", fontWeight: 600 }}>
             Success Rate
           </div>
           <div style={{ fontSize: 20, fontWeight: 700, color: "var(--text-primary, #c9d1d9)" }}>
@@ -203,17 +203,17 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
           fontSize: 12,
         }}
       >
-        <span style={{ color: "var(--text-muted, #8b949e)", fontWeight: 500 }}>Jump to:</span>
-        <a href="#machines" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <span style={{ color: "var(--text-secondary, #c9d1d9)", fontWeight: 500 }}>Jump to:</span>
+        <a href="#machines" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Machines
         </a>
-        <a href="#runners" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#runners" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Runners
         </a>
-        <a href="#alerts" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#alerts" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Alerts & Audit
         </a>
-        <a href="#events" style={{ color: "var(--accent-blue, #58a6ff)", textDecoration: "none", fontWeight: 500 }}>
+        <a href="#events" style={{ color: "var(--text-primary, #c9d1d9)", textDecoration: "underline", fontWeight: 500 }}>
           Event Log
         </a>
       </div>
