@@ -846,6 +846,9 @@ table, .tabular {
 }
 
 .desktop-shell {
+  /* Static default for the bar height DesktopShell.tsx republishes here once
+     measured, so the Barb drawer clears a wrapped bar (#5215). */
+  --desktop-topbar-height: 52px;
   display: flex;
   height: 100vh;
   min-height: 0;

@@ -7,6 +7,7 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const css = readFileSync(path.join(__dirname, "../../index.css"), "utf8");
+const barbCss = readFileSync(path.join(__dirname, "../BarbSidebar.css"), "utf8");
 
 function rule(selector: string): string {
   const start = css.indexOf(`${selector} {`);
@@ -46,5 +47,18 @@ describe("identity banner wraps inside the top bar (#5215)", () => {
     const hint = rule(".shell-session-identity__hint");
     expect(hint).toMatch(/white-space:\s*normal/);
     expect(hint).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+});
+
+describe("Ask Barb drawer clears the measured top bar (#5215)", () => {
+  it("declares a static default for the published top bar height", () => {
+    // DesktopShell.tsx republishes the measured height on this same element; the
+    // declared default keeps the var resolvable before layout and in jsdom.
+    expect(rule(".desktop-shell")).toMatch(/--desktop-topbar-height:\s*52px/);
+  });
+
+  it("offsets the drawer by the published height instead of a fixed inset", () => {
+    expect(barbCss).toMatch(/inset:\s*var\(--desktop-topbar-height\)/);
+    expect(barbCss).not.toMatch(/inset:\s*52px/);
   });
 });
