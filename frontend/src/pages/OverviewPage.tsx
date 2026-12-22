@@ -253,7 +253,9 @@ export function OverviewPage(): React.ReactElement {
             setNodesLoaded(true);
             coreLoaded.machines = true;
           }
-          if (coreLoaded.runners && coreLoaded.machines) {
+          // Only a core sample refreshes freshness; a late diagnostic must not.
+          const isCoreSource = ep.key === "runners" || ep.key === "machinesData";
+          if (isCoreSource && coreLoaded.runners && coreLoaded.machines) {
             setLastSuccessAt(Date.now());
             setIsStale(false);
           }

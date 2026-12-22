@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -283,6 +284,33 @@ describe("OverviewPage", () => {
     // When the delayed diagnostic lands, that panel shows its last-sample time.
     releaseAudit(jsonResponse({ violations: [], last_checked: "2026-12-21T10:05:00Z" }));
     expect(await screen.findByText(/Last checked:/)).toBeInTheDocument();
+  });
+
+  it("keeps stale core data stale when a late diagnostic answers (#5216)", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      let releaseAudit!: (value: Response) => void;
+      const auditStalled = new Promise<Response>((resolve) => {
+        releaseAudit = resolve;
+      });
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url = String(input);
+        if (url === "/api/runner-routing-audit") return auditStalled;
+        return Promise.resolve(jsonResponse(endpointPayload(url)));
+      });
+
+      renderOverview();
+      await screen.findByRole("button", { name: "expand node-a telemetry" });
+
+      await act(() => vi.advanceTimersByTimeAsync(90_000));
+      expect(screen.getByText("Fleet Stale")).toBeInTheDocument();
+
+      releaseAudit(jsonResponse({ violations: [], last_checked: "2026-12-21T10:05:00Z" }));
+      expect(await screen.findByText(/Last checked:/)).toBeInTheDocument();
+      expect(screen.getByText("Fleet Stale")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("opens Maintenance action modal with dry-run on 'Take offline', executes upon approval, and verifies (SC-E6)", async () => {
