@@ -65,6 +65,21 @@ export interface RunDetail {
   elapsed: string;
 }
 
+export function runKey(item: RunDetail): string {
+  return `${item.repo.toLowerCase()}/${item.run.id}`;
+}
+
+/** Live rows precede stale candidates. Filter first so Stale keeps its safety metadata. */
+export function visibleRuns(rows: RunDetail[], filter: FilterValue): RunDetail[] {
+  const unique = new Map<string, RunDetail>();
+  for (const row of rows) {
+    if (filter !== "all" && row.status !== filter) continue;
+    const key = runKey(row);
+    if (!unique.has(key)) unique.set(key, row);
+  }
+  return [...unique.values()];
+}
+
 export const FILTER_OPTIONS = [
   { label: "All", value: "all" },
   { label: "Running", value: "running" },
