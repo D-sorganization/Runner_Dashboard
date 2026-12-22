@@ -14,23 +14,6 @@ function rule(selector: string): string {
   return css.slice(start, css.indexOf("}", start));
 }
 
-function mediaRule(query: string, selector: string): string {
-  const mediaStart = css.indexOf(`@media ${query} {`);
-  expect(mediaStart, `@media ${query} exists`).toBeGreaterThanOrEqual(0);
-  const open = css.indexOf("{", mediaStart);
-  let depth = 1;
-  let close = open + 1;
-  while (depth > 0 && close < css.length) {
-    if (css[close] === "{") depth += 1;
-    else if (css[close] === "}") depth -= 1;
-    close += 1;
-  }
-  const body = css.slice(open + 1, close - 1);
-  const selectorStart = body.indexOf(`${selector} {`);
-  expect(selectorStart, `${selector} override exists in ${query}`).toBeGreaterThanOrEqual(0);
-  return body.slice(selectorStart, body.indexOf("}", selectorStart));
-}
-
 describe("desktop top bar (#1713)", () => {
   it("lets the actions shrink and wrap instead of overflowing", () => {
     const actions = rule(".desktop-shell__actions");
@@ -43,10 +26,25 @@ describe("desktop top bar (#1713)", () => {
     expect(rule(".desktop-shell__topbar")).toMatch(/min-width:\s*0/);
   });
 
-  it("lets a wrapped tablet action row expand the top bar vertically", () => {
-    const tabletHeader = mediaRule("(min-width: 901px) and (max-width: 1100px)", ".desktop-shell__topbar");
-    expect(tabletHeader).toMatch(/height:\s*auto/);
-    expect(tabletHeader).toMatch(/min-height:\s*52px/);
-    expect(tabletHeader).toMatch(/flex:\s*0 0 auto/);
+  it("lets a wrapped action row expand the top bar vertically at every desktop width", () => {
+    const topbar = rule(".desktop-shell__topbar");
+    expect(topbar).toMatch(/height:\s*auto/);
+    expect(topbar).toMatch(/min-height:\s*52px/);
+    expect(topbar).toMatch(/flex:\s*0 0 auto/);
+  });
+});
+
+describe("identity banner wraps inside the top bar (#5215)", () => {
+  it("wraps the display name instead of clipping it with an ellipsis", () => {
+    const user = rule(".shell-session-identity__user");
+    expect(user).not.toMatch(/white-space:\s*nowrap/);
+    expect(user).not.toMatch(/text-overflow:\s*ellipsis/);
+    expect(user).toMatch(/overflow-wrap:\s*anywhere/);
+  });
+
+  it("lets the hint paragraph wrap rather than overflow the banner box", () => {
+    const hint = rule(".shell-session-identity__hint");
+    expect(hint).toMatch(/white-space:\s*normal/);
+    expect(hint).toMatch(/overflow-wrap:\s*anywhere/);
   });
 });

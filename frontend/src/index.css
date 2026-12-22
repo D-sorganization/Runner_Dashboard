@@ -859,15 +859,17 @@ table, .tabular {
   min-height: 0;
 }
 
+/* Grows past 52px when the actions or the identity banner wrap (#1713, #5215). */
 .desktop-shell__topbar {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 52px;
+  height: auto;
+  min-height: 52px;
   padding: 0 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-primary);
-  flex: 0 0 52px;
+  flex: 0 0 auto;
   min-width: 0;
   box-sizing: border-box;
 }
@@ -972,15 +974,6 @@ table, .tabular {
   margin-left: auto;
 }
 
-/* Wrapped utility actions need room to grow without escaping the fixed desktop header. */
-@media (min-width: 901px) and (max-width: 1100px) {
-  .desktop-shell__topbar {
-    height: auto;
-    min-height: 52px;
-    flex: 0 0 auto;
-  }
-}
-
 .desktop-shell__main {
   flex: 1;
   min-width: 0;
@@ -1012,9 +1005,9 @@ table, .tabular {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: right;
   max-width: 100%;
 }
 .shell-session-identity__hint {
@@ -1022,6 +1015,8 @@ table, .tabular {
   font-size: 11px;
   color: var(--text-secondary);
   text-align: right;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shell-action {
