@@ -70,6 +70,26 @@ describe("FleetStatusBanner", () => {
     expect(screen.getByText("All systems nominal")).toBeInTheDocument();
   });
 
+  it("shows KPI values, not bare dashes, when the fleet loaded but another source is still pending (#5216)", () => {
+    render(
+      <FleetStatusBanner
+        loading={true}
+        runnersLoaded={true}
+        nodesLoaded={true}
+        failedSources={[]}
+        isStale={false}
+        error={null}
+        runners={[{ id: 1, name: "r-1", status: "online", busy: true }]}
+        stats={{ success_rate: 92, queued: 3 }}
+      />,
+    );
+
+    expect(screen.getByText("Fleet Operational")).toBeInTheDocument();
+    expect(screen.getByText("92%")).toBeInTheDocument();
+    expect(screen.getByText("3")).toBeInTheDocument();
+    expect(screen.queryByText("Checking fleet…")).not.toBeInTheDocument();
+  });
+
   it("renders section jump links", () => {
     render(
       <FleetStatusBanner

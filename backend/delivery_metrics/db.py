@@ -59,6 +59,14 @@ CREATE TABLE IF NOT EXISTS dm_repo_sync (
     last_sync_at           TEXT NOT NULL,
     last_pull_updated_at   TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dm_hourly (
+    repo_full              TEXT NOT NULL,
+    hour_start             TEXT NOT NULL,
+    merges                 INTEGER NOT NULL,
+    median_cycle_seconds   REAL NOT NULL,
+    PRIMARY KEY (repo_full, hour_start)
+);
 """
 
 
@@ -93,12 +101,15 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
         raise
 
 
-def _iso(dt: datetime | None) -> str | None:
-    if dt is None:
-        return None
+def iso_utc(dt: datetime) -> str:
+    """Stored timestamp text; a naive ``dt`` is taken as UTC."""
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=UTC)
     return dt.isoformat().replace("+00:00", "Z")
+
+
+def _iso(dt: datetime | None) -> str | None:
+    return None if dt is None else iso_utc(dt)
 
 
 def upsert_pull(conn: sqlite3.Connection, pr: PrSnapshot, *, synced_at: datetime) -> bool:

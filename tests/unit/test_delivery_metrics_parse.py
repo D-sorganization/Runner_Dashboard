@@ -6,7 +6,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from delivery_metrics.config import delivery_metrics_enabled
 from delivery_metrics.parse import parse_check_runs, parse_pr_snapshot
 
@@ -37,6 +36,6 @@ def test_parse_check_runs_from_recorded_payload() -> None:
     assert lint.app_slug == "github-actions"
 
 
-def test_delivery_metrics_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DASHBOARD_ENABLE_DELIVERY_METRICS", raising=False)
+def test_delivery_metrics_disabled_by_explicit_opt_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DASHBOARD_ENABLE_DELIVERY_METRICS", "false")
     assert delivery_metrics_enabled() is False

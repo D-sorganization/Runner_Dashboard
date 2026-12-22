@@ -145,6 +145,20 @@ session (for example Cursor cloud agents) in the in-memory hub registry. Session
 register sessions whose id starts with `<agent>-` (same impersonation rules as presence). Returns
 `{ok, session, generated_at}` where `session` includes computed `expires`.
 
+### `GET /api/coordination/host-lanes`
+
+Read-only Fleet Home rows (#5217): `{hosts, unattributed, prs_available, warnings, generated_at}`.
+
+- `hosts[]` is `{host, online, stale, _sampled_at, sample_label, repos}`; `repos[]` is `{repo, lanes, prs}` and
+  each lane lists its open `prs`. A lane links to a PR in the same repo by branch, by issue, or by the PR or
+  issue number in its `target`.
+- `unattributed.repos` is always present. It holds lanes whose machine is missing or matches no host, and open
+  PRs that no live lane links to. Hub sessions are in memory, so after a hub restart that work shows here.
+- An offline host keeps the last `_sampled_at` this hub saw. `sample_label` is ready to display and reads
+  `No sample since hub start` when there is none.
+- Each source is bounded and fails alone: `warnings` names it and the other rows still render.
+  `prs_available: false` means PR links are unknown, not that there are none.
+
 ### `GET /api/coordination/inbox?session=&repo=`
 
 `{available, complete, messages, conflicts, warnings, generated_at}` for `session` (`repo` defaults to

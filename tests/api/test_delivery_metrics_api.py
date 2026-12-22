@@ -80,7 +80,7 @@ def app(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, wall_clock: datetime) -
 
 
 def test_summary_404_when_flag_off(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.delenv("DASHBOARD_ENABLE_DELIVERY_METRICS", raising=False)
+    monkeypatch.setenv("DASHBOARD_ENABLE_DELIVERY_METRICS", "false")
     client = TestClient(app)
     assert client.get("/api/v1/metrics/summary", headers=_XHR).status_code == 404
 

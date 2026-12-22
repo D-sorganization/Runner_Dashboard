@@ -116,3 +116,18 @@ def list_sessions(repo: str | None = None) -> list[dict[str, Any]]:
         wanted = repo.casefold()
         rows = [r for r in rows if str(r.get("repo") or "").casefold() == wanted]
     return rows
+
+
+def with_hub_machines(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Copy ``rows``, filling a missing ``machine`` or ``target`` from the hub registration.
+
+    Board presence carries no machine, and it replaces the hub row of the same session
+    in the merged session list, so the host has to be joined back by session id (#5217).
+    """
+    registered = {row["session"]: row for row in list_sessions()}
+    out: list[dict[str, Any]] = []
+    for row in rows:
+        hub = registered.get(str(row.get("session") or ""), {})
+        fill = {key: hub[key] for key in ("machine", "target") if hub.get(key) and not row.get(key)}
+        out.append({**row, **fill})
+    return out

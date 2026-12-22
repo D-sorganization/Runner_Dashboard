@@ -3104,11 +3104,12 @@ async def _startup_background() -> None:
 
     start_weekly_usage_report_loop(get_session_telemetry_store())
 
-    from delivery_metrics.adapters.github import GhClientDeliveryCollector  # noqa: PLC0415
-    from delivery_metrics.config import delivery_metrics_repos  # noqa: PLC0415
-    from delivery_metrics.sync import start_delivery_metrics_sync_loop  # noqa: PLC0415
+    if MACHINE_ROLE == "hub":  # one fleet-wide collector; every node syncing would multiply GitHub calls (#5218)
+        from delivery_metrics.adapters.github import GhClientDeliveryCollector  # noqa: PLC0415
+        from delivery_metrics.config import delivery_metrics_repos  # noqa: PLC0415
+        from delivery_metrics.sync import start_delivery_metrics_sync_loop  # noqa: PLC0415
 
-    start_delivery_metrics_sync_loop(GhClientDeliveryCollector, delivery_metrics_repos())
+        start_delivery_metrics_sync_loop(GhClientDeliveryCollector, delivery_metrics_repos)
 
     from library.ingest import start_library_ingest_loop  # noqa: PLC0415
 
@@ -3163,6 +3164,12 @@ async def _startup_background() -> None:
         )
 
         asyncio.create_task(periodic_provider_marker_restore_loop(node=HOSTNAME))
+        asyncio.create_task(_fleet_router.host_history_loop())
+
+        from coordination.overload import merge_queue_depth_loop  # noqa: PLC0415
+        from staff.review_arm.policy import DEFAULT_REPOS  # noqa: PLC0415
+
+        asyncio.create_task(merge_queue_depth_loop([f"{ORG}/{name}" for name in DEFAULT_REPOS]))  # #5219
 
     # Inject org into the audit router so it can query GitHub (issue #298)
     _runner_audit_router.set_org(ORG)

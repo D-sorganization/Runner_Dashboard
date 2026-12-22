@@ -135,3 +135,62 @@ def test_real_paths_survive_beside_prose_slash_pairs() -> None:
         "backend/routers/",
         "tests/unit/test_obsidian_ro1_contract_truthfulness.py",
     ]
+
+
+def _rule3_matches(ref_paths: list[str], pr_files: list[str]) -> bool:
+    """Mirrors the guard's comparison (``echo "$PR_FILES" | grep -qF "$path"``)."""
+    return any(path in filename for path in ref_paths for filename in pr_files)
+
+
+def test_quoted_extensionless_path_is_a_repo_path() -> None:
+    """#5210: ``backend/staff/wrappers/gh`` is an extensionless executable, not prose.
+
+    The wrapper has no dot in its last segment, so the file-extension test alone made
+    Rule 3 blind to the one path the issue named and the PR actually changed.
+    """
+    body = (
+        "`backend/staff/wrappers/gh` imports four names from `gh_app_credential`.\n"
+        "The shared install at `~/.claude/fleet-gh/gh_app_credential.py` is older, and\n"
+        "`deploy/fleet-gh/gh_app_credential.py` in Runner_Dashboard is the newer generation."
+    )
+    assert issue_body_repo_paths(body) == ["backend/staff/wrappers/gh"]
+
+
+def test_bare_words_are_never_repo_paths() -> None:
+    assert issue_body_repo_paths("Use `gh` on `main`, not `origin/main`; edit `scripts`.") == []
+
+
+def test_quoted_root_with_single_segment_stays_prose() -> None:
+    assert issue_body_repo_paths("add explicit `tests/gates` for the boundary") == []
+
+
+def test_quoted_route_literal_is_not_a_repo_path() -> None:
+    assert issue_body_repo_paths("`/backend/api/v1/metrics/weekly-summary` returns rollups.") == []
+
+
+def test_rule3_matches_a_pr_touching_the_quoted_wrapper_path() -> None:
+    body = "`backend/staff/wrappers/gh` imports the stale module; `backend/staff/gh_wip_gate_guard.py` stays unchanged."
+    pr_files = [
+        "backend/staff/wrappers/gh",
+        "changes/5210-staff-gh-wrapper-names-fleet-gh-lib-vers.md",
+        "tests/unit/test_staff_gh_wrapper_fleet_gh_version_5210.py",
+    ]
+    assert _rule3_matches(issue_body_repo_paths(body), pr_files)
+
+
+def test_rule3_fails_when_the_issue_only_names_untouched_files() -> None:
+    body = "Fix `backend/routers/activity.py` and `config/agent_principals.yml`."
+    pr_files = [
+        "changes/5210-staff-gh-wrapper-names-fleet-gh-lib-vers.md",
+        "tests/unit/test_staff_gh_wrapper_fleet_gh_version_5210.py",
+    ]
+    assert not _rule3_matches(issue_body_repo_paths(body), pr_files)
+
+
+def test_rule3_fails_on_an_unquoted_extensionless_mention() -> None:
+    """Precision control: only the quoted form counts, so an unquoted mention cannot rescue a PR."""
+    body = (
+        "Refactor backend/staff/wrappers/gh so it fails closed; `backend/staff/gh_wip_gate_guard.py` stays unchanged."
+    )
+    assert issue_body_repo_paths(body) == ["backend/staff/gh_wip_gate_guard.py"]
+    assert not _rule3_matches(issue_body_repo_paths(body), ["backend/staff/wrappers/gh"])
