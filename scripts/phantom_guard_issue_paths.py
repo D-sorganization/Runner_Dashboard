@@ -12,6 +12,11 @@ logic the deploy artifact runs lives in ``shared_scripts/`` and ``scripts/``, an
 while both were invisible Rule 3 told the PR implementing #4804 that it touched
 none of the paths its own issue named. ``config/`` ships the same way (the
 agent principals the backend loads live there), so it is in the vocabulary too.
+An extensionless repository path is a third shape: ``backend/staff/wrappers/gh``
+is an executable with no dot in its last segment, so the extension test alone made
+Rule 3 blind to the very file the PR closing #5210 changed. Such a token counts only
+as a whole inline-code span deep enough to be a path, which keeps prose and URL
+route literals out.
 """
 
 from __future__ import annotations
@@ -24,10 +29,20 @@ _REPO_PATH = re.compile(
 )
 _FILE_EXTENSION = re.compile(r"\.[A-Za-z0-9]+$")
 _PATH_CHAR = re.compile(r"[A-Za-z0-9_./-]")
+_INLINE_CODE = re.compile(r"`([^`\n]+)`")
+
+#: Separators an extensionless token needs inside backticks to be a path, not prose:
+#: the prose pair ``tests/gates`` has one, ``backend/staff/wrappers/gh`` has three.
+_MIN_EXTENSIONLESS_DEPTH = 2
 
 
 def _strip_trailing_punctuation(path: str) -> str:
     return path.rstrip(".,;)`")
+
+
+def _inline_code_spans(body: str) -> set[str]:
+    """Exact contents of inline-code runs: the author's own claim that a token is a path."""
+    return {match.group(1) for match in _INLINE_CODE.finditer(body)}
 
 
 def _is_inside_longer_path(body: str, start: int) -> bool:
@@ -40,19 +55,28 @@ def _is_inside_longer_path(body: str, start: int) -> bool:
     return start > 0 and bool(_PATH_CHAR.match(body[start - 1]))
 
 
-def _is_path_like(token: str) -> bool:
-    """True for file references (extension) and explicit directory references (trailing slash)."""
-    return token.endswith("/") or bool(_FILE_EXTENSION.search(token))
+def _is_path_like(token: str, *, quoted: bool) -> bool:
+    """True for file references, explicit directories, and quoted nested extensionless paths.
+
+    ``quoted`` is exact span alignment, so a route literal such as
+    ``/backend/api/v1/metrics`` never equals its backticked span and stays a URL.
+    """
+    if token.endswith("/") or _FILE_EXTENSION.search(token):
+        return True
+    return quoted and token.count("/") >= _MIN_EXTENSIONLESS_DEPTH
 
 
 def issue_body_repo_paths(body: str) -> list[str]:
     """Sorted unique repo-relative paths mentioned in ``body``."""
-    cleaned = {
-        _strip_trailing_punctuation(match.group())
-        for match in _REPO_PATH.finditer(body)
-        if not _is_inside_longer_path(body, match.start())
-    }
-    return sorted(p for p in cleaned if _is_path_like(p))
+    quoted = _inline_code_spans(body)
+    cleaned: set[str] = set()
+    for match in _REPO_PATH.finditer(body):
+        if _is_inside_longer_path(body, match.start()):
+            continue
+        token = _strip_trailing_punctuation(match.group())
+        if _is_path_like(token, quoted=match.group() in quoted):
+            cleaned.add(token)
+    return sorted(cleaned)
 
 
 def main() -> None:
