@@ -92,6 +92,21 @@ describe("StatsTab", () => {
     );
   });
 
+  it("omits missing values from the mean and moves focus into a loaded trend", async () => {
+    const point = { t: "2026-01-09", p50_duration: 90, p95_duration: 120 };
+    routeFetch([
+      ["/api/stats/workflows/timeseries", { series: [point] }],
+      ["/api/stats/workflows", { rows: [...ROWS.rows, { ...ROWS.rows[0], workflow_name: "Other", p50_duration: null }] }],
+    ]);
+    render(<StatsTab />);
+    const trend = (await screen.findAllByText("Trend"))[0];
+    expect(screen.getByText("Mean P50 duration").parentElement).toHaveTextContent("1.5m");
+    fireEvent.click(trend);
+    expect(await screen.findByRole("slider")).toHaveFocus();
+    fireEvent.click(screen.getByText("Close"));
+    expect(trend).toHaveFocus();
+  });
+
   it("opens a trend panel when Trend is clicked", async () => {
     routeFetch([
       ["/api/stats/workflows/timeseries", { series: [] }],

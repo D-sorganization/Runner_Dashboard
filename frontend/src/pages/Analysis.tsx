@@ -22,6 +22,7 @@ import { SubTabs } from "../components/SubTabs";
 import { apiRequest, legacyFetch } from "../lib/api";
 import { isAnalysisTabKey } from "../lib/analysisTabs";
 import { HistoryTab } from "./History";
+import { DurationChart, type TimeseriesPoint } from "./DurationChart";
 import { ChartGlyph } from "./decompIcons";
 
 // Lazy: the Delivery sub-tab is one of five mutually-exclusive panels below,
@@ -58,20 +59,15 @@ interface StatsData {
   window_days?: number;
 }
 
-interface TimeseriesPoint {
-  t: string;
-  p50_duration: number | null;
-  p95_duration: number | null;
-}
-
 // ════════════════════════ STATS TAB (workflow durations) ════════════════════
 
 export function StatsTab(): React.ReactElement {
   const [data, setData] = useState<StatsData>({ rows: [], window_days: 14 });
   const [loading, setLoading] = useState(false);
-  const [timeseries, setTimeseries] = useState<{ series: TimeseriesPoint[] }>({ series: [] });
+  const [timeseries, setTimeseries] = useState<{ series: TimeseriesPoint[] } | null>({ series: [] });
   const [groupBy, setGroupBy] = useState("workflow");
   const [days, setDays] = useState(14);
+  const opener = React.useRef<HTMLButtonElement | null>(null);
   const [selected, setSelected] = useState<StatsRow | null>(null);
 
   function refresh(): void {
@@ -87,13 +83,13 @@ export function StatsTab(): React.ReactElement {
         setLoading(false);
       });
   }
-  function refreshTimeseries(row: StatsRow | null): void {
-    if (!row) {
-      setTimeseries({ series: [] });
-      return;
-    }
+  useEffect(() => {
+    const row = selected;
+    let current = true;
+    setTimeseries({ series: [] });
+    if (!row) return;
     const tsParamObj: Record<string, string> = {
-      days: String(Math.max(days, 30)),
+      days: String(days),
       bucket_hours: "24",
     };
     if (groupBy === "workflow") {
@@ -103,11 +99,11 @@ export function StatsTab(): React.ReactElement {
       tsParamObj.repo = row.repo;
     }
     legacyFetch("/api/stats/workflows/timeseries?" + new URLSearchParams(tsParamObj))
-      .then((r) => r.json())
-      .then((d) => {
-        setTimeseries(d || { series: [] });
-      });
-  }
+      .then(r => r.ok ? r.json() : null)
+      .then(d => { if (current) setTimeseries(Array.isArray(d?.series) ? d : null); })
+      .catch(() => { if (current) setTimeseries(null); });
+    return () => { current = false; };
+  }, [selected, days, groupBy]);
   function collectNow(): void {
     setLoading(true);
     apiRequest<unknown>("/api/stats/workflows/collect", { method: "POST" })
@@ -122,68 +118,14 @@ export function StatsTab(): React.ReactElement {
     refresh();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days, groupBy]);
-  useEffect(() => {
-    refreshTimeseries(selected);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected]);
 
   const rows = data.rows || [];
   const totalRuns = rows.reduce((a, r) => a + (r.count || 0), 0);
-  const avgP50 = rows.length
-    ? rows.reduce((a, r) => a + (r.p50_duration || 0), 0) / rows.length
-    : 0;
-
-  function drawSparkline(series: TimeseriesPoint[], height: number): React.ReactElement {
-    if (!series || series.length < 2) {
-      return (
-        <div style={{ color: "var(--text-muted)", fontSize: 12, padding: 20, textAlign: "center" }}>
-          Not enough data yet — collector runs every 10 minutes.
-        </div>
-      );
-    }
-    const w = 800;
-    const h0 = height || 180;
-    const maxD = Math.max.apply(null, series.map((s) => s.p95_duration || 0)) || 1;
-    function xy(i: number, v: number | null): [number, number] {
-      return [(i / (series.length - 1)) * w, h0 - ((v || 0) / maxD) * (h0 - 20) - 5];
-    }
-    const p50 = series.map((s, i) => xy(i, s.p50_duration).join(",")).join(" ");
-    const p95 = series.map((s, i) => xy(i, s.p95_duration).join(",")).join(" ");
-    return (
-      <div style={{ position: "relative" }}>
-        <svg
-          viewBox={"0 0 " + w + " " + h0}
-          style={{ width: "100%", height: h0, background: "rgba(63,185,80,0.02)", borderRadius: 8 }}
-        >
-          <polyline points={p95} fill="none" stroke="var(--accent-red)" strokeWidth={2} opacity={0.7} />
-          <polyline points={p50} fill="none" stroke="var(--accent-green)" strokeWidth={2} />
-          {series.map((s, i) => {
-            const c = xy(i, s.p50_duration);
-            return <circle key={i} cx={c[0]} cy={c[1]} r={2} fill="var(--accent-green)" />;
-          })}
-        </svg>
-        <div
-          style={{
-            display: "flex",
-            justifyContent: "space-between",
-            fontSize: 11,
-            color: "var(--text-muted)",
-            marginTop: 4,
-          }}
-        >
-          <span>{series[0].t.slice(0, 10)}</span>
-          <span>
-            <span style={{ color: "var(--accent-green)" }}>p50 </span>
-            <span style={{ color: "var(--accent-red)", marginLeft: 8 }}>p95</span>
-          </span>
-          <span>{series[series.length - 1].t.slice(0, 10)}</span>
-        </div>
-      </div>
-    );
-  }
+  const values = rows.map(r => r.p50_duration).filter((v): v is number => v !== null && Number.isFinite(v));
+  const avgP50 = values.length ? values.reduce((sum, v) => sum + v, 0) / values.length : null;
 
   return (
-    <div>
+    <div className="workflow-stats">
       <div className="stat-row">
         <Stat
           label="Tracked workflows"
@@ -195,10 +137,11 @@ export function StatsTab(): React.ReactElement {
         <Stat label="Auto-refresh" value="on demand" sub="collector polls every 10m" />
       </div>
       <div
-        style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}
+        className="workflow-filters"
       >
-        <label style={{ fontSize: 13, color: "var(--text-secondary)" }}>Group by:</label>
+        <label htmlFor="workflow-group">Group by</label>
         <select
+          id="workflow-group"
           value={groupBy}
           onChange={(e) => {
             setGroupBy(e.target.value);
@@ -215,11 +158,9 @@ export function StatsTab(): React.ReactElement {
           <option value="workflow">Workflow (repo + name)</option>
           <option value="repo">Repository</option>
         </select>
-        <label style={{ fontSize: 13, color: "var(--text-secondary)", marginLeft: 12 }}>
-          Window:
-        </label>
+        <label htmlFor="workflow-window">Window</label>
         <select
-          aria-label="Analysis time window in days"
+          id="workflow-window" aria-label="Analysis time window in days"
           value={days}
           onChange={(e) => {
             setDays(parseInt(e.target.value));
@@ -257,7 +198,7 @@ export function StatsTab(): React.ReactElement {
         </button>
       </div>
       {selected ? (
-        <div className="card" style={{ marginBottom: 12 }}>
+        <div className="workflow-trend">
           <div
             style={{
               display: "flex",
@@ -273,19 +214,20 @@ export function StatsTab(): React.ReactElement {
                   : selected.repo}
               </div>
               <div style={{ fontSize: 12, color: "var(--text-muted)" }}>
-                P50 duration over time — hover the chart for bucketed detail
+                Daily duration · Tap or use arrow keys
               </div>
             </div>
             <button
               className="btn"
               onClick={() => {
                 setSelected(null);
+                opener.current?.focus();
               }}
             >
               Close
             </button>
           </div>
-          {drawSparkline(timeseries.series, 200)}
+          {timeseries ? <DurationChart series={timeseries.series} /> : <p role="alert">Duration data unavailable</p>}
         </div>
       ) : null}
       {loading && rows.length === 0 ? (
@@ -296,7 +238,7 @@ export function StatsTab(): React.ReactElement {
           first pass.
         </div>
       ) : (
-        <div className="card">
+        <div className="workflow-table">
           <table className="run-table" style={{ width: "100%" }}>
             <thead>
               <tr>
@@ -308,7 +250,7 @@ export function StatsTab(): React.ReactElement {
                 <th>P95 dur</th>
                 <th>P50 queued</th>
                 <th>P95 queued</th>
-                <th></th>
+                <th>Inspect</th>
               </tr>
             </thead>
             <tbody>
@@ -316,10 +258,10 @@ export function StatsTab(): React.ReactElement {
                 const isSel =
                   selected && selected.repo === r.repo && selected.workflow_name === r.workflow_name;
                 return (
-                  <tr key={i} style={isSel ? { background: "rgba(88,166,255,0.06)" } : {}}>
-                    <td>{r.repo}</td>
+                  <tr key={i} data-selected={!!isSel}>
+                    <td data-label="Repo">{r.repo}</td>
                     {groupBy === "workflow" ? (
-                      <td
+                      <td data-label="Workflow"
                         style={{
                           maxWidth: 300,
                           overflow: "hidden",
@@ -331,8 +273,8 @@ export function StatsTab(): React.ReactElement {
                         {r.workflow_name}
                       </td>
                     ) : null}
-                    <td>{r.count}</td>
-                    <td
+                    <td data-label="Runs">{r.count}</td>
+                    <td data-label="Success"
                       style={{
                         color:
                           r.success_rate >= 90
@@ -344,14 +286,15 @@ export function StatsTab(): React.ReactElement {
                     >
                       {r.success_rate + "%"}
                     </td>
-                    <td>{fmtDur(r.p50_duration)}</td>
-                    <td>{fmtDur(r.p95_duration)}</td>
-                    <td>{fmtDur(r.p50_queued)}</td>
-                    <td>{fmtDur(r.p95_queued)}</td>
-                    <td>
+                    <td data-label="P50 duration">{fmtDur(r.p50_duration)}</td>
+                    <td data-label="P95 duration">{fmtDur(r.p95_duration)}</td>
+                    <td data-label="P50 queue">{fmtDur(r.p50_queued)}</td>
+                    <td data-label="P95 queue">{fmtDur(r.p95_queued)}</td>
+                    <td data-label="Inspect">
                       <button
                         className="btn"
-                        onClick={() => {
+                        onClick={event => {
+                          opener.current = event.currentTarget;
                           setSelected(r);
                         }}
                       >
