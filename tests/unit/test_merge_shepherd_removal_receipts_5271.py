@@ -169,7 +169,7 @@ def test_workflow_caches_the_receipt_store_between_sweeps() -> None:
 
 # --- The same-head retry rule, decided by the fault the receipt records ------
 
-PASSED = {"required_checks_passing": True, "superseding_pass_at": HEAD_AT}
+PASSED: dict[str, Any] = {"required_checks_passing": True, "superseding_pass_at": HEAD_AT}
 AGAIN = "2026-11-15T02:00:00Z"
 
 
