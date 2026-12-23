@@ -203,3 +203,83 @@ def test_ac06_ast_hygiene_zero_assert_print_and_network_imports() -> None:
             assert all(alias.name.split(".")[0] not in forbidden_imports for alias in node.names)
         if isinstance(node, ast.ImportFrom) and node.module:
             assert node.module.split(".")[0] not in forbidden_imports
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_MANIFEST_PATH = REPO_ROOT / "config" / "public_repo_heavy_jobs.json"
+
+
+def _real_manifest() -> dict[str, Any]:
+    payload = json.loads(REAL_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert isinstance(payload, dict)
+    return payload
+
+
+def _audit_with_manifest(manifest: dict[str, Any], *, pool: str, env: str) -> Any:
+    return audit_public_heavy_readiness(
+        manifest=manifest,
+        runner_group=RunnerGroupPolicySnapshot(
+            name=pool,
+            visibility="selected",
+            allows_public_repositories=True,
+            environment=env,
+            selected_repositories=("D-sorganization/Runner_Dashboard",),
+        ),
+        repo_visibility_map={"D-sorganization/Runner_Dashboard": False},
+        diagnose_before=_snap(online=0, mismatch=2, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(online=2, mismatch=0),
+        max_snapshot_age_sec=60.0,
+    )
+
+
+def test_real_public_heavy_manifest_nominal_passes() -> None:
+    """PR 5265 finding 1: the auditor must read config/public_repo_heavy_jobs.json."""
+    manifest = _real_manifest()
+    # Keys the real file actually carries (no schema_version/pool_name/...).
+    report = audit_public_heavy_readiness(
+        manifest=load_public_heavy_manifest(REAL_MANIFEST_PATH),
+        runner_group=RunnerGroupPolicySnapshot(
+            name=str(manifest["group_label"]),
+            visibility="selected",
+            allows_public_repositories=True,
+            environment=str(manifest["environment"]),
+            selected_repositories=("D-sorganization/Runner_Dashboard",),
+        ),
+        repo_visibility_map={"D-sorganization/Runner_Dashboard": False},
+        diagnose_before=_snap(online=0, mismatch=2, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(online=2, mismatch=0),
+        max_snapshot_age_sec=60.0,
+    )
+    assert report.passed is True, report.violations
+    assert report.violations == ()
+
+
+def test_pool_and_environment_derived_from_manifest_not_constants() -> None:
+    """PR 5265 finding 2: renaming in the manifest must move the auditor."""
+    manifest = _real_manifest()
+    renamed = copy.deepcopy(manifest)
+    renamed["group_label"] = "renamed-pool"
+    renamed["environment"] = "renamed-env"
+    report = _audit_with_manifest(renamed, pool="renamed-pool", env="renamed-env")
+    assert report.passed is True, report.violations
+    stale = _audit_with_manifest(renamed, pool=str(manifest["group_label"]), env=str(manifest["environment"]))
+    assert "INVALID_POOL_NAME" in stale.violations
+    assert "INVALID_ENVIRONMENT" in stale.violations
+
+
+def test_module_does_not_hardcode_pool_or_environment_strings() -> None:
+    manifest = _real_manifest()
+    source = MODULE_PATH.read_text(encoding="utf-8")
+    assert str(manifest["group_label"]) not in source
+    assert str(manifest["environment"]) not in source
+
+
+def test_snapshot_age_sec_is_required() -> None:
+    """PR 5265 finding 3: omitting snapshot_age_sec must not default to passing."""
+    with pytest.raises(TypeError):
+        DiagnoseSnapshot(  # type: ignore[call-arg]
+            online_runners_with_label=1,
+            label_mismatch_count=0,
+            matched_pool=None,
+            serving_pools=(),
+        )
