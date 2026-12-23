@@ -1,7 +1,7 @@
 /**
  * ThemeSelector — dropdown component for fleet-wide theme switching.
  *
- * Displays all 13 fleet themes grouped by category with color
+ * Displays all fleet themes grouped by category with color
  * preview swatches. Supports system preference auto-detection.
  *
  * Addresses: Runner_Dashboard#618 (Color Theme Management)
@@ -30,6 +30,14 @@ const CATEGORY_LABELS: Record<string, string> = {
   office: 'Office',
   accessibility: 'Accessibility',
 };
+
+function themeLabel(id: Parameters<typeof getFleetThemeDisplayName>[0]) {
+  // Retain the distinct pre-editorial graphite palette and its saved identifier.
+  if (id === 'dark') return 'Graphite';
+  if (id === 'light') return 'Warm Stone';
+  if (id === 'graphite') return 'Graphite Classic';
+  return getFleetThemeDisplayName(id);
+}
 
 function ThemeSwatch({ themeId }: { themeId: FleetThemeId }) {
   const def = FLEET_THEMES[themeId];
@@ -66,6 +74,7 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
   const categories = getFleetThemesByCategory();
 
   // Close on click outside
@@ -82,6 +91,7 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
   const handleSelect = useCallback(
     (mode: ThemeMode) => {
       onThemeChange(mode);
+      trigger.current?.focus();
       setIsOpen(false);
     },
     [onThemeChange],
@@ -93,17 +103,30 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
         <GearGlyph size={12} /> System
       </>
     ) : (
-      getFleetThemeDisplayName(currentMode)
+      themeLabel(currentMode)
     );
 
   return (
     <div
       ref={dropdownRef}
       id="theme-selector"
+      onKeyDown={(event) => {
+        if (isOpen && event.key === 'Escape') {
+          event.stopPropagation();
+          setIsOpen(false);
+          trigger.current?.focus();
+        }
+      }}
+      onBlur={(event) => {
+        if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) setIsOpen(false);
+      }}
       style={{ position: 'relative', display: 'inline-block' }}
     >
       <button
         id="theme-selector-toggle"
+        ref={trigger}
+        aria-expanded={isOpen}
+        aria-controls={isOpen ? "theme-selector-dropdown" : undefined}
         className="btn"
         onClick={() => setIsOpen(!isOpen)}
         title="Change theme"
@@ -140,6 +163,7 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
           {/* System option */}
           <button
             id="theme-option-system"
+            aria-pressed={currentMode === 'system'}
             onClick={() => handleSelect('system')}
             style={{
               ...optionStyle,
@@ -173,9 +197,10 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
               {themeIds.map((id) => (
                 <button
                   key={id}
+                  aria-pressed={currentMode === id}
                   id={`theme-option-${id}`}
-                  title={`Switch to ${getFleetThemeDisplayName(id)} theme`}
-                  aria-label={`Select ${getFleetThemeDisplayName(id)} theme`}
+                  title={`Switch to ${themeLabel(id)} theme`}
+                  aria-label={`Select ${themeLabel(id)} theme`}
                   onClick={() => handleSelect(id)}
                   style={{
                     ...optionStyle,
@@ -194,7 +219,7 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
                     }}
                   >
                     {isFleetThemeDark(id) ? <MoonGlyph size={12} /> : <SunGlyph size={12} />}
-                    {getFleetThemeDisplayName(id)}
+                    {themeLabel(id)}
                   </span>
                   <ThemeSwatch themeId={id} />
                 </button>

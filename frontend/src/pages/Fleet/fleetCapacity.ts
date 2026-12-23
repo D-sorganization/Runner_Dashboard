@@ -5,6 +5,10 @@
  * `/api/fleet/nodes`), showing the snapshot age and degrading to Unknown when missing,
  * incomplete, or stale — never reporting a false zero.
  */
+import {
+  IO_WARN_THRESHOLD, IO_DANGER_THRESHOLD, LOAD_WARNING, LOAD_DANGER,
+  STALE_READING_SECONDS, STALE_CLI_INVENTORY_SECONDS,
+} from "../../design/capacityThresholds";
 import { canonicalMachineName, offlineReasonLabel } from "../../lib/fleetMachines";
 import type { HostHealthGaugeData } from "../HostHealthGauge";
 import type { IoPressureSnapshot, MachineNode } from "./FleetMachinesSection";
@@ -60,10 +64,7 @@ export interface HostCapacityTile {
   hostHealth: HostHealthGaugeData | null;
 }
 
-export const IO_WARN_THRESHOLD = 20;
-export const IO_DANGER_THRESHOLD = 50;
-const STALE_READING_SECONDS = 120;
-const STALE_CLI_INVENTORY_SECONDS = 1800;
+export { IO_WARN_THRESHOLD, IO_DANGER_THRESHOLD };
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
@@ -377,7 +378,7 @@ export function extractHostCapacity(
     healthLevel = "unknown";
   } else {
     const peak = Math.max(cpuPercent ?? 0, memoryPercent ?? 0);
-    healthLevel = peak >= 90 ? "red" : peak >= 75 ? "amber" : "green";
+    healthLevel = peak >= LOAD_DANGER ? "red" : peak >= LOAD_WARNING ? "amber" : "green";
   }
 
   if (online && !stale && ioPressurePercent !== null) {
