@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -115,3 +117,54 @@ def test_samples_never_store_log_text(dispatch: Any) -> None:
         rows = db.execute("SELECT * FROM ci_fix_shadow_buckets").fetchall()
     assert len(rows) == 1
     assert "hunter2" not in repr(rows)
+
+
+def test_conflict_dispatch_is_sampled_as_merge_conflict(dispatch: Any) -> None:
+    dispatch(kind="merge_conflict", from_queue=True, log_tail="", workflow_name="", run_id=None)
+    summary = shadow.shadow_summary()
+    assert summary["samples"] == 1
+    assert summary["by_bucket"]["merge_conflict"] == 1
+
+
+def test_refused_dispatches_are_not_sampled(dispatch: Any) -> None:
+    launched = 0
+    for run_id in range(1, 7):
+        try:
+            dispatch(run_id=run_id)
+            launched += 1
+        except ci_fix_service.CIFixAttemptCapError:
+            pass
+    assert 0 < launched < 6
+    assert shadow.shadow_summary()["samples"] == launched
+
+
+def test_failed_launch_is_not_sampled(dispatch: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ci_fix_service, "available_providers", dict)
+    with pytest.raises(ci_fix_service.CIFixLaunchUnavailableError):
+        dispatch()
+    assert shadow.shadow_summary()["samples"] == 0
+
+
+def test_contended_store_does_not_stall_the_event_loop(dispatch: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    writer_threads: list[int] = []
+    release = threading.Event()
+
+    def _slow_write(**_: Any) -> None:
+        writer_threads.append(threading.get_ident())
+        release.wait(timeout=5)
+
+    monkeypatch.setattr(shadow, "record_shadow_sample", _slow_write)
+
+    async def _scenario() -> None:
+        async def _launch(cmd: Any, caller: Principal) -> dict[str, Any]:
+            return {"run": {"id": ""}}
+
+        req = ci_fix_service.CIFixDispatchRequest(repo="Demo", pr_number=7, branch="feat/x", log_tail=TEST_LOG)
+        started = time.monotonic()
+        await ci_fix_service.dispatch_ci_fix(req, CALLER, launcher=_launch)
+        elapsed = time.monotonic() - started
+        release.set()
+        assert elapsed < 2
+
+    asyncio.run(_scenario())
+    assert writer_threads and writer_threads[0] != threading.get_ident()

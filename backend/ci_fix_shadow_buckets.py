@@ -8,6 +8,7 @@ fingerprint of its cause, so reruns and other PRs hitting the same cause get the
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -15,6 +16,7 @@ import re
 import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -42,7 +44,7 @@ BUCKETS: tuple[str, ...] = (*(name for name, _ in _BUCKET_RULES), UNCLASSIFIED)
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
 _VOLATILE = re.compile(r"\b0x[0-9a-f]+\b|\b[0-9a-f]{7,40}\b|\d+", re.IGNORECASE)
-# A shadow write must never hold up the live dispatch behind another writer.
+# Bounds how long a worker thread waits behind another writer before dropping the sample.
 _DB_TIMEOUT_SECONDS = 1.0
 
 
@@ -118,6 +120,9 @@ def record_shadow_sample(
     """
     try:
         result = bucket_ci_failure(workflow_name, log_text)
+        if live_failure_type == "conflict" and result.bucket != "merge_conflict":
+            # A conflict dispatch usually carries no log; the live type is the evidence.
+            result = FailureBucket("merge_conflict", _fingerprint("merge_conflict", {workflow_name}))
         with closing(_connect()) as db:
             db.execute(
                 "INSERT OR IGNORE INTO ci_fix_shadow_buckets VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -135,6 +140,14 @@ def record_shadow_sample(
             )
     except Exception as exc:  # noqa: BLE001 - shadow telemetry must never affect a live dispatch
         log.warning("ci-fix shadow bucketing failed for %s#%d: %s", repo, pr_number, type(exc).__name__)
+
+
+def submit_shadow_sample(**sample: Any) -> None:
+    """Run :func:`record_shadow_sample` on a worker thread. Never blocks the event loop or raises."""
+    try:
+        asyncio.get_running_loop().run_in_executor(None, partial(record_shadow_sample, **sample))
+    except RuntimeError as exc:  # no running loop, or the executor is shutting down
+        log.warning("ci-fix shadow sample not submitted: %s", type(exc).__name__)
 
 
 def shadow_summary() -> dict[str, Any]:
