@@ -197,7 +197,9 @@ describe("RemediationPage", () => {
       fireEvent.click(screen.getByText("Preview"));
       expect(await screen.findByText("fix alpha")).toBeInTheDocument();
 
-      const fixButton = screen.getByRole("button", { name: "Fix this failed run" });
+      const fixButton = screen.getByRole("button", {
+        name: /^Fix this failed run with /,
+      });
       fireEvent.click(fixButton);
 
       expect(assignMock).toHaveBeenCalledWith(
