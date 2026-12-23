@@ -2,8 +2,7 @@ import { test, expect } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { overviewResponses } from "./fakes/rams";
 
-test.use({ reducedMotion: "reduce", serviceWorkers: "block" });
-
+test.use({ serviceWorkers: "block" });
 for (const width of [390, 1180, 1280, 1440]) {
   for (const colorScheme of ["light", "dark"] as const) {
     test(`Operations ${width} ${colorScheme}`, async ({ page }, info) => {
@@ -45,25 +44,40 @@ for (const width of [390, 1180, 1280, 1440]) {
       await page.keyboard.press("Enter");
       await expect(page.locator("#runner-hours")).toBeFocused();
       await expect(page.locator("#runner-hours")).toHaveCSS("outline-style", "solid");
+      const refresh = (section: string) =>
+        page.locator(section).getByRole("button", { name: "Refresh", exact: true }).first().click();
+      data["/api/deployment/git-drift"] = { is_drifted: true };
+      await refresh("#diagnostics");
+      await expect(area.getByRole("status")).toHaveText("Attention 3");
       await page.route("**/api/diagnostics/summary", r => r.fulfill({ status: 503, json: {} }));
-      await page.locator("#diagnostics").getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await refresh("#diagnostics");
       await expect.soft(page.locator("#diagnostics")).toContainText("Failed to load diagnostics");
       await expect.soft(area).toContainText("Partial report");
       const runners = page.locator("#runner-hours");
       await expect.soft(runners).toContainText("Below desired capacity");
-      data["/api/fleet/schedule"] = { state: { available: false, online: 2, desired: 4 } };
-      await runners.getByRole("button", { name: "Refresh" }).click();
+      await page.route("**/api/fleet/schedule", r => r.fulfill({ json: { state: { available: false, online: 2, desired: 4 } } }), { times: 1 });
+      await refresh("#runner-hours");
       await expect(area).toContainText("—/— online");
       await expect(runners).not.toContainText("Below desired capacity");
+      await refresh("#runner-hours");
+      await expect(area).toContainText("2 runners short");
       await page.route("**/api/fleet/schedule", r => r.fulfill({ status: 503, json: {} }));
-      await runners.getByRole("button", { name: "Refresh" }).click();
+      await refresh("#runner-hours");
       await expect(runners).toContainText("Failed to load runner hours");
       await expect(area.getByRole("status")).toHaveText("Attention 1");
       await expect(area).toContainText("Partial report");
       await expect(area).not.toContainText("runners short");
+      data["/api/deployment/state"] = { machines: [{ name: "A" }, { name: "B" }], rollout_state: { machines_attention: 2 } };
+      await refresh("#deploy");
+      const target = page.getByLabel("Target machine");
+      await target.selectOption("B");
       await page.route("**/api/deployment/state", r => r.fulfill({ status: 503, json: {} }));
-      await page.locator("#deploy").getByRole("button", { name: "Refresh" }).click();
+      await refresh("#deploy");
       await expect(area.getByRole("status")).toHaveText("Attention unknown");
+      await page.getByLabel("Deploy action", { exact: true }).fill("example");
+      await page.getByLabel("Confirm action", { exact: true }).check();
+      await expect.soft(target).toHaveValue("B");
+      await expect(page.getByRole("button", { name: "Execute Deploy" })).toBeDisabled();
     });
   }
 }

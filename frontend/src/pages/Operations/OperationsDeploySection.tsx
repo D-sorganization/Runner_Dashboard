@@ -65,9 +65,6 @@ export function OperationsDeploySection({
         onOrchDataChange?.(orch);
       })
       .catch((e: unknown) => {
-        // Keep the last successful listing: the banner drops to "unknown" through
-        // onDeployDataChange(null), but clearing here would hide the selected target
-        // and claim an empty fleet while Execute still dispatches to it.
         onDeployDataChange?.(null);
         setError(e instanceof Error ? e.message : "Failed to load deployment");
       })
@@ -82,9 +79,12 @@ export function OperationsDeploySection({
     }
   }, [load, initialDeployData]);
 
+  const target = deployMachine || deployData?.machines?.[0]?.name;
+  const canDeploy = !loading && !error && !!target && deployData?.machines?.some(m => m.name === target)
+    && deployAction && deployConfirmed && !deploySubmit.isSubmitting;
   const handleExecuteDeploy = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deployAction || !deployConfirmed || deploySubmit.isSubmitting) return;
+    if (!canDeploy) return;
 
     deploySubmit.submit(async ({ idempotencyKey, signal }) => {
       const response = await legacyFetch("/api/fleet/orchestration/deploy", {
@@ -96,7 +96,7 @@ export function OperationsDeploySection({
           "Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify({
-          machine: deployMachine || (deployData?.machines?.[0]?.name ?? "node-a"),
+          machine: target,
           action: deployAction,
           confirmed: deployConfirmed,
         }),
@@ -407,7 +407,7 @@ export function OperationsDeploySection({
 
           <button
             type="submit"
-            disabled={deploySubmit.isSubmitting || !deployAction || !deployConfirmed}
+            disabled={!canDeploy}
             title="Run the selected deployment action on the chosen targets"
             style={{
               padding: "0.4rem 0.75rem",
