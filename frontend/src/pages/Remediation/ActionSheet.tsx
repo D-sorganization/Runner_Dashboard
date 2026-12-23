@@ -1,4 +1,5 @@
 import { useCallback, useState } from "react";
+import "./triage.css";
 import { Badge } from "../../primitives/Badge";
 import { BottomSheet } from "../../primitives/BottomSheet";
 import { TouchButton } from "../../primitives/TouchButton";
@@ -69,6 +70,7 @@ export function ActionSheet({
           <TouchButton
             aria-label={`Fix this failed run with ${getProviderLabel(providers, recommendedProviderId)}`}
             data-testid="fix-failed-run"
+            data-recommended={Boolean(availability[recommendedProviderId]?.available)}
             disabled={
               dispatching || !availability[recommendedProviderId]?.available
             }
@@ -79,6 +81,7 @@ export function ActionSheet({
             {dispatching
               ? "Fixing failed run..."
               : `Fix this failed run (${getProviderLabel(providers, recommendedProviderId)})`}
+            {!dispatching && availability[recommendedProviderId]?.available && <small>RECOMMENDED</small>}
           </TouchButton>
 
           <TouchButton

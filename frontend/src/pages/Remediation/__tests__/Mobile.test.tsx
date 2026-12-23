@@ -276,7 +276,7 @@ describe("RemediationMobile", () => {
       expect(screen.getByRole("dialog")).toBeInTheDocument();
     });
 
-    expect(screen.getByRole("button", { name: /Fix this failed run/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Fix this failed run/i })).toHaveTextContent("RECOMMENDED");
     expect(screen.getByRole("button", { name: /Pick a different agent/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Open on desktop/i })).toBeInTheDocument();
   });

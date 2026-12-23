@@ -19,6 +19,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any -- 1:1 port of dynamically-typed legacy remediation payloads; the backend response shapes lack complete TypeScript definitions. */
 import React from "react";
+import "./Remediation/triage.css";
 import { modelOptionsForDashboardProvider } from "../lib/providerModels";
 import {
   buildRemediationProviderEntries,
@@ -216,7 +217,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
 
   return h(
     "div",
-    null,
+    { className: "triage-page" },
     h(SubTabs, {
       tabs: [
         { key: "automations", label: "Automations" },
@@ -514,6 +515,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     (!selectedRunId &&
                       selectedRun &&
                       String(run.id) === String(selectedRun.id));
+                  const allowFix = isSelected && accepted;
                   const repoName =
                     run.repository && run.repository.name
                       ? run.repository.name
@@ -530,28 +532,14 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     "div",
                     {
                       key: run.id,
+                      className: "triage-card",
                       onClick: function () {
                         openMobileRemediationSheet(run);
-                      },
-                      style: {
-                        display: "flex",
-                        alignItems: "center",
-                        gap: 10,
-                        padding: "10px 12px",
-                        marginBottom: 6,
-                        borderRadius: 8,
-                        border:
-                          "1px solid " +
-                          (isSelected ? "var(--accent-green)" : "var(--border)"),
-                        background: isSelected
-                          ? "rgba(63,185,80,0.07)"
-                          : "var(--bg-secondary)",
-                        cursor: "pointer",
                       },
                     },
                     h(
                       "div",
-                      { style: { flex: 1, minWidth: 0 } },
+                      { className: "triage-copy" },
                       h(
                         "div",
                         {
@@ -587,15 +575,9 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       ),
                     ),
                     h(
-                      "div",
-                      {
-                        style: {
-                          display: "flex",
-                          gap: 4,
-                          flexWrap: "wrap",
-                          justifyContent: "flex-end",
-                        },
-                      },
+                      "details",
+                      { onClick: (event: React.MouseEvent) => event.stopPropagation() },
+                      h("summary", null, "Technical details"),
                       [
                         {
                           label: "Run",
@@ -648,6 +630,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     h(
                       "select",
                       {
+                        "aria-label": "Provider for run " + run.id,
                         value:
                           isSelected && provider ? provider : defaultProviderId,
                         onClick: function (e: any) {
@@ -687,6 +670,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       return h(
                         "select",
                         {
+                          "aria-label": "Model for run " + run.id,
                           value:
                             model || (modelOpts[0] && modelOpts[0].id) || "",
                           onClick: function (e: any) {
@@ -718,6 +702,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       "button",
                       {
                         className: "btn",
+                        "data-recommended": !allowFix,
                         onClick: function (e: any) {
                           e.stopPropagation();
                           setSelectedRunId(String(run.id));
@@ -726,7 +711,8 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                         disabled: loading,
                         style: { whiteSpace: "nowrap" },
                       },
-                      "Preview",
+                      h("span", null, "Preview"),
+                      !allowFix && h("small", null, "RECOMMENDED"),
                     ),
                     h(
                       "button",
@@ -734,21 +720,16 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                         className: "btn",
                         "aria-label": "Fix this failed run",
                         "data-testid": "fix-failed-run",
+                        "data-recommended": allowFix,
                         onClick: function (e: any) {
                           e.stopPropagation();
                           setSelectedRunId(String(run.id));
                           onDispatch(run);
                         },
-                        disabled: loading || (isSelected && !accepted),
-                        style: {
-                          whiteSpace: "nowrap",
-                          background:
-                            accepted && isSelected
-                              ? "rgba(63,185,80,0.2)"
-                              : undefined,
-                        },
+                        disabled: loading || !allowFix,
                       },
-                      "Fix this failed run",
+                      h("span", null, "Fix this failed run"),
+                      allowFix && h("small", null, "RECOMMENDED"),
                     ),
                   );
                 }),
@@ -776,6 +757,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                   },
                   h("input", {
                     type: "number",
+                    "aria-label": "Loop guard",
                     min: 1,
                     max: 20,
                     value: loopGuardValue,
@@ -840,6 +822,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                   {
                     autoFocus: true,
                     value: defaultProviderId,
+                    "aria-label": "Default provider",
                     onChange: function (e: any) {
                       saveDefaultProvider(e.target.value);
                     },
