@@ -90,6 +90,7 @@ from coordination.merge_shepherd_pass import (  # noqa: E402
     utc_stamp,
     validate_hold_rows,
 )
+from coordination.merge_shepherd_requeue import merge_removal_receipts  # noqa: E402
 from coordination.merge_shepherd_scan_budget import (  # noqa: E402
     CheckPageBudget,
     ScanBudgetState,
@@ -1179,6 +1180,26 @@ def _save_scan_history(path: Path | None, history: Mapping[str, str]) -> None:
             log.warning("Merge shepherd could not save scan history: %s", exc)
 
 
+def _record_removal_receipts(path: Path, receipts: Sequence[Mapping[str, Any]]) -> bool:
+    """Fold this pass's queue-removal receipts into the store at ``path`` (#5271).
+
+    Post: True when every receipt is stored. An unreadable store is left as it is
+    and answers False, so lost history is never mistaken for "no earlier removal".
+    """
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+        if not isinstance(stored, list):
+            raise ValueError("receipt store is not a list")
+        merged = merge_removal_receipts(stored, receipts)
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(merged, sort_keys=True), encoding="utf-8")
+        pending.replace(path)
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("Merge shepherd could not record removal receipts: %s", exc)
+        return False
+    return True
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", type=Path, default=Path.cwd())
@@ -1297,6 +1318,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         state=holds_read_state(guards),
     )
     _save_scan_history(args.scan_history, {**history, **summary.completed_scans})
+    if args.scan_history:
+        # Before any arm: the removal evidence must outlive whatever this pass does next.
+        _record_removal_receipts(
+            args.scan_history.with_name(".merge-shepherd-removal-receipts.json"), summary.removal_receipts
+        )
     executed: list[dict[str, Any]] = []
     executed_disarms: list[dict[str, Any]] = []
 
