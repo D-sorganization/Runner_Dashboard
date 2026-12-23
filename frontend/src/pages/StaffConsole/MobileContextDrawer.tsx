@@ -22,6 +22,7 @@ export const MobileContextDrawer: React.FC<MobileContextDrawerProps> = ({ role, 
   return (
     <div
       ref={drawer}
+      tabIndex={-1}
       className="staff-mobile__drawer-overlay"
       data-testid="staff-mobile-context-drawer"
       role="dialog"

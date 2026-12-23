@@ -58,6 +58,18 @@ for (const width of [390, 1180, 1280, 1440]) {
       const { violations } = await new AxeBuilder({ page }).analyze();
       expect(violations.filter(v => ["critical", "serious"].includes(v.impact ?? ""))
         .map(v => [v.id, v.nodes.map(n => n.target)])).toEqual([]);
+      if (width <= 1280) {
+        await drawer.locator(phone ? ".staff-mobile__drawer-header h2" : ".context-role-title").click();
+        await page.keyboard.press("Control+k");
+        await expect(page.getByRole("dialog", { name: "Command palette" })).toHaveCount(0);
+        await page.keyboard.press("?");
+        await expect(page.locator('[role="dialog"]')).toHaveCount(1);
+        await expect(drawer).toBeFocused();
+        await page.keyboard.press("Shift+Tab");
+        expect(await drawer.evaluate(el => el !== document.activeElement && el.contains(document.activeElement))).toBe(true);
+        await page.keyboard.press("Tab");
+        await expect(close).toBeFocused();
+      }
       if (!phone && width <= 1280) {
         // The sticky reconnect banner must paint below the role details.
         await expect(page.locator(".thread-reconnecting-banner")).toBeVisible();

@@ -366,6 +366,7 @@ export function StaffConsoleDesktop({
       {showContext && (
         <div
           ref={contextRef}
+          tabIndex={overlay ? -1 : undefined}
           className="staff-console__context"
           role={overlay ? "dialog" : "complementary"}
           aria-modal={overlay || undefined}

@@ -23,7 +23,7 @@ export function useDrawerFocus<T extends HTMLElement>(
 
     // Global Help and command-palette shortcuts must not open a second overlay.
     const keepLocal = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         event.stopPropagation();
       } else if (event.key === "?") {
@@ -31,7 +31,7 @@ export function useDrawerFocus<T extends HTMLElement>(
       }
     };
     if (modal) {
-      root.addEventListener("keydown", keepLocal);
+      window.addEventListener("keydown", keepLocal, true);
       document.body.style.overflow = "hidden";
       for (let node: HTMLElement | null = root; node?.parentElement && node !== document.body; node = node.parentElement) {
         for (const el of node.parentElement.children) {
@@ -53,7 +53,9 @@ export function useDrawerFocus<T extends HTMLElement>(
       if (event.key !== "Tab" || !modal) return;
       const items = focusables();
       const first = items[0], last = items[items.length - 1];
-      if (!root.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
+      // A pointer click on plain text can focus the dialog itself.
+      const focused = document.activeElement;
+      if (focused === root || !root.contains(focused) || focused === (event.shiftKey ? first : last)) {
         event.preventDefault();
         (event.shiftKey ? last : first)?.focus();
       }
@@ -62,7 +64,7 @@ export function useDrawerFocus<T extends HTMLElement>(
     return () => {
       window.removeEventListener("keydown", keydown);
       if (modal) {
-        root.removeEventListener("keydown", keepLocal);
+        window.removeEventListener("keydown", keepLocal, true);
         document.body.style.overflow = previous;
         siblings.forEach(el => { el.inert = false; });
       }

@@ -302,6 +302,7 @@ export function InboxPanel({
             aria-label="Waiting on you inbox"
             data-testid="staff-inbox-drawer"
             ref={drawerRef}
+            tabIndex={-1}
           >
             <div className="staff-inbox-drawer__header">
               <div className="staff-inbox-drawer__title-group">
