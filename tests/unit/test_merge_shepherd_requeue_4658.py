@@ -239,7 +239,8 @@ def test_pull_request_checks_on_the_queue_commit_are_not_merge_group_evidence() 
     assert disarms == []
 
 
-def test_transient_merge_group_checks_do_not_disarm_an_armed_pr() -> None:
+def test_a_second_transient_merge_group_removal_is_capped() -> None:
+    """#5271: one same-head retry is allowed; a second removal of that head is not."""
     node = _with_head(_open_pr_node(75, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     checks = [_check("queue entry", "CANCELLED", summary="runner offline; lost communication with the server")]
@@ -250,7 +251,7 @@ def test_transient_merge_group_checks_do_not_disarm_an_armed_pr() -> None:
         ]
     }
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["same_head_retry_cap"]
 
 
 def test_the_open_pr_query_fetches_merge_group_check_runs() -> None:
@@ -283,7 +284,7 @@ def test_repeated_deterministic_failures_block_a_fresh_arm() -> None:
     assert disarms == []
 
 
-def test_transient_infrastructure_ejections_do_not_disarm() -> None:
+def test_repeated_transient_infrastructure_ejections_are_capped() -> None:
     node = _with_head(_open_pr_node(70, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     node["timelineItems"] = {
@@ -297,7 +298,7 @@ def test_transient_infrastructure_ejections_do_not_disarm() -> None:
         _run(2, classification="transient", signature="runner-offline"),
     ]
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["same_head_retry_cap"]
 
 
 def test_manual_dequeue_suppresses_until_retry_is_authorized() -> None:
@@ -365,7 +366,7 @@ def test_barb_direction_lifts_a_manual_dequeue() -> None:
     assert released == []
 
 
-def test_repeated_timeouts_do_not_disarm() -> None:
+def test_repeated_timeouts_are_capped_after_one_retry() -> None:
     node = _with_head(_open_pr_node(76, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     checks = [_check("unit tests", "TIMED_OUT")]
@@ -376,7 +377,7 @@ def test_repeated_timeouts_do_not_disarm() -> None:
         ]
     }
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["same_head_retry_cap"]
 
 
 def _manual_retry_node(number: int, login: str) -> dict:
@@ -659,8 +660,8 @@ def test_a_status_mention_of_unarmed_is_not_an_owner_hold() -> None:
     assert [action.pr_number for action in _plan([node])[0]] == [98]
 
 
-def test_unclassified_failures_do_not_disarm() -> None:
-    """A failure whose text never names a reproducible defect is not deterministic."""
+def test_unclassified_failures_fail_closed_as_unknown() -> None:
+    """#5271: a failure whose text never names a defect is not retried as a flake."""
     node = _with_head(_open_pr_node(77, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     checks = [_check("queue entry", "FAILURE", summary="job failed without a classified cause")]
@@ -670,8 +671,12 @@ def test_unclassified_failures_do_not_disarm() -> None:
             _removal_with_checks("2026-11-24T22:40:00Z", "CI_FAILURE", checks, run_id=32),
         ]
     }
+    candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
+    assert ("unknown", "queue entry") in {(kind, signature) for _, kind, signature in candidate.merge_group_failures}
+    decision = evaluate_pr_shepherd_eligibility(candidate)
+    assert decision.detail == "unknown_merge_group"
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["unknown_merge_group"]
 
 
 # ---------------------------------------------------------------- UD#16080 check-run pages (#4817)

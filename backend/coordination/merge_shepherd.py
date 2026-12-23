@@ -108,6 +108,11 @@ _UNARMED_HOLD_REASONS = {
     "owner_unarmed": IneligibleReason.OWNER_UNARMED,
     "incomplete_comment_history": IneligibleReason.INCOMPLETE_COMMENT_HISTORY,
     "incomplete_check_page": IneligibleReason.INCOMPLETE_CHECK_PAGE,
+    # #5271: an unknown queue fault and an exhausted same-head retry are not
+    # retry-suppressed by a person, so they carry the generic retry reason.
+    "unknown_merge_group": IneligibleReason.RETRY_SUPPRESSED,
+    "same_head_retry_cap": IneligibleReason.RETRY_SUPPRESSED,
+    "transient_retry_unqualified": IneligibleReason.RETRY_SUPPRESSED,
 }
 
 
@@ -626,6 +631,7 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         ),
         owner_release_at=candidate.owner_release_at,
         labels=candidate.labels,
+        required_checks_passing=candidate.checks_status.upper() == "SUCCESS",
     )
 
 
