@@ -1,0 +1,205 @@
+"""Failing-first (RED) offline unit tests for Runner_Dashboard#3995 visibility & readiness audit."""
+
+from __future__ import annotations
+
+import ast
+import copy
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from backend.fleet.public_heavy_visibility_audit import (
+    DiagnoseSnapshot,
+    PoolReadinessAuditReport,
+    PublicHeavyAuditError,
+    RunnerGroupPolicySnapshot,
+    audit_public_heavy_readiness,
+    load_public_heavy_manifest,
+)
+
+MODULE_PATH = Path("backend/fleet/public_heavy_visibility_audit.py")
+EXPECTED_ENV = "ci-self-hosted-heavy-public"
+
+
+def _manifest() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "pool_name": "d-sorg-fleet-public-heavy",
+        "required_labels": ["self-hosted", "linux", "x64", "public-heavy"],
+        "allowed_repositories": ["D-sorganization/UpstreamDrift", "D-sorganization/Tools"],
+        "environment_policy": {"allowed_environments": [EXPECTED_ENV]},
+    }
+
+
+def _group(**overrides: Any) -> RunnerGroupPolicySnapshot:
+    base: dict[str, Any] = {
+        "name": "d-sorg-fleet-public-heavy",
+        "visibility": "selected",
+        "allows_public_repositories": True,
+        "environment": EXPECTED_ENV,
+        "selected_repositories": ("D-sorganization/UpstreamDrift",),
+    }
+    base.update(overrides)
+    return RunnerGroupPolicySnapshot(**base)
+
+
+def _snap(
+    *,
+    online: int = 2,
+    mismatch: int = 0,
+    matched_pool: str | None = "d-sorg-fleet-public-heavy",
+    serving_pools: tuple[str, ...] = ("d-sorg-fleet-public-heavy",),
+    age_sec: float = 5.0,
+) -> DiagnoseSnapshot:
+    return DiagnoseSnapshot(
+        online_runners_with_label=online,
+        label_mismatch_count=mismatch,
+        matched_pool=matched_pool,
+        serving_pools=serving_pools,
+        snapshot_age_sec=age_sec,
+    )
+
+
+def test_ac01_nominal_cross_check_passes_and_is_deterministic() -> None:
+    raw = _manifest()
+    raw_copy = copy.deepcopy(raw)
+    report = audit_public_heavy_readiness(
+        manifest=raw,
+        runner_group=_group(),
+        repo_visibility_map={"D-sorganization/UpstreamDrift": False},
+        diagnose_before=_snap(online=0, mismatch=4, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(online=2, mismatch=0),
+        max_snapshot_age_sec=60.0,
+    )
+    assert report.passed is True
+    assert report.violations == ()
+    assert report.label_mismatch_drop == 4
+    assert report.online_runners_with_label == 2
+    assert json.loads(report.to_json())["passed"] is True
+    assert raw == raw_copy
+
+
+@pytest.mark.parametrize(
+    ("group_kwargs", "vis_map", "expected_code"),
+    [
+        ({"visibility": "all"}, {"D-sorganization/UpstreamDrift": False}, "INVALID_VISIBILITY"),
+        ({"allows_public_repositories": False}, {"D-sorganization/UpstreamDrift": False}, "PUBLIC_REPOS_DISABLED"),
+        ({"environment": "public-heavy-ci"}, {"D-sorganization/UpstreamDrift": False}, "INVALID_ENVIRONMENT"),
+        (
+            {"selected_repositories": ("D-sorganization/UnknownRepo",)},
+            {"D-sorganization/UnknownRepo": False},
+            "UNALLOWLISTED_REPOSITORY",
+        ),
+        (
+            {"selected_repositories": ("D-sorganization/UpstreamDrift",)},
+            {"D-sorganization/UpstreamDrift": True},
+            "PRIVATE_OR_UNKNOWN_REPOSITORY",
+        ),
+    ],
+)
+def test_ac02_runner_group_policy_and_visibility_violations(
+    group_kwargs: dict[str, Any], vis_map: dict[str, bool], expected_code: str
+) -> None:
+    report = audit_public_heavy_readiness(
+        manifest=_manifest(),
+        runner_group=_group(**group_kwargs),
+        repo_visibility_map=vis_map,
+        diagnose_before=_snap(online=0, mismatch=3, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(online=1, mismatch=0),
+    )
+    assert report.passed is False
+    assert expected_code in report.violations
+
+
+def test_ac03_rejects_zero_online_no_drop_and_d_sorg_fleet_relabel_workaround() -> None:
+    report = audit_public_heavy_readiness(
+        manifest=_manifest(),
+        runner_group=_group(),
+        repo_visibility_map={"D-sorganization/UpstreamDrift": False},
+        diagnose_before=_snap(online=0, mismatch=3, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(
+            online=0,
+            mismatch=3,
+            matched_pool="d-sorg-fleet",
+            serving_pools=("d-sorg-fleet",),
+            age_sec=120.0,
+        ),
+        max_snapshot_age_sec=60.0,
+    )
+    assert report.passed is False
+    assert set(report.violations) >= {
+        "NO_ONLINE_RUNNERS",
+        "LABEL_MISMATCH_NOT_DROPPED",
+        "FORBIDDEN_RELABEL_WORKAROUND",
+        "STALE_DIAGNOSE_SNAPSHOT",
+    }
+
+
+@pytest.mark.parametrize("bad_int", [True, False, -1, 1.5, float("nan"), float("inf"), float("-inf"), "2", None])
+def test_ac04_rejects_invalid_numeric_counts(bad_int: Any) -> None:
+    with pytest.raises(PublicHeavyAuditError, match="INVALID_INT_FIELD"):
+        DiagnoseSnapshot(
+            online_runners_with_label=bad_int,
+            label_mismatch_count=0,
+            matched_pool="d-sorg-fleet-public-heavy",
+            serving_pools=("d-sorg-fleet-public-heavy",),
+            snapshot_age_sec=1.0,
+        )
+
+
+@pytest.mark.parametrize("bad_float", [True, False, -0.01, float("nan"), float("inf"), float("-inf"), "5.0", None])
+def test_ac04_rejects_invalid_float_bounds(bad_float: Any) -> None:
+    with pytest.raises(PublicHeavyAuditError, match="INVALID_FLOAT_FIELD"):
+        DiagnoseSnapshot(
+            online_runners_with_label=1,
+            label_mismatch_count=0,
+            matched_pool="d-sorg-fleet-public-heavy",
+            serving_pools=("d-sorg-fleet-public-heavy",),
+            snapshot_age_sec=bad_float,
+        )
+
+
+def test_ac05_manifest_loader_rejects_missing_and_non_finite_json(tmp_path: Path) -> None:
+    with pytest.raises(PublicHeavyAuditError, match="MISSING_MANIFEST"):
+        load_public_heavy_manifest(tmp_path / "missing.json")
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text('{"schema_version": NaN}', encoding="utf-8")
+    with pytest.raises(PublicHeavyAuditError, match="NON_FINITE_JSON"):
+        load_public_heavy_manifest(bad_json)
+
+
+@pytest.mark.parametrize(
+    ("passed", "violations"),
+    [
+        (True, ("NO_ONLINE_RUNNERS",)),
+        (False, ()),
+        (False, ("STALE_DIAGNOSE_SNAPSHOT", "NO_ONLINE_RUNNERS")),
+        (True, ("NO_ONLINE_RUNNERS", "NO_ONLINE_RUNNERS")),
+    ],
+)
+def test_forged_report_records_are_refused(passed: bool, violations: tuple[str, ...]) -> None:
+    with pytest.raises(PublicHeavyAuditError, match="INVALID_REPORT"):
+        PoolReadinessAuditReport(
+            passed=passed,
+            pool_name="d-sorg-fleet-public-heavy",
+            environment=EXPECTED_ENV,
+            online_runners_with_label=2,
+            label_mismatch_drop=4,
+            violations=violations,
+        )
+
+
+def test_ac06_ast_hygiene_zero_assert_print_and_network_imports() -> None:
+    tree = ast.parse(MODULE_PATH.read_text(encoding="utf-8"))
+    forbidden_imports = {"socket", "urllib", "http", "requests", "subprocess"}
+    for node in ast.walk(tree):
+        assert not isinstance(node, ast.Assert), "Bare assert forbidden under python -O"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id != "print", "print() forbidden"
+        if isinstance(node, ast.Import):
+            assert all(alias.name.split(".")[0] not in forbidden_imports for alias in node.names)
+        if isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in forbidden_imports
