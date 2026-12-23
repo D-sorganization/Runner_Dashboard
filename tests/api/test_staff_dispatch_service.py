@@ -427,6 +427,8 @@ async def test_dispatch_staff_run_skips_when_premise_rejected():
     """RD-2 / #1847: dispatch_staff_run refuses dispatch when premise is rejected."""
     from unittest.mock import patch
 
+    from unittest.mock import AsyncMock
+
     from fastapi import HTTPException
     from staff.dispatch_service import DispatchCommand, dispatch_staff_run
 
@@ -438,7 +440,10 @@ async def test_dispatch_staff_run_skips_when_premise_rejected():
         prompt="Fix local-only-runner-guard.yml failure",
     )
     caller = Principal(id="operator", type="user", name="Operator")
+    # The live claim guard would read real RD #42 (closed) on a networked host.
     with patch(
+        "staff.dispatch_service.claim_guard.enforce_claim_guard", new_callable=AsyncMock, return_value={}
+    ), patch(
         "dispatch_premise.evaluate_dispatch_premise",
         return_value=type(
             "P",
