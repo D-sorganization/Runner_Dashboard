@@ -74,6 +74,7 @@ export function OperationsPage(): React.ReactElement {
   }, []);
 
   const handleRunnerHoursChange = useCallback((data: RunnerScheduleData) => {
+    if (data.state?.available === false || data.state?.error) return setRunnerHoursSummary(undefined);
     setRunnerHoursSummary({
       desiredRunners: data.state?.desired ?? undefined,
       onlineRunners: data.state?.online ?? undefined,

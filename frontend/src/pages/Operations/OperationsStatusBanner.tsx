@@ -1,3 +1,4 @@
+import { operationCount } from "./operationCount";
 import React from "react";
 
 export interface OperationsDeploySummary {
@@ -53,8 +54,9 @@ export function OperationsStatusBanner({
     }
   };
 
-  const { onlineRunners: online, desiredRunners: desired } = runnerHoursSummary ?? {};
-  const drift = deploySummary?.driftCount;
+  const online = operationCount(runnerHoursSummary?.onlineRunners);
+  const desired = operationCount(runnerHoursSummary?.desiredRunners);
+  const drift = operationCount(deploySummary?.driftCount);
   const shortage = online != null && desired != null ? desired - online : undefined;
   const alerts: [string, string][] = [];
   if (drift != null && drift > 0) alerts.push(["deploy", drift === 1 ? "1 machine needs review" : drift + " machines need review"]);

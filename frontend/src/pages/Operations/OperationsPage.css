@@ -35,12 +35,10 @@
 .ops-summary p { margin: 6px 0 16px; color: var(--text-muted); font-size: 14px; }
 .ops-summary nav { border-block: 1px solid var(--ops-line); }
 .ops-summary button {
-  min-height: 44px;
-  min-width: 44px;
+  min-height: 44px; min-width: 44px;
   color: var(--ops-ink) !important;
   background: transparent !important;
-  border: 0 !important;
-  border-radius: 0 !important;
+  border: 0 !important; border-radius: 0 !important;
   padding: 0 8px !important;
   font-size: 13px;
   cursor: pointer;
@@ -68,10 +66,8 @@
 .ops-summary [data-mode] { text-transform: capitalize; }
 .ops-summary [data-mode=paused]::before { content: "● "; }
 .ops-attention {
-  display: flex;
+  display: flex; flex-wrap: wrap; align-items: center;
   gap: 0 12px;
-  flex-wrap: wrap;
-  align-items: center;
   min-height: 44px;
   font-size: 13px;
   border-top: 1px solid var(--ops-line);

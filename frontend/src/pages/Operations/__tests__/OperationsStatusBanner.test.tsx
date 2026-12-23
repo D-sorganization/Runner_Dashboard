@@ -103,3 +103,11 @@ it("never fabricates a version, a zero or a healthy reading from missing samples
   expect(screen.getByRole("status")).toHaveTextContent("Attention unknown");
   expect(screen.queryByText(/v4.10|Healthy|0\/0 online/)).toBeNull();
 });
+
+it.each([NaN, Infinity, -1, 1.5, "2", "", null, [], {}])("rejects invalid attention counts: %j", value => {
+  const count = value as number;
+  render(<OperationsStatusBanner deploySummary={{ driftCount: count }} diagnosticsSummary={{ gitDrift: false }}
+    runnerHoursSummary={{ onlineRunners: count, desiredRunners: 8 }} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Attention unknown");
+  expect(screen.getByText("—/8 online")).toBeVisible();
+});

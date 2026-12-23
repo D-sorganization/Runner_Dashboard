@@ -45,6 +45,25 @@ for (const width of [390, 1180, 1280, 1440]) {
       await page.keyboard.press("Enter");
       await expect(page.locator("#runner-hours")).toBeFocused();
       await expect(page.locator("#runner-hours")).toHaveCSS("outline-style", "solid");
+      await page.route("**/api/diagnostics/summary", r => r.fulfill({ status: 503, json: {} }));
+      await page.locator("#diagnostics").getByRole("button", { name: "Refresh", exact: true }).first().click();
+      await expect.soft(page.locator("#diagnostics")).toContainText("Failed to load diagnostics");
+      await expect.soft(area).toContainText("Partial report");
+      const runners = page.locator("#runner-hours");
+      await expect.soft(runners).toContainText("Below desired capacity");
+      data["/api/fleet/schedule"] = { state: { available: false, online: 2, desired: 4 } };
+      await runners.getByRole("button", { name: "Refresh" }).click();
+      await expect(area).toContainText("—/— online");
+      await expect(runners).not.toContainText("Below desired capacity");
+      await page.route("**/api/fleet/schedule", r => r.fulfill({ status: 503, json: {} }));
+      await runners.getByRole("button", { name: "Refresh" }).click();
+      await expect(runners).toContainText("Failed to load runner hours");
+      await expect(area.getByRole("status")).toHaveText("Attention 1");
+      await expect(area).toContainText("Partial report");
+      await expect(area).not.toContainText("runners short");
+      await page.route("**/api/deployment/state", r => r.fulfill({ status: 503, json: {} }));
+      await page.locator("#deploy").getByRole("button", { name: "Refresh" }).click();
+      await expect(area.getByRole("status")).toHaveText("Attention unknown");
     });
   }
 }

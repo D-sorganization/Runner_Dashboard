@@ -1,3 +1,4 @@
+import { operationCount } from "./operationCount";
 import React, { useCallback, useEffect, useState } from "react";
 import { legacyFetch } from "../../lib/api";
 import { TABLE_FRAME_STYLE } from "./tableFrame";
@@ -90,10 +91,12 @@ export function OperationsRunnerHoursSection({
           setData(payload);
           setEntries(payload.schedule?.schedules || []);
           onDataChange?.(payload);
-        }
+        } else throw new Error("Missing runner schedule");
       })
       .catch((err: unknown) => {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        onDataChange?.({});
+        setData(previous => ({ ...previous, state: undefined }));
         setError(err instanceof Error ? err.message : "Failed to load runner hours");
       })
       .finally(() => {
@@ -147,7 +150,9 @@ export function OperationsRunnerHoursSection({
       });
   };
 
-  const state = data.state || {};
+  const state = data.state?.available === false || data.state?.error ? {} : data.state ?? {};
+  const desired = operationCount(state.desired);
+  const online = operationCount(state.online);
   const timers = data.timers || {};
 
   return (
@@ -293,6 +298,7 @@ export function OperationsRunnerHoursSection({
         </div>
       )}
 
+      {online != null && desired != null && online < desired && <strong>Below desired capacity</strong>}
       {/* Stats row */}
       <div
         style={{
@@ -312,7 +318,7 @@ export function OperationsRunnerHoursSection({
         >
           <div style={{ fontSize: "0.75rem", color: "var(--text-muted, #8b949e)" }}>DESIRED</div>
           <div style={{ fontSize: "1.125rem", fontWeight: 600, color: "var(--text-primary, #c9d1d9)" }}>
-            {state.desired ?? 0} desired
+            {desired ?? "—"} desired
           </div>
         </div>
         <div
@@ -325,7 +331,7 @@ export function OperationsRunnerHoursSection({
         >
           <div style={{ fontSize: "0.75rem", color: "var(--text-muted, #8b949e)" }}>ONLINE</div>
           <div style={{ fontSize: "1.125rem", fontWeight: 600, color: "var(--text-primary, #c9d1d9)" }}>
-            {state.online ?? 0} online
+            {online ?? "—"} online
           </div>
         </div>
         <div

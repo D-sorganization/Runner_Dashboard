@@ -1,3 +1,4 @@
+import { operationCount } from "./operationCount";
 import React, { useCallback, useEffect, useState } from "react";
 import { legacyFetch } from "../../lib/api";
 import { throwIfHttpError, useSubmit } from "../../hooks/useSubmit";
@@ -64,6 +65,8 @@ export function OperationsDeploySection({
         onOrchDataChange?.(orch);
       })
       .catch((e: unknown) => {
+        onDeployDataChange?.(null);
+        setDeployData(null);
         setError(e instanceof Error ? e.message : "Failed to load deployment");
       })
       .finally(() => {
@@ -256,7 +259,7 @@ export function OperationsDeploySection({
           >
             <div style={{ fontSize: "0.75rem", color: "var(--text-muted, #8b949e)" }}>ATTENTION NEEDED</div>
             <div style={{ fontSize: "1.125rem", fontWeight: 600, color: "var(--text-primary, #c9d1d9)" }}>
-              {deployData.rollout_state?.machines_attention ?? 0} machines
+              {operationCount(deployData.rollout_state?.machines_attention) ?? "—"} machines
             </div>
           </div>
         </div>
