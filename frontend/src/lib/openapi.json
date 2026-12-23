@@ -1608,6 +1608,18 @@
             "title": "Issue",
             "type": "integer"
           },
+          "lease_token": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9_.-]{1,256}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Token"
+          },
           "paths": {
             "items": {
               "type": "string"
@@ -1707,6 +1719,18 @@
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
+          },
+          "lease_token": {
+            "anyOf": [
+              {
+                "pattern": "^[A-Za-z0-9_.-]{1,256}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Token"
           },
           "reason": {
             "default": "work completed",

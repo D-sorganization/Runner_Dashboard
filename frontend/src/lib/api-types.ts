@@ -10884,6 +10884,8 @@ export interface components {
             intent: string;
             /** Issue */
             issue: number;
+            /** Lease Token */
+            lease_token?: string | null;
             /** Paths */
             paths?: string[];
             /** Repo */
@@ -10917,6 +10919,8 @@ export interface components {
             agent?: string | null;
             /** Issue */
             issue: number;
+            /** Lease Token */
+            lease_token?: string | null;
             /**
              * Reason
              * @default work completed
