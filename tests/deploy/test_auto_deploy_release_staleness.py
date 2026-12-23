@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import runpy
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "deploy"))
@@ -15,7 +19,6 @@ from node_auto_deploy.contracts import AutoDeployState  # noqa: E402
 from node_auto_deploy.runner import CycleConfig, CycleDeps, evaluate_cycle  # noqa: E402
 from node_auto_deploy.staleness import assess_release_staleness  # noqa: E402
 from node_auto_deploy.state import record_event  # noqa: E402
-
 from required_context_helper import success_runs_for_required_contexts  # noqa: E402
 
 NOW = datetime(2026, 10, 25, 12, 0, tzinfo=timezone.utc)  # noqa: UP017
@@ -169,3 +172,31 @@ def test_evaluate_cycle_quiet_when_fresh(tmp_path: Path) -> None:
     assert result == "skipped"
     assert deps.release_staleness is not None and deps.release_staleness.attention is False
     assert "no release published" not in message
+
+
+def test_dry_run_finds_green_head_at_release_position_16(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    main = runpy.run_path(str(REPO / "deploy" / "node-auto-deploy.py"))["main"]
+    cfg, deps = _cfg(tmp_path), _deps(age_hours=0.5)
+    previous = deps.list_releases()[0]
+    releases = [previous, *[{"draft": True} for _ in range(14)], {**previous, "target_commitish": SHAS[0]}]
+
+    def get(path: str, _token: str) -> Any:
+        url = urlsplit(path)
+        if url.path.endswith("/releases"):
+            return releases[: int(parse_qs(url.query)["per_page"][0])]
+        return deps.github_get(path)
+
+    monkeypatch.delenv("HUB_URL", raising=False)
+    for key, value in {
+        "github_get": get,
+        "load_token_from_env_file": lambda _: "fixture",
+        "auto_deploy_disabled": lambda: False,
+        "default_state_path": lambda: tmp_path / "state.json",
+        "fetch_staff_activity": lambda *_: 0,
+        "staff_database_path": lambda: tmp_path / "staff.sqlite3",
+    }.items():
+        monkeypatch.setitem(main.__globals__, key, value)
+    assert main(["--deploy-dir", cfg.live_deploy_dir, "--dry-run"]) == 0
+    assert f"would deploy 1.0.0 at {SHAS[0][:7]}" in capsys.readouterr().out

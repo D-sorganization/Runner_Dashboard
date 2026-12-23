@@ -163,7 +163,8 @@ def main(argv: list[str] | None = None) -> int:
         return github_get(path, token)
 
     def list_releases() -> list:
-        payload = github_get(f"/repos/{args.repo}/releases?per_page=15", token)
+        # Same-day tags can sort by SHA. Read a full REST page and let main history rank the assets.
+        payload = github_get(f"/repos/{args.repo}/releases?per_page=100", token)
         return payload if isinstance(payload, list) else []
 
     def fleet_status() -> dict:
