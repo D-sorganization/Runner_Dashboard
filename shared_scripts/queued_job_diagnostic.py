@@ -152,12 +152,13 @@ def classify_job(
         return ClassifiedJob(*base, WaitReason.NEEDS_BLOCKED, "needs: graph", ("blocked_by_needs",))
     if job.get("blocked_by_concurrency"):
         return ClassifiedJob(*base, WaitReason.CONCURRENCY_BLOCKED, "concurrency group", ("blocked_by_concurrency",))
+    if job.get("job_detail_unavailable"):
+        # Placeholder for a run whose job fetch failed: its labels are unknown.
+        return ClassifiedJob(
+            *base, WaitReason.UNKNOWN, "insufficient evidence: job detail unavailable", ("job_detail_unavailable",)
+        )
     group = _fleet_group(labels)
     if "self-hosted" not in {x.lower() for x in labels} and group is None:
-        if not snapshot_complete:
-            return ClassifiedJob(
-                *base, WaitReason.UNKNOWN, "insufficient evidence: incomplete snapshot", ("incomplete_snapshot",)
-            )
         return ClassifiedJob(*base, WaitReason.GITHUB_HOSTED, "github-hosted queue", ("no_self_hosted_labels",))
     if group and not _repo_allowed(base[0], group, access):
         return ClassifiedJob(

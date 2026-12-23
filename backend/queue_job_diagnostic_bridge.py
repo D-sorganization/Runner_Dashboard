@@ -38,6 +38,7 @@ def jobs_for_classification(sampled_jobs: list[dict[str, Any]]) -> list[dict[str
                 "workflow": str(job.get("workflow") or ""),
                 "job": str(job.get("job") or "unknown"),
                 "labels": labels,
+                "job_detail_unavailable": bool(job.get("job_detail_unavailable")),
             }
         )
     return out

@@ -147,16 +147,15 @@ async def _sample_queued_jobs(runs: list[dict[str, Any]]) -> tuple[list[dict[str
         if isinstance(result, BaseException):
             errors.append(f"{_repo_name(run) or 'unknown'}#{run.get('id')}: {result}")
             if run.get("status") == "queued":
-                jobs.append(
-                    _job_sample(
-                        run=run,
-                        job={
-                            "name": run.get("name") or run.get("display_title") or "queued workflow run",
-                            "status": "queued",
-                            "labels": [],
-                        },
-                    )
+                placeholder = _job_sample(
+                    run=run,
+                    job={
+                        "name": run.get("name") or run.get("display_title") or "queued workflow run",
+                        "status": "queued",
+                        "labels": [],
+                    },
                 )
+                jobs.append({**placeholder, "job_detail_unavailable": True})
             continue
         jobs.extend(_job_sample(run=run, job=job) for job in result)
     return jobs[:_MAX_JOBS_TO_RETURN], errors

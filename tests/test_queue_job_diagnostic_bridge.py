@@ -239,6 +239,7 @@ def test_classifies_label_mismatch_when_labels_split_across_online_runners() -> 
     )
     assert report is not None
     assert report["classification_counts"] == {"label_mismatch": 1}
+    assert "labels_registered_but_split" in report["job_classifications"][0]["evidence"]
 
 
 def test_classifies_busy_when_only_compatible_online_runners_are_busy() -> None:

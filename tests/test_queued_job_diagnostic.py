@@ -271,6 +271,7 @@ def _classify_branch_table() -> list[_BranchCase]:
         ({"labels": ["self-hosted"], "blocked_by_needs": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": ["self-hosted"], "blocked_by_concurrency": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": []}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": [], "job_detail_unavailable": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": ["ubuntu-latest"]}, [self_hosted], [self_hosted], [self_hosted], {}),
         (
             {"labels": ["d-sorg-fleet-restricted"]},
