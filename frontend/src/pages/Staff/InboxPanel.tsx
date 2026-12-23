@@ -1,8 +1,8 @@
 /** Staff inbox "Waiting on you" panel and drawer (SC-C5). */
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "../../primitives/Badge";
-import { getFocusable } from "../../primitives/focusable";
+import { useDrawerFocus } from "../../hooks/useDrawerFocus";
 import { TimeAgo } from "../../primitives/TimeAgo";
 import { fetchStaffInbox, requestStaffBriefing } from "./staffApi";
 import { inboxDetailText } from "./inboxTypes";
@@ -63,8 +63,6 @@ export function InboxPanel({
     }
   });
 
-  const drawerRef = useRef<HTMLDivElement>(null);
-  const closeBtnRef = useRef<HTMLButtonElement>(null);
 
   const setDrawerOpen = useCallback((open: boolean) => {
     setIsDrawerOpen(open);
@@ -98,36 +96,7 @@ export function InboxPanel({
     };
   }, [loadInbox, autoRefreshInterval]);
 
-  useEffect(() => {
-    if (!isDrawerOpen) return;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    closeBtnRef.current?.focus();
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setDrawerOpen(false);
-        return;
-      }
-      // Keep Tab / Shift+Tab inside the modal drawer (aria-modal).
-      if (e.key !== "Tab" || !drawerRef.current) return;
-      const focusable = getFocusable(drawerRef.current);
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    };
-    window.addEventListener("keydown", handleKeyDown);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDown);
-      opener?.focus();
-    };
-  }, [isDrawerOpen, setDrawerOpen]);
+  const drawerRef = useDrawerFocus<HTMLDivElement>(isDrawerOpen, () => setDrawerOpen(false));
 
   const handleRequestBriefing = async (kind: "morning" | "evening" | "on_demand") => {
     try {
@@ -320,6 +289,7 @@ export function InboxPanel({
             className="staff-inbox-drawer__backdrop"
             onClick={() => setDrawerOpen(false)}
             aria-hidden="true"
+            data-drawer-backdrop=""
             data-testid="inbox-drawer-backdrop"
           />
           <div
@@ -337,7 +307,6 @@ export function InboxPanel({
                 {data ? <span className="staff-inbox-drawer__count">{data.count}</span> : null}
               </div>
               <button
-                ref={closeBtnRef}
                 type="button"
                 className="button button--ghost button--sm staff-inbox-drawer__close"
                 onClick={() => setDrawerOpen(false)}

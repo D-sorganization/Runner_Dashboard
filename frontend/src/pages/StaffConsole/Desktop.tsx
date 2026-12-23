@@ -6,6 +6,7 @@
  * is fetched or created until the user picks a role.
  */
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { useDrawerFocus } from "../../hooks/useDrawerFocus";
 import { Composer } from "./Composer";
 import { ConsoleErrorBanner } from "./ConsoleErrorBanner";
 import { ContextPane } from "./ContextPane";
@@ -73,6 +74,7 @@ export function StaffConsoleDesktop({
   const rosterError = sc.error?.kind === "roster" ? sc.error.message : null;
   // Readiness comes only from the backend's providers and schedule reports (#1804).
   const readiness = useRosterReadiness(roles);
+  const contextRef = useDrawerFocus<HTMLElement>(showContext, () => setShowContext(false), true);
   const context = useRoleContext(currentRole, activeThread?.id, activeThread?.meta);
 
   // The address names the open conversation, so a reload or shared link reopens it (#1783).
@@ -350,7 +352,7 @@ export function StaffConsoleDesktop({
       </section>
 
       {showContext && (
-        <aside className="staff-console__context" aria-label="Role context">
+        <aside ref={contextRef} className="staff-console__context" aria-label="Role context">
           <button
             type="button"
             className="staff-console__context-close"

@@ -313,10 +313,18 @@ describe("StaffConsoleDesktop", () => {
     try {
       render(<StaffConsoleDesktop roles={ROLES} />);
       expect(screen.queryByRole("complementary", { name: "Role context" })).not.toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: /show role context/i }));
+      const trigger = screen.getByRole("button", { name: /show role context/i });
+      trigger.focus();
+      fireEvent.click(trigger);
       const pane = screen.getByRole("complementary", { name: "Role context" });
       // The overlay covers the header toggle, so it carries its own close button.
-      fireEvent.click(within(pane).getByRole("button", { name: /close role context/i }));
+      const close = within(pane).getByRole("button", { name: /close role context/i });
+      expect(close).toHaveFocus();
+      fireEvent.keyDown(close, { key: "Escape" });
+      expect(trigger).toHaveFocus();
+      fireEvent.click(trigger);
+      fireEvent.click(screen.getByRole("button", { name: /close role context/i }));
+      expect(trigger).toHaveFocus();
       expect(screen.queryByRole("complementary", { name: "Role context" })).not.toBeInTheDocument();
     } finally {
       window.matchMedia = original;

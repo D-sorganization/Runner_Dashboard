@@ -182,6 +182,7 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     fireEvent.click(openBtn);
 
     const dialog = screen.getByRole("dialog");
+    expect(document.body.style.overflow).toBe("hidden");
     const focusable = getFocusable(dialog);
     expect(focusable.length).toBeGreaterThan(1);
     const first = focusable[0];
@@ -198,6 +199,7 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
     expect(document.activeElement).toBe(openBtn);
+    expect(document.body.style.overflow).not.toBe("hidden");
   });
 
   it("closes drawer on backdrop click", async () => {

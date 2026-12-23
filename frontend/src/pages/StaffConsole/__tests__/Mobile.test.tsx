@@ -525,6 +525,7 @@ describe("StaffConsoleMobile (SC-D8)", () => {
     );
 
     const detailsBtn = screen.getByTestId("staff-mobile-details-btn");
+    detailsBtn.focus();
     fireEvent.click(detailsBtn);
 
     await waitFor(() => {
@@ -532,7 +533,13 @@ describe("StaffConsoleMobile (SC-D8)", () => {
     });
 
     const closeDrawerBtn = screen.getByTestId("staff-mobile-close-drawer");
-    fireEvent.click(closeDrawerBtn);
+    expect(closeDrawerBtn).toHaveFocus();
+    expect(document.body.style.overflow).toBe("hidden");
+    fireEvent.keyDown(closeDrawerBtn, { key: "Escape" });
+    expect(detailsBtn).toHaveFocus();
+    expect(document.body.style.overflow).not.toBe("hidden");
+    fireEvent.click(detailsBtn);
+    fireEvent.click(screen.getByTestId("staff-mobile-close-drawer"));
 
     await waitFor(() => {
       expect(screen.queryByTestId("staff-mobile-context-drawer")).not.toBeInTheDocument();
