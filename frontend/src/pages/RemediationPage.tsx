@@ -25,7 +25,8 @@ function normalizeObject(payload: unknown): Record<string, any> {
 function normalizeArrayPayload(payload: unknown, key: string): any[] {
   if (Array.isArray(payload)) return payload;
   if (payload && typeof payload === "object") {
-    const value = (payload as Record<string, unknown>)[key];
+    const response = payload as Record<string, unknown>;
+    const value = key === "runs" ? response.workflow_runs ?? response.runs : response[key];
     if (Array.isArray(value)) return value;
   }
   return [];
@@ -85,6 +86,7 @@ export function RemediationPage(): React.ReactElement {
   const refresh = useCallback(
     (signal?: AbortSignal) => {
       setLoading(true);
+      setPlan(null);
       setError(null);
       Promise.all([
         getJson("/api/agent-remediation/config", signal),
@@ -137,6 +139,7 @@ export function RemediationPage(): React.ReactElement {
 
   const saveConfig = useCallback((policy: any) => {
     setLoading(true);
+    setPlan(null);
     return legacyFetch("/api/agent-remediation/config", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
@@ -173,6 +176,7 @@ export function RemediationPage(): React.ReactElement {
       }
       setLoading(true);
       setDispatchState(null);
+      setPlan(null);
       legacyFetch("/api/agent-remediation/plan", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -184,7 +188,7 @@ export function RemediationPage(): React.ReactElement {
       })
         .then((response) => parseJsonOrThrow(response, "Preview failed"))
         .then((payload) => {
-          setPlan(payload);
+          setPlan({ payload, provider, model, runId: String(run.id) });
           setError(null);
         })
         .catch((err: unknown) => {
@@ -219,7 +223,8 @@ export function RemediationPage(): React.ReactElement {
       setProvider={setProvider}
       model={model}
       setModel={setModel}
-      plan={plan}
+      plan={plan && plan.runId === selectedRunId && plan.provider === provider && plan.model === model
+        ? plan.payload : null}
       dispatchState={dispatchState}
       onRefresh={() => refresh()}
       onSaveConfig={saveConfig}

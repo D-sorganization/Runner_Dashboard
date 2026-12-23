@@ -94,7 +94,7 @@ function endpointPayload(url: string): unknown {
   }
 }
 
-function mockRemediationFetch() {
+function mockRemediationFetch(source?: "enriched" | "raw") {
   return vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const url = String(input);
     if (url.includes("/api/providers/registry")) {
@@ -142,11 +142,21 @@ function mockRemediationFetch() {
         jsonResponse({ provider: "codex_cli", workflow: "remediation.yml" }),
       );
     }
+    if (source && url.startsWith("/api/runs")) {
+      const include = url.includes("/enriched") === (source === "enriched");
+      return Promise.resolve(jsonResponse({ workflow_runs: include ? [FAILED_RUN] : [] }));
+    }
     return Promise.resolve(jsonResponse(endpointPayload(url)));
   });
 }
 
 describe("RemediationPage", () => {
+  it.each(["enriched", "raw"] as const)("reads the real %s workflow_runs envelope", async source => {
+    mockRemediationFetch(source);
+    render(<RemediationPage />);
+    expect(await screen.findByText(/alpha · CI Standard · fix\/thing #4242/)).toBeVisible();
+  });
+
   it("loads remediation controls and failed runs for the native route", async () => {
     const fetchMock = mockRemediationFetch();
 
@@ -160,6 +170,17 @@ describe("RemediationPage", () => {
       "/api/agent-remediation/config",
       expect.objectContaining({ headers: expect.any(Headers) }),
     );
+  });
+
+  it("invalidates an accepted plan after refreshing the underlying sample", async () => {
+    mockRemediationFetch();
+    render(<RemediationPage />);
+    fireEvent.click(await screen.findByText("Preview"));
+    expect(await screen.findByText("fix alpha")).toBeVisible();
+    expect(screen.getByTestId("fix-failed-run")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByText("Preview").closest("button")).toBeEnabled());
+    expect(screen.getByTestId("fix-failed-run")).toBeDisabled();
   });
 
   it("saves policy through the native route", async () => {
