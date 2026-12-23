@@ -28,7 +28,11 @@ for (const width of [390, 1180, 1280, 1440]) {
       const delivery = page.getByRole("tab", { name: "Delivery" });
       if (width === 390) {
         await expect(page.getByRole("heading", { name: "Reports", exact: true })).toBeVisible();
-        if (!await delivery.count()) await shot();
+        const durations = page.getByRole("tab", { name: "Durations" });
+        await durations.click();
+        await expect(page.getByText("Tracked workflows", { exact: true })).toBeVisible();
+        await page.getByRole("tab", { name: "Reports", exact: true }).click();
+        await expect(page.getByRole("heading", { name: "Reports", exact: true })).toBeVisible();
       }
       await delivery.click({ timeout: 7000 });
       await expect(page.getByTestId("delivery-metrics-panel")).toBeVisible();
