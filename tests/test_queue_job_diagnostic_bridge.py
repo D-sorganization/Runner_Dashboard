@@ -79,6 +79,22 @@ def test_build_wait_reason_classification_requires_runner_inventory() -> None:
     assert report is None
 
 
+def test_build_wait_reason_classification_requires_capacity_evidence() -> None:
+    """An empty runner snapshot is no capacity snapshot: classify nothing (#5272)."""
+    sampled = [
+        {
+            "repo": "Runner_Dashboard",
+            "run_id": 1,
+            "workflow": "Frontend Tests",
+            "job": "Playwright E2E smoke tests",
+            "labels": ["d-sorg-fleet-public-heavy"],
+        }
+    ]
+    assert build_wait_reason_classification(sampled_jobs=sampled, runners=[], runner_groups={}) is None
+    # Non-dict records are filtered before classification, leaving no evidence either.
+    assert build_wait_reason_classification(sampled_jobs=sampled, runners=[None], runner_groups={}) is None  # type: ignore[list-item]
+
+
 def test_policy_provisioning_snapshot_reads_public_heavy_config() -> None:
     snap = policy_provisioning_snapshot([])
     assert snap["group_label"] == "d-sorg-fleet-public-heavy"

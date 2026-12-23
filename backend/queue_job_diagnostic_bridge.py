@@ -194,18 +194,21 @@ def build_wait_reason_classification(
     """Run shared ``analyze_snapshot`` on live samples (read-only).
 
     Returns ``None`` when there is nothing to classify or when the runner
-    inventory snapshot is unavailable: a wait reason is only emitted with a
-    complete capacity snapshot behind it (the caller records the error).
+    inventory snapshot is unavailable or empty: a wait reason is only
+    emitted with a complete capacity snapshot behind it (the caller records
+    the error). An empty snapshot is no evidence at all, so classes such as
+    ``offline``/``unregistered`` are never separated from it (#5272).
     """
     jobs = jobs_for_classification(sampled_jobs)
-    if not jobs or runner_inventory_error:
+    runner_records = [runner for runner in runners if isinstance(runner, dict)]
+    if not jobs or runner_inventory_error or not runner_records:
         return None
     findings = list(api_findings or [])
     groups_payload = _runner_groups_for_classification(runner_groups, findings)
     diag = diagnostic_module()
     report = diag.analyze_snapshot(
         queued_jobs=jobs,
-        runners=[runner for runner in runners if isinstance(runner, dict)],
+        runners=runner_records,
         runner_groups=groups_payload,
         api_findings=findings or None,
     )
