@@ -92,6 +92,7 @@ class ClaimRow:
     session: str
     state: ClaimState
     expires_at: float | None = None
+    token: int = 0
 
 
 @dataclass(frozen=True)
@@ -103,6 +104,9 @@ class AcquireResult:
     # True only for a heartbeat on a still-live reservation. A same-holder acquire after
     # expiry starts a new epoch instead (renewed=False), so a stale lane cannot extend it.
     renewed: bool = False
+    # Lease epoch, minted in the acquire transaction: a renewal keeps it, every new lease on
+    # the issue raises it (#5301). 0 when nothing was acquired.
+    token: int = 0
 
 
 def _default_db_path() -> Path:
@@ -130,12 +134,15 @@ class ClaimStateStore(JobBoardRows):
             "  state TEXT NOT NULL,"
             "  updated_at REAL NOT NULL,"
             "  expires_at REAL,"
+            "  token INTEGER NOT NULL DEFAULT 1,"
             "  PRIMARY KEY (repo, issue)"
             ")"
         )
         columns = {str(row[1]) for row in self._execute("PRAGMA table_info(issue_claims)").fetchall()}
         if "expires_at" not in columns:
             self._execute("ALTER TABLE issue_claims ADD COLUMN expires_at REAL")
+        if "token" not in columns:
+            self._execute("ALTER TABLE issue_claims ADD COLUMN token INTEGER NOT NULL DEFAULT 1")
         self._create_job_board_tables()
 
     def _retry(self, operation: Any) -> Any:
@@ -159,7 +166,7 @@ class ClaimStateStore(JobBoardRows):
         repo_key, issue_num = self._key(repo, issue)
         with self._lock:
             row = self._execute(
-                "SELECT repo, issue, agent, session, state, expires_at, updated_at "
+                "SELECT repo, issue, agent, session, state, expires_at, updated_at, token "
                 "FROM issue_claims WHERE repo = ? AND issue = ?",
                 (repo_key, issue_num),
             ).fetchone()
@@ -176,6 +183,7 @@ class ClaimStateStore(JobBoardRows):
             session=str(row["session"]),
             state=ClaimState(str(row["state"])),
             expires_at=expires_at,
+            token=int(row["token"]),
         )
 
     @staticmethod
@@ -207,7 +215,7 @@ class ClaimStateStore(JobBoardRows):
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
                     row = self._db.execute(
-                        "SELECT agent, session, state, expires_at, updated_at FROM issue_claims "
+                        "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND issue = ?",
                         (repo_key, issue_num),
                     ).fetchone()
@@ -216,22 +224,24 @@ class ClaimStateStore(JobBoardRows):
                             raise AssertionError("unheld->held must be legal")
                         self._db.execute(
                             "INSERT INTO issue_claims "
-                            "(repo, issue, agent, session, state, updated_at, expires_at) "
-                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            "(repo, issue, agent, session, state, updated_at, expires_at, token) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
                             (repo_key, issue_num, agent, session, ClaimState.HELD, now, expires),
                         )
                         self._db.execute("COMMIT")
-                        return AcquireResult(acquired=True)
+                        return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
+                    token = int(row["token"])
                     holder_agent, holder_session = str(row["agent"]), str(row["session"])
                     if state == ClaimState.UNHELD:
                         self._db.execute(
-                            "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, expires_at = ? "
+                            "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, "
+                            "expires_at = ?, token = token + 1 "
                             "WHERE repo = ? AND issue = ?",
                             (agent, session, ClaimState.HELD, now, expires, repo_key, issue_num),
                         )
                         self._db.execute("COMMIT")
-                        return AcquireResult(acquired=True)
+                        return AcquireResult(acquired=True, token=token + 1)
                     holder_expires = self._row_expires_at(row, now=now)
                     same_holder = holder_agent == agent and holder_session == session
                     if same_holder and not is_expired(holder_expires, now=now):
@@ -242,7 +252,7 @@ class ClaimStateStore(JobBoardRows):
                             (now, expires, repo_key, issue_num),
                         )
                         self._db.execute("COMMIT")
-                        return AcquireResult(acquired=True, renewed=True)
+                        return AcquireResult(acquired=True, renewed=True, token=token)
                     if not is_expired(holder_expires, now=now):
                         self._db.execute("ROLLBACK")
                         return AcquireResult(
@@ -252,7 +262,8 @@ class ClaimStateStore(JobBoardRows):
                             holder_expires_at=holder_expires,
                         )
                     cur = self._db.execute(
-                        "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, expires_at = ? "
+                        "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, "
+                        "expires_at = ?, token = token + 1 "
                         "WHERE repo = ? AND issue = ? AND agent = ? AND session = ? AND state = ?",
                         (
                             agent,
@@ -283,14 +294,15 @@ class ClaimStateStore(JobBoardRows):
                             holder_expires_at=self._row_expires_at(fresh, now=now),
                         )
                     self._db.execute("COMMIT")
-                    return AcquireResult(acquired=True)
+                    return AcquireResult(acquired=True, token=token + 1)
                 except Exception:
                     self._db.execute("ROLLBACK")
                     raise
 
             return self._retry(_mutate)
 
-    def release(self, repo: str, issue: int, *, agent: str, session: str) -> bool:
+    def release(self, repo: str, issue: int, *, agent: str, session: str, token: int | None = None) -> bool:
+        """Mark the row unheld for its holder; with ``token``, only while that lease is still current."""
         repo_key, issue_num = self._key(repo, issue)
         now = time.time()
 
@@ -300,13 +312,16 @@ class ClaimStateStore(JobBoardRows):
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
                     row = self._db.execute(
-                        "SELECT agent, session, state FROM issue_claims WHERE repo = ? AND issue = ?",
+                        "SELECT agent, session, state, token FROM issue_claims WHERE repo = ? AND issue = ?",
                         (repo_key, issue_num),
                     ).fetchone()
                     if row is None:
                         self._db.execute("ROLLBACK")
                         return False
                     if str(row["agent"]) != agent or str(row["session"]) != session:
+                        self._db.execute("ROLLBACK")
+                        return False
+                    if token is not None and int(row["token"]) != token:
                         self._db.execute("ROLLBACK")
                         return False
                     self._db.execute(

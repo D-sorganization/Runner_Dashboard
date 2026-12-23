@@ -10,6 +10,11 @@ export interface FleetStatusBannerProps {
    */
   loading?: boolean;
   runnersLoaded: boolean;
+  /**
+   * The `/api/stats` sample has answered. Optional so callers that never
+   * decoupled the sources keep the pre-#5297 behaviour.
+   */
+  statsLoaded?: boolean;
   nodesLoaded: boolean;
   failedSources?: string[];
   isStale?: boolean;
@@ -25,6 +30,7 @@ export interface FleetStatusBannerProps {
 
 export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
   runnersLoaded,
+  statsLoaded,
   nodesLoaded,
   failedSources = [],
   isStale = false,
@@ -36,7 +42,10 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
   onRetry,
   onOpenDeployment,
 }) => {
-  const isReady = runnersLoaded && nodesLoaded && failedSources.length === 0 && !error;
+  // The verdict needs every core source; each KPI below needs only its own
+  // source, so a refused or slow node-telemetry call cannot blank the rest (#5297).
+  const overallReady = runnersLoaded && nodesLoaded && failedSources.length === 0 && !error;
+  const statsReady = statsLoaded ?? overallReady;
 
   const onlineCount = runners.filter((r) => r.status === "online").length;
   const busyCount = runners.filter((r) => r.busy).length;
@@ -72,7 +81,7 @@ export const FleetStatusBanner: React.FC<FleetStatusBannerProps> = ({
       className={`fleet-status-banner ${statusClass}`}
     >
       <KpiHeader total={runners.length} online={onlineCount} busy={busyCount} offline={offlineCount}
-        ready={isReady} stats={stats} ageMinutes={ageMinutes} stale={isStale} />
+        runnersReady={runnersLoaded} statsReady={statsReady} stats={stats} ageMinutes={ageMinutes} stale={isStale} />
       <div className="fleet-health">
         <div role="status" aria-atomic="true">
           <ServerGlyph size={24} />

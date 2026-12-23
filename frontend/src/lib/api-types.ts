@@ -10917,6 +10917,8 @@ export interface components {
             agent?: string | null;
             /** Issue */
             issue: number;
+            /** Lease Token */
+            lease_token?: number | null;
             /**
              * Reason
              * @default work completed

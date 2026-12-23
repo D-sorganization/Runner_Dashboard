@@ -445,3 +445,46 @@ def test_extreme_aware_now_is_refused_typed(extreme_now: datetime) -> None:
         validate_rd_prompt_canary_receipt(receipt(), now=extreme_now)
     with pytest.raises(RdPromptCanaryRefusal):
         is_rd_prompt_canary_satisfied([receipt()], now=extreme_now)
+
+
+def test_loader_refuses_deeply_nested_json_without_recursion_error(tmp_path: Any) -> None:
+    # Spec section 3: no RecursionError may escape. The in-memory cyclic
+    # structure is refused by the closed schema, but a crafted fixture
+    # file recurses inside the JSON parser itself, so the loader must
+    # surface that as a typed refusal and the recorded gate must read
+    # unsatisfied instead of crashing the caller.
+    path = tmp_path / "deep.json"
+    depth = 200_000
+    path.write_text("[" * depth + "]" * depth, encoding="utf-8")
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(path)
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+def test_loader_refuses_deeply_nested_object_without_recursion_error(tmp_path: Any) -> None:
+    # The nesting may also arrive inside the {"receipts": ...} shape,
+    # where the value is never reached by the shape check because the
+    # parse itself must fail closed.
+    path = tmp_path / "deep_obj.json"
+    depth = 200_000
+    path.write_text('{"receipts": ' + "[" * depth + "]" * depth + "}", encoding="utf-8")
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(path)
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize("field", ["verdict", "issue_ref"])
+def test_deeply_nested_field_value_is_refused_without_recursion_error(field: str) -> None:
+    # Spec section 3: no RecursionError may escape. These two refusal
+    # messages rendered the raw value, so a nested list past the repr
+    # budget crashed instead of refusing — and because the satisfier
+    # only traps RdPromptCanaryRefusal, the crash propagated past
+    # is_rd_prompt_canary_satisfied too. A forged record must keep the
+    # canary answering False, never crash its caller.
+    deep: list = []
+    for _ in range(30_000):
+        deep = [deep]
+    forged = receipt(**{field: deep})
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(forged, now=RECEIPT_NOW)
+    assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)

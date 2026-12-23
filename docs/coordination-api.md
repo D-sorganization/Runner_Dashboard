@@ -230,16 +230,20 @@ Body `{repo, issue, agent?, session, intent}`. Check and post run under one in-p
 is not this agent and session: an empty holder, another agent, or this agent in another session. Renewal is
 allowed only when RM reports the lease's `session` and it matches; RM's `check_agent_claim` does not report it
 today, so a held issue is a 409 even for its own agent. Otherwise runs RM `post_agent_lease` and returns
-`{claimed: true, previous, lease, warnings, generated_at}`. RM reports `errors: [...]`: when the lease comment
+`{claimed: true, previous, lease, lease_token, warnings, generated_at}`. `lease_token` is a positive integer
+minted in the same SQLite transaction that takes the hold (#5301): a renewal keeps it, and every new lease on the
+issue, including the same session's after expiry, raises it. RM reports `errors: [...]`: when the lease comment
 was posted but e.g. the `claim:*` label failed, the response is 200 with those errors in `warnings`; when no
 comment was posted it is a 502 with the errors joined. A check that cannot answer (including fail-open) is a 502.
 
 ### `POST /api/coordination/claims/release`
 
-Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
+Body `{repo, issue, agent?, session, reason, lease_token?}` → RM `release_agent_lease` →
 `{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
-→ 502 with RM's errors.
+→ 502 with RM's errors. Send the `lease_token` from the claim: if that lease was released or replaced, the answer
+is **409** `{error, reason: "stale lease token", guidance}` and nothing is written to GitHub. Without a token,
+agent and session alone decide, so a late release can still drop the same session's newer lease.
 
 ### `GET /api/coordination/pr-duplicates?repo=&issue=&branch=`
 
