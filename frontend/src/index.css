@@ -851,6 +851,13 @@ table, .tabular {
   white-space: nowrap;
 }
 
+/* Static default for the strip a persistent toast occupies; Toaster.tsx
+   republishes the measured height on the document element while one is
+   docked, so the default must sit at :root to stay overridable (#5296). */
+:root {
+  --toast-dock-height: 0px;
+}
+
 .desktop-shell {
   /* Static default for the bar height DesktopShell.tsx republishes here once
      measured, so the Barb drawer clears a wrapped bar (#5215). */
