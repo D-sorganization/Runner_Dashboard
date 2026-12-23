@@ -2,7 +2,7 @@
 
 These captures use the same synthetic healthy sample and fixed clock in both themes.
 The desktop footer mask hides the address. This is a local integration preview with
-WP-1 (`bf7e9deb7`), WP-2 (`451ed9519`) and WP-2b (`b439573c8`).
+main at `4f5dcbc7a`, WP-2b at `d18d48724` and WP-3 at `180bb6438`.
 The only difference between each pair is the Overview pilot.
 
 | Width | Warm Stone                                                      | Graphite                                                              |
@@ -15,8 +15,8 @@ The only difference between each pair is the Overview pilot.
 Desktop shows runner counts, queued runs and success rate. The phone uses the mobile
 machine feed and retains all four machine counters and filter controls. The queue
 link opens Work. Age measures the last successful core refresh. Queue and rate show
-a dash if missing or stale. The mobile action button can still cover a capacity
-reading at some scroll positions. WP-6 owns the floating control and shell.
+a dash if missing or stale. The mobile header ages the last good reading even
+when a request hangs. Ask is in the navigation bar on both sides.
 
 Run the project dev server and point `DASHBOARD_URL` at it. Use
 `npm run test:e2e -- --project=chromium-desktop fleet-overview-metrics`
