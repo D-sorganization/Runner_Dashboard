@@ -4,7 +4,7 @@ The SQLite CAS row is the authoritative hold. A claim mints an opaque lease
 token; renewal and release by a token holder must present that token, so a
 stale epoch (same agent+session reacquired after expiry) cannot release or
 renew the current epoch's lease. Legacy rows/callers without a token keep the
-agent+session rule until the token is adopted.
+agent+session rule; a token is minted on their next renewal.
 """
 
 from __future__ import annotations
@@ -89,9 +89,31 @@ def test_try_acquire_rejects_wrong_type_ttl(store: ClaimStateStore, bad_ttl: Any
 
 
 @pytest.mark.unit
-def test_supplied_token_is_adopted_on_first_acquire(store: ClaimStateStore) -> None:
+def test_supplied_token_is_never_adopted_for_a_new_epoch(store: ClaimStateStore) -> None:
     res = store.try_acquire("Tools", 8, agent="codex", session="codex-1", lease_token="client-token-000000001")
-    assert res.acquired and res.lease_token == "client-token-000000001"
+    assert res.acquired and res.lease_token and res.lease_token != "client-token-000000001"
+
+
+@pytest.mark.unit
+def test_expired_takeover_presenting_stale_token_mints_fresh_one(
+    store: ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = store.try_acquire("Tools", 9, agent="codex", session="codex-1", reserve_ttl_s=60)
+    real_now = claim_state.time.time()
+    monkeypatch.setattr(claim_state.time, "time", lambda: real_now + 3600)
+    second = store.try_acquire(
+        "Tools", 9, agent="codex", session="codex-1", reserve_ttl_s=60, lease_token=first.lease_token
+    )
+    assert second.acquired and second.lease_token != first.lease_token
+    assert not store.release("Tools", 9, agent="codex", session="codex-1", lease_token=first.lease_token)
+
+
+@pytest.mark.unit
+def test_reacquire_after_release_presenting_old_token_mints_fresh_one(store: ClaimStateStore) -> None:
+    first = store.try_acquire("Tools", 10, agent="codex", session="codex-1")
+    assert store.release("Tools", 10, agent="codex", session="codex-1", lease_token=first.lease_token)
+    second = store.try_acquire("Tools", 10, agent="jules", session="jules-1", lease_token=first.lease_token)
+    assert second.acquired and second.lease_token != first.lease_token
 
 
 @pytest.mark.unit

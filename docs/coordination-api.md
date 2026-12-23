@@ -81,7 +81,7 @@ unaffected.
 | `goals`       | ≤ 20 pairs; keys match RM `_IDENTIFIER`; outcomes 1–250 printable characters on one line                      |
 | `to`          | a session id or `*` (everyone in `repo`)                                                                      |
 | `intent`      | 1–200 printable characters on one line, not starting with `-` (default `implement`)                           |
-| `lease_token` | optional, 1–256 characters of `[A-Za-z0-9_.-]`; minted by the CAS store when omitted on claim (#5301)         |
+| `lease_token` | optional, 1–256 characters of `[A-Za-z0-9_.-]`; always minted by the CAS store, never adopted (#5301)         |
 | `reason`      | 1–300 printable characters on one line (claim release)                                                        |
 
 Unknown body fields are rejected (422). "One line of printable text" excludes CR, LF, NEL, U+2028/2029 and every
@@ -226,7 +226,7 @@ hold. The compare does not call GitHub and does not write the mirror.
 
 ### `POST /api/coordination/claims`
 
-Body `{repo, issue, agent?, session, intent, lease_token?}`. Check and post run under one in-process lock per `repo#issue`. The response carries `lease_token`: the opaque fencing token for this lease epoch, minted under the SQLite compare-and-set that is the authoritative hold (#5301). Present it on renewal and on release; a stale epoch's token is refused (409) and never reveals the current token. Omitting it keeps the legacy agent+session rule for pre-token rows and callers.
+Body `{repo, issue, agent?, session, intent, lease_token?}`. Check and post run under one in-process lock per `repo#issue`. The response carries `lease_token`: the opaque fencing token for this lease epoch, minted under the SQLite compare-and-set that is the authoritative hold (#5301). Present it on renewal and on release; a stale epoch's token is refused (409) and never reveals the current token. Every new epoch (first claim, reclaim after release, takeover after expiry) mints a fresh token; a supplied token is never adopted. Omitting it keeps the legacy agent+session rule for pre-token rows and callers.
 **409** with `detail: {error, held_by, reason, expires_at, guidance}` whenever the issue is held and the holder
 is not this agent and session: an empty holder, another agent, or this agent in another session. Renewal is
 allowed only when RM reports the lease's `session` and it matches; RM's `check_agent_claim` does not report it
