@@ -36,8 +36,9 @@ class WaitReason(StrEnum):
     UNKNOWN = "unknown"
 
 
-# Reasons that mean "a matching runner exists but capacity is not free".
-_CAPACITY_WAIT_REASONS = frozenset({WaitReason.WAITING_FOR_RUNNER, WaitReason.BUSY, WaitReason.OFFLINE})
+# Reasons that mean "a matching runner is online but the job is still waiting".
+# ``offline`` is an outage, not a capacity shortage: it must not drive F5.
+_CAPACITY_WAIT_REASONS = frozenset({WaitReason.WAITING_FOR_RUNNER, WaitReason.BUSY})
 
 
 def is_routable(required_labels: Sequence[str], online_label_sets: list[frozenset[str]]) -> bool:
@@ -168,8 +169,9 @@ def _explain_idle(utilization: Mapping[str, Any] | None, counts: Counter[str]) -
     gap_frac = max(0.0, idle - mismatch_frac)
     explained = gap_frac + mismatch_frac
     dominant = "inter_job_gap"
-    access_waiting = counts["label_mismatch"] + counts["unregistered"] + counts["runner_group_access"]
-    capacity_waiting = counts["waiting_for_runner"] + counts["busy"] + counts["offline"]
+    access_reasons = ("label_mismatch", "unregistered", "offline", "runner_group_access")
+    access_waiting = sum(counts[reason] for reason in access_reasons)
+    capacity_waiting = counts["waiting_for_runner"] + counts["busy"]
     if access_waiting >= capacity_waiting:
         dominant = "label_or_group_access"
     return {

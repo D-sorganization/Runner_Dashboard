@@ -240,3 +240,18 @@ def test_idle_matching_runner_is_waiting_for_runner() -> None:
 def test_empty_runner_inventory_is_unknown_not_unregistered() -> None:
     assert _reason_for(["self-hosted", "Linux"], []) == "unknown"
 
+
+
+def test_offline_runners_are_not_capacity_starvation() -> None:
+    label = "d-sorg-fleet-merge-group"
+    jobs = [{"repo": "r", "run_id": i, "job": "j", "labels": [label]} for i in range(2)]
+    runners = [
+        {"status": "offline", "busy": False, "labels": [label]},
+        {"status": "online", "busy": False, "labels": ["unrelated"]},
+    ]
+    utilization = {"idle_fraction": 0.5}
+    report = diag.analyze_snapshot(queued_jobs=jobs, runners=runners, utilization=utilization)
+    assert report["classification_counts"] == {"offline": 2}
+    assert report["f5_reserved_merge_group_label"]["proceed"] is False
+    assert report["f5_reserved_merge_group_label"]["merge_group_jobs_waiting"] == 0
+    assert report["idle_explanation"]["dominant_cause"] == "label_or_group_access"
