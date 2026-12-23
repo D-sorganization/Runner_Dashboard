@@ -1,5 +1,7 @@
 import { defineConfig } from 'vite'
 import { ramsStyleSheet } from './frontend/src/design/rams'
+import { buildSync } from 'esbuild'
+import type { Plugin } from 'vite'
 import react from '@vitejs/plugin-react'
 import { execSync } from 'node:child_process'
 import { resolveBuildId } from './frontend/src/lib/buildId'
@@ -18,6 +20,25 @@ const buildId = resolveBuildId({ explicit: process.env.VITE_BUILD_ID, gitSha: gi
 const backendProxyTarget =
   process.env.VITE_BACKEND_URL ?? `http://127.0.0.1:${process.env.DASHBOARD_PORT ?? '5001'}`
 
+// Serve a parser-blocking script under the existing script-src 'self' policy.
+const startupFile = 'assets/theme-start.js'
+const startupSource = () => buildSync({
+  entryPoints: ['frontend/src/design/themeStartup.ts'], bundle: true,
+  platform: 'browser', format: 'iife', target: 'es2020', minify: true, write: false,
+}).outputFiles[0].text
+const themeStartup: Plugin = {
+  name: 'fleet-theme-startup',
+  configureServer(server) {
+    server.middlewares.use('/' + startupFile, (_req, res) => {
+      res.setHeader('Content-Type', 'application/javascript')
+      res.end(startupSource())
+    })
+  },
+  generateBundle() {
+    this.emitFile({ type: 'asset', fileName: startupFile, source: startupSource() })
+  },
+}
+
 const offlineDemoPlugin = {
   name: 'offline-demo-html',
   transformIndexHtml(html: string) {
@@ -28,7 +49,7 @@ const offlineDemoPlugin = {
 
 // https://vitejs.dev/config/
 export default defineConfig({
-  plugins: [react(), offlineDemoPlugin, {
+  plugins: [react(), themeStartup, offlineDemoPlugin, {
     name: 'rams-theme',
     transformIndexHtml() {
       return [{ tag: 'style', attrs: { id: 'rams-theme' }, children: ramsStyleSheet(), injectTo: 'head-prepend' }]
