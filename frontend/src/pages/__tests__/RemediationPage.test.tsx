@@ -167,7 +167,7 @@ describe("RemediationPage", () => {
 
     expect(await screen.findByText("Manual Dispatch")).toBeInTheDocument();
     expect(
-      screen.getByText(/alpha · CI Standard · fix\/thing #4242/),
+      await screen.findByText(/alpha · CI Standard · fix\/thing #4242/),
     ).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/agent-remediation/config",
