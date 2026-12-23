@@ -31,6 +31,7 @@ REASON_MALFORMED = "MALFORMED_ENTRY"
 REASON_INVALID_KEY = "INVALID_COMPARISON_KEY"
 REASON_CYCLIC = "CYCLIC_REFERENCE"
 REASON_DUPLICATE_TAG = "DUPLICATE_TAG"
+REASON_DRAFT = "DRAFT_RELEASE"
 
 FetchPage = Callable[[int, int], Any]
 Matches = Callable[[Any], bool]
@@ -220,6 +221,11 @@ def _entry_tag(entry: object) -> str | None:
     return None
 
 
+def _is_draft(entry: object) -> bool:
+    """True when a provider entry is flagged as a draft; unknown shapes are not drafts."""
+    return isinstance(entry, dict) and bool(entry.get("draft"))
+
+
 def validate_release_entry(entry: object, *, page: int = 1, index: int = 0) -> Build:
     """Validate and normalize one provider release record.
 
@@ -317,6 +323,13 @@ def _walk(
         entries, has_next, next_page = _parse_page_payload(fetch_page(page, page_size))
         pages_walked += 1
         for index, entry in enumerate(entries):
+            if _is_draft(entry):
+                # A draft ranks on created_at and carries no installable asset, so letting it
+                # into the ranking lets it evict the published build that shares its tag.
+                skipped.append(
+                    SkippedEntry(page, index, _entry_tag(entry), REASON_DRAFT, "draft releases are not published")
+                )
+                continue
             try:
                 build = validate_release_entry(entry, page=page, index=index)
             except CyclicInputError as exc:

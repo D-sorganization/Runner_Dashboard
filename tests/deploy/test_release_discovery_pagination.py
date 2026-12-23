@@ -263,6 +263,41 @@ def test_collect_releases_returns_partial_on_cap() -> None:
     assert [page for page, _ in provider.calls] == [1, 2]
 
 
+def test_newer_draft_sharing_a_published_tag_cannot_hide_the_published_build() -> None:
+    """A draft ranks on ``created_at``; tag dedupe must not let it evict the published build."""
+    target = "66f71b6" + "0" * 33
+    published = {
+        "tag_name": "v2026.12.22-66f71b6",
+        "id": 99,
+        "published_at": "2026-12-22T00:00:00Z",
+        "target_commitish": target,
+        "draft": False,
+        "assets": [
+            {"name": "dashboard-2026.12.22-66f71b6.tar.gz", "url": "https://api.example/tar"},
+            {"name": "dashboard-2026.12.22-66f71b6.tar.gz.sha256", "url": "https://api.example/sum"},
+        ],
+    }
+    draft = {
+        "tag_name": "v2026.12.22-66f71b6",
+        "id": 100,
+        "published_at": None,
+        "created_at": "2026-12-23T00:00:00Z",
+        "target_commitish": target,
+        "draft": True,
+        "assets": [],
+    }
+    provider = _Provider({1: [draft, published]})
+
+    collected = collect_releases(provider.fetch, page_size=15, max_pages=5)
+
+    assert [release["id"] for release in collected] == [99]
+    assert pick_release_assets(collected, target) == {
+        "version": "2026.12.22-66f71b6",
+        "tarball_url": "https://api.example/tar",
+        "checksum_url": "https://api.example/sum",
+    }
+
+
 # --- Reproduce the issue #5292 gap through the real entrypoint -----------------
 
 
@@ -304,3 +339,61 @@ def test_list_releases_discovers_the_position_16_build() -> None:
     picked = pick_release_assets(releases, target)
     assert picked is not None
     assert picked["version"] == "2026.12.22-66f71b6"
+
+
+def test_main_hands_the_page_2_release_to_pick_release_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#5292's defect lived in the entrypoint's ``list_releases``; drive ``main()`` itself."""
+    import node_auto_deploy.artifact as artifact
+
+    target = "66f71b6" + "0" * 33
+    published = {
+        "tag_name": "v2026.12.22-66f71b6",
+        "id": 99,
+        "published_at": "2026-12-22T00:00:00Z",
+        "target_commitish": target,
+        "draft": False,
+        "assets": [
+            {"name": "dashboard-2026.12.22-66f71b6.tar.gz", "url": "https://api.example/tar"},
+            {"name": "dashboard-2026.12.22-66f71b6.tar.gz.sha256", "url": "https://api.example/sum"},
+        ],
+    }
+    served = {1: _filler(15), 2: [published]}
+    release_paths: list[str] = []
+
+    def fake_get(path: str, token: str) -> Any:
+        if "/releases" not in path:
+            return {"sha": target}
+        release_paths.append(path)
+        page = int(path.split("page=")[1].split("&")[0]) if "page=" in path else 1
+        return served.get(page, [])
+
+    handed: list[list[dict[str, Any]]] = []
+    real_pick = artifact.pick_release_assets
+
+    def spy(releases: list[dict[str, Any]], sha: str) -> dict[str, str] | None:
+        handed.append(releases)
+        return real_pick(releases, sha)
+
+    module = _load_entrypoint()
+    live_dir = tmp_path / "dashboard"
+    (live_dir / "backend").mkdir(parents=True)
+    monkeypatch.setattr(module, "auto_deploy_disabled", lambda: False)
+    monkeypatch.setattr(module, "load_token_from_env_file", lambda _path: "local-staff-token")
+    monkeypatch.setattr(module, "default_state_path", lambda: tmp_path / "state.json")
+    monkeypatch.setattr(module, "_resolve_role", lambda _backend: "node")
+    monkeypatch.setattr(module, "github_get", fake_get)
+    monkeypatch.setattr(module, "evaluate_cycle", lambda _config, _deps: ("ready", "msg", target))
+    monkeypatch.setattr(module, "fetch_staff_activity", lambda *_args: 0)
+    monkeypatch.setattr(artifact, "pick_release_assets", spy)
+    monkeypatch.delenv("HUB_URL", raising=False)
+    monkeypatch.delenv("HUB_FLEET_TOKEN", raising=False)
+
+    code = module.main(["--deploy-dir", str(live_dir), "--env-file", str(tmp_path / "env"), "--dry-run"])
+
+    assert any("page=2" in path for path in release_paths), release_paths
+    assert handed, "main() never called pick_release_assets"
+    assert "v2026.12.22-66f71b6" in [r.get("tag_name") for r in handed[0]]
+    assert code == 0
+    assert "2026.12.22-66f71b6" in capsys.readouterr().out
