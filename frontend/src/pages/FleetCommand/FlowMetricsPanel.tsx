@@ -55,7 +55,7 @@ export function FlowMetricsPanel() {
             <tbody>
               {data.repos.map((row) => (
                 <tr key={row.repo} data-testid={`flow-metrics-row-${row.repo}`}>
-                  <td>
+                  <td data-field="Repo">
                     {row.repo}
                     {row.error ? (
                       <span className="staff-muted" title={row.error}>
@@ -64,10 +64,10 @@ export function FlowMetricsPanel() {
                       </span>
                     ) : null}
                   </td>
-                  <td>
+                  <td data-field="Open PR age (p50 / max)">
                     {formatHours(row.open_pr_age.p50_hours)} / {formatHours(row.open_pr_age.max_hours)}
                   </td>
-                  <td>
+                  <td data-field=">72h">
                     {row.open_pr_age.over_rule_hours > 0 ? (
                       <Badge tone="warning" data-testid={`flow-aging-${row.repo}`}>
                         {row.open_pr_age.over_rule_hours}
@@ -88,12 +88,12 @@ export function FlowMetricsPanel() {
                       </ul>
                     ) : null}
                   </td>
-                  <td>
+                  <td data-field="Cycle time p50">
                     {row.pr_cycle_time.sample_size > 0
                       ? formatHours(row.pr_cycle_time.p50_hours)
                       : "—"}
                   </td>
-                  <td title={`opened ${row.weekly_issue_burn.opened}, closed ${row.weekly_issue_burn.closed}`}>
+                  <td data-field="Weekly burn" title={`opened ${row.weekly_issue_burn.opened}, closed ${row.weekly_issue_burn.closed}`}>
                     {burnLabel(row.weekly_issue_burn.net)}
                     {rowWarning(row, ruleHours) ? (
                       <span className="staff-muted"> · review aging PRs</span>

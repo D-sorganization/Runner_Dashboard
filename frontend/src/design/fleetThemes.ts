@@ -11,6 +11,7 @@
  * Addresses: Runner_Dashboard#618 (Color Theme Management)
  */
 
+import { rams, ramsVars } from './rams';
 import { darkColorTokens, lightColorTokens } from './tokens';
 import { semanticAliasVarsForFleetTheme } from './semanticCssVars';
 
@@ -101,16 +102,25 @@ export type FleetThemeId =
 //   solarized-light.text_secondary #586e75 → #536970 (was 4.39:1)
 //   solarized-light.label          #657b83 → #566a71 (was 3.64:1)
 
+function standardColors(mode: 'light' | 'dark', accent: string): FleetThemeColors {
+  const t = rams[mode];
+  return {
+    bg: t.bg, group_bg: t.sf, border: t.rule, text: t.ink, text_secondary: t.ink2,
+    label: t.ink3, focus: t.ink, input_bg: t.sf, accent, title_bg: t.plate,
+    title_border: t.rule2, table_header: t.plate, table_alt: t.plate, button_hover: t.plate,
+  };
+}
+
 export const FLEET_THEMES: Record<FleetThemeId, FleetThemeDef> = {
   light: {
     name: 'Light', category: 'standard', isDark: false,
-    colors: { bg: '#ffffff', group_bg: '#fafafa', border: '#e4e4e7', text: '#18181b', text_secondary: '#52525b', label: '#71717a', focus: '#0969da', input_bg: '#ffffff', accent: '#5a8fc4', title_bg: '#f4f4f5', title_border: '#ececef', table_header: '#f4f4f5', table_alt: '#fafafa', button_hover: '#f4f4f5' },
-    semantic: { success: '#1b722f', warning: '#7f5f00', error: '#b81d2c', info: '#106e7d', link: '#0969da', link_hover: '#004499', selection_bg: '#0969da', selection_text: '#ffffff' },
+    colors: standardColors('light', '#5a8fc4'),
+    semantic: { success: '#12602a', warning: rams.light.acc, error: '#a11929', info: '#065e6a', link: '#075db9', link_hover: '#004499', selection_bg: '#075db9', selection_text: '#ffffff' },
   },
   dark: {
     name: 'Dark', category: 'standard', isDark: true,
-    colors: { bg: '#111113', group_bg: '#18181b', border: '#2a2a30', text: '#ececef', text_secondary: '#a1a1aa', label: '#71717a', focus: '#58a6ff', input_bg: '#18181b', accent: '#bc8cff', title_bg: '#1f1f23', title_border: '#34343b', table_header: '#1f1f23', table_alt: '#18181b', button_hover: '#26262b' },
-    semantic: { success: '#42a85f', warning: '#e2b340', error: '#f87171', info: '#60a5fa', link: '#58a6ff', link_hover: '#79b8ff', selection_bg: '#264f78', selection_text: '#ffffff' },
+    colors: standardColors('dark', '#bc8cff'),
+    semantic: { success: '#63c484', warning: rams.dark.acc, error: '#ff9292', info: '#76b9ff', link: '#58a6ff', link_hover: '#79b8ff', selection_bg: '#264f78', selection_text: '#ffffff' },
   },
   'slate-gray': {
     name: 'Slate Gray', category: 'neutral', isDark: false,
@@ -251,6 +261,7 @@ export function fleetThemeToCssVars(theme: FleetThemeDef): Record<string, string
     '--accent-orange': s.warning,
     '--surface-raised': theme.isDark ? '#1f1f23' : '#ffffff',
     '--focus-ring': s.link,
+    '--status-warning-fg': s.warning,
     '--text-prose': '15px / 1.65',
     '--glass-bg': glassBg,
     '--glass-border': glassBorder,
@@ -282,8 +293,22 @@ export function fleetThemeToCssVars(theme: FleetThemeDef): Record<string, string
 function standardThemeNeutrals(theme: FleetThemeDef): Record<string, string> {
   const t =
     theme === FLEET_THEMES.dark ? darkColorTokens : theme === FLEET_THEMES.light ? lightColorTokens : null;
-  if (!t) return {};
+  if (!t) {
+    const { colors: c, semantic: s } = theme;
+    return {
+      ...ramsVars(theme.isDark ? 'dark' : 'light'),
+      '--bg': c.bg, '--sf': c.group_bg, '--plate': c.table_alt, '--rule': c.border,
+      '--rule2': c.title_border, '--ink': c.text, '--ink2': c.text_secondary, '--ink3': c.label,
+      '--acc': s.warning, '--acc-text': s.warning,
+      '--tip-bg': c.group_bg,
+    };
+  }
   return {
+    ...ramsVars(theme.isDark ? 'dark' : 'light'),
+    '--focus-ring': theme.colors.focus,
+    '--surface-raised': t.bgCard,
+    // A 15% warning tint drops below 4.5:1 over Stone plate.
+    '--badge-warning-bg': theme.semantic.warning + (theme.isDark ? '26' : '1f'),
     '--bg-primary': t.bgPrimary,
     '--bg-secondary': t.bgSecondary,
     '--bg-tertiary': t.bgTertiary,
@@ -312,8 +337,9 @@ export function getFleetThemeIds(): FleetThemeId[] {
 }
 
 /** Get theme display name from ID. */
-export function getFleetThemeDisplayName(themeId: FleetThemeId): string {
-  return FLEET_THEMES[themeId]?.name ?? themeId;
+export function getFleetThemeDisplayName(themeId: string): string {
+  return Object.prototype.hasOwnProperty.call(FLEET_THEMES, themeId)
+    ? FLEET_THEMES[themeId as FleetThemeId].name : themeId;
 }
 
 /** Check if a fleet theme is dark. */

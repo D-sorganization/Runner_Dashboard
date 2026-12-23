@@ -283,8 +283,8 @@ export class TabErrorBoundary extends Component<TabErrorBoundaryProps, State> {
             onClick={() => this.reset()}
             style={{
               padding: "0.5rem 1.25rem",
-              background: "var(--accent-blue, #58a6ff)",
-              color: "#fff",
+              background: "var(--accent-control-bg, #075db9)",
+              color: "var(--accent-control-fg, #fff)",
               border: "none",
               borderRadius: "6px",
               cursor: "pointer",

@@ -12,6 +12,8 @@ FROM node:22-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3
 WORKDIR /build
 COPY package.json package-lock.json vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json ./
 COPY frontend ./frontend
+# frontend/src/design/rams.ts imports the design tokens from docs/ (#5237).
+COPY docs/design/rams-editorial/tokens.json ./docs/design/rams-editorial/tokens.json
 RUN npm ci && npm run build
 
 FROM python:3.13-slim@sha256:09a17cad02668ae61ece136b4fd36ac3849e14f670ebedb637ea3e15580525bc

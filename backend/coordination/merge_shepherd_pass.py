@@ -66,6 +66,7 @@ from coordination.merge_shepherd_requeue import (
     complete_check_runs,
     complete_check_suites,
     evidence_from_node,
+    removal_receipts,
     stale_hold_label_present,
 )
 from coordination.merge_shepherd_scan_budget import (
@@ -824,6 +825,8 @@ class PassSummary:
     completed_scans: dict[str, str] = field(default_factory=dict)
     #: Per-head eligibility and merge_group start events (#4853). Enqueue acks are added by the CLI.
     admission: list[dict[str, Any]] = field(default_factory=list)
+    #: One joined receipt per queue removal seen this pass, collected before planning (#5271).
+    removal_receipts: list[dict[str, Any]] = field(default_factory=list)
     #: Age of the oldest queued PR across the fleet, and the hub hold-read result (#5079).
     oldest_queued_pr_age_minutes: float | None = None
     hold_read: dict[str, Any] | None = None
@@ -2688,6 +2691,8 @@ def run_merge_shepherd_pass(
             summary.scan_ledger.append(scan_row(full, SCAN_RETRIED_OK if attempts > 1 else SCAN_SCANNED, scanned_at))
             summary.completed_scans[full] = utc_stamp(config.now())
         nodes, armed_count, queue_depth = graphql_nodes(payload)
+        for node in nodes:
+            summary.removal_receipts.extend(removal_receipts(full, node))
         if config.isa18_observer is not None:
             try:
                 config.isa18_observer(full, queue_depth, nodes)
@@ -2834,6 +2839,7 @@ def summary_to_json(
         "queue_slo": queue_slo,
         "escalations": summary.escalations,
         "admission": summary.admission,
+        "removal_receipts": summary.removal_receipts,
     }
     if summary.partial:
         payload["partial"] = True

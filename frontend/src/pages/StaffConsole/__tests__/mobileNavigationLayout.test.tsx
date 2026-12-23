@@ -1,13 +1,13 @@
 // @vitest-environment jsdom
 /**
  * mobileNavigationLayout.test.tsx — Vitest verification for mobile Staff Console
- * layout ownership above the global navigation (issue #1805, BR-12).
+ * layout ownership below the global navigation (issue #1805, BR-12).
  *
  * Verifies that:
  * 1. CSS contracts ensure .staff-mobile fits within .mobile-shell__content
- *    stopping above the fixed bottom navigation with no overrunning.
+ *    stopping below the sticky navigation with no overrunning.
  * 2. Console, Inbox, and Runs local navigation tabs exist in an unobscured
- *    region above the shell navigation.
+ *    region below the shell navigation.
  * 3. Send and approval controls have minimum 44px hit-testable bounds and
  *    stay clear of the shell navigation across 320, 390, and 430px widths.
  * 4. Hit-test simulation verifies staff tabs and composer receive touches/clicks
@@ -124,17 +124,11 @@ function computeLayoutGeometry(viewportHeight = 844): {
   staffTabs: Bounds;
   composer: Bounds;
 } {
-  const navHeight = 64;
-  const navTop = viewportHeight - navHeight;
-  const globalNav: Bounds = { top: navTop, bottom: viewportHeight, height: navHeight };
-  const shellContent: Bounds = { top: 0, bottom: navTop, height: navTop };
-  const staffRoot: Bounds = { top: 0, bottom: navTop, height: navTop };
-  const tabHeight = 52;
-  const tabsTop = navTop - tabHeight;
-  const staffTabs: Bounds = { top: tabsTop, bottom: navTop, height: tabHeight };
-  const compHeight = 60;
-  const compTop = navTop - compHeight;
-  const composer: Bounds = { top: compTop, bottom: navTop, height: compHeight };
+  const globalNav: Bounds = { top: 0, bottom: 56, height: 56 };
+  const shellContent = { top: globalNav.bottom, bottom: viewportHeight, height: viewportHeight - globalNav.bottom };
+  const staffRoot = { ...shellContent };
+  const staffTabs = { top: viewportHeight - 52, bottom: viewportHeight, height: 52 };
+  const composer = { top: viewportHeight - 60, bottom: viewportHeight, height: 60 };
   return { globalNav, shellContent, staffRoot, staffTabs, composer };
 }
 
@@ -155,11 +149,11 @@ describe("Mobile Staff Console Layout Ownership (#1805 / BR-12)", () => {
   });
 
   describe("CSS layout ownership contracts (DbC)", () => {
-    it("mobile shell reserves fixed bottom navigation height with safe-area", () => {
-      expect(indexCss).toMatch(/\.mobile-shell__content\s*\{[^}]*padding-bottom:\s*calc\(var\(--bottom-nav-height\)/);
-      expect(indexCss).toMatch(/\.mobile-shell__nav\s*\{[^}]*position:\s*fixed/);
-      expect(indexCss).toMatch(/\.mobile-shell__nav\s*\{[^}]*height:\s*var\(--bottom-nav-height\)/);
-      expect(indexCss).toMatch(/\.mobile-shell__nav\s*\{[^}]*bottom:\s*0/);
+    it("mobile shell reserves sticky navigation height and safe-area", () => {
+      expect(indexCss).toMatch(/\.mobile-shell__content\s*\{[^}]*padding-bottom:.*env\(safe-area-inset-bottom\)/);
+      expect(indexCss).toMatch(/\.mobile-shell__header\s*\{[^}]*position:\s*sticky/);
+      expect(indexCss).toMatch(/\.mobile-shell__header\s*\{[^}]*height:\s*56px/);
+      expect(indexCss).toMatch(/\.mobile-shell__header\s*\{[^}]*top:\s*0/);
     });
 
     it("staff mobile root fits inside shell content box without overrunning", () => {
@@ -191,13 +185,13 @@ describe("Mobile Staff Console Layout Ownership (#1805 / BR-12)", () => {
     const testWidths = [320, 390, 430];
 
     testWidths.forEach((width) => {
-      it(`local navigation tabs sit unobscured above global navigation at ${width}px`, () => {
+      it(`local navigation tabs sit unobscured below global navigation at ${width}px`, () => {
         const geom = computeLayoutGeometry(844);
         const { globalNav, staffTabs, staffRoot, shellContent } = geom;
 
-        expect(staffRoot.bottom).toBeLessThanOrEqual(globalNav.top);
-        expect(shellContent.bottom).toBeLessThanOrEqual(globalNav.top);
-        expect(staffTabs.bottom).toBeLessThanOrEqual(globalNav.top);
+        expect(staffRoot.top).toBeGreaterThanOrEqual(globalNav.bottom);
+        expect(shellContent.top).toBeGreaterThanOrEqual(globalNav.bottom);
+        expect(staffTabs.top).toBeGreaterThanOrEqual(globalNav.bottom);
 
         const tabMidY = staffTabs.top + staffTabs.height / 2;
         const isHitInStaffTabs = tabMidY >= staffTabs.top && tabMidY <= staffTabs.bottom;
@@ -207,11 +201,11 @@ describe("Mobile Staff Console Layout Ownership (#1805 / BR-12)", () => {
         expect(isHitInGlobalNav).toBe(false);
       });
 
-      it(`composer and send controls remain unobscured above global navigation at ${width}px`, () => {
+      it(`composer and send controls remain unobscured below global navigation at ${width}px`, () => {
         const geom = computeLayoutGeometry(844);
         const { globalNav, composer } = geom;
 
-        expect(composer.bottom).toBeLessThanOrEqual(globalNav.top);
+        expect(composer.top).toBeGreaterThanOrEqual(globalNav.bottom);
         const composerMidY = composer.top + composer.height / 2;
         const isHitInComposer = composerMidY >= composer.top && composerMidY <= composer.bottom;
         const isHitInGlobalNav = composerMidY >= globalNav.top && composerMidY <= globalNav.bottom;
@@ -223,11 +217,9 @@ describe("Mobile Staff Console Layout Ownership (#1805 / BR-12)", () => {
 
     it("detects regression if staff-mobile has min-height: 100vh", () => {
       const viewportHeight = 844;
-      const globalNavTop = viewportHeight - 64;
-      const buggyStaffBottom = viewportHeight;
-      const buggyTabTop = buggyStaffBottom - 52;
-      const isOverlapped = buggyTabTop < viewportHeight && buggyStaffBottom > globalNavTop;
-      expect(isOverlapped).toBe(true);
+      const { shellContent } = computeLayoutGeometry(viewportHeight);
+      const buggyStaffBottom = shellContent.top + viewportHeight;
+      expect(buggyStaffBottom).toBeGreaterThan(shellContent.bottom);
     });
   });
 

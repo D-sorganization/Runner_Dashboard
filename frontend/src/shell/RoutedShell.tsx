@@ -19,6 +19,7 @@
 import React, { useCallback } from "react";
 import { useNavigate, useLocation } from "react-router-dom";
 import { MobileShell, type TabId } from "./MobileShell";
+import "../pages/Fleet/inventory.css";
 import { DesktopShell } from "./DesktopShell";
 import { ActiveProviderControl } from "./ActiveProviderControl";
 import { HelpAbout } from "./HelpAbout";
@@ -304,6 +305,7 @@ export function RoutedShell({
     <>
       <AppShell
         activeTab={activeTab}
+        routeHash={location.hash}
         onSelectTab={onSelectTab}
         onThreadSelected={onThreadSelected}
         isNotFound={isNotFound}
@@ -320,12 +322,14 @@ export function RoutedShell({
  * the single source of truth.
  */
 export function AppShell({
+  routeHash,
   activeTab,
   onSelectTab,
   onThreadSelected,
   isNotFound,
   unmatchedPath,
 }: {
+  routeHash?: string;
   activeTab: string;
   onSelectTab: (tabId: string) => void;
   onThreadSelected: (threadId: string, role: string) => void;
@@ -367,7 +371,12 @@ export function AppShell({
     const mobileTabContent = {
       overview: (
         <React.Suspense fallback={<SkeletonCard lines={4} />}>
-          <LazyFleetMobile />
+          {routeHash === "#machines" ? <LazyOverviewPage inventoryOnly /> : (
+            <>
+              <LazyFleetMobile />
+              <a className="inventory-link" href="/fleet#machines">Machine inventory</a>
+            </>
+          )}
         </React.Suspense>
       ),
       queue: (
