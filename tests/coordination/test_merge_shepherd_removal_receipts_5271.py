@@ -97,7 +97,7 @@ def test_one_joined_receipt_per_queue_removal() -> None:
     ]
     assert [receipt.reason for receipt in receipts] == ["manual", "ci_failure", "ci_failure"]
     # The pre-head removal is recorded, but it can never be this head's attempt.
-    assert [receipt.classification for receipt in receipts] == ["", "deterministic", ""]
+    assert [receipt.classification for receipt in receipts] == ["", "deterministic", "unknown"]
     assert receipts[1].merge_group_oid == MERGE_GROUP_OID
     assert receipts[1].signature == "stale generated typescript"
     assert receipts[2].merge_group_oid == MERGE_GROUP_OID
@@ -118,6 +118,24 @@ def test_unknown_merge_group_failure_fails_closed() -> None:
         )
         == "unknown_merge_group"
     )
+
+
+_FLAKE = [_check("queue entry", "CANCELLED", summary="runner offline")]
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [_removal("2026-12-22T10:05:00Z", with_commit=False)],
+        [_removal("2026-12-22T10:05:00Z")],
+        [_removal("2026-12-22T10:05:00Z", _FLAKE), _removal("2026-12-22T10:40:00Z")],
+    ],
+    ids=["no-commit", "no-suites", "transient-then-unevidenced"],
+)
+def test_a_removal_without_check_evidence_fails_closed(events: list[dict[str, Any]]) -> None:
+    node = _node(events)
+    assert _suppress(node) == "unknown_merge_group"
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"
 
 
 def test_unknown_check_outranks_transient_in_one_removal() -> None:

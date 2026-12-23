@@ -28,6 +28,8 @@ from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
+# Timeline reasons that are not an ejection of the head.
+NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -200,8 +202,7 @@ def _attempt_from_removal(event: Mapping[str, Any]) -> tuple[str, str] | None:
     Post: the signature is the sorted unique failed check names of the winning
     class. Deterministic names win over unknown names, which win over transient
     ones, so an unclassified failure is never retried as a flake. Removals with
-    no merge-group check runs return ``None`` (a bare ``CI_FAILURE`` is not
-    evidence).
+    no failed merge-group check run return ``None``.
     """
     before = event.get("beforeCommit")
     if not isinstance(before, Mapping):
@@ -520,13 +521,27 @@ def attach_removal_checks(
     return copied
 
 
+def _has_merge_group_check_runs(event: Mapping[str, Any]) -> bool:
+    """True when this removal returned at least one merge-group check run.
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
+    Post: a missing ``beforeCommit``, no merge-group suite, or suites with no
+    runs are all false.
+    """
+    before = event.get("beforeCommit")
+    if not isinstance(before, Mapping):
+        return False
+    return any(_check_nodes(suite) for suite in _suite_nodes(before) if _suite_is_merge_group(suite))
+
+
 class RemovalReceipt(NamedTuple):
     """One queue removal joined with the merge-group checks it carried (#5271).
 
     Pre: ``created_at`` is the removal's timeline stamp and ``reason`` is
     casefolded.
     Post: ``classification`` and ``signature`` are empty when the removal is not
-    after the head commit or carried no merge-group check evidence.
+    after the head commit. A non-manual bounce of the head with no merge-group
+    check runs is ``unknown`` with an empty signature.
     ``checks_truncated`` is true only for an unread check connection on a
     removal of the live head.
     """
@@ -562,11 +577,16 @@ def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -
         after_head = bool(head_sha) and _after_head(created_at, head_at)
         attempt = _attempt_from_removal(event) if after_head else None
         kind, signature = attempt or ("", "")
+        reason = _text(event.get("reason")).casefold()
+        # A blank reason is left to the manual-dequeue gate (#6012).
+        ejected = bool(reason) and reason not in MANUAL_REASONS | NOT_A_BOUNCE
+        if after_head and ejected and not _has_merge_group_check_runs(event):
+            kind = "unknown"
         before = event.get("beforeCommit")
         receipts.append(
             RemovalReceipt(
                 created_at=created_at,
-                reason=_text(event.get("reason")).casefold(),
+                reason=reason,
                 merge_group_oid=_text(before.get("oid")) if isinstance(before, Mapping) else "",
                 classification=kind,
                 signature=signature,
@@ -584,9 +604,10 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     ``beforeCommit.checkSuites`` on those events (the ``OPEN_PRS_QUERY`` shape).
     Post: ``removal_receipts`` holds one joined record per removal.
     ``merge_group_failures`` holds ``(head_sha, classification, signature)``
-    for removals after the head commit that carry classified merge-group checks.
+    for removals after the head commit that carry a classification.
     The head is the pull request ``headRefOid``, not the merge-group commit.
-    A removal with no check runs does not become a failure. Comment records
+    A non-manual bounce with no check runs is an ``unknown`` failure (#5271).
+    Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
     for an exact owner or Barb login. ``queue_history_truncated`` is true when
     another timeline page can hide a removal newer than the head commit.

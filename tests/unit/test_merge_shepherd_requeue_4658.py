@@ -189,8 +189,8 @@ def test_ud_15555_replay_suppresses_requeue_and_still_arms_the_clean_control() -
     assert disarmed[FAILING_PR] in {"deterministic_merge_group", "manual_dequeue"}
 
 
-def test_ci_failures_without_check_evidence_do_not_disarm() -> None:
-    """Two CI_FAILURE removals are not deterministic until the query returns check runs."""
+def test_ci_failures_without_check_evidence_disarm_as_unknown() -> None:
+    """#5271: CI_FAILURE removals with no check runs fail closed as unknown."""
     node = _with_head(_open_pr_node(72, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     node["timelineItems"] = {
@@ -200,7 +200,7 @@ def test_ci_failures_without_check_evidence_do_not_disarm() -> None:
         ]
     }
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["unknown_merge_group"]
 
 
 def test_production_query_shape_suppresses_repeated_deterministic_checks() -> None:

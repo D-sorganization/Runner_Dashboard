@@ -25,6 +25,7 @@ from coordination.merge_shepherd_holds import (
 )
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
 from coordination.merge_shepherd_requeue import (
+    NOT_A_BOUNCE,
     pass_supersedes_dequeue,
     release_clears_incident,
     suppression_detail,
@@ -44,7 +45,6 @@ HOLD_LABELS = MERGE_SHEPHERD_HOLD_LABELS
 #: Merge-queue ejections of one head after which the shepherd stops arming it (#3932).
 BOUNCE_LIMIT = 2
 #: Ejection reasons that say nothing about the PR itself.
-NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
 #: Timeline reasons that mean a person pulled the PR out of the queue.
 _MANUAL_DEQUEUE_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
 #: Owner, or Barb writing through the fleet App (RM #2376). Other agents cannot lift a hold.
