@@ -57,7 +57,7 @@ from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
-from coordination.claims import AgingPrBlockedError, ClaimHeldError, read_local
+from coordination.claims import AgingPrBlockedError, ClaimHeldError, StaleLeaseTokenError, read_local
 from coordination.fleet_efficiency import BriefValidationError, fleet_efficiency_metadata
 from coordination.jobs import JobIneligibleError, StaleFenceError
 from coordination.lease_expiry import LeaseExpiredError
@@ -118,7 +118,7 @@ async def _write(action: Callable[[], dict[str, Any]], caller: Caller, what: str
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except (AgingPrBlockedError, service.NotRegisteredError) as exc:
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
-    except (JobIneligibleError, StaleFenceError) as exc:
+    except (JobIneligibleError, StaleFenceError, StaleLeaseTokenError) as exc:
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except LeaseExpiredError as exc:
         # A heartbeat for a dead epoch is a conflict, not a validation error: the caller must

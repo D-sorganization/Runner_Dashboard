@@ -375,6 +375,11 @@ COMMANDS: tuple[Command, ...] = (
             },
             "agent": AGENT,
             "session": SESSION,
+            "lease_token": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "lease_token from the claim response; a stale one is refused (409).",
+            },
         },
         required=("repo", "issue"),
         tool="fleet_release_claim",

@@ -710,15 +710,22 @@ class FleetClient(
         return self.request("POST", "/api/coordination/claims", body=_compact(body))
 
     def release_claim(
-        self, repo: str, issue: int, reason: str | None = None, agent: str | None = None, session: str | None = None
+        self,
+        repo: str,
+        issue: int,
+        reason: str | None = None,
+        agent: str | None = None,
+        session: str | None = None,
+        lease_token: int | None = None,
     ) -> Any:
-        """Release this agent's lease. No reason = server default."""
+        """Release this agent's lease. No reason = server default; a stale ``lease_token`` is a 409."""
         body = {
             "repo": _match(PATTERNS.repo, repo, "repo"),
             "issue": _positive_int(issue, "issue"),
             "agent": self._agent(agent),
             "session": self._session(session, agent),
             "reason": _opt_text(reason, "reason", LIMITS.max_reason),
+            "lease_token": None if lease_token is None else _positive_int(lease_token, "lease_token"),
         }
         return self.request("POST", "/api/coordination/claims/release", body=_compact(body))
 
