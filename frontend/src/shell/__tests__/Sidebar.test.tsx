@@ -14,6 +14,7 @@
 import "@testing-library/jest-dom/vitest";
 import React from "react";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -164,6 +165,27 @@ describe("Sidebar — UI overhaul (Workstream E)", () => {
     const items = document.querySelectorAll("[data-nav-item]");
     expect(items[0]).toHaveAccessibleName("Overview");
     expect(items[1]).toHaveAccessibleName("Queue");
+  });
+
+  it("expires a queue reading during a stalled refresh and restores measured zero", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchStats = vi.fn().mockResolvedValueOnce(Response.json({ queued: 4 }))
+        .mockImplementation(() => new Promise(() => {}));
+      vi.stubGlobal("fetch", fetchStats);
+      await act(async () => { renderSidebar(); });
+      const queue = screen.getByRole("button", { name: "Queue" });
+      expect(queue).toHaveAccessibleDescription("4 queued");
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(queue).toHaveAccessibleDescription("Queue unavailable");
+      fetchStats.mockResolvedValueOnce(Response.json({ queued: 0 }));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(queue).toHaveAccessibleDescription("0 queued");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it("auto-tucks Kanban without storing it and honors explicit expansion", () => {

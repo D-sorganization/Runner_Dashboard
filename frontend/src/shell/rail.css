@@ -1,9 +1,9 @@
-.desktop-rail { --dn-w: 224px; color: var(--ink, var(--text-primary)); }
+.desktop-rail { --dn-w: 224px; color: var(--text-primary); }
 @media (max-width: 1279px) { .desktop-rail { --dn-w: 204px; } }
 .desktop-rail [data-nav-item] { background: transparent; color: var(--text-secondary); }
 .desktop-rail [data-nav-item]:hover, .desktop-rail [aria-current] {
   color: inherit;
-  background: var(--rule2, var(--bg-tertiary));
+  background: var(--border-light);
 }
 .desktop-rail [data-active] {
   margin-top: 6px;
@@ -12,10 +12,10 @@
 .desktop-rail [data-depth]::after {
   margin-left: auto;
   content: attr(data-depth);
-  background: var(--plate, var(--bg-tertiary));
+  background: var(--bg-tertiary);
   padding: 2px 7px;
   border-radius: 12px;
-  color: var(--ink, var(--text-primary));
+  color: var(--text-primary);
 }
 .desktop-rail[data-compact=true] [data-depth]::after {
   margin: auto;
@@ -29,7 +29,7 @@
   flex: none;
   justify-content: space-between;
   align-items: center;
-  border-top: 1px solid var(--rule, var(--border));
+  border-top: 1px solid var(--border);
   padding: 10px 12px;
   gap: 6px;
 }
@@ -42,9 +42,9 @@
   min-width: 32px;
   gap: 6px;
   padding-inline: 7px;
-  border: 1px solid var(--rule, var(--border));
+  border: 1px solid var(--border);
   border-radius: 18px;
-  background: var(--sf, var(--bg-secondary));
+  background: var(--bg-secondary);
   color: inherit;
   cursor: pointer;
   text-transform: capitalize;

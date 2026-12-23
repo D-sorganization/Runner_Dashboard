@@ -13,8 +13,7 @@
  * LoD: the only inputs are the active tabId and an onSelect(tabId) callback —
  * the consumer never reaches into the registry itself.
  *
- * Queue depth refreshes independently of page state. Failed or stale samples
- * never masquerade as zero.
+ * Fresh samples renew the queue timer even when the count is unchanged.
  */
 import React, {
   useCallback,
@@ -37,7 +36,12 @@ import { useVisibilityInterval } from "../hooks/useVisibilityInterval";
 import "./rail.css";
 
 function useQueueDepth() {
-  const [depth, setDepth] = useState("…");
+  const [sample, setSample] = useState({ depth: "…" });
+  useEffect(() => {
+    if (sample.depth === "—") return;
+    const timer = window.setTimeout(() => setSample({ depth: "—" }), 60_000);
+    return () => window.clearTimeout(timer);
+  }, [sample]);
   const [tick, refresh] = React.useReducer(n => n + 1, 0);
   useVisibilityInterval(refresh, 30_000);
   useEffect(() => {
@@ -45,11 +49,12 @@ function useQueueDepth() {
     const { signal } = controller;
     fetch("/api/stats", { signal }).then(r => r.ok ? r.json() : null).then(stats => {
       const n = stats?.queued ?? stats?.queued_count;
-      if (!signal.aborted) setDepth(!stats?.stale && Number.isSafeInteger(n) && n >= 0 ? String(n) : "—");
-    }).catch(() => { if (!signal.aborted) setDepth("—"); });
+      const depth = !stats?.stale && Number.isSafeInteger(n) && n >= 0 ? String(n) : "—";
+      if (!signal.aborted) setSample({ depth });
+    }).catch(() => { if (!signal.aborted) setSample({ depth: "—" }); });
     return () => controller.abort();
   }, [tick]);
-  return depth;
+  return sample.depth;
 }
 
 const COLLAPSED_GROUPS_KEY = "dashboard.sidebar.collapsedGroups";
@@ -242,8 +247,8 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
         boxSizing: "border-box",
         display: "flex",
         flexDirection: "column",
-        background: "var(--bg, var(--bg-primary))",
-        borderRight: "1px solid var(--rule, var(--border))",
+        background: "var(--bg-primary)",
+        borderRight: "1px solid var(--border)",
         overflow: "hidden",
       }}
     >
@@ -281,7 +286,7 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
                     border: "none",
                     background: "transparent",
                     color: active ? "inherit" : "var(--text-muted, #868e98)",
-                    borderTop: "1px solid var(--rule, var(--border))",
+                    borderTop: "1px solid var(--border)",
                     fontSize: 11,
                     fontWeight: 600,
                     letterSpacing: "0.06em",
@@ -329,7 +334,7 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
           alignItems: "center",
           justifyContent: "space-between",
           gap: 6,
-          background: "var(--bg, var(--bg-primary))",
+          background: "var(--bg-primary)",
           minHeight: 40,
           boxSizing: "border-box",
         }}
