@@ -3,13 +3,12 @@ import { useVisibilityInterval } from "../../hooks/useVisibilityInterval";
 import { apiRequest } from "../../lib/api";
 import { normalizeHostLanesPayload } from "../Fleet/hostLanes";
 import { useResource, type Resource } from "./fleetApi";
-import { ageBreach, ageLimit } from "./commandAge";
+import { ageLimit, reviewRows } from "./commandAge";
 import type { FlowMetricsResponse } from "./types";
 import "./commandSummary.css";
 
 const loadLanes = (signal: AbortSignal) =>
   apiRequest<{ hosts?: unknown[] }>("/api/coordination/host-lanes", { signal });
-const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
 
 function sampledAge(times: (string | undefined)[], now: number) {
   const oldest = Math.min(...times.map(t => Date.parse(t ?? "")));
@@ -29,18 +28,17 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
     .filter(lane => lane.status.toLowerCase() === "paused").length : null;
   const age = sampledAge(stale.map(host => host.sampledAt), now);
   const data = flow.data;
-  const rows = data?.available === false ? [] : data?.repos ?? [];
   const rule = ageLimit(data);
-  const affected = rows.map((row, i) => ({ row, i })).filter(({ row }) => ageBreach(row, rule));
-  const complete = rows.length > 0 && data?.complete !== false &&
-    rows.every(row => !row.error && count(row.open_pr_age?.count));
+  const reports = reviewRows(data);
+  const affected = reports.filter(report => report.breach);
+  const complete = reports.length > 0 && data?.complete !== false &&
+    reports.every(report => report.pending !== null);
   const [lastReport, setLastReport] = useState<string>();
   useEffect(() => {
     if (complete && data?.generated_at) setLastReport(data.generated_at);
   }, [complete, data?.generated_at]);
-  const pending = complete ? rows.reduce((total, row) => total + row.open_pr_age.count, 0) : null;
-  const known = complete && rows.every(({ open_pr_age: a }) =>
-    a.count === 0 || count(a.over_rule_hours) || (Number.isFinite(a.max_hours) && a.max_hours >= 0));
+  const pending = complete ? reports.reduce((total, report) => total + (report.pending ?? 0), 0) : null;
+  const known = complete && reports.every(report => report.breach !== null);
   const attention = known || affected.length ? affected.length : null;
   const breach = affected.length > 0;
 
@@ -75,7 +73,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
         </strong>
         {breach && <span>Repositories with PRs over {rule}h</span>}
         {affected.map(({ row, i }) => <a key={row.repo} href={"#command-age-" + i}>Review {row.repo}</a>)}
-        {!complete && !flow.loading && <span>{rows.length ? "Partial report" : "PR data unavailable"}</span>}
+        {!complete && !flow.loading && <span>{reports.length ? "Partial report" : "PR data unavailable"}</span>}
       </div>
     </section>
   );

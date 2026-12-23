@@ -6,7 +6,7 @@
  */
 import { Badge } from "../../primitives/Badge";
 import { describeError, type Resource } from "./fleetApi";
-import { ageBreach, ageLimit } from "./commandAge";
+import { ageLimit, reviewRows } from "./commandAge";
 import { PanelFrame } from "./PanelFrame";
 import type { FlowMetricsAgingPr, FlowMetricsResponse } from "./types";
 
@@ -24,6 +24,7 @@ function burnLabel(net: number): string {
 export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }) {
   const data = res.data;
   const ruleHours = ageLimit(data);
+  const reports = reviewRows(data);
   const unavailable = data?.available === false ? data.reason ?? "Flow metrics unavailable" : null;
 
   return (
@@ -31,12 +32,12 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
       title="Flow metrics"
       testId="flow-metrics"
       loading={res.loading}
-      hasData={Boolean(data?.repos?.length)}
+      hasData={reports.length > 0}
       error={res.error ? describeError(res.error) : null}
       unavailable={unavailable}
       onRetry={res.reload}
     >
-      {data?.repos?.length ? (
+      {reports.length ? (
         <div className="fleet-cmd__table-wrap">
           <table className="fleet-cmd__table" data-testid="flow-metrics-table">
             <thead>
@@ -49,7 +50,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
               </tr>
             </thead>
             <tbody>
-              {data.repos.map((row, i) => (
+              {reports.map(({ row, i, overdue, breach }) => (
                 <tr id={"command-age-" + i} tabIndex={-1} key={row.repo} data-testid={`flow-metrics-row-${row.repo}`}>
                   <td>
                     {row.repo}
@@ -61,12 +62,12 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
                     ) : null}
                   </td>
                   <td>
-                    {formatHours(row.open_pr_age.p50_hours)} / {formatHours(row.open_pr_age.max_hours)}
+                    {formatHours(row.open_pr_age?.p50_hours)} / {formatHours(row.open_pr_age?.max_hours)}
                   </td>
                   <td>
-                    {row.error || !Number.isFinite(row.open_pr_age.over_rule_hours) ? "—" : row.open_pr_age.over_rule_hours > 0 ? (
+                    {overdue === null ? "—" : overdue > 0 ? (
                       <Badge tone="warning" data-testid={`flow-aging-${row.repo}`}>
-                        {row.open_pr_age.over_rule_hours}
+                        {overdue}
                       </Badge>
                     ) : (
                       "0"
@@ -91,7 +92,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
                   </td>
                   <td title={`opened ${row.weekly_issue_burn.opened}, closed ${row.weekly_issue_burn.closed}`}>
                     {burnLabel(row.weekly_issue_burn.net)}
-                    {ageBreach(row, ruleHours) ? (
+                    {breach ? (
                       <span className="staff-muted"> · review aging PRs</span>
                     ) : null}
                   </td>
@@ -100,7 +101,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
             </tbody>
           </table>
           <p className="staff-muted fleet-cmd__footnote">
-            Weekly burn is closed minus opened issues in the last {data.repos[0]?.weekly_issue_burn.window_days ?? 7}{" "}
+            Weekly burn is closed minus opened issues in the last {reports[0].row.weekly_issue_burn.window_days ?? 7}{" "}
             days. PRs open longer than {ruleHours}h need CI diagnosis or an iterate-or-close decision (PD-4).
           </p>
         </div>

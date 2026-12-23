@@ -57,3 +57,56 @@ it("marks the last successful PR sample stale after a refresh fails", async () =
   expect(await screen.findByText(/PRs stale · last sample 14m ago/i)).toBeVisible();
   expect(screen.getByText("Pending unknown")).toBeVisible();
 });
+
+it.each([
+  { age: null, pending: "unknown" },
+  { age: { count: -1, over_rule_hours: 1, max_hours: 90 }, pending: "unknown" },
+  { age: { count: 0.5, over_rule_hours: 1, max_hours: 90 }, pending: "unknown" },
+  { age: { count: 2, over_rule_hours: 3, max_hours: null }, pending: "2" },
+  { age: { count: 2, over_rule_hours: -1, max_hours: null }, pending: "2" },
+])("keeps invalid PR age evidence out of alerts for $age", async ({ age, pending }) => {
+  const repos = [{ ...FLOW_METRICS.repos[0], open_pr_age: age, aging_prs: [] }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, repos } } : undefined);
+  render(<FleetCommandPage />);
+  const row = await screen.findByTestId("flow-metrics-row-Runner_Dashboard");
+  const summary = within(screen.getByRole("region", { name: "Command summary" }));
+  expect(summary.getByText("Pending " + pending)).toHaveAttribute("data-breach", "false");
+  expect(summary.getByRole("status")).toHaveTextContent("Attention unknown");
+  expect(summary.queryByRole("link")).not.toBeInTheDocument();
+  expect(within(row).getAllByRole("cell")[2]).toHaveTextContent("—");
+});
+
+it("honours the measured breach when the reported maximum rounds to the limit", async () => {
+  const row = FLOW_METRICS.repos[0];
+  const repos = [{ ...row, open_pr_age: { ...row.open_pr_age, max_hours: 72, over_rule_hours: 1 } }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, repos } } : undefined);
+  render(<FleetCommandPage />);
+  expect(await screen.findByText("Pending 2")).toHaveAttribute("data-breach", "true");
+  expect(screen.getByText("Attention 1")).toBeVisible();
+});
+
+it.each([
+  { count: 0, max_hours: null, attention: 0 },
+  { count: 2, max_hours: 72, attention: 0 },
+  { count: 2, max_hours: 73, attention: 1 },
+])("supports reports without an overdue count: $count PRs, max $max_hours", async ({ count, max_hours, attention }) => {
+  const repos = [{ ...FLOW_METRICS.repos[0], open_pr_age: { count, max_hours }, aging_prs: [] }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, repos } } : undefined);
+  render(<FleetCommandPage />);
+  expect(await screen.findByText("Pending " + count)).toHaveAttribute("data-breach", String(attention > 0));
+  expect(screen.getByText("Attention " + attention)).toBeVisible();
+});
+
+it.each(["broken", [null], [{ repo: "Sample" }]].map(repos => ({ repos })))(
+  "treats an invalid repository list as unavailable: $repos", async ({ repos }) => {
+    stubFetch(url => url.includes("flow-metrics")
+      ? { status: 200, body: { ...FLOW_METRICS, repos } } : undefined);
+    render(<FleetCommandPage />);
+    expect(await screen.findByText("PR data unavailable")).toBeVisible();
+    expect(screen.getByText("Attention unknown")).toBeVisible();
+    expect(screen.queryByTestId("flow-metrics-table")).not.toBeInTheDocument();
+  },
+);
