@@ -35,8 +35,10 @@ The shared script classifies each queued job sample:
 1. `needs_blocked` / `concurrency_blocked` when metadata flags are present
 2. `github_hosted` for hosted queues (`ubuntu-latest`, etc.)
 3. `runner_group_access` when org runner-group visibility blocks the repo
-4. **`label_mismatch`** when no **online** runner’s label set is a superset of the job’s `runs-on` labels
-5. **`waiting_for_runner`** when labels match online runners but none are idle (capacity / pickup lag)
+4. **`unregistered`** when a required label is carried by no registered runner (online or offline), and **`label_mismatch`** when every label exists but no single runner carries the combination
+5. **`offline`** when matching runners are registered but none are online, **`busy`** when matching online runners are all busy, and **`waiting_for_runner`** when an online idle match exists but the job was not picked up
+
+Wait reasons are only emitted with a complete runner snapshot behind them: when the inventory fetch fails, `wait_reason_classification` is null and the cause is recorded under `errors.runner_inventory`.
 
 Bare fleet capability labels (for example `d-sorg-fleet-public-heavy` without the literal string `self-hosted`) are treated as **self-hosted fleet** jobs, not GitHub-hosted (fix merged via #3590).
 

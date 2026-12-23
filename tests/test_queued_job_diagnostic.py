@@ -63,7 +63,8 @@ def test_oct25_classification_and_idle_explanation() -> None:
     report = _analyze()
     c = report["classification_counts"]
     assert c["waiting_for_runner"] >= 2 and c["runner_group_access"] == 1
-    assert c["needs_blocked"] == 1 and c["concurrency_blocked"] == 1 and c["label_mismatch"] == 1
+    assert c["needs_blocked"] == 1 and c["concurrency_blocked"] == 1 and c["unregistered"] == 1
+    assert c["busy"] == 1
     idle = report["idle_explanation"]
     assert idle["dominant_cause"] == "inter_job_gap"
     assert abs(idle["explained_idle_fraction"] - 0.387) <= 0.10
@@ -124,7 +125,7 @@ def test_format_findings_comment_includes_table_f5_and_sha() -> None:
         api_findings=("org runner-groups: HTTP 403 Resource not accessible by integration",),
     )
     assert "abc1234" in body
-    assert "label_mismatch" in body
+    assert "unregistered" in body and "busy" in body
     assert "F5" in body and "#2768" in body
     assert "403" in body
     assert "Runner_Dashboard" in body
@@ -191,7 +192,51 @@ def test_bare_fleet_label_classified_as_self_hosted_not_github_hosted() -> None:
     ]
     report = diag.analyze_snapshot(queued_jobs=jobs, runners=runners)
     by_job = {j["job"]: j for j in report["jobs"]}
-    assert by_job["Playwright E2E smoke tests"]["reason"] == "label_mismatch"
+    assert by_job["Playwright E2E smoke tests"]["reason"] == "unregistered"
     assert by_job["frontend-required"]["reason"] == "waiting_for_runner"
     assert by_job["Vitest + Coverage"]["reason"] == "github_hosted"
+
+
+_FULL_LABELS = ["self-hosted", "Linux", "X64", "d-sorg-fleet-fast-io"]
+
+
+def _runner(*labels: str, status: str = "online", busy: bool = False) -> dict:
+    return {"id": 1, "status": status, "busy": busy, "labels": [{"name": label} for label in labels]}
+
+
+def _one_job(labels: list[str]) -> dict:
+    return {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j", "labels": labels}
+
+
+def _reason_for(job_labels: list[str], runners: list[dict]) -> str:
+    report = diag.analyze_snapshot(queued_jobs=[_one_job(job_labels)], runners=runners)
+    return report["jobs"][0]["reason"]
+
+
+def test_offline_matching_runner_is_offline_not_label_mismatch() -> None:
+    runners = [_runner("self-hosted", "Linux", "X64"), _runner(*_FULL_LABELS, status="offline")]
+    assert _reason_for(_FULL_LABELS, runners) == "offline"
+
+
+def test_never_registered_label_is_unregistered_not_label_mismatch() -> None:
+    runners = [_runner("self-hosted", "Linux", "X64")]
+    assert _reason_for(["self-hosted", "Linux", "X64", "d-sorg-fleet-retired"], runners) == "unregistered"
+
+
+def test_registered_but_incompatible_labels_are_label_mismatch() -> None:
+    runners = [_runner("d-sorg-fleet-fast-io"), _runner("d-sorg-fleet-merge-group")]
+    assert _reason_for(["d-sorg-fleet-fast-io", "d-sorg-fleet-merge-group"], runners) == "label_mismatch"
+
+
+def test_busy_matching_runner_is_busy_not_waiting_for_runner() -> None:
+    assert _reason_for(["self-hosted", "Linux"], [_runner("self-hosted", "Linux", busy=True)]) == "busy"
+
+
+def test_idle_matching_runner_is_waiting_for_runner() -> None:
+    runners = [_runner("self-hosted", "Linux", busy=True), _runner("self-hosted", "Linux")]
+    assert _reason_for(["self-hosted", "Linux"], runners) == "waiting_for_runner"
+
+
+def test_empty_runner_inventory_is_unknown_not_unregistered() -> None:
+    assert _reason_for(["self-hosted", "Linux"], []) == "unknown"
 
