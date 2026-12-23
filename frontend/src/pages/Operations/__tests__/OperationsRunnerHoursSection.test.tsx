@@ -168,6 +168,30 @@ describe("OperationsRunnerHoursSection", () => {
     });
   });
 
+  it("reports an empty sample to the page when a refresh fails after a good one", async () => {
+    const shortSample = { ...SCHEDULE_DATA, state: { ...SCHEDULE_DATA.state, online: 6 } };
+    let fail = false;
+    vi.spyOn(globalThis, "fetch").mockImplementation(() =>
+      fail
+        ? Promise.resolve(jsonResponse({ detail: "schedule unavailable" }, 503))
+        : Promise.resolve(jsonResponse(shortSample)),
+    );
+    const onDataChange = vi.fn();
+
+    render(<OperationsRunnerHoursSection onDataChange={onDataChange} />);
+
+    await waitFor(() => expect(onDataChange).toHaveBeenCalledWith(shortSample));
+    expect(screen.getByText(/Below desired capacity/i)).toBeInTheDocument();
+
+    fail = true;
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+
+    expect(await screen.findByText(/Failed to load runner hours: HTTP 503/i)).toBeInTheDocument();
+    expect(onDataChange).toHaveBeenLastCalledWith({});
+    expect(screen.queryByText(/Below desired capacity/i)).not.toBeInTheDocument();
+    expect(screen.getByText("— online")).toBeInTheDocument();
+  });
+
   it("shows an error banner with a Retry button when fetch fails", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Schedule unavailable"));
 

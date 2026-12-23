@@ -223,6 +223,52 @@ describe("OperationsDeploySection", () => {
     });
   });
 
+  it("keeps the last good machine listing after a failed refresh instead of claiming an empty fleet", async () => {
+    let failState = false;
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation((url, init) => {
+      const urlStr = String(url);
+      if (urlStr === "/api/deployment/state") {
+        return failState
+          ? Promise.resolve(new Response("{}", { status: 503 }))
+          : Promise.resolve(jsonResponse(DEPLOYMENT_DATA));
+      }
+      if (urlStr === "/api/fleet/orchestration") {
+        return Promise.resolve(jsonResponse(ORCHESTRATION_DATA));
+      }
+      if (urlStr === "/api/fleet/orchestration/deploy" && init?.method === "POST") {
+        return Promise.resolve(jsonResponse({ message: "Deploy signal dispatched" }));
+      }
+      return Promise.reject(new Error("unexpected url " + urlStr));
+    });
+
+    render(<OperationsDeploySection />);
+    await screen.findAllByText("node-a");
+
+    failState = true;
+    fireEvent.click(screen.getByRole("button", { name: /Refresh/i }));
+
+    expect(await screen.findByText(/Failed to load deployment: Deployment HTTP 503/i)).toBeInTheDocument();
+    expect(screen.queryByText("No deployment machine records found.")).not.toBeInTheDocument();
+    const selector = screen.getByRole("combobox", { name: /Target machine/i });
+    expect(selector).toBeInTheDocument();
+    expect((selector as HTMLSelectElement).value).toBe("node-a");
+
+    fireEvent.change(screen.getByPlaceholderText(/e\.g\. restart_runner/i), {
+      target: { value: "restart_runner" },
+    });
+    fireEvent.click(screen.getByRole("checkbox", { name: /Confirm action/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Execute Deploy/i }));
+
+    await waitFor(() => {
+      const deployCall = fetchMock.mock.calls.find(
+        (c) => String(c[0]) === "/api/fleet/orchestration/deploy",
+      );
+      expect(deployCall).toBeDefined();
+      const body = JSON.parse(String((deployCall![1] as RequestInit).body)) as { machine: string };
+      expect(body.machine).toBe("node-a");
+    });
+  });
+
   it("shows an error banner with a Retry button when fetch fails", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Deployment unreachable"));
 

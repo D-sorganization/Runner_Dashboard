@@ -65,8 +65,10 @@ export function OperationsDeploySection({
         onOrchDataChange?.(orch);
       })
       .catch((e: unknown) => {
+        // Keep the last successful listing: the banner drops to "unknown" through
+        // onDeployDataChange(null), but clearing here would hide the selected target
+        // and claim an empty fleet while Execute still dispatches to it.
         onDeployDataChange?.(null);
-        setDeployData(null);
         setError(e instanceof Error ? e.message : "Failed to load deployment");
       })
       .finally(() => {

@@ -111,6 +111,29 @@ describe("OperationsDiagnosticsSection", () => {
     expect(await screen.findByText(/Generated 3 launcher scripts/i)).toBeInTheDocument();
   });
 
+  it("lets git drift override a clean diagnostics summary", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((url) => {
+      const urlStr = String(url);
+      if (urlStr === "/api/diagnostics/summary") {
+        return Promise.resolve(jsonResponse({ ...DIAGNOSTICS_SUMMARY, is_drifted: false }));
+      }
+      if (urlStr === "/api/deployment/git-drift") {
+        return Promise.resolve(jsonResponse({ ...GIT_DRIFT, is_drifted: true }));
+      }
+      if (urlStr === "/api/diagnostics/wsl-disk") {
+        return Promise.resolve(jsonResponse({ distributions: [], fstrim: {}, current_distro: null }));
+      }
+      return Promise.reject(new Error("unexpected url " + urlStr));
+    });
+    const onSummaryChange = vi.fn();
+
+    render(<OperationsDiagnosticsSection onSummaryChange={onSummaryChange} />);
+
+    await waitFor(() =>
+      expect(onSummaryChange).toHaveBeenCalledWith(expect.objectContaining({ is_drifted: true })),
+    );
+  });
+
   it("shows an error banner with a Retry button when fetch fails", async () => {
     vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Diagnostics error"));
 
