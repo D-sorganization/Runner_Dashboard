@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
+// The app registers a service worker that reloads the page under SW control,
+// whose fetches bypass page.route mocks (same guard as rams-baseline.spec.ts).
+test.use({ serviceWorkers: "block" });
+
 for (const width of [1440, 1280, 1180, 390]) {
   for (const colorScheme of ["light", "dark"] as const) {
     test(`Stat and mobile status ${width} ${colorScheme}`, async ({ page }, info) => {
