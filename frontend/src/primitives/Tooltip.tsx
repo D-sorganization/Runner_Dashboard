@@ -2,7 +2,9 @@
  * Tooltip primitive — accessible hover/focus tooltip (issue #801, part of #796).
  *
  * Wraps a single interactive child and shows a short description on hover OR
- * keyboard focus (accessibility parity), after a small delay. The tooltip is
+ * keyboard focus (accessibility parity), after a small delay. A tap/click pins
+ * it open so touch users (who never hover, and whose tap blurs) can read it;
+ * a second tap, an outside tap, or Escape dismisses it. The tooltip is
  * associated with the trigger via `aria-describedby` so screen readers announce
  * it. It dismisses on mouseleave, blur, or Escape.
  *
@@ -33,11 +35,17 @@ export interface TooltipProps {
   delayMs?: number;
   /** Preferred placement relative to the trigger (default "top"). */
   placement?: TooltipPlacement;
+  /**
+   * Tap/click pins the tooltip open until it is dismissed (touch parity).
+   * Default true: on a phone there is no hover, and the tap blurs the trigger.
+   */
+  pinOnTap?: boolean;
   /** Exactly one interactive element to attach the tooltip to. */
   children: ReactElement;
 }
 
 interface TriggerLikeProps {
+  onClick?: (e: React.MouseEvent) => void;
   onMouseEnter?: (e: React.MouseEvent) => void;
   onMouseLeave?: (e: React.MouseEvent) => void;
   onFocus?: (e: React.FocusEvent) => void;
@@ -64,10 +72,13 @@ export function Tooltip({
   content,
   delayMs = 250,
   placement = "top",
+  pinOnTap = true,
   children,
 }: TooltipProps): ReactElement {
   const id = useId();
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hasContent = content.trim().length > 0;
@@ -89,15 +100,49 @@ export function Tooltip({
     timer.current = setTimeout(() => setOpen(true), delayMs);
   }, [hasContent, delayMs, clearTimer]);
 
+  /** Unpin and hide (Escape, outside tap, explicit dismiss). */
   const hide = useCallback(() => {
     clearTimer();
     setOpen(false);
+    setPinned(false);
   }, [clearTimer]);
+
+  /** Hide only transient opens: a pinned tooltip survives blur/mouseleave. */
+  const hideTransient = useCallback(() => {
+    if (pinned) return;
+    clearTimer();
+    setOpen(false);
+  }, [pinned, clearTimer]);
 
   useEffect(() => clearTimer, [clearTimer]);
 
+  // A pinned tooltip dismisses on the next tap anywhere outside its trigger.
+  useEffect(() => {
+    if (!pinned) return;
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) hide();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    return () => document.removeEventListener("pointerdown", handleOutsidePointerDown);
+  }, [pinned, hide]);
+
   const childProps = children.props as TriggerLikeProps;
 
+  const handleClick = useCallback(
+    (e: React.MouseEvent) => {
+      childProps.onClick?.(e);
+      if (!pinOnTap || !hasContent) return;
+      clearTimer();
+      if (pinned) {
+        setOpen(false);
+        setPinned(false);
+      } else {
+        setOpen(true);
+        setPinned(true);
+      }
+    },
+    [childProps, pinOnTap, hasContent, pinned, clearTimer],
+  );
   const handleMouseEnter = useCallback(
     (e: React.MouseEvent) => {
       childProps.onMouseEnter?.(e);
@@ -108,9 +153,9 @@ export function Tooltip({
   const handleMouseLeave = useCallback(
     (e: React.MouseEvent) => {
       childProps.onMouseLeave?.(e);
-      hide();
+      hideTransient();
     },
-    [childProps, hide],
+    [childProps, hideTransient],
   );
   const handleFocus = useCallback(
     (e: React.FocusEvent) => {
@@ -122,9 +167,9 @@ export function Tooltip({
   const handleBlur = useCallback(
     (e: React.FocusEvent) => {
       childProps.onBlur?.(e);
-      hide();
+      hideTransient();
     },
-    [childProps, hide],
+    [childProps, hideTransient],
   );
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -137,6 +182,7 @@ export function Tooltip({
   const describedBy = open && hasContent ? id : childProps["aria-describedby"];
 
   const trigger = cloneElement(children, {
+    onClick: handleClick,
     onMouseEnter: handleMouseEnter,
     onMouseLeave: handleMouseLeave,
     onFocus: handleFocus,
@@ -146,7 +192,7 @@ export function Tooltip({
   } as TriggerLikeProps);
 
   return (
-    <span style={{ position: "relative", display: "inline-flex" }}>
+    <span ref={rootRef} style={{ position: "relative", display: "inline-flex" }}>
       {trigger}
       {open && hasContent && (
         <span
@@ -157,7 +203,7 @@ export function Tooltip({
             position: "absolute",
             zIndex: 10000,
             ...placementStyle(placement),
-            background: "var(--bg-tertiary)",
+            background: "var(--tip-bg, var(--bg-tertiary))",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
             borderRadius: "var(--radius-sm, 6px)",

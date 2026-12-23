@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   extractHostCapacity,
@@ -341,5 +341,41 @@ describe("FleetCapacityTiles component", () => {
     // 46.3% IO pressure bar should use warning orange color
     const orangeBar = container.querySelector('[style*="accent-orange"]');
     expect(orangeBar).not.toBeNull();
+  });
+
+  it("exposes GPU and CLI details as tap-pinned tooltips, not hover-only titles (#5246)", () => {
+    const { container } = render(
+      <FleetCapacityTiles
+        nowMs={NOW_MS}
+        nodes={[
+          {
+            name: "gpu-node",
+            online: true,
+            system: {
+              timestamp: "2026-12-16T08:44:50Z",
+              cpu: { percent: 20.0 },
+              memory: { percent: 30.0, source: "linux" },
+              gpu: {
+                gpus: [
+                  { name: "NVIDIA GeForce RTX 5070 Laptop GPU", gpu_util_percent: 42, vram_percent: 18 },
+                ],
+              },
+              cli_sessions: { manual: 1, status: "ok", source: "linux-proc" },
+              host_health: { level: "green", online: 1, busy: 0, cap: 2 },
+            },
+          },
+        ]}
+        cliInventory={FRESH_CLI}
+      />,
+    );
+
+    // Native title attributes are hover-only and unreachable by touch.
+    expect(container.querySelectorAll("[title]")).toHaveLength(0);
+
+    // Tapping the reading opens its detail, and it survives a blur (pinned).
+    const gpuValue = screen.getByText("RTX 5070 · 42%");
+    fireEvent.click(gpuValue);
+    fireEvent.blur(gpuValue);
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/NVIDIA GeForce RTX 5070 Laptop GPU/);
   });
 });
