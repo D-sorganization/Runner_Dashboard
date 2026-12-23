@@ -14,6 +14,7 @@
 import "@testing-library/jest-dom/vitest";
 import React from "react";
 import {
+  act,
   cleanup,
   render,
   screen,
@@ -159,21 +160,77 @@ describe("Sidebar — keyboard navigation", () => {
 });
 
 describe("Sidebar — UI overhaul (Workstream E)", () => {
-  it("renders product mark and name ('Runner Dashboard', font-weight 600) at top", () => {
+  it("pins Overview and the queue above the registry groups", () => {
     renderSidebar();
-    const brand = screen.getByText("Runner Dashboard");
-    expect(brand).toBeInTheDocument();
-    expect(brand.style.fontWeight).toBe("600");
+    const items = document.querySelectorAll("[data-nav-item]");
+    expect(items[0]).toHaveAccessibleName("Overview");
+    expect(items[1]).toHaveAccessibleName("Queue");
   });
 
-  it("sets width to 240px when expanded, 56px when railCollapsed", () => {
-    renderSidebar();
-    const nav = screen.getByRole("navigation", { name: /sections/i });
-    expect(nav.style.width).toBe("240px");
+  it("expires a queue reading during a stalled refresh and restores measured zero", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchStats = vi.fn().mockResolvedValueOnce(Response.json({ queued: 4 }))
+        .mockImplementation(() => new Promise(() => {}));
+      vi.stubGlobal("fetch", fetchStats);
+      await act(async () => { renderSidebar(); });
+      const queue = screen.getByRole("button", { name: "Queue" });
+      expect(queue).toHaveAccessibleDescription("4 queued");
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(queue).toHaveAccessibleDescription("Queue unavailable");
+      fetchStats.mockResolvedValueOnce(Response.json({ queued: 0 }));
+      await act(() => vi.advanceTimersByTimeAsync(30_000));
+      expect(queue).toHaveAccessibleDescription("0 queued");
+    } finally {
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  });
 
-    const toggle = screen.getByRole("button", { name: /collapse sidebar/i });
-    fireEvent.click(toggle);
-    expect(nav.style.width).toBe("56px");
+  it("auto-tucks Kanban over a legacy auto-written expanded value", () => {
+    window.localStorage.setItem("dashboard.sidebar.railCollapsed", "false");
+    renderSidebar({ activeTabId: "kanban" });
+    expect(screen.getByLabelText("Expand sidebar")).toBeVisible();
+  });
+
+  it("auto-tucks Kanban without storing it and honors explicit expansion", () => {
+    const key = "dashboard.sidebar.railCollapsed";
+    renderSidebar({ activeTabId: "kanban" });
+    expect(screen.getByLabelText("Expand sidebar")).toBeVisible();
+    expect(localStorage.getItem(key)).toBeNull();
+    fireEvent.keyDown(window, { key: "[" });
+    expect(screen.getByLabelText("Collapse sidebar")).toHaveFocus();
+    expect(localStorage.getItem(key)).toBe("false");
+    cleanup();
+    renderSidebar({ activeTabId: "kanban" });
+    expect(screen.getByLabelText("Collapse sidebar")).toBeVisible();
+  });
+
+  it("keeps typing, modified keys and key repeats out of the shortcut", () => {
+    renderSidebar();
+    const field = document.body.appendChild(document.createElement("input"));
+    fireEvent.keyDown(field, { key: "[" });
+    expect(screen.getByLabelText("Collapse sidebar")).toBeVisible();
+    field.remove();
+    for (const option of [{ ctrlKey: true }, { altKey: true }, { repeat: true }]) {
+      fireEvent.keyDown(window, { key: "[", ...option });
+      expect(screen.getByLabelText("Collapse sidebar")).toBeVisible();
+    }
+  });
+
+  it("temporarily reveals an active route without changing a saved closed group", () => {
+    const key = "dashboard.sidebar.collapsedGroups";
+    localStorage.setItem(key, '["work"]');
+    renderSidebar({ activeTabId: "remediation" });
+    expect(screen.getByText("Remediation").closest("button")).toHaveAttribute("aria-current", "page");
+    expect(localStorage.getItem(key)).toBe('["work"]');
+    const work = screen.getByRole("button", { name: "Work" });
+    fireEvent.click(work);
+    expect(work).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(work);
+    expect(work).toHaveAttribute("aria-expanded", "true");
+    expect(localStorage.getItem(key)).toBe("[]");
   });
 
   it("shows tooltips on hover for nav items when rail is collapsed", async () => {
