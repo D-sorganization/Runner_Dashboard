@@ -13,6 +13,7 @@ acceptance. Validation performs no I/O and executes nothing.
 from __future__ import annotations
 
 import json
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -89,7 +90,9 @@ def _require_exact(receipt: Mapping[str, Any], field: str, expected: str) -> str
 def _resolve_now(now: datetime | None) -> datetime:
     if now is None:
         return datetime.now(UTC)
-    if now.tzinfo is None:
+    if not isinstance(now, datetime) or isinstance(now, bool):
+        raise RdPromptCanaryRefusal("canary validation now is not a datetime")
+    if now.tzinfo is None or now.utcoffset() is None:
         raise RdPromptCanaryRefusal("canary validation now has no timezone")
     return now
 
@@ -178,9 +181,14 @@ def _require_aware_timestamp(value: str, field: str) -> datetime:
 
 def _require_repo_relative_evidence_path(receipt: Mapping[str, Any]) -> str:
     value = _require_text(receipt, "evidence_path")
-    for pure in (PurePosixPath(value), PureWindowsPath(value)):
-        if pure.is_absolute() or ".." in pure.parts:
-            raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
+    if "\\" in value:
+        raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
+    windows = PureWindowsPath(value)
+    if windows.drive or windows.root or windows.is_absolute() or ".." in windows.parts:
+        raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
+    posix = PurePosixPath(value)
+    if posix.is_absolute() or ".." in posix.parts:
+        raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
     return value
 
 
@@ -197,6 +205,8 @@ def is_rd_prompt_canary_satisfied(
     ``RdPromptCanaryRefusal``: a duplicate is how a relabelled
     headless run hides, so it must never resolve first-wins.
     """
+    if receipts is None or isinstance(receipts, (str, bytes, Mapping)) or not isinstance(receipts, Iterable):
+        raise RdPromptCanaryRefusal("canary receipts are not an iterable of receipt mappings")
     current = _resolve_now(now)
     passing: list[RdPromptCanaryReceipt] = []
     for receipt in receipts:
@@ -231,7 +241,9 @@ def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str
     malformed, or wrongly-shaped files raise ``RdPromptCanaryRefusal``
     so callers fail closed instead of guessing.
     """
-    target = RECORDED_CANARY_PATH if path is None else path
+    if path is not None and not isinstance(path, os.PathLike):
+        raise RdPromptCanaryRefusal(f"canary receipt path is not a path: {type(path).__name__}")
+    target = RECORDED_CANARY_PATH if path is None else Path(path)
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
