@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 import gh_client
 from cache_utils import cache_set
+from ci_failure_bucketing import bucket_ci_failure
 from ci_fix_attempt_store import global_ci_fix_attempt_store
 from ci_fix_dispatch import (
     GLOBAL_CI_FIX_LOCK_MGR,
@@ -274,6 +275,7 @@ async def _dispatch_cursor_cloud_handoff(
         staff_run_id=f"cursor-handoff:{session_id}",
         effort=route.effort,
         failure_signature=signature,
+        **_shadow_bucket_kwargs(req, workflow_name, failing_tests),
     )
     log.info(
         "ci-fix: cursor cloud handoff for %s#%d attempt=%d handoff=%s",
@@ -295,6 +297,18 @@ async def _dispatch_cursor_cloud_handoff(
         "attempt_number": attempt,
         "staff_run_id": "",
         "cursor_handoff": handoff,
+    }
+
+
+def _shadow_bucket_kwargs(req: CIFixDispatchRequest, workflow_name: str, failing_tests: list[str]) -> dict[str, Any]:
+    """Shadow-bucketing audit fields (#5304 PR 1); empty when bucketing is off. Never affects routing."""
+    bucket = bucket_ci_failure(workflow_name=workflow_name, log_excerpt=req.log_tail, failing_tests=failing_tests)
+    if bucket is None:
+        return {}
+    return {
+        "bucketing_bucket": bucket.bucket,
+        "bucketing_signature": bucket.signature,
+        "bucketing_mode": bucket.mode,
     }
 
 
@@ -404,6 +418,7 @@ async def _route_and_launch(
             staff_run_id=staff_run_id,
             effort=route.effort,
             failure_signature=signature,
+            **_shadow_bucket_kwargs(req, workflow_name, failing_tests),
         )
         log.info(
             "ci-fix: dispatched %s#%d attempt=%d route=%s run=%s",

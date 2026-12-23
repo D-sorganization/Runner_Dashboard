@@ -428,6 +428,9 @@ def record_ci_fix_audit(
     staff_run_id: str = "",
     effort: str = "",
     failure_signature: str = "",
+    bucketing_bucket: str = "",
+    bucketing_signature: str = "",
+    bucketing_mode: str = "",
 ) -> None:
     """Record CI-fix dispatch telemetry for budget and retry accounting.
 
@@ -449,6 +452,9 @@ def record_ci_fix_audit(
         "staff_run_id": staff_run_id,
         "effort": effort,
         "failure_signature": failure_signature,
+        "bucketing_bucket": bucketing_bucket,
+        "bucketing_signature": bucketing_signature,
+        "bucketing_mode": bucketing_mode,
     }
 
     try:
