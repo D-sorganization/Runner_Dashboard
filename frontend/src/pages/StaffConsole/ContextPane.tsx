@@ -155,7 +155,7 @@ export const ContextPane: React.FC<ContextPaneProps> = ({
       </div>
 
       {/* Content Area */}
-      <div className="context-content">
+      <div className="context-content" role="group" aria-label="Context details" tabIndex={0}>
         {toggleError && (
           <div
             role="alert"

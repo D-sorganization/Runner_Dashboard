@@ -495,7 +495,7 @@
   color: var(--ink2);
 }
 .staff-context-pane .context-role-title { font-size: 22px; font-weight: 500; color: var(--ink); }
-:is(.staff-console__context, .staff-mobile__drawer) :is(button,a):focus-visible {
+:is(.staff-console__context, .staff-mobile__drawer) :is(button,a,.context-content):focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: -2px;
 }

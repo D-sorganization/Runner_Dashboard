@@ -3,18 +3,19 @@ import AxeBuilder from "@axe-core/playwright";
 import { overviewResponses } from "./fakes/rams";
 
 test.use({ reducedMotion: "reduce", serviceWorkers: "block" });
-for (const width of [390, 1180, 1280, 1440]) {
+for (const width of [390, 1180, 1280, 1366, 1440]) {
   for (const colorScheme of ["light", "dark"] as const) {
     test(`Context ${width} ${colorScheme}`, async ({ page }, info) => {
       const phone = width === 390;
-      await page.setViewportSize({ width, height: phone ? 844 : 900 });
+      const laptop = width === 1366;
+      await page.setViewportSize({ width, height: phone ? 844 : laptop ? 728 : 900 });
       await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
       await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
       const data = overviewResponses("healthy");
       const thread = { id: "review", title: "Build review", participants: ["barb"], kind: "auto", status: "active" };
       const role = { name: "barb", title: "Coordinator", group: "leadership", valid: true, summary: "Review build results" };
       const base = "/api/v1/staff";
-      data[base + "/barb/status"] = { role: "primary", degraded: false, fenced: false };
+      data[base + "/barb/status"] = { role: "primary", degraded: laptop, fenced: false };
       data[base + "/roster"] = { roles: [role] };
       data[base + "/board"] = { machine: "Example", running: [], queued: [], recent: [] };
       data["/api/staff/quota"] = { providers: [] };
@@ -36,6 +37,7 @@ for (const width of [390, 1180, 1280, 1440]) {
       await page.keyboard.press("Enter");
       const drawer = phone ? page.getByTestId("staff-mobile-context-drawer") : page.locator(".staff-console__context");
       await expect(drawer).toBeVisible();
+      const details = drawer.getByRole("group", { name: "Context details" });
       const close = drawer.getByRole("button", { name: /close (details|role context)/i });
       await page.screenshot({ path: info.outputPath("context.png"), animations: "disabled",
         mask: [page.getByTestId("sidebar-footer")], maskColor: "#888888" });
@@ -64,7 +66,8 @@ for (const width of [390, 1180, 1280, 1440]) {
         await expect(page.getByRole("dialog", { name: "Command palette" })).toHaveCount(0);
         await page.keyboard.press("?");
         await expect(page.locator('[role="dialog"]')).toHaveCount(1);
-        await expect(drawer).toBeFocused();
+        await expect(phone ? drawer : details).toBeFocused();
+        if (!phone) await drawer.focus();
         await page.keyboard.press("Shift+Tab");
         expect(await drawer.evaluate(el => el !== document.activeElement && el.contains(document.activeElement))).toBe(true);
         await page.keyboard.press("Tab");
@@ -82,6 +85,27 @@ for (const width of [390, 1180, 1280, 1440]) {
         await expect(page.getByRole("dialog", { name: "Command palette" })).toHaveCount(0);
         await page.keyboard.press("?");
         await expect(close).toBeFocused();
+      }
+      if (laptop) {
+        // The short laptop layout (#5299) must fit the composer alongside the open pane.
+        await expect(drawer).toHaveRole("complementary");
+        await expect(close).toBeInViewport({ ratio: 1 });
+        const composer = page.getByRole("region", { name: "Message composer" });
+        await expect(composer).toBeInViewport({ ratio: 1 });
+        const box = (await composer.boundingBox())!;
+        expect(box.y + box.height).toBeLessThanOrEqual((await page.locator(".staff__activity").boundingBox())!.y);
+        expect(box.x + box.width).toBeLessThanOrEqual((await drawer.boundingBox())!.x);
+        await drawer.getByRole("tab", { name: "Projects" }).focus();
+        await page.keyboard.press("Tab");
+        await expect(details).toBeFocused();
+        await page.keyboard.press("End");
+        await expect.poll(() => details.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+        const input = composer.locator("textarea");
+        await input.focus();
+        await expect(input).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(drawer).toBeVisible();
+        await close.focus();
       }
       if (width === 1440) {
         await expect(drawer).toHaveRole("complementary");
