@@ -8,7 +8,7 @@ import type { ReactElement } from "react";
  * live region to state/count transitions and stays out of the layout.
  */
 export interface LiveCountProps {
-  count: number;
+  count: number | null;
   /** Singular noun, e.g. "failed run"; pluralised with a trailing "s". */
   noun: string;
 }
@@ -20,7 +20,7 @@ export function LiveCount({ count, noun }: LiveCountProps): ReactElement {
   useEffect(() => {
     if (previous.current === count) return;
     previous.current = count;
-    setMessage(`${count} ${noun}${count === 1 ? "" : "s"}`);
+    setMessage(count === null ? "" : `${count} ${noun}${count === 1 ? "" : "s"}`);
   }, [count, noun]);
 
   return (

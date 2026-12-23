@@ -95,7 +95,7 @@ function endpointPayload(url: string): unknown {
   }
 }
 
-function mockRemediationFetch(source?: "enriched" | "raw" | "empty" | "array") {
+function mockRemediationFetch(source?: "enriched" | "raw" | "empty" | "array" | "unavailable" | Promise<void>) {
   return vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const url = String(input);
     if (url.includes("/api/providers/registry")) {
@@ -144,6 +144,8 @@ function mockRemediationFetch(source?: "enriched" | "raw" | "empty" | "array") {
       );
     }
     if (source && url.startsWith("/api/runs")) {
+      if (source instanceof Promise) return source.then(() => jsonResponse(endpointPayload(url)));
+      if (source === "unavailable") return Promise.resolve(jsonResponse({}, { status: 403 }));
       if (source === "empty") return Promise.resolve(jsonResponse({ workflow_runs: [] }));
       if (source === "array") return Promise.resolve(jsonResponse([FAILED_RUN]));
       const include = url.includes("/enriched") === (source === "enriched");
@@ -161,13 +163,17 @@ describe("RemediationPage", () => {
   });
 
   it("loads remediation controls and failed runs for the native route", async () => {
-    const fetchMock = mockRemediationFetch();
-
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    const fetchMock = mockRemediationFetch(pending);
     render(<RemediationPage />);
 
     expect(await screen.findByText("Manual Dispatch")).toBeInTheDocument();
+    expect(screen.getByText("Loading workflow runs…")).toBeVisible();
+    expect(screen.queryByText(/No failed runs/)).toBeNull();
+    await act(async () => { finish(); });
     expect(
-      screen.getByText(/alpha · CI Standard · fix\/thing #4242/),
+      await screen.findByText(/alpha · CI Standard · fix\/thing #4242/),
     ).toBeInTheDocument();
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/agent-remediation/config",
@@ -189,8 +195,15 @@ describe("RemediationPage", () => {
   it("keeps an empty workflow_runs list empty", async () => {
     mockRemediationFetch("empty");
     render(<RemediationPage />);
-    await screen.findByText("Manual Dispatch");
+    expect(await screen.findByText(/No failed runs in the current dashboard sample/)).toBeVisible();
     expect(screen.queryByTestId("fix-failed-run")).toBeNull();
+  });
+
+  it("does not report an empty sample when both workflow endpoints fail", async () => {
+    mockRemediationFetch("unavailable");
+    render(<RemediationPage />);
+    expect(await screen.findByText("Workflow runs unavailable.")).toBeVisible();
+    expect(screen.queryByText(/No failed runs/)).toBeNull();
   });
 
   it("forgets acceptance on agent changes even when switching back", async () => {
@@ -226,7 +239,7 @@ describe("RemediationPage", () => {
 
     render(<RemediationPage />);
 
-    await screen.findByText("Manual Dispatch");
+    await screen.findByText("Preview");
     fireEvent.click(screen.getByText("Loop guard"));
     const input = screen.getByDisplayValue("4");
     fireEvent.change(input, { target: { value: "7" } });

@@ -29,13 +29,25 @@ for (const width of [390, 1180, 1280, 1440]) {
         "/api/runs/enriched": { workflow_runs }, "/api/runs": { workflow_runs },
         "/api/prs": { items: [] }, "/api/issues": { items: [] },
       });
+      let settle!: () => void;
+      const sample = new Promise<void>(resolve => { settle = resolve; });
       const writes: string[] = [];
-      await page.route("**/api/**", r => {
+      await page.route("**/api/**", async r => {
         const path = new URL(r.request().url()).pathname;
         if (r.request().method() !== "GET" && !["/api/metrics/web-vitals", "/api/usage/page-view"].includes(path)) writes.push(path);
+        if (path.startsWith("/api/runs")) await sample;
         return r.fulfill({ json: data[path] ?? {} });
       });
-      await page.goto("/work/remediation");
+      await page.goto("/work/remediation", { waitUntil: "domcontentloaded" });
+      if (mobile) await expect(page.locator(".remediation-mobile-loading")).toBeVisible();
+      else await expect(page.getByText("Manual Dispatch", { exact: true })).toBeVisible();
+      await page.screenshot({ path: info.outputPath("loading.png"), animations: "disabled",
+        mask: [page.getByTestId("sidebar-footer")], maskColor: "#888888" });
+      if (!mobile) {
+        await expect(page.getByText("Loading workflow runs…")).toBeVisible();
+        await expect(page.getByText(/No failed runs/)).toHaveCount(0);
+      }
+      settle();
       if (mobile) await page.getByRole("button", { name: /Failed run: Build checks/ }).click();
       else await expect(page.getByText("Manual Dispatch", { exact: true })).toBeVisible();
       const fix = page.getByTestId("fix-failed-run");
