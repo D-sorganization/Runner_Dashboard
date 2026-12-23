@@ -866,6 +866,9 @@ table, .tabular {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  /* Toaster.tsx publishes the strip a persistent toast occupies (#5296). */
+  box-sizing: border-box;
+  padding-bottom: var(--toast-dock-height, 0px);
 }
 
 /* Grows past 52px when the actions or the identity banner wrap (#1713, #5215). */
@@ -875,7 +878,8 @@ table, .tabular {
   gap: 12px;
   height: auto;
   min-height: 52px;
-  padding: 0 16px;
+  /* Block padding keeps a wrapped banner off the window edge (#5296). */
+  padding: 4px 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-primary);
   flex: 0 0 auto;

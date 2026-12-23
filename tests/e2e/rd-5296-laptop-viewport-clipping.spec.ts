@@ -117,9 +117,11 @@ test("persistent update toast never covers the page or the Barb drawer", async (
 
   await page.getByTestId("ask-barb-toggle").click();
   const drawer = page.locator("#barb-sidebar");
-  await expect
-    .poll(async () => (await edges(toast)).top - (await edges(drawer)).bottom, { message: "toast overlaps the drawer" })
-    .toBeGreaterThanOrEqual(0);
+  // The lazy drawer replaces its loading placeholder, so a measurement can land mid-swap.
+  await expect(async () => {
+    const gap = (await edges(toast)).top - (await edges(drawer)).bottom;
+    expect(gap, "toast overlaps the drawer").toBeGreaterThanOrEqual(0);
+  }).toPass({ timeout: 10_000 });
 
   await page.getByRole("button", { name: "Dismiss notification" }).click();
   await expect.poll(async () => (await edges(main)).bottom).toBe(before.bottom);

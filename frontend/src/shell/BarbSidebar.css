@@ -4,7 +4,7 @@
   .desktop-shell--barb-open .desktop-shell__main { padding-right: var(--barb-sidebar-width); }
 }
 .barb-sidebar {
-  position: fixed; z-index: 1000; inset: var(--desktop-topbar-height) 0 0 auto;
+  position: fixed; z-index: 1000; inset: var(--desktop-topbar-height) 0 var(--toast-dock-height, 0px) auto;
   display: flex; width: var(--barb-sidebar-width); flex-direction: column;
   border-left: 1px solid var(--border); background: var(--bg-primary); box-shadow: var(--shadow-modal);
   visibility: hidden; transform: translateX(100%);

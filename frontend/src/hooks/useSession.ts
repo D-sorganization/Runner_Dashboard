@@ -20,7 +20,7 @@ interface SessionPresentation {
 }
 
 const LOOPBACK_ADMIN_HINT =
-  "Loopback access is development-only. Open the dashboard on its Tailscale URL for full admin.";
+  "Dev only: use Tailscale URL for full admin";
 
 function authMethodForPrincipal(principal: DashboardPrincipal): AuthMethod {
   if (principal.id === "__loopback__") return "loopback";

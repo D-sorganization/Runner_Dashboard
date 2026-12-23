@@ -1,5 +1,15 @@
 .desktop-rail { --dn-w: 224px; color: var(--text-primary); }
 @media (max-width: 1279px) { .desktop-rail { --dn-w: 204px; } }
+/* Laptop-height windows: tighter rows so every section clears the footer (#5296). */
+@media (max-height: 800px) {
+  .desktop-rail {
+    --rail-row-height: 28px;
+    --rail-queue-height: 30px;
+    --rail-row-gap: 0;
+    --rail-group-gap: 2px;
+    --rail-padding: 4px;
+  }
+}
 .desktop-rail [data-nav-item] { background: transparent; color: var(--text-secondary); }
 .desktop-rail [data-nav-item]:hover, .desktop-rail [aria-current] {
   color: inherit;
