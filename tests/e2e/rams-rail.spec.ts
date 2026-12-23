@@ -2,6 +2,10 @@ import { expect, test } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 import { overviewResponses } from "./fakes/rams";
 
+// The SPA registers a service worker (frontend/src/main.tsx) and a worker-served
+// /api response bypasses page.route, so the mocks below never apply (#5244).
+test.use({ serviceWorkers: "block" });
+
 for (const width of [1440, 1280, 1180, 390]) {
   for (const colorScheme of ["light", "dark"] as const) {
     test(`Navigation ${width} ${colorScheme}`, async ({ page }, info) => {
