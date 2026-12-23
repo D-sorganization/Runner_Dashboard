@@ -61,6 +61,9 @@ def test_bucket_is_deterministic(workflow_name: str, log_excerpt: str, expected:
         ("FileNotFoundError: No such file or directory: 'x.json'", [], "test"),
         ("runner lost communication\nNo such file or directory", ["t::a"], "runner"),
         ("Run pytest\nAssertionError: a", [], "test"),
+        # Verbatim pytest-timeout 2.4.0 summary line.
+        ("FAILED test_slow.py::test_slow - Failed: Timeout (>1.0s) from pytest-timeout.", ["t::a"], "timeout"),
+        ("The operation was canceled due to timeout", [], "timeout"),
     ],
 )
 def test_review_misclassifications(log_excerpt: str, failing_tests: list[str], expected: str) -> None:

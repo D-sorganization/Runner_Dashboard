@@ -40,7 +40,16 @@ _RUNNER_CUES = (
     "runner received a shutdown",
 )
 # No bare "timeout": it matches test file names and ``pytest --timeout=60``.
-_TIMEOUT_CUES = ("timed out", "timeout ><n>", "+++ timeout", "timeouterror", "timeout exceeded", "deadline exceeded")
+_TIMEOUT_CUES = (
+    "timed out",
+    "timeout ><n>",
+    "timeout (><n",  # pytest-timeout: "Failed: Timeout (>1.0s)"
+    "due to timeout",
+    "+++ timeout",
+    "timeouterror",
+    "timeout exceeded",
+    "deadline exceeded",
+)
 _CONFLICT_CUES = ("merge conflict", "conflict (", "automatic merge failed", "has conflicts")
 _SECURITY_CUES = ("codeql", "secret scanning", "security vulnerability", "dependabot alert")
 _LINT_WORKFLOW_CUES = ("lint", "ruff", "format", "style", "black")
