@@ -68,3 +68,52 @@ it("marks a measured zero as an alert when every completed run failed", () => {
   render(<FleetStatusBanner {...ready} stats={{ runs_completed: 2, success_rate: 0 }} />);
   expect(screen.getByText("0%").parentElement?.dataset.alert).toBe("true");
 });
+
+it("shows runner and queue readouts when only node telemetry is refused (#5297)", () => {
+  render(
+    <FleetStatusBanner
+      runnersLoaded
+      statsLoaded
+      nodesLoaded={false}
+      failedSources={["/api/fleet/nodes: /api/fleet/nodes HTTP 401"]}
+      error="/api/fleet/nodes: /api/fleet/nodes HTTP 401"
+      runners={[{ id: 1, name: "r-1", status: "online", busy: false }]}
+      stats={{ queued: 14, runs_completed: 4, success_rate: 75 }}
+    />,
+  );
+
+  // The verdict still refuses to claim health it cannot see…
+  expect(screen.getByText("Fleet Unknown")).toBeTruthy();
+  expect(screen.getByText(/\/api\/fleet\/nodes HTTP 401/)).toBeTruthy();
+  // …but the readouts whose own sources answered show real values.
+  expect(screen.getAllByRole("definition").map((dd) => dd.textContent)).toEqual([
+    "1",
+    "1",
+    "0",
+    "0",
+    "14",
+    "75%",
+  ]);
+  expect(screen.getByRole("link", { name: /Action queue 14 queued/i })).toBeTruthy();
+});
+
+it("keeps stats placeholders when the stats source itself has not answered (#5297)", () => {
+  render(
+    <FleetStatusBanner
+      {...ready}
+      statsLoaded={false}
+      runners={[{ id: 1, name: "r-1", status: "online", busy: false }]}
+      stats={{ queued: 14, runs_completed: 4, success_rate: 75 }}
+    />,
+  );
+
+  expect(screen.getAllByRole("definition").map((dd) => dd.textContent)).toEqual([
+    "1",
+    "1",
+    "0",
+    "0",
+    "—",
+    "—",
+  ]);
+  expect(screen.getByRole("link", { name: /Action queue unavailable/i })).toBeTruthy();
+});
