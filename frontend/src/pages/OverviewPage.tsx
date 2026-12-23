@@ -315,6 +315,11 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
           setFailedSources(failures.slice());
           setError(failures.join("; "));
 
+          // A failed refresh must not leave the previous sample on screen as
+          // current: each readout follows its source's latest outcome (#5297).
+          if (ep.key === "runners") setRunnersLoaded(false);
+          if (ep.key === "stats") setStatsLoaded(false);
+
           // Per-section error classification
           if (ep.key === "machinesData") setMachinesError(formatted);
           if (ep.key === "runners") setRunnersError(formatted);

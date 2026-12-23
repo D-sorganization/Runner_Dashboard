@@ -338,6 +338,32 @@ describe("OverviewPage", () => {
     }
   });
 
+  it.each([
+    ["/api/runners", ["—", "—", "—", "—", "2", "75%"]],
+    ["/api/stats", ["2", "1", "0", "1", "—", "—"]],
+  ])(
+    "blanks only the readouts of %s when its refresh fails after a success (#5297)",
+    async (failingUrl, expected) => {
+      let failing = false;
+      vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+        const url = String(input);
+        if (url === "/api/fleet/nodes" || (failing && url === failingUrl)) {
+          return Promise.resolve(new Response("Server error", { status: 500 }));
+        }
+        return Promise.resolve(jsonResponse(endpointPayload(url)));
+      });
+      const readouts = () => screen.getAllByRole("definition").map((dd) => dd.textContent);
+
+      renderOverview();
+      await waitFor(() => expect(readouts()).toEqual(["2", "1", "0", "1", "2", "75%"]));
+
+      failing = true;
+      fireEvent.click(await screen.findByRole("button", { name: "Retry Check" }));
+
+      await waitFor(() => expect(readouts()).toEqual(expected));
+    },
+  );
+
   it("renders every source that answered while one diagnostic call is stalled (#5216)", async () => {
     // Issue #5216 acceptance: one pending diagnostic must not hold the shared
     // loading state. Host rows and run links render from the sources that
