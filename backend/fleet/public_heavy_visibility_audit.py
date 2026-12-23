@@ -162,25 +162,22 @@ def _validate_jobs(value: Any) -> None:
         _require_str(job.get("job_id"), "manifest.jobs[].job_id", "INVALID_MANIFEST")
 
 
-def _validate_manifest(manifest: Mapping[str, Any]) -> tuple[str, frozenset[str] | None, frozenset[str]]:
-    """Pre: manifest satisfies a supported schema; Post: (pool, allowed repos|None, environments) folded.
+def _validate_manifest(manifest: Mapping[str, Any]) -> tuple[str, frozenset[str], frozenset[str]]:
+    """Pre: manifest satisfies a supported schema; Post: (pool, allowed repos, environments) folded.
 
     Two shapes are accepted, both deriving the expected pool/environment from the
     manifest itself (nothing hard-coded): the repository manifest
-    ``config/public_repo_heavy_jobs.json`` (``group_label``/``environment``/``jobs``,
-    where ``allowed_repositories`` is optional) and the #3995 schema
+    ``config/public_repo_heavy_jobs.json``
+    (``group_label``/``environment``/``jobs``/``allowed_repositories``) and the #3995 schema
     (``schema_version``/``pool_name``/``allowed_repositories``/``environment_policy``).
-    A real-shape manifest without ``allowed_repositories`` yields ``None`` for the
-    allow-list, so only visibility is checked for its selected repositories.
+    Both shapes must carry ``allowed_repositories``.
     """
     _require(isinstance(manifest, Mapping), "INVALID_MANIFEST", "manifest must be a mapping")
     if "group_label" in manifest or "jobs" in manifest:
         pool = _require_str(manifest.get("group_label"), "manifest.group_label", "INVALID_MANIFEST")
         environment = _require_str(manifest.get("environment"), "manifest.environment", "INVALID_MANIFEST")
         _validate_jobs(manifest.get("jobs"))
-        allowed: frozenset[str] | None = None
-        if "allowed_repositories" in manifest:
-            allowed = _require_named_seq(manifest.get("allowed_repositories"), "allowed_repositories", owner_repo=True)
+        allowed = _require_named_seq(manifest.get("allowed_repositories"), "allowed_repositories", owner_repo=True)
         if "environment_policy" in manifest:
             policy = _require_mapping(manifest.get("environment_policy"), "manifest.environment_policy")
             environments = _require_named_seq(
@@ -233,7 +230,7 @@ def _validated_visibility_map(repo_visibility_map: Mapping[str, bool]) -> dict[s
 def _policy_violations(
     runner_group: RunnerGroupPolicySnapshot,
     expected_pool: str,
-    allowed: frozenset[str] | None,
+    allowed: frozenset[str],
     environments: frozenset[str],
     visibility: dict[str, bool],
 ) -> list[str]:
@@ -247,9 +244,11 @@ def _policy_violations(
     environment = _normalize_name(runner_group.environment)
     if environment not in environments:
         violations.append("INVALID_ENVIRONMENT")
+    if not runner_group.selected_repositories:
+        violations.append("NO_SELECTED_REPOSITORIES")
     for repo in runner_group.selected_repositories:
         name = _normalize_name(repo)
-        if allowed is not None and name not in allowed:
+        if name not in allowed:
             violations.append("UNALLOWLISTED_REPOSITORY")
         elif visibility.get(name) is not False:
             violations.append("PRIVATE_OR_UNKNOWN_REPOSITORY")
@@ -260,6 +259,7 @@ def _readiness_violations(
     diagnose_before: DiagnoseSnapshot,
     diagnose_after: DiagnoseSnapshot,
     max_snapshot_age_sec: float,
+    expected_pool: str,
 ) -> list[str]:
     violations: list[str] = []
     if diagnose_after.online_runners_with_label == 0:
@@ -270,6 +270,9 @@ def _readiness_violations(
     after_pools = {_normalize_name(pool) for pool in diagnose_after.serving_pools}
     if diagnose_after.matched_pool is not None:
         after_pools.add(_normalize_name(diagnose_after.matched_pool))
+    matched = diagnose_after.matched_pool
+    if expected_pool not in after_pools or (matched is not None and _normalize_name(matched) != expected_pool):
+        violations.append("SERVING_POOL_MISMATCH")
     if after_pools & FORBIDDEN_WORKAROUND_POOLS:
         violations.append("FORBIDDEN_RELABEL_WORKAROUND")
     stale = (
@@ -293,7 +296,8 @@ def audit_public_heavy_readiness(
     """Cross-check policy and diagnose evidence; fail closed on any gap, inputs unmutated.
 
     Pre: typed DTOs, a schema-valid manifest (repository ``group_label`` shape or the
-    #3995 ``schema_version`` shape), strict-bool visibility map and a
+    #3995 ``schema_version`` shape), strict-bool visibility map (``True`` means
+    the repository is private) and a
     positive finite ``max_snapshot_age_sec``. Post: sorted unique violation codes
     and ``passed`` iff the violation list is empty.
     """
@@ -305,7 +309,7 @@ def audit_public_heavy_readiness(
     expected_pool, allowed, environments = _validate_manifest(manifest)
     visibility = _validated_visibility_map(repo_visibility_map)
     violations = _policy_violations(runner_group, expected_pool, allowed, environments, visibility)
-    violations += _readiness_violations(diagnose_before, diagnose_after, age_limit)
+    violations += _readiness_violations(diagnose_before, diagnose_after, age_limit, expected_pool)
     unique = tuple(sorted(set(violations)))
     return PoolReadinessAuditReport(
         passed=len(unique) == 0,

@@ -227,7 +227,7 @@ def _audit_with_manifest(manifest: dict[str, Any], *, pool: str, env: str) -> An
         ),
         repo_visibility_map={"D-sorganization/Runner_Dashboard": False},
         diagnose_before=_snap(online=0, mismatch=2, matched_pool=None, serving_pools=()),
-        diagnose_after=_snap(online=2, mismatch=0),
+        diagnose_after=_snap(online=2, mismatch=0, matched_pool=pool, serving_pools=(pool,)),
         max_snapshot_age_sec=60.0,
     )
 
@@ -283,3 +283,45 @@ def test_snapshot_age_sec_is_required() -> None:
             matched_pool=None,
             serving_pools=(),
         )
+
+
+def _audit_real(*, repos: tuple[str, ...] = ("D-sorganization/Runner_Dashboard",), **after: Any) -> Any:
+    manifest = _real_manifest()
+    return audit_public_heavy_readiness(
+        manifest=manifest,
+        runner_group=_group(
+            environment=str(manifest["environment"]),
+            selected_repositories=repos,
+        ),
+        repo_visibility_map={name: False for name in repos},
+        diagnose_before=_snap(online=0, mismatch=2, matched_pool=None, serving_pools=()),
+        diagnose_after=_snap(**after),
+    )
+
+
+@pytest.mark.parametrize(
+    ("matched_pool", "serving_pools"),
+    [
+        ("ubuntu-latest", ("some-other-pool",)),
+        (None, ()),
+        ("ubuntu-latest", ("d-sorg-fleet-public-heavy",)),
+    ],
+)
+def test_after_evidence_must_name_the_manifest_pool(matched_pool: str | None, serving_pools: tuple[str, ...]) -> None:
+    report = _audit_real(matched_pool=matched_pool, serving_pools=serving_pools)
+    assert report.violations == ("SERVING_POOL_MISMATCH",)
+
+
+def test_empty_selected_repositories_is_a_violation() -> None:
+    assert _audit_real(repos=()).violations == ("NO_SELECTED_REPOSITORIES",)
+
+
+def test_real_manifest_enforces_the_repository_allow_list() -> None:
+    assert _audit_real(repos=("evil/anything",)).violations == ("UNALLOWLISTED_REPOSITORY",)
+
+
+def test_repository_shape_without_allow_list_fails_closed() -> None:
+    manifest = _real_manifest()
+    del manifest["allowed_repositories"]
+    with pytest.raises(PublicHeavyAuditError, match="INVALID_MANIFEST"):
+        _audit_with_manifest(manifest, pool=str(manifest["group_label"]), env=str(manifest["environment"]))
