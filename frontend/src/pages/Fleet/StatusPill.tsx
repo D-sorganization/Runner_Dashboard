@@ -29,18 +29,18 @@ export function StatusPill({ count, label, onClick, selected, status }: StatusPi
         border: `1px solid ${selected ? colors.text : "transparent"}`,
         color: colors.text,
         fontSize: "12px",
-        minHeight: "32px",
-        padding: "6px 12px",
+        // #5246: Pill hard-codes height: 20px, which beat the old minHeight.
+        // Override all three so the phone filter row has a real 44px target.
+        height: "var(--mobile-hit-target)",
+        minHeight: "var(--mobile-hit-target)",
+        minWidth: "var(--mobile-hit-target)",
+        padding: "0 12px",
       }}
     >
       <span aria-label={`${count} ${label}`} className="status-pill-count">
         {count}
       </span>
-      <span
-        className="status-pill-label"
-        style={{ marginLeft: "4px", opacity: 0.85 }}
-        title={label}
-      >
+      <span className="status-pill-label" style={{ marginLeft: "4px", opacity: 0.85 }}>
         {label}
       </span>
     </Pill>

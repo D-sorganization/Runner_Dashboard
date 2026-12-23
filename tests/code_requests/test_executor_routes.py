@@ -140,6 +140,7 @@ class TestExecutorRoutes:
         monkeypatch: pytest.MonkeyPatch,
     ):
         # Plan children carry filed issue numbers, so dispatch runs the claim check and posts a lease.
+        monkeypatch.setattr(executor_router_module, "fetch_issue_labels", lambda _repo, _issue: [])
         monkeypatch.setattr("code_requests.executor_stage.can_dispatch_child", lambda *a, **k: (True, "free"))
         monkeypatch.setattr("code_requests.executor_stage.post_child_lease", lambda *a, **k: (True, "lease-1"))
         sessions.save(_filed_plan(_plan_child("step1")))
@@ -150,11 +151,37 @@ class TestExecutorRoutes:
         snap = PipelineStore(Path(executor_router_module._pipeline_store().path)).get(CR_ID)
         assert snap is not None and snap.children["step1"].lease_receipt == "lease-1"
 
+    def test_dispatch_skips_a_board_deferred_issue_without_posting_a_lease(
+        self,
+        client: TestClient,
+        mock_store: MagicMock,
+        sessions: PlanSessionStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(executor_router_module, "fetch_issue_labels", lambda _repo, _issue: ["board:deferred"])
+        monkeypatch.setattr(
+            "code_requests.executor_stage.post_child_lease", lambda *a, **k: pytest.fail("lease must not be posted")
+        )
+        sessions.save(_filed_plan(_plan_child("step1")))
+        assert client.post(INIT, json={}).status_code == 200
+        dispatch_res = client.post(f"/api/code-requests/{CR_ID}/executor/dispatch", json={})
+        assert dispatch_res.status_code == 200
+        body = dispatch_res.json()
+        assert body["dispatched"] == []
+        assert "board:deferred" in body["skipped"]["step1"]
+
     def test_dispatch_before_initialize_is_404(self, client: TestClient, mock_store: MagicMock):
         res = client.post(f"/api/code-requests/{CR_ID}/executor/dispatch", json={})
         assert res.status_code == 404
 
-    def test_report_child_lifecycle(self, client: TestClient, mock_store: MagicMock, sessions: PlanSessionStore):
+    def test_report_child_lifecycle(
+        self,
+        client: TestClient,
+        mock_store: MagicMock,
+        sessions: PlanSessionStore,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        monkeypatch.setattr(executor_router_module, "fetch_issue_labels", lambda _repo, _issue: [])
         sessions.save(_filed_plan(_plan_child("step1")))
         assert client.post(INIT, json={}).status_code == 200
         client.post(f"/api/code-requests/{CR_ID}/executor/dispatch", json={})

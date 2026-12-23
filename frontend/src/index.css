@@ -24,6 +24,9 @@
   --accent-pink: #ff7b72;
   --accent-teal: #56d364;
   --surface-raised: #1f1f1d;
+  /* Tooltip surface (#5246): one token so a tap-pinned hint reads as an
+     overlay in every theme instead of borrowing a page background. */
+  --tip-bg: var(--bg-tertiary);
   --focus-ring: #ecebe7;
   --text-prose: 15px / 1.65;
   --mobile-hit-target: 44px;
@@ -4099,6 +4102,15 @@ th.sortable.active .sort-indicator {
   color: var(--text-on-accent);
 }
 
+.remediation-mobile .segmented-control-option-active {
+  background: var(--ink);
+  color: var(--bg);
+}
+.remediation-mobile .segmented-control-option:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
 /* ── SubTabs ── */
 .subtabs { display: flex; flex-direction: row; justify-content: space-between; border-bottom: 1px solid var(--border); padding: 0 8px; }
 .subtabs-strip { display: flex; flex-direction: row; gap: 4px; }
@@ -4161,6 +4173,104 @@ th.sortable.active .sort-indicator {
   border: 1px solid rgba(88, 166, 255, 0.35);
   border-radius: var(--radius-md);
   background: rgba(88, 166, 255, 0.08);
+}
+
+/* ── Rams editorial triage (WP-12, #5256) ─────────────────────────────────
+   Failed-work triage cards get a 3px --acc left bar over a 1px --rule
+   hairline. The recommended action is solid ink (--ink fill, --bg text) with
+   an explicit RECOMMENDED eyebrow so the primary path never relies on colour
+   alone; secondary actions stay neutral on the same hairline. */
+.triage-card {
+  background: var(--sf);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--acc);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+}
+.triage-card--selected {
+  border-color: var(--ink);
+  border-left-color: var(--acc);
+}
+.triage-card:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.triage-card__state {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pill);
+  color: var(--ink2);
+  font-size: var(--font-micro);
+  letter-spacing: 0.06em;
+  padding: 1px 8px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.triage-card__recommended {
+  color: var(--ink2);
+  font-size: var(--font-meta);
+}
+.triage-action {
+  align-items: flex-start;
+  background: var(--ink);
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-sm);
+  color: var(--bg);
+  cursor: pointer;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: var(--mobile-hit-target);
+  padding: 7px 14px;
+  text-align: left;
+}
+.triage-action__eyebrow {
+  font-size: var(--font-micro);
+  font-weight: 600;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+}
+.triage-action__meta {
+  font-size: var(--font-meta);
+}
+.triage-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.triage-action:disabled {
+  background: var(--plate);
+  border-color: var(--rule);
+  color: var(--ink2);
+  cursor: not-allowed;
+}
+.triage-secondary {
+  background: transparent;
+  border: 1px solid var(--rule);
+  color: var(--ink2);
+}
+.triage-secondary:hover {
+  background: var(--plate);
+  color: var(--ink);
+}
+.triage-secondary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .triage-card,
+  .triage-action,
+  .triage-secondary {
+    transition: background-color var(--motion-fast) var(--easing-standard),
+      border-color var(--motion-fast) var(--easing-standard),
+      color var(--motion-fast) var(--easing-standard);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .triage-card,
+  .triage-action,
+  .triage-secondary,
+  .triage-secondary * {
+    transition: none;
+  }
 }
 @media (max-width: 768px) {
   /* Keep long section strips inside the page's horizontal viewport. */

@@ -2,7 +2,7 @@
 
 These captures use the same synthetic healthy sample and fixed clock in both themes.
 The desktop footer mask hides the address. This is a local integration preview with
-main at `4f5dcbc7a`, WP-2b at `d18d48724` and WP-3 at `180bb6438`.
+main at `3390aecf9`, WP-2b at `b3d832795` and WP-3 at `180bb6438`.
 The only difference between each pair is the Overview pilot.
 
 | Width | Warm Stone                                                      | Graphite                                                              |

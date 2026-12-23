@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import { Badge } from "../../primitives/Badge";
+import { Tooltip } from "../../primitives/Tooltip";
 import {
   extractHostCapacity,
   formatCliSessionsSummary,
@@ -46,20 +47,25 @@ function MetricBarRow({
   label,
   valueText,
   percent,
-  title,
+  hint,
   muted = false,
   kind = "default",
 }: {
   label: string;
   valueText: string;
   percent: number | null;
-  title?: string;
+  hint?: string;
   muted?: boolean;
   kind?: "default" | "io";
 }) {
   const widthPct = percent === null ? 0 : Math.max(0, Math.min(100, percent));
+  const valueStyle: React.CSSProperties = {
+    color: muted ? "var(--text-muted, #8b949e)" : "var(--text-primary, #c9d1d9)",
+    fontWeight: muted ? 500 : 600,
+    fontVariantNumeric: "tabular-nums",
+  };
   return (
-    <div style={{ marginBottom: 8 }} title={title}>
+    <div style={{ marginBottom: 8 }}>
       <div
         style={{
           display: "flex",
@@ -70,15 +76,17 @@ function MetricBarRow({
         }}
       >
         <span style={{ color: "var(--text-muted, #8b949e)", fontWeight: 500 }}>{label}</span>
-        <span
-          style={{
-            color: muted ? "var(--text-muted, #8b949e)" : "var(--text-primary, #c9d1d9)",
-            fontWeight: muted ? 500 : 600,
-            fontVariantNumeric: "tabular-nums",
-          }}
-        >
-          {valueText}
-        </span>
+        {hint ? (
+          // #5246: a native title is hover-only, so touch users never saw the
+          // GPU detail. Tooltip pins on tap and keeps the same text visible.
+          <Tooltip content={hint} pinOnTap align="end">
+            <span tabIndex={0} style={{ ...valueStyle, cursor: "help", textDecoration: "underline dotted", textUnderlineOffset: 2 }}>
+              {valueText}
+            </span>
+          </Tooltip>
+        ) : (
+          <span style={valueStyle}>{valueText}</span>
+        )}
       </div>
       <div
         style={{
@@ -130,7 +138,6 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
         flexDirection: "column",
         justifyContent: "space-between",
         gap: 10,
-        opacity: tile.online ? 1 : 0.78,
       }}
     >
       <div>
@@ -213,7 +220,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           label="GPU"
           valueText={gpuText}
           percent={gpuPercent}
-          title={tile.gpu.detail}
+          hint={tile.gpu.detail}
           muted={tile.gpu.kind !== "reading"}
         />
       </div>
@@ -234,20 +241,26 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
             {runnerText}
           </strong>
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
+        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
           <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
-          <strong
-            style={{
-              color: cliAllUnknown
-                ? "var(--text-muted, #8b949e)"
-                : "var(--text-primary, #c9d1d9)",
-              fontWeight: cliAllUnknown ? 500 : 600,
-              fontVariantNumeric: "tabular-nums",
-              textAlign: "right",
-            }}
-          >
-            {cliText}
-          </strong>
+          <Tooltip content={tile.cliDetail} pinOnTap align="end">
+            <strong
+              tabIndex={0}
+              style={{
+                color: cliAllUnknown
+                  ? "var(--text-muted, #8b949e)"
+                  : "var(--text-primary, #c9d1d9)",
+                fontWeight: cliAllUnknown ? 500 : 600,
+                fontVariantNumeric: "tabular-nums",
+                textAlign: "right",
+                cursor: "help",
+                textDecoration: "underline dotted",
+                textUnderlineOffset: 2,
+              }}
+            >
+              {cliText}
+            </strong>
+          </Tooltip>
         </div>
         <div
           style={{

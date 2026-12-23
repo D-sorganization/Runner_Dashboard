@@ -1,0 +1,80 @@
+.fleet-machines-section {
+  margin-block: 24px;
+  color: var(--text-primary);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.fleet-machines-section h2 {
+  padding-block: 12px;
+  font-size: 24px;
+  font-weight: 500;
+  letter-spacing: -.03em;
+  margin: 0;
+  border-bottom: 2px solid currentColor;
+}
+.fleet-machines-section table { width: 100%; border-collapse: collapse; text-align: left; }
+.fleet-machines-section tr { border-bottom: 1px solid var(--border); }
+.fleet-machines-section :is(th, td) { padding: 8px 5px; }
+.fleet-machines-section th,
+.inventory-row [data-label]::before {
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+}
+.inventory-row strong { font-weight: 500; }
+.inventory-row small { display: block; color: var(--text-secondary); }
+.inventory-row [data-state]::before { content: "○ "; }
+.inventory-row [data-state="Online"]::before { content: "● "; }
+.inventory-row [data-state="Stale"] { color: var(--acc-text); }
+.inventory-details { background: var(--bg-tertiary); }
+.inventory-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.inventory-link, .fleet-machines-section button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding-inline: 8px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  font-size: 13px;
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.inventory-row button[aria-expanded]:not([aria-haspopup]) {
+  font-size: 22px;
+  text-decoration: none;
+}
+.inventory-link:focus-visible, .fleet-machines-section button:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: -2px;
+}
+.fleet-machines-section [role="alert"] { border-left: 3px solid var(--acc); padding-inline: 12px; }
+@media (max-width: 760px) {
+  .fleet-machines-section { margin-top: 0; }
+  .fleet-machines-section :is(table, tbody, .inventory-details, td) { display: block; }
+  .fleet-machines-section thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+  .inventory-row {
+    display: grid;
+    grid-template-columns: 44px minmax(0, 1fr) auto;
+    align-items: center;
+    padding-block: 10px;
+  }
+  .inventory-row td:first-child { padding: 0; }
+  .inventory-row td:nth-child(n+4) { grid-column: 1 / -1; }
+  .inventory-row [data-label] {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    text-align: right;
+  }
+  .inventory-row [data-label]::before { content: attr(data-label); }
+  .inventory-actions { justify-content: space-between; }
+  .inventory-actions [role="menu"] { inset-inline-start: 0; }
+}

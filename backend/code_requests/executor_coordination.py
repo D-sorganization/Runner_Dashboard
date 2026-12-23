@@ -5,6 +5,7 @@ Enforces fleet coordination invariants:
 - Claim check (check_agent_claim): skip held issues, never touch issues held by
   higher-priority agents.
 - Never touch issues with `do-not-automate` label (humans only).
+- Never dispatch issues carrying `board:deferred` (the Board deferred them).
 - Post lease (post_agent_lease, TTL 2 h) and label `claim:<agent>`.
 - Require PR body to contain `Fixes #N` / `Closes #N` and `agent:<agent>` label.
 """
@@ -49,6 +50,20 @@ def is_higher_priority(holder: str, candidate: str) -> bool:
     return roster_rank(holder) < roster_rank(candidate)
 
 
+def fetch_issue_labels(repo: str, issue: int) -> list[str]:
+    """Current label names of one issue, read through the fleet gh CLI.
+
+    Pre: ``repo`` is a bare or org-qualified fleet repository and ``issue`` is positive.
+    Post: the issue's label names; raises when GitHub cannot be read so the caller
+    decides whether to dispatch.
+    """
+    from staff import claim_guard  # noqa: PLC0415 - lazy: keeps this module import-light
+
+    payload = claim_guard._gh_cli(f"/repos/{claim_guard.full_repo(repo)}/issues/{issue}")  # noqa: SLF001
+    labels = payload.get("labels") if isinstance(payload, dict) else None
+    return [str(lbl["name"]) for lbl in labels or [] if isinstance(lbl, dict) and lbl.get("name")]
+
+
 def can_dispatch_child(
     child: ChildExecutionRecord,
     candidate_agent: str,
@@ -64,6 +79,10 @@ def can_dispatch_child(
     # 1. Never touch do-not-automate issues
     if labels and "do-not-automate" in labels:
         return False, "do-not-automate: humans only, never touch"
+
+    # 1b. Never dispatch board-deferred issues (same verdict as board_gate)
+    if labels and "board:deferred" in labels:
+        return False, "board:deferred: deferred by the Board, not dispatchable"
 
     # If no issue number assigned yet, coordination check is deferred to filing
     if not child.issue_number:
