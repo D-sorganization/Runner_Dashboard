@@ -30,7 +30,7 @@ def test_reference_schedule_placements_offload_node_c_remediator_roles() -> None
     assert placements["night-watch"] in {"node-a", "node-b"}
     assert placements["pr-remediator"] in {"node-a", "node-b"}
     # O16 (owner decision 2026-12-22, RM#3303) supersedes #4582 for fleet-critic:
-    # its schedule home is DeskComputer (hub-a), keeping Brick at zero lanes.
+    # its schedule home is the desk host (hub-a), keeping node-c at zero lanes.
     assert placements["fleet-critic"] == rrc.desk_fallback_host()
     assert placements["pm-sidekick"] in rrc.worker_schedule_hosts()
 

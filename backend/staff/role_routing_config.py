@@ -76,8 +76,8 @@ def offload_roles_from_overload_host() -> tuple[str, ...]:
 def desk_home_roles() -> tuple[str, ...]:
     """Roles whose schedule home is the desk host by owner decision (O16, RM#3303).
 
-    fleet-critic and maintenance run on DeskComputer (hub-a) so Brick stays at
-    zero lanes/runners for the owner's desktop apps.
+    fleet-critic and maintenance run on the desk host (hub-a) so the overload
+    host (node-c) stays at zero lanes/runners for the owner's desktop apps.
     """
     raw = _schedule_reference_raw().get("desk_home_roles") or ()
     if not isinstance(raw, list):

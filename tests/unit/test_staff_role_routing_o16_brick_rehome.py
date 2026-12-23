@@ -1,7 +1,8 @@
-"""O16 (owner decision 2026-12-22, RM#3303): rehome fleet-critic + maintenance to DeskComputer.
+"""O16 (owner decision 2026-12-22, RM#3303): rehome fleet-critic + maintenance to the desk host.
 
-Brick stays at zero lanes/runners for the owner's desktop use. DeskComputer is
-the ``hub-a`` desk fallback host. Both roles' schedule homes must be hub-a,
+The overload host (``node-c``) stays at zero lanes/runners for the owner's
+desktop use. The desk host is ``hub-a``, the desk fallback host. Both roles'
+schedule homes must be hub-a,
 the fleet routing validator must accept that, and the remaining offload roles
 (night-watch, pr-remediator) must stay off both the desk host and the overload
 source host.
@@ -16,7 +17,7 @@ from staff import role_routing_config as rrc
 pytestmark = pytest.mark.unit
 
 
-def test_o16_roles_home_on_deskcomputer() -> None:
+def test_o16_roles_home_on_desk_host() -> None:
     placements = rrc.load_reference_schedule_placements()
     desk = rrc.desk_fallback_host()
     assert placements["fleet-critic"] == desk

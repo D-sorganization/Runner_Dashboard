@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "Canonical schedule home hosts after offloading node-c for overloaded roles (#4582). hub-a is fallback only, except desk-home roles rehomed by O16 (owner decision 2026-12-22, RM#3303): fleet-critic and maintenance live on DeskComputer (hub-a) so Brick stays at zero lanes/runners.",
+  "description": "Canonical schedule home hosts after offloading node-c for overloaded roles (#4582). hub-a is fallback only, except desk-home roles rehomed by O16 (owner decision 2026-12-22, RM#3303): fleet-critic and maintenance live on the desk host (hub-a) so the overload host (node-c) stays at zero lanes/runners.",
   "desk_fallback_host": "hub-a",
   "overload_source_host": "node-c",
   "offload_roles": ["night-watch", "pr-remediator", "fleet-critic"],
