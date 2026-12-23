@@ -317,6 +317,17 @@ def test_every_classify_job_branch_is_reachable() -> None:
                 idle=idle,
                 access=access,
             )
+        # Incomplete joins (#5272) must also be reachable: absence-based
+        # branches downgrade to ``unknown`` instead of claiming a reason.
+        for job, registered, online, idle, access in _classify_branch_table():
+            diag.classify_job(
+                {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j", **job},
+                registered=registered,
+                online=online,
+                idle=idle,
+                access=access,
+                snapshot_complete=False,
+            )
     finally:
         sys.settrace(previous)
 

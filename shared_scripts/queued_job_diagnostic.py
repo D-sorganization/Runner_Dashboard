@@ -57,9 +57,16 @@ class ClassifiedJob:
     labels: tuple[str, ...]
     reason: WaitReason
     detail: str
+    evidence: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {**{k: getattr(self, k) for k in ("repo", "run_id", "workflow", "job")}, "labels": list(self.labels), "reason": self.reason.value, "detail": self.detail}
+        return {
+            **{k: getattr(self, k) for k in ("repo", "run_id", "workflow", "job")},
+            "labels": list(self.labels),
+            "reason": self.reason.value,
+            "detail": self.detail,
+            "evidence": list(self.evidence),
+        }
 
 
 def _runner_labels(runner: Mapping[str, Any]) -> list[str]:
@@ -118,6 +125,7 @@ def classify_job(
     online: list[frozenset[str]],
     idle: list[frozenset[str]],
     access: Mapping[str, Mapping[str, Any]],
+    snapshot_complete: bool = True,
 ) -> ClassifiedJob:
     """Classify one queued job against one complete runner snapshot.
 
@@ -133,29 +141,62 @@ def classify_job(
     if not set(idle) <= set(online) <= set(registered):
         raise DiagnosticPreconditionError("runner label sets must nest idle ⊆ online ⊆ registered")
     labels = [str(x) for x in job.get("labels", []) or [] if x]
-    base = (str(job.get("repo") or "unknown"), job.get("run_id", 0), str(job.get("workflow") or ""), str(job.get("job") or "unknown"), tuple(labels))
+    base = (
+        str(job.get("repo") or "unknown"),
+        job.get("run_id", 0),
+        str(job.get("workflow") or ""),
+        str(job.get("job") or "unknown"),
+        tuple(labels),
+    )
     if job.get("blocked_by_needs"):
-        return ClassifiedJob(*base, WaitReason.NEEDS_BLOCKED, "needs: graph")
+        return ClassifiedJob(*base, WaitReason.NEEDS_BLOCKED, "needs: graph", ("blocked_by_needs",))
     if job.get("blocked_by_concurrency"):
-        return ClassifiedJob(*base, WaitReason.CONCURRENCY_BLOCKED, "concurrency group")
+        return ClassifiedJob(*base, WaitReason.CONCURRENCY_BLOCKED, "concurrency group", ("blocked_by_concurrency",))
     group = _fleet_group(labels)
     if "self-hosted" not in {x.lower() for x in labels} and group is None:
-        return ClassifiedJob(*base, WaitReason.GITHUB_HOSTED, "github-hosted queue")
+        if not snapshot_complete:
+            return ClassifiedJob(
+                *base, WaitReason.UNKNOWN, "insufficient evidence: incomplete snapshot", ("incomplete_snapshot",)
+            )
+        return ClassifiedJob(*base, WaitReason.GITHUB_HOSTED, "github-hosted queue", ("no_self_hosted_labels",))
     if group and not _repo_allowed(base[0], group, access):
-        return ClassifiedJob(*base, WaitReason.RUNNER_GROUP_ACCESS, f"repo blocked for {group}")
+        return ClassifiedJob(
+            *base, WaitReason.RUNNER_GROUP_ACCESS, f"repo blocked for {group}", (f"repo_not_allowed_for:{group}",)
+        )
     if is_routable(labels, idle):
-        return ClassifiedJob(*base, WaitReason.WAITING_FOR_RUNNER, "routable; queued behind other work or pickup lag")
+        return ClassifiedJob(
+            *base,
+            WaitReason.WAITING_FOR_RUNNER,
+            "routable; queued behind other work or pickup lag",
+            ("compatible_online_idle_runner",),
+        )
     if is_routable(labels, online):
-        return ClassifiedJob(*base, WaitReason.BUSY, "matching runner(s) online but busy")
-    if is_routable(labels, registered):
-        return ClassifiedJob(*base, WaitReason.OFFLINE, "matching runner(s) registered but offline")
+        return ClassifiedJob(
+            *base, WaitReason.BUSY, "matching runner(s) online but busy", ("compatible_online_busy_runner",)
+        )
+    if snapshot_complete and is_routable(labels, registered):
+        return ClassifiedJob(
+            *base, WaitReason.OFFLINE, "matching runner(s) registered but offline", ("compatible_offline_runner",)
+        )
     if not registered:
-        return ClassifiedJob(*base, WaitReason.UNKNOWN, "runner inventory is empty")
+        return ClassifiedJob(*base, WaitReason.UNKNOWN, "runner inventory is empty", ("empty_runner_inventory",))
     known = frozenset().union(*registered)
     missing = sorted(frozenset(labels) - known)
-    if missing:
-        return ClassifiedJob(*base, WaitReason.UNREGISTERED, f"no registered runner carries {', '.join(missing)}")
-    return ClassifiedJob(*base, WaitReason.LABEL_MISMATCH, "labels exist but no single runner carries the full set")
+    if missing and snapshot_complete:
+        evidence = tuple(f"no_registered_runner_with_label:{label}" for label in missing)
+        return ClassifiedJob(
+            *base, WaitReason.UNREGISTERED, f"no registered runner carries {', '.join(missing)}", evidence
+        )
+    if not snapshot_complete:
+        return ClassifiedJob(
+            *base, WaitReason.UNKNOWN, "insufficient evidence: incomplete snapshot", ("incomplete_snapshot",)
+        )
+    return ClassifiedJob(
+        *base,
+        WaitReason.LABEL_MISMATCH,
+        "labels exist but no single runner carries the full set",
+        ("labels_registered_but_split",),
+    )
 
 
 def _explain_idle(utilization: Mapping[str, Any] | None, counts: Counter[str]) -> dict[str, Any]:
@@ -283,7 +324,9 @@ def _f5(classified: Sequence[ClassifiedJob], idle: Mapping[str, Any]) -> dict[st
     }
 
 
-def _group_report(classified: Sequence[ClassifiedJob], runners: Sequence[Mapping[str, Any]], access: Mapping[str, Mapping[str, Any]]) -> list[dict[str, Any]]:
+def _group_report(
+    classified: Sequence[ClassifiedJob], runners: Sequence[Mapping[str, Any]], access: Mapping[str, Mapping[str, Any]]
+) -> list[dict[str, Any]]:
     waiting: dict[str, set[str]] = {}
     for job in classified:
         g = _fleet_group(job.labels)
@@ -315,13 +358,19 @@ def analyze_snapshot(
     runner_groups: Mapping[str, Any] | None = None,
     utilization: Mapping[str, Any] | None = None,
     api_findings: Sequence[str] | None = None,
+    snapshot_complete: bool = True,
 ) -> dict[str, Any]:
     if not queued_jobs:
         raise DiagnosticPreconditionError("queued_jobs must be non-empty")
     registered = _registered_label_sets(runners)
     online, idle = _label_sets(runners, idle_only=False), _label_sets(runners, idle_only=True)
     access = _group_access_index(runner_groups or {})
-    classified = [classify_job(j, registered=registered, online=online, idle=idle, access=access) for j in queued_jobs]
+    classified = [
+        classify_job(
+            j, registered=registered, online=online, idle=idle, access=access, snapshot_complete=snapshot_complete
+        )
+        for j in queued_jobs
+    ]
     counts = Counter(j.reason.value for j in classified)
     idle_explanation = _explain_idle(utilization, counts)
     report = {
@@ -333,6 +382,7 @@ def analyze_snapshot(
         "idle_explanation": idle_explanation,
         "f5_reserved_merge_group_label": _f5(classified, idle_explanation),
         "api_findings": list(api_findings or ()),
+        "snapshot_complete": snapshot_complete,
     }
     assert_classification_postcondition(report, job_count=len(queued_jobs))
     return report

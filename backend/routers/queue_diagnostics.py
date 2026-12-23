@@ -311,12 +311,20 @@ async def diagnose_queue() -> dict[str, Any]:
     sampled_jobs, job_errors = await _sample_queued_jobs([run for run in active_runs if isinstance(run, dict)])
     runner_groups_payload, runner_group_findings = await _fetch_runner_groups_payload()
     classification_findings = list(runner_group_findings)
+    # Join completeness (#5272): partial job-detail failures or a truncated
+    # sample mean absence-based reasons are not evidenced for this join.
+    snapshot_complete = (
+        not job_errors
+        and len([run for run in active_runs if isinstance(run, dict)]) <= _MAX_RUNS_TO_SAMPLE
+        and len(sampled_jobs) < _MAX_JOBS_TO_RETURN
+    )
     wait_reason_classification = build_wait_reason_classification(
         sampled_jobs=sampled_jobs,
         runners=[runner for runner in runners if isinstance(runner, dict)],
         runner_groups=runner_groups_payload,
         api_findings=classification_findings or None,
         runner_inventory_error=runner_error,
+        snapshot_complete=snapshot_complete,
     )
 
     target_counts = Counter(str(job.get("target") or "unknown") for job in sampled_jobs)

@@ -200,6 +200,82 @@ def test_snapshot_rejects_malformed_runner_inventory(runners: object) -> None:
         policy_provisioning_snapshot(runners)  # type: ignore[arg-type]
 
 
+def _fleet_job(labels: list[str]) -> dict:
+    return {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j", "labels": labels}
+
+
+def _runner(status: str, busy: bool, labels: list[str]) -> dict:
+    return {"id": 1, "status": status, "busy": busy, "labels": [{"name": n} for n in labels]}
+
+
+def test_classifies_offline_only_with_evidence() -> None:
+    runners = [_runner("offline", False, ["self-hosted", "d-sorg-fleet-heavy"])]
+    report = build_wait_reason_classification(
+        sampled_jobs=[_fleet_job(["self-hosted", "d-sorg-fleet-heavy"])], runners=runners, runner_groups={}
+    )
+    assert report is not None
+    assert report["classification_counts"] == {"offline": 1}
+    job = report["job_classifications"][0]
+    assert "compatible_offline_runner" in job["evidence"]
+
+
+def test_classifies_unregistered_when_no_runner_carries_label() -> None:
+    runners = [_runner("online", False, ["self-hosted", "d-sorg-fleet"])]
+    report = build_wait_reason_classification(
+        sampled_jobs=[_fleet_job(["d-sorg-fleet-public-heavy"])], runners=runners, runner_groups={}
+    )
+    assert report is not None
+    assert report["classification_counts"] == {"unregistered": 1}
+    assert any(e.startswith("no_registered_runner_with_label:") for e in report["job_classifications"][0]["evidence"])
+
+
+def test_classifies_label_mismatch_when_labels_split_across_online_runners() -> None:
+    runners = [
+        _runner("online", False, ["self-hosted", "label-a"]),
+        _runner("online", False, ["self-hosted", "label-b", "d-sorg-fleet-x"]),
+    ]
+    report = build_wait_reason_classification(
+        sampled_jobs=[_fleet_job(["self-hosted", "label-a", "label-b"])], runners=runners, runner_groups={}
+    )
+    assert report is not None
+    assert report["classification_counts"] == {"label_mismatch": 1}
+
+
+def test_classifies_busy_when_only_compatible_online_runners_are_busy() -> None:
+    runners = [_runner("online", True, ["self-hosted", "d-sorg-fleet"])]
+    report = build_wait_reason_classification(
+        sampled_jobs=[_fleet_job(["d-sorg-fleet"])], runners=runners, runner_groups={}
+    )
+    assert report is not None
+    assert report["classification_counts"] == {"busy": 1}
+    assert "compatible_online_busy_runner" in report["job_classifications"][0]["evidence"]
+
+
+def test_incomplete_snapshot_never_claims_absence_based_reasons() -> None:
+    runners = [_runner("online", False, ["self-hosted", "d-sorg-fleet"])]
+    report = build_wait_reason_classification(
+        sampled_jobs=[_fleet_job(["d-sorg-fleet-public-heavy"])],
+        runners=runners,
+        runner_groups={},
+        snapshot_complete=False,
+    )
+    assert report is not None
+    assert report["snapshot_complete"] is False
+    assert report["classification_counts"] == {"unknown": 1}
+    assert "incomplete_snapshot" in report["job_classifications"][0]["evidence"]
+
+
+def test_assess_separates_registered_offline_and_online_with_label() -> None:
+    runners = [
+        _runner("offline", False, ["d-sorg-fleet-public-heavy"]),
+        _runner("online", True, ["self-hosted"]),
+    ]
+    verdict = assess_public_heavy_provisioning(runners, [])
+    assert verdict["registered_runners_with_label"] == 1
+    assert verdict["offline_runners_with_label"] == 1
+    assert verdict["online_runners_with_label"] == 0
+
+
 def test_incomplete_runner_groups_skips_access_check() -> None:
     findings: list[str] = []
     groups = {
