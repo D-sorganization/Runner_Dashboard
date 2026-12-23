@@ -22,14 +22,14 @@ function normalizeObject(payload: unknown): Record<string, any> {
     : {};
 }
 
-function normalizeArrayPayload(payload: unknown, key: string): any[] {
+function normalizeArrayPayload(payload: unknown, key: string): any[] | null {
   if (Array.isArray(payload)) return payload;
   if (payload && typeof payload === "object") {
     const response = payload as Record<string, unknown>;
     const value = key === "runs" ? response.workflow_runs ?? response.runs : response[key];
     if (Array.isArray(value)) return value;
   }
-  return [];
+  return null;
 }
 
 function getJson(url: string, signal?: AbortSignal): Promise<unknown> {
@@ -71,7 +71,7 @@ function buildRemediationContext(run: any): RemediationContext | null {
 export function RemediationPage(): React.ReactElement {
   const [config, setConfig] = useState<Record<string, any>>({});
   const [workflows, setWorkflows] = useState<Record<string, any>>({});
-  const [runs, setRuns] = useState<any[]>([]);
+  const [runs, setRuns] = useState<any[] | null>(null);
   const [history, setHistory] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -103,19 +103,19 @@ export function RemediationPage(): React.ReactElement {
         getJson("/api/agent-remediation/history", signal).catch(() => ({
           history: [],
         })),
-        getJson("/api/runs/enriched?per_page=50", signal).catch(() => ({
-          runs: [],
-        })),
-        getJson("/api/runs?per_page=30", signal).catch(() => ({ runs: [] })),
+        getJson("/api/runs/enriched?per_page=50", signal).catch(() => null),
+        getJson("/api/runs?per_page=30", signal).catch(() => null),
       ])
         .then(([configPayload, workflowsPayload, historyPayload, enrichedRuns, rawRuns]) => {
+          if (signal?.aborted) return;
           const nextConfig = normalizeObject(configPayload);
           const enriched = normalizeArrayPayload(enrichedRuns, "runs");
           const fallbackRuns = normalizeArrayPayload(rawRuns, "runs");
           setConfig(nextConfig);
           setWorkflows(normalizeObject(workflowsPayload));
-          setHistory(normalizeArrayPayload(historyPayload, "history"));
-          setRuns(enriched.length ? enriched : fallbackRuns);
+          setHistory(normalizeArrayPayload(historyPayload, "history") ?? []);
+          // A real empty array is a sample. Missing responses are not.
+          setRuns(enriched?.length ? enriched : fallbackRuns ?? enriched);
           setProvider(
             coerceRemediationProvider(
               registry,

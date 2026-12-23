@@ -26,6 +26,14 @@ describe("LiveCount", () => {
     expect(screen.getByRole("status").textContent).toBe(announced);
   });
 
+  it("clears previous counts without announcing a false zero on unavailable data", () => {
+    const { rerender } = render(<LiveCount count={1} noun="failed run" />);
+    rerender(<LiveCount count={2} noun="failed run" />);
+    expect(screen.getByRole("status")).toHaveTextContent("2 failed runs");
+    rerender(<LiveCount count={null} noun="failed run" />);
+    expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  });
+
   it("uses a singular noun for one item", () => {
     const { rerender } = render(<LiveCount count={0} noun="open PR" />);
     rerender(<LiveCount count={1} noun="open PR" />);

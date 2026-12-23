@@ -10,12 +10,13 @@ schema, duplicate pass windows, evidence, and operator provenance.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from backend.rd_prompt_canary import (
+    CANARY_WINDOW,
     RECORDED_CANARY_PATH,
     RdPromptCanaryRefusal,
     is_rd_prompt_canary_satisfied,
@@ -359,3 +360,88 @@ def test_loader_missing_or_malformed_fails_closed(tmp_path: Any) -> None:
     with pytest.raises(RdPromptCanaryRefusal):
         load_rd_prompt_canary_receipts(wrong_shape)
     assert not is_recorded_rd_prompt_canary_satisfied(wrong_shape)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["C:transcript.txt", "C:/transcript.txt", "\\\\server\\share\\t.txt", "\\t.txt", "tests\\fixtures\\t.txt"],
+)
+def test_drive_or_rooted_evidence_path_is_refused(bad_path: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(evidence_path=bad_path)
+
+
+@pytest.mark.parametrize(
+    "bad_now", [float("nan"), float("inf"), 10**30, True, "2026-12-10T01:35:00Z", date(2026, 12, 10)]
+)
+def test_non_datetime_now_is_refused_typed(bad_now: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(receipt(), now=bad_now)  # type: ignore[arg-type]
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([receipt()], now=bad_now)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_path", ["receipts.json", 42, True, float("nan"), 10**30])
+def test_non_path_loader_argument_is_refused_typed(bad_path: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(bad_path)  # type: ignore[arg-type]
+    assert not is_recorded_rd_prompt_canary_satisfied(bad_path, now=RECEIPT_NOW)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_receipts", [None, 42, True, "codex_desktop", b"codex_desktop"])
+def test_non_iterable_receipts_container_is_refused_typed(bad_receipts: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied(bad_receipts, now=RECEIPT_NOW)  # type: ignore[arg-type]
+
+
+def test_forged_pass_record_is_recomputed_and_refused() -> None:
+    # The satisfier recomputes validity from the record itself; a stored
+    # "pass" verdict cannot override a broken digest binding.
+    forged = receipt(transcript_sha256="z" * 64)
+    assert forged["verdict"] == "pass"
+    assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize(
+    "bad_start",
+    ["0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z", "1926-12-10T01:00:00Z"],
+)
+def test_run_window_start_outside_canary_window_is_refused(bad_start: str) -> None:
+    # Spec section 1 bounds *both* window ends by the canary window. Bounding only
+    # finished_at lets a receipt claim a run that began centuries ago and
+    # "finished" yesterday, so the gate reports satisfied for a window no
+    # desktop session could have produced.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(started_at=bad_start)
+    assert not is_rd_prompt_canary_satisfied([receipt(started_at=bad_start)], now=RECEIPT_NOW)
+
+
+def test_run_window_start_just_inside_canary_window_is_accepted() -> None:
+    start = RECEIPT_NOW - CANARY_WINDOW + timedelta(minutes=1)
+    end = RECEIPT_NOW - timedelta(minutes=30)
+    validated = validate(
+        started_at=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        finished_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        recorded_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert validated.prompt_id == "rd-prompt"
+
+
+def test_recorded_canary_fixture_window_is_self_consistent(tmp_path: Any) -> None:
+    # The recorded fixture is the Section-4 human artifact; a lane that pastes
+    # an absurd started_at must not flip the gate to satisfied.
+    forged = receipt(started_at="1970-01-01T00:00:00Z")
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [forged]}), encoding="utf-8")
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize("extreme_now", [datetime.max.replace(tzinfo=UTC), datetime.min.replace(tzinfo=UTC)])
+def test_extreme_aware_now_is_refused_typed(extreme_now: datetime) -> None:
+    # Spec section 3: no OverflowError may escape the typed contract. The window
+    # arithmetic (now +/- skew) overflows at the datetime bounds, so an
+    # out-of-range now must surface as a refusal.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(receipt(), now=extreme_now)
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([receipt()], now=extreme_now)

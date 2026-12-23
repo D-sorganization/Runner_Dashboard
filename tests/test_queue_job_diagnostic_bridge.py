@@ -57,7 +57,26 @@ def test_build_wait_reason_classification_public_heavy_mismatch() -> None:
     ]
     report = build_wait_reason_classification(sampled_jobs=sampled, runners=runners, runner_groups={})
     assert report is not None
-    assert report["classification_counts"]["label_mismatch"] == 1
+    assert report["classification_counts"]["unregistered"] == 1
+
+
+def test_build_wait_reason_classification_requires_runner_inventory() -> None:
+    sampled = [
+        {
+            "repo": "Runner_Dashboard",
+            "run_id": 1,
+            "workflow": "Frontend Tests",
+            "job": "Playwright E2E smoke tests",
+            "labels": ["d-sorg-fleet-public-heavy"],
+        }
+    ]
+    report = build_wait_reason_classification(
+        sampled_jobs=sampled,
+        runners=[],
+        runner_groups={},
+        runner_inventory_error="Incomplete runner inventory: fetched 3 of 90 runners",
+    )
+    assert report is None
 
 
 def test_policy_provisioning_snapshot_reads_public_heavy_config() -> None:

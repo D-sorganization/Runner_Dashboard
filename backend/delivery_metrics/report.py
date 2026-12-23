@@ -13,7 +13,7 @@ from delivery_metrics.attribution import (
     dimension_groups,
     load_attribution_runs,
 )
-from delivery_metrics.hourly import list_hourly_buckets
+from delivery_metrics.hourly import FLEET_KEY, list_hourly_buckets
 from delivery_metrics.load import check_runs_for_heads, get_pull, list_pulls_between
 from delivery_metrics.rollup import aggregate_window, build_pr_rollup, weekly_trends
 from delivery_metrics.workflow_runs import build_workflow_run_drill_down
@@ -62,6 +62,17 @@ def build_metrics_report(
     checks = _checks_index(conn, pulls)
     summary = aggregate_window(pulls, checks, now=moment)
     trends = weekly_trends(pulls, checks, now=moment)
+    hourly = list_hourly_buckets(conn, since=since, until=until, repo_full=repo_full)
+    # Only counts are additive. Keep the cached fleet median independent.
+    hourly_repos: dict[str, dict[str, int]] = {}
+    if repo_full:
+        hourly_repos = {row["hour_start"]: {repo_full: row["merges"]} for row in hourly}
+    elif hourly:
+        for repo, hour, merges in conn.execute(
+            "SELECT repo_full, hour_start, merges FROM dm_hourly WHERE repo_full != ? AND hour_start BETWEEN ? AND ?",
+            (FLEET_KEY, hourly[0]["hour_start"], hourly[-1]["hour_start"]),
+        ):
+            hourly_repos.setdefault(hour, {})[repo] = merges
     pr_drill_down = _enrich_drill_down(pulls, summary["pr_drill_down"])
     return {
         "since": since.isoformat().replace("+00:00", "Z"),
@@ -69,7 +80,8 @@ def build_metrics_report(
         "repo_full": repo_full,
         "summary": {k: v for k, v in summary.items() if k != "pr_drill_down"},
         "weekly_trends": trends,
-        "hourly_buckets": list_hourly_buckets(conn, since=since, until=until, repo_full=repo_full),
+        "hourly_buckets": hourly,
+        "hourly_repos": hourly_repos,
         "groupings": dimension_groups(pr_drill_down),
         "pr_drill_down": pr_drill_down,
     }

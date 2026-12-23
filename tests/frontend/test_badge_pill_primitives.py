@@ -254,11 +254,14 @@ def test_alarm_panel_consumes_badge_and_scoped_styles() -> None:
     assert "style=" not in source
 
 
-def test_stat_maps_token_colours_to_scoped_classes() -> None:
-    """Issue #834 migration: Stat should avoid inline value colours."""
+def test_stat_keeps_a_single_neutral_value_style() -> None:
+    """The label and detail express meaning while every number uses ink."""
     source = _read(SRC_DIR / "components" / "Stat.tsx")
-    assert "VALUE_COLOR_CLASS" in source
-    assert "stat-value--accent-yellow" in source
+    css = _read(SRC_DIR / "index.css")
+    assert 'className: "stat-value"' in source
+    assert "color?" not in source
+    assert ".stat-value--" not in css
+    assert "color: var(--ink" in css.split(".stat-value {", 1)[1].split("}", 1)[0]
     assert "style:" not in source
     assert "style={{" not in source
 

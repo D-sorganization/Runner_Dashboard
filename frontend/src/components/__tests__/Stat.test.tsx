@@ -38,8 +38,9 @@ describe("Stat", () => {
     expect(sub).toHaveAttribute("title", "full text")
   })
 
-  it("maps token color values onto scoped classes", () => {
-    render(<Stat label="L" value="9" color="var(--accent-yellow)" />)
-    expect(screen.getByText("9")).toHaveClass("stat-value--accent-yellow")
+  it("uses only the neutral value class, including for nonzero counts", () => {
+    render(<Stat label="Queued" value="9" />)
+    expect(screen.getByText("9")).toHaveAttribute("class", "stat-value")
+    expect(screen.getByText("9")).not.toHaveAttribute("style")
   })
 })
