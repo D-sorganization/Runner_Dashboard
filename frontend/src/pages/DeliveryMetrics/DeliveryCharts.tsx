@@ -6,23 +6,38 @@ const stages = ["Active work", "Queue wait", "Automated run", "Rework loop", "Re
 const hour = 3600000;
 type Value = number | null;
 const valid = (n?: Value): n is number => n != null && Number.isFinite(n) && n >= 0;
+const isCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
 const hours = (n?: Value) => valid(n) ? n / 3600 : null;
 const label = (n: Value) => n === null ? "unavailable" : n > 0 && n < .01 ? "<0.01h" : Number(n.toFixed(2)) + "h";
 const stamp = (t: number) => new Date(t).toISOString().slice(0, 13).replace("T", " ") + ":00";
 
 function prepare({ hourly_buckets = [], hourly_repos = {} }: HourlyDelivery) {
-  const buckets = new Map(hourly_buckets.map(row => [Date.parse(row.hour_start), row]));
-  const end = Math.max(...Array.from(buckets.keys()).filter(Number.isFinite));
+  if (!Array.isArray(hourly_buckets)) return null;
+  const buckets = new Map<number, (typeof hourly_buckets)[number]>();
+  let end = -Infinity;
+  for (const row of hourly_buckets) {
+    if (typeof row?.hour_start !== "string") continue;
+    const time = Date.parse(row.hour_start);
+    if (time % hour !== 0) continue;
+    buckets.set(time, row);
+    end = Math.max(end, time);
+  }
   if (!Number.isFinite(end)) return null;
   const times = Array.from({ length: 24 }, (_, index) => end - (23 - index) * hour);
   const rows = times.map(t => buckets.get(t));
-  const groups = rows.map(r => r && hourly_repos[r.hour_start]);
+  const groups = rows.map(r => r && hourly_repos?.[r.hour_start]);
   const repos = [...new Set(groups.flatMap(g => Object.keys(g ?? {})))].sort();
-  const breakdown = repos.length && rows.every((row, i) => !row ||
-    Object.values(groups[i] ?? {}).reduce((a,b) => a + b, 0) === row.merges);
+  // A matching total alone can hide offsetting negative or fractional counts.
+  const breakdown = repos.length > 0 && rows.every((row, i) => {
+    if (!row) return true;
+    const group = groups[i];
+    const parts = Object.values(group ?? {});
+    return !Array.isArray(group) && parts.every(isCount) &&
+      parts.reduce((a, b) => a + b, 0) === row.merges;
+  });
   const names = !breakdown ? ["Merged"] : repos.length > 3 ? [...repos.slice(0, 2), "Other repos"] : repos;
   const counts = rows.map((r, i) => names.map((name, k) => {
-    if (!r || !valid(r.merges)) return null;
+    if (!r || !isCount(r.merges)) return null;
     if (!breakdown) return r.merges;
     const parts = groups[i] ?? {};
     if (k === 2 && repos.length > 3) return repos.slice(2).reduce((n, key) => n + (parts[key] ?? 0), 0);

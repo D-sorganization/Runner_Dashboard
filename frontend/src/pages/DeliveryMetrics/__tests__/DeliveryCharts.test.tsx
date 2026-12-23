@@ -38,3 +38,42 @@ it("keeps three streams and preserves the hour total when grouping other repos",
   expect(screen.getByRole("slider", { name: "Deliverables per hour" })).toHaveAttribute(
     "aria-valuetext", expect.stringContaining("A 2, B 3, Other repos 5"));
 });
+
+it.each([[-1, 4], [1.5, 1.5], [NaN, 3], [Infinity, 1], [1, 1]])(
+  "keeps the fleet total when repo counts %s and %s cannot support the breakdown", (A, B) => {
+    render(<DeliveryCharts hourly_buckets={[bucket]} hourly_repos={{ [hour_start]: { A, B } }} />);
+    expect(screen.getByRole("slider", { name: "Deliverables per hour" })).toHaveAttribute(
+      "aria-valuetext", expect.stringContaining("Merged 3"));
+    expect(screen.getByRole("button", { name: "Merged" })).toBeEnabled();
+  },
+);
+
+it.each([-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1])(
+  "leaves invalid merge count %s unavailable without losing the measured median", merges => {
+    const { container } = render(<DeliveryCharts hourly_buckets={[{ ...bucket, merges }]} />);
+    expect(container.querySelectorAll("rect")).toHaveLength(0);
+    expect(screen.getByRole("slider", { name: "Deliverables per hour" })).toHaveAttribute(
+      "aria-valuetext", expect.stringContaining("Merged unavailable"));
+    expect(screen.getByRole("table")).toHaveTextContent("1h");
+  },
+);
+
+it("ignores a malformed bucket instead of shifting the hour grid off the UTC boundary", () => {
+  render(<DeliveryCharts hourly_buckets={[bucket, { ...bucket, merges: 8, hour_start: "2026-01-01T06:30:00Z" }]} />);
+  expect(screen.getByRole("table")).toHaveTextContent("2026-01-01 05:00");
+  expect(screen.getByRole("slider", { name: "Deliverables per hour" })).toHaveAttribute(
+    "aria-valuetext", expect.stringContaining("Merged 3"));
+});
+
+it.each(['null', '{}', '[null]', '[{"hour_start":"invalid"}]'])(
+  "shows an empty chart state for malformed hourly data %j", input => {
+    render(<DeliveryCharts hourly_buckets={JSON.parse(input)} />);
+    expect(screen.getByText(/No hourly samples/)).toBeVisible();
+  },
+);
+
+it("still reports a measured zero when the breakdown is null", () => {
+  render(<DeliveryCharts hourly_buckets={[{ ...bucket, merges: 0 }]} hourly_repos={JSON.parse("null")} />);
+  expect(screen.getByRole("slider", { name: "Deliverables per hour" })).toHaveAttribute(
+    "aria-valuetext", expect.stringContaining("Merged 0"));
+});
