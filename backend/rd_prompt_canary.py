@@ -3,21 +3,50 @@
 RD#4969 covered the headless CLI surface only. This module records
 whether a native Codex Desktop canary receipt exists; it never treats
 a headless-CLI receipt (or an unattributed one) as satisfying the
-Desktop canary. Validation performs no I/O and executes nothing.
+Desktop canary. A satisfying receipt attests the desktop client and
+the desktop surface together, binds a transcript digest, carries an
+explicit verdict and lies inside the live canary window; the schema
+is closed, so extra fields require a schema bump instead of silent
+acceptance. Validation performs no I/O and executes nothing.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
 CANARY_ISSUE_REF = 4975
 DESKTOP_SURFACE = "codex_desktop"
+CANARY_SCHEMA = "rd_prompt_canary.v1"
+CANARY_PROMPT_ID = "rd-prompt"
+CANARY_WINDOW = timedelta(days=30)
+FUTURE_SKEW = timedelta(minutes=5)
+_VERDICTS = frozenset({"pass", "fail"})
+_PASS_VERDICT = "pass"
+_TRANSCRIPT_DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
 RECORDED_CANARY_PATH = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "rd_prompt_canary_4975.json"
+KNOWN_RECEIPT_FIELDS = frozenset(
+    {
+        "schema",
+        "client",
+        "client_version",
+        "prompt_id",
+        "transcript_sha256",
+        "surface",
+        "issue_ref",
+        "operator",
+        "recorded_at",
+        "evidence_path",
+        "started_at",
+        "finished_at",
+        "verdict",
+    }
+)
 
 
 class RdPromptCanaryRefusal(ValueError):
@@ -26,11 +55,19 @@ class RdPromptCanaryRefusal(ValueError):
 
 @dataclass(frozen=True)
 class RdPromptCanaryReceipt:
+    schema: str
+    client: str
+    client_version: str
+    prompt_id: str
+    transcript_sha256: str
     surface: str
     issue_ref: int
     operator: str
     recorded_at: str
     evidence_path: str
+    started_at: datetime
+    finished_at: datetime
+    verdict: str
 
 
 def _require_text(receipt: Mapping[str, Any], field: str) -> str:
@@ -40,6 +77,23 @@ def _require_text(receipt: Mapping[str, Any], field: str) -> str:
     return value.strip()
 
 
+def _require_exact(receipt: Mapping[str, Any], field: str, expected: str) -> str:
+    value = receipt.get(field)
+    if not isinstance(value, str) or not value.strip():
+        raise RdPromptCanaryRefusal(f"canary receipt missing or blank: {field}")
+    if value != expected:
+        raise RdPromptCanaryRefusal(f"canary receipt {field} {value!r} is not exactly {expected!r}")
+    return value
+
+
+def _resolve_now(now: datetime | None) -> datetime:
+    if now is None:
+        return datetime.now(UTC)
+    if now.tzinfo is None:
+        raise RdPromptCanaryRefusal("canary validation now has no timezone")
+    return now
+
+
 def validate_rd_prompt_canary_receipt(
     receipt: Mapping[str, Any],
     *,
@@ -47,45 +101,78 @@ def validate_rd_prompt_canary_receipt(
 ) -> RdPromptCanaryReceipt:
     """Return the validated receipt or raise ``RdPromptCanaryRefusal``.
 
-    Preconditions enforced fail-closed: the surface is exactly the
-    native Desktop surface, the receipt is bound to #4975, and
-    operator / recorded_at / evidence_path provenance is present.
-    A receipt recorded after ``now`` (default: current UTC time)
-    cannot describe a run that has happened, so it is refused.
+    Preconditions enforced fail-closed: the record matches the closed
+    ``rd_prompt_canary.v1`` schema, client and surface both attest the
+    native Desktop surface, the receipt is bound to #4975 and the
+    canary prompt, the transcript digest is canonical lowercase hex,
+    the verdict is exactly ``pass`` or ``fail``, the run window is
+    ordered, not in the future beyond a small clock skew and not
+    older than the canary window, and operator / recorded_at /
+    evidence_path provenance is present. A receipt recorded after
+    ``now`` (default: current UTC time) cannot describe a run that
+    has happened, so it is refused.
     """
     if not isinstance(receipt, Mapping):
         raise RdPromptCanaryRefusal(f"canary receipt is not a mapping: {type(receipt).__name__}")
-    surface = _require_text(receipt, "surface")
-    if surface != DESKTOP_SURFACE:
-        raise RdPromptCanaryRefusal(f"canary receipt surface {surface!r} is not the native {DESKTOP_SURFACE!r} surface")
+    for key in receipt:
+        if not isinstance(key, str):
+            raise RdPromptCanaryRefusal(f"canary receipt field name is not a string: {type(key).__name__}")
+    unknown = sorted(set(receipt) - KNOWN_RECEIPT_FIELDS)
+    if unknown:
+        raise RdPromptCanaryRefusal(f"canary receipt has unknown field(s): {', '.join(unknown)}")
+    current = _resolve_now(now)
+    schema = _require_exact(receipt, "schema", CANARY_SCHEMA)
+    surface = _require_exact(receipt, "surface", DESKTOP_SURFACE)
+    client = _require_exact(receipt, "client", DESKTOP_SURFACE)
     issue_ref = receipt.get("issue_ref")
     if type(issue_ref) is not int or issue_ref != CANARY_ISSUE_REF:
         raise RdPromptCanaryRefusal(f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}")
+    prompt_id = _require_exact(receipt, "prompt_id", CANARY_PROMPT_ID)
+    client_version = _require_text(receipt, "client_version")
+    transcript_sha256 = _require_text(receipt, "transcript_sha256")
+    if not _TRANSCRIPT_DIGEST.fullmatch(transcript_sha256):
+        raise RdPromptCanaryRefusal("canary receipt transcript_sha256 is not 64 lowercase hex characters")
+    verdict = receipt.get("verdict")
+    if not isinstance(verdict, str) or verdict not in _VERDICTS:
+        raise RdPromptCanaryRefusal(f"canary receipt verdict {verdict!r} is not exactly 'pass' or 'fail'")
     recorded_at = _require_text(receipt, "recorded_at")
-    recorded_dt = _require_aware_timestamp(recorded_at)
-    current = datetime.now(UTC) if now is None else now
-    if current.tzinfo is None:
-        raise RdPromptCanaryRefusal("canary validation now has no timezone")
+    recorded_dt = _require_aware_timestamp(recorded_at, "recorded_at")
     if recorded_dt > current:
         raise RdPromptCanaryRefusal(f"canary receipt recorded_at {recorded_at!r} is in the future")
+    started_dt = _require_aware_timestamp(_require_text(receipt, "started_at"), "started_at")
+    finished_dt = _require_aware_timestamp(_require_text(receipt, "finished_at"), "finished_at")
+    if finished_dt < started_dt:
+        raise RdPromptCanaryRefusal("canary receipt finished_at is before started_at")
+    if started_dt > current + FUTURE_SKEW or finished_dt > current + FUTURE_SKEW:
+        raise RdPromptCanaryRefusal("canary receipt run window is in the future")
+    if finished_dt < current - CANARY_WINDOW:
+        raise RdPromptCanaryRefusal("canary receipt run window is older than the canary window")
     return RdPromptCanaryReceipt(
+        schema=schema,
+        client=client,
+        client_version=client_version,
+        prompt_id=prompt_id,
+        transcript_sha256=transcript_sha256,
         surface=surface,
         issue_ref=issue_ref,
         operator=_require_text(receipt, "operator"),
         recorded_at=recorded_at,
         evidence_path=_require_repo_relative_evidence_path(receipt),
+        started_at=started_dt,
+        finished_at=finished_dt,
+        verdict=verdict,
     )
 
 
-def _require_aware_timestamp(value: str) -> datetime:
+def _require_aware_timestamp(value: str, field: str) -> datetime:
     if "T" not in value:
-        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not an ISO-8601 datetime")
+        raise RdPromptCanaryRefusal(f"canary receipt {field} {value!r} is not an ISO-8601 datetime")
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError as exc:
-        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} is not ISO-8601") from exc
+        raise RdPromptCanaryRefusal(f"canary receipt {field} {value!r} is not ISO-8601") from exc
     if parsed.tzinfo is None:
-        raise RdPromptCanaryRefusal(f"canary receipt recorded_at {value!r} has no timezone")
+        raise RdPromptCanaryRefusal(f"canary receipt {field} {value!r} has no timezone")
     return parsed
 
 
@@ -102,14 +189,39 @@ def is_rd_prompt_canary_satisfied(
     *,
     now: datetime | None = None,
 ) -> bool:
-    """True only when at least one receipt passes Desktop validation."""
+    """True only when the desktop receipts hold a passing canary run.
+
+    Invalid or non-desktop receipts are skipped fail-closed and an
+    honest ``fail`` verdict never satisfies. Two passing receipts for
+    the same prompt with overlapping windows raise
+    ``RdPromptCanaryRefusal``: a duplicate is how a relabelled
+    headless run hides, so it must never resolve first-wins.
+    """
+    current = _resolve_now(now)
+    passing: list[RdPromptCanaryReceipt] = []
     for receipt in receipts:
         try:
-            validate_rd_prompt_canary_receipt(receipt, now=now)
+            validated = validate_rd_prompt_canary_receipt(receipt, now=current)
         except RdPromptCanaryRefusal:
             continue
-        return True
-    return False
+        if validated.verdict == _PASS_VERDICT:
+            passing.append(validated)
+    if not passing:
+        return False
+    _reject_duplicate_pass_windows(passing)
+    return True
+
+
+def _reject_duplicate_pass_windows(passing: list[RdPromptCanaryReceipt]) -> None:
+    ordered = list(passing)
+    for index, first in enumerate(ordered):
+        for second in ordered[index + 1 :]:
+            if second.prompt_id != first.prompt_id:
+                continue
+            if first.started_at <= second.finished_at and second.started_at <= first.finished_at:
+                raise RdPromptCanaryRefusal(
+                    f"duplicate passing canary receipts for {first.prompt_id!r} with overlapping windows"
+                )
 
 
 def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str, Any]]:
@@ -130,10 +242,15 @@ def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str
     return list(receipts)
 
 
-def is_recorded_rd_prompt_canary_satisfied(path: Path | None = None) -> bool:
-    """True only when the recorded fixture holds a valid Desktop receipt."""
+def is_recorded_rd_prompt_canary_satisfied(path: Path | None = None, *, now: datetime | None = None) -> bool:
+    """True only when the recorded fixture holds a valid Desktop pass.
+
+    A duplicated pass window propagates ``RdPromptCanaryRefusal`` so a
+    forged or double-recorded fixture fails loudly instead of reading
+    as satisfied.
+    """
     try:
         receipts = load_rd_prompt_canary_receipts(path)
     except RdPromptCanaryRefusal:
         return False
-    return is_rd_prompt_canary_satisfied(receipts)
+    return is_rd_prompt_canary_satisfied(receipts, now=now)
