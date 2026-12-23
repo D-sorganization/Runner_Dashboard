@@ -1,0 +1,51 @@
+"""O16 (owner decision 2026-12-22, RM#3303): rehome fleet-critic + maintenance to DeskComputer.
+
+Brick stays at zero lanes/runners for the owner's desktop use. DeskComputer is
+the ``hub-a`` desk fallback host. Both roles' schedule homes must be hub-a,
+the fleet routing validator must accept that, and the remaining offload roles
+(night-watch, pr-remediator) must stay off both the desk host and the overload
+source host.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from staff import role_routing_config as rrc
+
+pytestmark = pytest.mark.unit
+
+
+def test_o16_roles_home_on_deskcomputer() -> None:
+    placements = rrc.load_reference_schedule_placements()
+    desk = rrc.desk_fallback_host()
+    assert placements["fleet-critic"] == desk
+    assert placements["maintenance"] == desk
+
+
+def test_o16_roles_listed_as_desk_home_roles() -> None:
+    desk_home = rrc.desk_home_roles()
+    assert "fleet-critic" in desk_home
+    assert "maintenance" in desk_home
+
+
+def test_o16_roles_not_on_worker_or_overload_hosts() -> None:
+    placements = rrc.load_reference_schedule_placements()
+    overload = rrc.overload_source_host()
+    for role in ("fleet-critic", "maintenance"):
+        assert placements[role] != overload
+        assert placements[role] not in {"node-a", "node-b", "node-c"}
+
+
+def test_other_offload_roles_stay_off_desk() -> None:
+    placements = rrc.load_reference_schedule_placements()
+    desk = rrc.desk_fallback_host()
+    overload = rrc.overload_source_host()
+    for role in ("night-watch", "pr-remediator"):
+        assert placements[role] != desk
+        assert placements[role] != overload
+        assert placements[role] in {"node-a", "node-b"}
+
+
+def test_validate_fleet_routing_policy_passes_with_o16_homes() -> None:
+    assert rrc.validate_fleet_routing_policy() == []

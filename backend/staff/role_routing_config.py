@@ -73,6 +73,18 @@ def offload_roles_from_overload_host() -> tuple[str, ...]:
     return tuple(str(r).strip() for r in raw if str(r).strip())
 
 
+def desk_home_roles() -> tuple[str, ...]:
+    """Roles whose schedule home is the desk host by owner decision (O16, RM#3303).
+
+    fleet-critic and maintenance run on DeskComputer (hub-a) so Brick stays at
+    zero lanes/runners for the owner's desktop apps.
+    """
+    raw = _schedule_reference_raw().get("desk_home_roles") or ()
+    if not isinstance(raw, list):
+        return ()
+    return tuple(str(r).strip() for r in raw if str(r).strip())
+
+
 def worker_schedule_hosts() -> frozenset[str]:
     raw = _schedule_reference_raw().get("worker_schedule_hosts") or ()
     if not isinstance(raw, list):
@@ -126,7 +138,17 @@ def validate_fleet_routing_policy() -> list[str]:
     overload_host = overload_source_host()
     workers = worker_schedule_hosts()
 
+    desk_home = frozenset(desk_home_roles())
+    for role in desk_home:
+        host = placements.get(role)
+        if not host:
+            problems.append(f"reference placements missing schedule home for '{role}'")
+        elif host != desk:
+            problems.append(f"desk-home role '{role}' must schedule on desk host '{desk}', got '{host}'")
+
     for role in offload_roles_from_overload_host():
+        if role in desk_home:
+            continue
         host = placements.get(role)
         if not host:
             problems.append(f"reference placements missing schedule home for '{role}'")

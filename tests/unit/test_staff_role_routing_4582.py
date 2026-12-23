@@ -29,14 +29,19 @@ def test_reference_schedule_placements_offload_node_c_remediator_roles() -> None
         assert placements[role] != overload
     assert placements["night-watch"] in {"node-a", "node-b"}
     assert placements["pr-remediator"] in {"node-a", "node-b"}
-    assert placements["fleet-critic"] in {"node-a", "node-b"}
+    # O16 (owner decision 2026-12-22, RM#3303) supersedes #4582 for fleet-critic:
+    # its schedule home is DeskComputer (hub-a), keeping Brick at zero lanes.
+    assert placements["fleet-critic"] == rrc.desk_fallback_host()
     assert placements["pm-sidekick"] in rrc.worker_schedule_hosts()
 
 
 def test_desk_is_fallback_only_not_primary_home_for_offloaded_roles() -> None:
     placements = rrc.load_reference_schedule_placements()
     desk = rrc.desk_fallback_host()
+    # O16 desk-home roles (fleet-critic, maintenance) are the owner-approved exception.
     for role in rrc.offload_roles_from_overload_host():
+        if role in rrc.desk_home_roles():
+            continue
         assert placements[role] != desk
 
 
