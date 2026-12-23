@@ -165,3 +165,81 @@ def test_workflow_caches_the_receipt_store_between_sweeps() -> None:
     paths = [str(step["with"]["path"]) for step in steps if str(step.get("uses", "")).startswith("actions/cache/")]
     assert len(paths) == 2
     assert all(".merge-shepherd-removal-receipts.json" in path for path in paths)
+
+
+# --- The same-head retry rule, decided by the fault the receipt records ------
+
+PASSED = {"required_checks_passing": True, "superseding_pass_at": HEAD_AT}
+AGAIN = "2026-11-15T02:00:00Z"
+
+
+def _stop(*events: dict[str, Any], **qualified: Any) -> str:
+    evidence = requeue.evidence_from_node(_node(7, list(events)))
+    return requeue.suppression_detail(
+        head_sha="sha7",
+        head_committed_at=HEAD_AT,
+        removals=evidence["queue_removals"],
+        failures=evidence["merge_group_failures"],
+        comments=evidence["comment_bodies"],
+        **{**PASSED, **qualified},
+    )
+
+
+@pytest.mark.parametrize("conclusion", ["CANCELLED", "TIMED_OUT", "STALE", "STARTUP_FAILURE"])
+def test_a_bare_status_is_unknown_and_never_retried(conclusion: str) -> None:
+    assert _stop(_removal(LATER, _check("build", conclusion))) == "unknown_merge_group"
+
+
+@pytest.mark.parametrize(
+    "event",
+    [
+        _removal(LATER, _check("build")),
+        _removal(LATER, OFFLINE, _check("build")),
+        _removal(LATER, _check("pytest", summary="AssertionError: connection reset")),
+        _removal(LATER, _check("build", "SKIPPED")),
+        _removal(LATER, _check("build", "ACTION_REQUIRED")),
+        _removal(LATER, _check("lint", "SUCCESS"), _check("build", "")),
+        {"createdAt": LATER, "reason": "failed_checks", "beforeCommit": None},
+    ],
+)
+def test_an_unproven_bounce_fails_closed(event: dict[str, Any]) -> None:
+    assert _stop(event) == "unknown_merge_group"
+
+
+def test_all_green_merge_group_checks_are_not_an_attempt() -> None:
+    assert _stop(_removal(LATER, _check("build", "SUCCESS"), _check("docs", "SKIPPED"))) == ""
+
+
+@pytest.mark.parametrize(
+    ("qualified", "expected"),
+    [
+        ({}, ""),
+        ({"required_checks_passing": False}, "transient_retry_unqualified"),
+        ({"superseding_pass_at": ""}, "transient_retry_unqualified"),
+        ({"labels": ("needs-canonical-model",)}, "transient_retry_unqualified"),
+    ],
+)
+def test_the_one_transient_retry_must_qualify(qualified: dict[str, Any], expected: str) -> None:
+    assert _stop(_removal(LATER, OFFLINE), **qualified) == expected
+
+
+def test_a_head_gets_one_retry_and_a_replayed_event_spends_none() -> None:
+    first = _removal(LATER, OFFLINE)
+    assert _stop(first, first) == ""
+    assert _stop(first, _removal(AGAIN, OFFLINE)) == "same_head_retry_cap"
+
+
+def test_queue_episode_and_operator_removals_keep_their_own_gates() -> None:
+    cleared = {"createdAt": AGAIN, "reason": "queue_cleared"}
+    assert _stop(_removal(LATER, OFFLINE), cleared) == ""
+    assert _stop({"createdAt": LATER, "reason": "manual"}) == "manual_dequeue"
+
+
+def test_an_unclassified_merge_group_run_is_unknown() -> None:
+    node = _node(7, [])
+    node["mergeGroupRuns"] = [{"headOid": "sha7", "conclusion": "failure"}]
+    failures = requeue.evidence_from_node(node)["merge_group_failures"]
+    detail = requeue.suppression_detail(
+        head_sha="sha7", head_committed_at=HEAD_AT, removals=(), failures=failures, comments=(), **PASSED
+    )
+    assert detail == "unknown_merge_group"

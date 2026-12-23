@@ -2,11 +2,9 @@
 
 A merge_group failure leaves the PR's own checks green, so an armed PR is
 pushed back into the queue. Repeated unchanged deterministic failures, and a
-manual dequeue with no later retry authorization, stop that loop. A positively
-confirmed transient fault gets at most one same-head retry, and only with
-passing required checks, an independent exact-head review and no hold; an
-unclassified failure is recorded as unknown and never retried (#5271).
-A manual dequeue that a newer independent
+manual dequeue with no later retry authorization, stop that loop. A confirmed
+transient fault gets one qualified same-head retry and an unknown fault gets
+none (#5271). A manual dequeue that a newer independent
 exact-head PASS postdates is stale and stops holding (#4831). A stale
 owner-unarmed note or historical manual dequeue also stops holding when it
 is not newer than the owner's approval, an owner unblock, or a
@@ -19,7 +17,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Any, NamedTuple
+from typing import Any
 
 from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 
@@ -28,14 +26,12 @@ from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
-# Queue-removal reasons that end the queue episode instead of bouncing the PR
-# back into it. Defined here, next to the removal receipts, because the
-# shepherd's bounce counter imports it from this module.
+# Removal reasons that end the queue episode instead of bouncing the PR back.
 NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
+_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
-_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _TRANSIENT_MARKERS = (
     "runner offline",
     "waiting for a runner",
@@ -46,7 +42,7 @@ _TRANSIENT_MARKERS = (
     "infrastructure failure",
 )
 # Affirmative defect text. A bare FAILURE or TIMED_OUT is not enough: unknown
-# queue failures are not deterministic, and are not retried as flakes (#5271).
+# queue failures stay transient so a missing runner cause cannot disarm a PR.
 _DETERMINISTIC_MARKERS = (
     "assertionerror",
     "assertion failed",
@@ -178,11 +174,9 @@ def _classify_check(check: Mapping[str, Any]) -> tuple[str, str] | None:
 
     Pre: ``check`` has ``conclusion`` plus ``name`` or ``title``.
     Post: ``None`` when the check did not fail. Cancelled, startup, stale,
-    timed-out, infrastructure, and positively marked conclusions are
-    ``transient``. ``deterministic`` requires a ``FAILURE`` whose name, title,
-    or summary contains affirmative defect text. Any other ``FAILURE`` is
-    ``unknown``: it is not positively transient, so a retry of it is never
-    justified.
+    timed-out, infrastructure, and unclassified conclusions are ``transient``.
+    ``deterministic`` requires a ``FAILURE`` whose name, title, or summary
+    contains affirmative defect text.
     """
     conclusion = _text(check.get("conclusion")).casefold()
     if conclusion not in _FAILED_CONCLUSIONS:
@@ -195,25 +189,22 @@ def _classify_check(check: Mapping[str, Any]) -> tuple[str, str] | None:
         return ("transient", name)
     if conclusion in {"failure", "failed"} and any(marker in blob for marker in _DETERMINISTIC_MARKERS):
         return ("deterministic", name)
-    return ("unknown", name)
+    return ("transient", name)
 
 
 def _attempt_from_removal(event: Mapping[str, Any]) -> tuple[str, str] | None:
     """One merge-group attempt's classification and signature, or ``None``.
 
     Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
-    Post: the signature is the sorted unique failed check names of the winning
-    class. Deterministic names win over unknown names, which win over transient
-    ones, so an unclassified failure is never retried as a flake. A bounce is
-    ``transient`` only when :func:`_removal_fault`, the rule behind the stored
-    receipt, confirms it; otherwise it is ``unknown``. Removals with
-    no merge-group check runs return ``None`` (a bare ``CI_FAILURE`` is not
-    evidence).
+    Post: the signature is the sorted unique failed check names. Deterministic
+    names win when an attempt has both kinds. Removals with no merge-group
+    check runs return ``None`` (a bare ``CI_FAILURE`` is not evidence).
     """
     before = event.get("beforeCommit")
     if not isinstance(before, Mapping):
         return None
-    buckets: dict[str, list[str]] = {"deterministic": [], "unknown": [], "transient": []}
+    deterministic: list[str] = []
+    transient: list[str] = []
     for suite in _suite_nodes(before):
         if not _suite_is_merge_group(suite):
             continue
@@ -222,30 +213,12 @@ def _attempt_from_removal(event: Mapping[str, Any]) -> tuple[str, str] | None:
             if classified is None:
                 continue
             kind, name = classified
-            buckets[kind].append(name)
-    for kind in ("deterministic", "unknown", "transient"):
-        if buckets[kind]:
-            names = buckets[kind]
-            if kind == "transient" and not _transient_confirmed(event):
-                kind = "unknown"
-            return (kind, "+".join(sorted(set(names))))
-    return None
-
-
-def _transient_confirmed(event: Mapping[str, Any]) -> bool:
-    """True unless a queue bounce lacks positive evidence of a transient fault.
-
-    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
-    Post: manual and non-bounce reasons stay on their existing gates. Any other
-    removal needs :func:`_removal_fault` to say ``confirmed_transient``.
-    """
-    reason = _text(event.get("reason")).casefold()
-    if not _unclassified_removal_is_an_attempt(reason):
-        return True
-    suites = _merge_group_suites(event)
-    failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
-    complete = bool(suites) and not _removal_checks_truncated(event)
-    return _removal_fault(reason, failed, complete=complete) == "confirmed_transient"
+            (deterministic if kind == "deterministic" else transient).append(name)
+    names = deterministic or transient
+    if not names:
+        return None
+    kind = "deterministic" if deterministic else "transient"
+    return (kind, "+".join(sorted(set(names))))
 
 
 def _explicit_merge_group(suite: Mapping[str, Any]) -> bool:
@@ -546,107 +519,34 @@ def attach_removal_checks(
     return copied
 
 
-class RemovalReceipt(NamedTuple):
-    """One queue removal joined with the merge-group checks it carried (#5271).
-
-    Pre: ``created_at`` is the removal's timeline stamp and ``reason`` is
-    casefolded.
-    Post: ``classification`` and ``signature`` are empty when the removal is not
-    after the head commit, is manual or not a bounce, or its merge-group checks
-    were read and all passed. An after-head bounce whose merge-group checks are
-    missing, unfinished or not all passing is ``unknown`` with an empty
-    signature. ``checks_truncated`` is
-    true only for an unread check connection on a removal of the live head.
-    """
-
-    created_at: str
-    reason: str
-    merge_group_oid: str
-    classification: str
-    signature: str
-    checks_truncated: bool = False
+def _checks_proven_green(suites: Sequence[Mapping[str, Any]]) -> bool:
+    """True when every check run of ``suites`` passed, at least one with ``success``."""
+    conclusions = [_text(check.get("conclusion")).casefold() for suite in suites for check in _check_nodes(suite)]
+    return "success" in conclusions and _PASSING_CONCLUSIONS.issuperset(conclusions)
 
 
-def _merge_group_checks_proven_green(event: Mapping[str, Any]) -> bool:
-    """True only when every merge-group check run was read and passed.
+def _retry_attempt(event: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The attempt one after-head removal spends from the same-head retry budget.
 
     Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
-    Post: a missing ``beforeCommit``, no merge-group suites, an unread or
-    truncated check connection, any unfinished check (a null conclusion), and
-    any non-passing conclusion are all not proof. ``neutral`` and ``skipped``
-    count only alongside at least one ``success``. Green merge-group checks
-    positively show that no check failed (#16080); anything less is unknown
-    evidence and fails closed (#5271).
+    Post: :func:`_removal_fault` decides, so only ``confirmed_transient`` is
+    ``transient`` and a bare cancel, timeout, stale or startup failure is
+    ``unknown``. Operator, blank and queue-episode reasons stay on their own
+    gates. Fully read, all-passing merge-group checks are no attempt (#16080).
     """
-    before = event.get("beforeCommit")
-    if not isinstance(before, Mapping) or _removal_checks_truncated(event):
-        return False
-    conclusions: list[str] = []
-    for suite in _suite_nodes(before):
-        if not _suite_is_merge_group(suite):
-            continue
-        if _check_runs_truncated(suite):
-            return False
-        conclusions.extend(_text(check.get("conclusion")).casefold() for check in _check_nodes(suite))
-    if "success" not in conclusions:
-        return False
-    return all(conclusion in _PASSING_CONCLUSIONS for conclusion in conclusions)
-
-
-def _unclassified_removal_is_an_attempt(reason: str) -> bool:
-    """True when a removal with no check evidence still counts as an attempt.
-
-    Pre: ``reason`` is the casefolded reason of a removal after the head commit.
-    Post: a manual dequeue and a reason that ends the queue episode are not
-    attempts; the manual gate and the bounce counter already own them. A blank
-    reason is manual: REST reports ``null`` where GraphQL reports ``manual``
-    (#6012). Every other removal bounced this head with no evidence of why, so
-    it is unknown evidence and fails closed (#5271).
-    """
-    return bool(reason) and reason not in MANUAL_REASONS and reason not in NOT_A_BOUNCE
-
-
-def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -> tuple[RemovalReceipt, ...]:
-    """Record one joined receipt per queue removal.
-
-    Pre: ``node`` carries ``timelineItems.nodes`` in the removal-only query
-    shape; ``head_sha`` and ``head_at`` identify the live head.
-    Post: removals are deduplicated by ``createdAt``, the join key
-    :func:`attach_removal_checks` also uses. Only a removal after the head
-    commit can carry a classification or a truncation flag; an after-head
-    bounce whose merge-group checks are missing, unfinished or not all passing
-    is ``unknown``, not absent. The
-    query window is removal-only, and a blank reason is still a removal: REST
-    reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
-    """
-    receipts: list[RemovalReceipt] = []
-    seen: set[str] = set()
-    for event in (node.get("timelineItems") or {}).get("nodes") or []:
-        if not isinstance(event, Mapping):
-            continue
-        created_at = _text(event.get("createdAt"))
-        if not created_at or created_at in seen:
-            continue
-        seen.add(created_at)
-        after_head = bool(head_sha) and _after_head(created_at, head_at)
-        reason = _text(event.get("reason")).casefold()
-        attempt = _attempt_from_removal(event) if after_head else None
-        kind, signature = attempt or ("", "")
-        if after_head and not kind:
-            if _unclassified_removal_is_an_attempt(reason) and not _merge_group_checks_proven_green(event):
-                kind = "unknown"
-        before = event.get("beforeCommit")
-        receipts.append(
-            RemovalReceipt(
-                created_at=created_at,
-                reason=reason,
-                merge_group_oid=_text(before.get("oid")) if isinstance(before, Mapping) else "",
-                classification=kind,
-                signature=signature,
-                checks_truncated=after_head and _removal_checks_truncated(event),
-            )
-        )
-    return tuple(receipts)
+    reason = _text(event.get("reason")).casefold()
+    attempt = _attempt_from_removal(event)
+    if attempt is not None and attempt[0] == "deterministic":
+        return attempt
+    if not reason or reason in MANUAL_REASONS | NOT_A_BOUNCE:
+        return None
+    suites = _merge_group_suites(event)
+    failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
+    complete = bool(suites) and not _removal_checks_truncated(event)
+    if complete and _checks_proven_green(suites):
+        return None
+    fault = _removal_fault(reason, failed, complete=complete)
+    return ("transient" if fault == "confirmed_transient" else "unknown", attempt[1] if attempt else "")
 
 
 def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
@@ -655,12 +555,8 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     Pre: ``node`` is a mapping. Queue removals are ``timelineItems.nodes`` with
     ``createdAt`` and ``reason``. Merge-group checks, when GitHub has them, are
     ``beforeCommit.checkSuites`` on those events (the ``OPEN_PRS_QUERY`` shape).
-    Post: ``removal_receipts`` holds one joined record per removal.
-    ``merge_group_failures`` holds ``(head_sha, classification, signature)``
-    for every removal after the head commit except a manual or non-bounce one:
-    a bounce with no merge-group check runs is ``unknown`` with an empty
-    signature, so it fails closed instead of disappearing, while a bounce whose
-    merge-group checks were read and passed stays unclassified and armable.
+    Post: ``merge_group_failures`` holds ``(head_sha, classification, signature)``
+    for the attempts :func:`_retry_attempt` finds after the head commit.
     The head is the pull request ``headRefOid``, not the merge-group commit.
     Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
@@ -671,10 +567,26 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
     head_at = _text((last.get("commit") or {}).get("committedDate"))
     head_sha = _text(node.get("headRefOid"))
-    receipts = _removal_receipts(node, head_sha=head_sha, head_at=head_at)
-    removals = [(receipt.created_at, receipt.reason) for receipt in receipts]
-    failures = [(head_sha, receipt.classification, receipt.signature) for receipt in receipts if receipt.classification]
-    checks_truncated = any(receipt.checks_truncated for receipt in receipts)
+    removals: list[tuple[str, str]] = []
+    failures: list[tuple[str, str, str]] = []
+    checks_truncated = False
+    attempted: set[str] = set()
+    for event in (node.get("timelineItems") or {}).get("nodes") or []:
+        if not isinstance(event, Mapping):
+            continue
+        created_at = _text(event.get("createdAt"))
+        reason = _text(event.get("reason")).casefold()
+        # The query window is removal-only, and a blank reason is still a removal:
+        # REST reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
+        if created_at:
+            removals.append((created_at, reason))
+        if not head_sha or not _after_head(created_at, head_at):
+            continue
+        checks_truncated = checks_truncated or _removal_checks_truncated(event)
+        attempt = _retry_attempt(event)
+        if attempt is not None and created_at not in attempted:
+            attempted.add(created_at)
+            failures.append((head_sha, attempt[0], attempt[1]))
     for run in node.get("mergeGroupRuns") or []:
         if not isinstance(run, Mapping):
             continue
@@ -702,7 +614,6 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     comments_truncated = isinstance(comment_block, Mapping) and _page_truncated(comment_block.get("pageInfo"))
     return {
         "head_committed_at": head_at,
-        "removal_receipts": receipts,
         "queue_removals": tuple(removals),
         "merge_group_failures": tuple(failures),
         "comment_bodies": tuple(comments),
@@ -731,56 +642,6 @@ def _deterministic_signatures(
             continue
         counts[signature] = counts.get(signature, 0) + 1
     return any(count >= 2 for count in counts.values())
-
-
-def _head_attempts(head_sha: str, failures: Sequence[tuple[str, str, str]]) -> list[tuple[str, str]]:
-    """``(classification, signature)`` of every recorded attempt on ``head_sha``.
-
-    Pre: each failure is ``(head_sha, classification, signature)``.
-    Post: attempts on another head, or with no head, are dropped. An empty
-    classification is kept: a merge_group run that failed without one is
-    unknown evidence, not no evidence.
-    """
-    head = head_sha.casefold()
-    return [
-        (classification, signature)
-        for run_head, classification, signature in failures
-        if head and run_head.casefold() == head
-    ]
-
-
-def _has_unknown_merge_group_failure(head_sha: str, failures: Sequence[tuple[str, str, str]]) -> bool:
-    """True when an attempt at ``head_sha`` is neither deterministic nor transient.
-
-    Pre: each failure is ``(head_sha, classification, signature)``.
-    Post: an empty classification counts as unknown, so an unclassified run
-    fails closed instead of being retried as a flake.
-    """
-    return any(
-        classification not in {"deterministic", "transient"} for classification, _ in _head_attempts(head_sha, failures)
-    )
-
-
-def _transient_retry_unqualified(
-    *,
-    head_sha: str,
-    failures: Sequence[tuple[str, str, str]],
-    required_checks_passing: bool,
-    superseding_pass_at: str,
-    force_hold: bool,
-) -> bool:
-    """True when the one allowed same-head retry is not justified.
-
-    Pre: the retry cap has not fired, so at most one attempt exists at
-    ``head_sha``. ``required_checks_passing`` is the live head's green-check
-    verdict, ``superseding_pass_at`` an independent exact-head PASS stamp, and
-    ``force_hold`` a ``do-not-merge``/``needs-canonical-model`` label.
-    Post: with no positively transient attempt at this head, False. Otherwise a
-    retry needs all of green checks, the exact-head pass and no hold label.
-    """
-    if not any(classification == "transient" for classification, _ in _head_attempts(head_sha, failures)):
-        return False
-    return not (required_checks_passing and bool(superseding_pass_at) and not force_hold)
 
 
 def _comment_author(comment: Mapping[str, Any]) -> str:
@@ -1086,20 +947,17 @@ def suppression_detail(
     ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
     empty when the head has none. ``owner_release_at`` is the latest owner approval,
     owner unblock, or ready-for-review stamp. ``labels`` are the PR's label names.
-    ``required_checks_passing`` is true only when the live head's check rollup
-    is green (the shepherd's ``checks_status``); it defaults to false so an
-    unstated verdict cannot authorize a retry.
+    ``required_checks_passing`` is the live head's green-check verdict.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
-    truncated check runs on a merge-group suite, then fails closed, as does a
-    truncated timeline. Then an attempt that is neither deterministic nor
-    positively transient (unknown fails closed), then a second attempt on the
-    same head (one retry at most), then a manual dequeue. A PASS, an owner release at least
+    truncated check runs on a merge-group suite, then fails closed. Then a
+    truncated timeline, then an attempt on this head that is neither
+    deterministic nor transient, then a second attempt, then a manual dequeue. A PASS, an owner release at least
     as new as the dequeue, or an authorized retry supersedes that dequeue unless
     ``do-not-merge`` or ``needs-canonical-model`` is present. An owner-unarmed
     instruction, including one in the pull-request description, holds across a
     new head until a later authorized retry or an owner release that is at least
-    as new. Those same labels keep the instruction in force. The one allowed
-    transient retry also needs green required checks and an exact-head PASS.
+    as new. Those same labels keep the instruction in force. The one transient
+    retry also needs green required checks, the exact-head PASS and no hold label.
     A truncated comment page fails closed when that instruction could be off-page.
     """
     force_hold = stale_hold_label_present(labels)
@@ -1109,9 +967,11 @@ def suppression_detail(
         return "incomplete_check_page"
     if queue_history_truncated:
         return "incomplete_queue_history"
-    if _has_unknown_merge_group_failure(head_sha=head_sha, failures=failures):
+    head = head_sha.casefold()
+    attempts = [kind for run_head, kind, _ in failures if head and run_head.casefold() == head]
+    if any(kind not in {"deterministic", "transient"} for kind in attempts):
         return "unknown_merge_group"
-    if len(_head_attempts(head_sha, failures)) >= 2:
+    if len(attempts) >= 2:
         return "same_head_retry_cap"
     if _manual_dequeue_without_authorization(
         head_committed_at=head_committed_at,
@@ -1124,13 +984,7 @@ def suppression_detail(
         return "manual_dequeue"
     if _owner_unarmed_active(comments, owner_release_at=owner_release_at, force_hold=force_hold):
         return "owner_unarmed"
-    if _transient_retry_unqualified(
-        head_sha=head_sha,
-        failures=failures,
-        required_checks_passing=required_checks_passing,
-        superseding_pass_at=superseding_pass_at,
-        force_hold=force_hold,
-    ):
+    if "transient" in attempts and (force_hold or not (required_checks_passing and superseding_pass_at)):
         return "transient_retry_unqualified"
     if _truncated_comments_may_hide_hold(comments, comments_truncated=comments_truncated):
         return "incomplete_comment_history"
