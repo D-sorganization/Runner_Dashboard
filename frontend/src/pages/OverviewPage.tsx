@@ -196,7 +196,8 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
   const [nodesLoaded, setNodesLoaded] = useState(false);
   const [failedSources, setFailedSources] = useState<string[]>([]);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
-  const [isStale, setIsStale] = useState(false);
+  const [ageMinutes, setAgeMinutes] = useState<number>();
+  const isStale = (ageMinutes ?? 0) >= 1;
 
   // Independent error states per section (SC-G2 failure mode isolation)
   const [machinesError, setMachinesError] = useState<string | null>(null);
@@ -213,8 +214,8 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
 
   useEffect(() => {
     const timer = setInterval(() => {
-      if (lastSuccessAt && Date.now() - lastSuccessAt >= 60_000) {
-        setIsStale(true);
+      if (lastSuccessAt !== null) {
+        setAgeMinutes(Math.max(0, Math.floor((Date.now() - lastSuccessAt) / 60_000)));
       }
     }, 5000);
     return () => clearInterval(timer);
@@ -264,7 +265,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
           const isCoreSource = ep.key === "runners" || ep.key === "machinesData";
           if (isCoreSource && coreLoaded.runners && coreLoaded.machines) {
             setLastSuccessAt(Date.now());
-            setIsStale(false);
+            setAgeMinutes(0);
           }
         })
         .catch((err: unknown) => {
@@ -445,6 +446,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
         nodesLoaded={nodesLoaded}
         failedSources={failedSources}
         isStale={isStale}
+        ageMinutes={ageMinutes}
         error={error}
         runners={state.runners}
         stats={state.stats}

@@ -60,6 +60,11 @@ export function FleetMobile() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterStatus>("all");
+  const [lastSuccess, setLastSuccess] = useState<number>();
+  const [ageMinutes, setAgeMinutes] = useState<number>();
+  useVisibilityInterval(() => {
+    if (lastSuccess !== undefined) setAgeMinutes(Math.max(0, Math.floor((Date.now() - lastSuccess) / 60_000)));
+  }, 5000);
   const [refreshing, setRefreshing] = useState(false);
 
   const fetchFleet = useCallback(async () => {
@@ -76,6 +81,8 @@ export function FleetMobile() {
       for (const node of nodeList) {
         if (node?.name) byName[node.name] = toFleetNode(node);
       }
+      setLastSuccess(Date.now());
+      setAgeMinutes(0);
       setData(byName);
       setRawNodes(nodeList);
       setCliInventory(json?.cli_inventory ?? null);
@@ -178,7 +185,8 @@ export function FleetMobile() {
         data-testid="fleet-telemetry-strip"
         style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "12px", maxWidth: "100%", minWidth: 0 }}
       >
-        <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+        <KpiHeader total={total} online={online} busy={busy} offline={offline}
+          stale={!!error || (ageMinutes ?? 0) >= 1} ageMinutes={ageMinutes} />
         <MobileSignals nodes={rawNodes} />
         <div
           className="status-pills"
