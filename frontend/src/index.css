@@ -4239,6 +4239,7 @@ th.sortable.active .sort-indicator {
   background: var(--plate);
   color: var(--ink);
 }
+.triage-card select:focus-visible,
 .triage-secondary:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;

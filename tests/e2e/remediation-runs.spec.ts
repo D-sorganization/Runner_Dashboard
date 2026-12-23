@@ -39,6 +39,16 @@ for (const width of [390, 1180, 1280, 1440]) {
       if (mobile) await page.getByRole("button", { name: /Failed run: Build checks/ }).click();
       else await expect(page.getByText("Manual Dispatch", { exact: true })).toBeVisible();
       const fix = page.getByTestId("fix-failed-run");
+      if (!mobile) {
+        const agent = page.getByRole("combobox", { name: "Agent for this failed run" });
+        await page.getByRole("button", { name: "Preview", exact: true }).focus();
+        await page.keyboard.press("Shift+Tab");
+        await expect(agent).toBeFocused();
+        await expect(agent).toHaveCSS("outline-style", "solid");
+        await expect(agent).toHaveCSS("outline-width", "2px");
+        await expect(agent).toHaveCSS("outline-color",
+          colorScheme === "light" ? "rgb(28, 28, 26)" : "rgb(236, 235, 231)");
+      }
       await page.screenshot({ path: info.outputPath("runs.png"), animations: "disabled",
         mask: [page.getByTestId("sidebar-footer")], maskColor: "#888888" });
       await expect(fix).toBeVisible({ timeout: 3000 });
