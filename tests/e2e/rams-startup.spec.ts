@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 import AxeBuilder from "@axe-core/playwright";
 
 const custom = { id: "reading", name: "Reading", isDark: false, createdAt: "2026-01-01",
@@ -17,6 +17,35 @@ test.beforeEach(async ({ page }) => {
   await page.route("**/api/**", r => r.fulfill({ json: fixture[new URL(r.request().url()).pathname] ?? {} }));
 });
 
+async function holdReact(page: Page) {
+  let release!: () => void;
+  const hold = new Promise<void>(resolve => { release = resolve; });
+  await page.route(/\/(assets\/index-[^/]+\.js|src\/main\.tsx)(\?.*)?$/, async r => {
+    await hold;
+    await r.continue();
+  });
+  return release;
+}
+
+test("Auto follows the system during startup, then yields to React", async ({ page }) => {
+  await page.emulateMedia({ colorScheme: "light" });
+  const release = await holdReact(page);
+  const chrome = page.locator('meta[name="theme-color"]');
+  await page.goto("/fleet", { waitUntil: "commit" });
+  try {
+    await expect(page.locator("#root")).toBeEmpty();
+    await expect(chrome).toHaveAttribute("content", "#f3f2ef");
+    await page.emulateMedia({ colorScheme: "dark" });
+    await expect(chrome).toHaveAttribute("content", "#161615");
+    await expect(page.locator("html")).toHaveCSS("--bg-primary", "#161615");
+    await page.evaluate(() => localStorage.setItem("runner-dashboard:theme-mode", "nord"));
+  } finally { release(); }
+  await expect(chrome).toHaveAttribute("content", "#2e3440");
+  await page.emulateMedia({ colorScheme: "light" });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(chrome).toHaveAttribute("content", "#2e3440");
+});
+
 for (const width of [1440, 1280, 1180, 390]) {
   for (const scheme of ["light", "dark"] as const) {
     test(`Saved ${scheme} before React at ${width}`, async ({ page }, info) => {
@@ -24,12 +53,7 @@ for (const width of [1440, 1280, 1180, 390]) {
       const expected = scheme === "light" ? "#f3f2ef" : "#161615";
       await page.emulateMedia({ colorScheme: scheme === "light" ? "dark" : "light", reducedMotion: "reduce" });
       await page.addInitScript(mode => localStorage.setItem("runner-dashboard:theme-mode", mode), scheme);
-      let release!: () => void;
-      const hold = new Promise<void>(resolve => { release = resolve; });
-      await page.route(/\/(assets\/index-[^/]+\.js|src\/main\.tsx)(\?.*)?$/, async r => {
-        await hold;
-        await r.continue();
-      });
+      const release = await holdReact(page);
       const read = () => page.evaluate(() => ({
         theme: document.documentElement.dataset.theme,
         chrome: document.querySelector('meta[name="theme-color"]')?.getAttribute("content"),

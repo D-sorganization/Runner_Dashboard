@@ -7,10 +7,10 @@
  *
  * Addresses: Runner_Dashboard#618 (Color Theme Management)
  */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { useCallback, useLayoutEffect, useMemo, useState } from 'react';
 import { getFleetThemeIds } from '../design/fleetThemes';
 import {
-  STORAGE_KEY, ACCENT_STORAGE_KEY, CUSTOM_THEMES_KEY, SYSTEM_QUERY,
+  STORAGE_KEY, ACCENT_STORAGE_KEY, CUSTOM_THEMES_KEY, SYSTEM_QUERY, THEME_READY,
   readPreferences, resolvePalette, applyPalette, type ThemeMode, type CustomTheme,
 } from '../design/themeRuntime';
 export type { ThemeMode, CustomTheme } from '../design/themeRuntime';
@@ -36,12 +36,14 @@ export function useTheme() {
   useLayoutEffect(() => applyPalette(palette), [palette]);
 
   // Listen for system preference changes
-  useEffect(() => {
+  useLayoutEffect(() => {
     const mql = window.matchMedia(SYSTEM_QUERY);
     const handler = (e: MediaQueryListEvent) => {
       setSystemTheme(e.matches ? 'dark' : 'light');
     };
     mql.addEventListener('change', handler);
+    document.dispatchEvent(new Event(THEME_READY));
+    setSystemTheme(mql.matches ? 'dark' : 'light');
     return () => mql.removeEventListener('change', handler);
   }, []);
 

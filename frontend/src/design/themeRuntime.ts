@@ -3,6 +3,7 @@ import { FLEET_THEMES, fleetThemeToCssVars, type FleetThemeId } from './fleetThe
 export const STORAGE_KEY = 'runner-dashboard:theme-mode'
 export const ACCENT_STORAGE_KEY = 'runner-dashboard:accent-color'
 export const CUSTOM_THEMES_KEY = 'runner-dashboard:custom-themes'
+export const THEME_READY = 'runner-dashboard:theme-ready'
 export const SYSTEM_QUERY = '(prefers-color-scheme: dark)'
 
 export interface CustomTheme {
