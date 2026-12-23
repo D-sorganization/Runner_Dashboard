@@ -268,3 +268,21 @@ describe("FleetMobile", () => {
     });
   });
 });
+
+it("ages the last successful sample while subsequent requests hang", async () => {
+  vi.useFakeTimers();
+  try {
+    globalThis.fetch = makeFetch();
+    await act(async () => { render(<FleetMobile />); });
+    const summary = screen.getByRole("region", { name: "Fleet summary" });
+    expect(summary).toHaveTextContent("Just now");
+    globalThis.fetch = vi.fn(() => new Promise<Response>(() => {}));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(summary).toHaveTextContent("Stale · 1m");
+    globalThis.fetch = makeFetch();
+    await act(() => vi.advanceTimersByTimeAsync(30_000));
+    expect(summary).toHaveTextContent("Just now");
+  } finally {
+    vi.useRealTimers();
+  }
+});

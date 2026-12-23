@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 
-for (const [width, columns] of [[1440, 6], [1180, 3], [390, 2]]) {
+import AxeBuilder from "@axe-core/playwright";
+
+test.use({ serviceWorkers: "block", reducedMotion: "reduce" });
+
+for (const [width, columns] of [[1440, 6], [1280, 6], [1180, 3], [390, 2]]) {
   test(`Fleet metric baselines at ${width}px`, async ({ page }) => {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
     await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
@@ -24,6 +28,9 @@ for (const [width, columns] of [[1440, 6], [1180, 3], [390, 2]]) {
     expect(tops.filter(top => top === tops[0])).toHaveLength(columns);
     await expect(metrics.first()).toHaveCSS("font-weight", "300");
     expect(parseFloat(await metrics.first().evaluate(el => getComputedStyle(el).fontSize))).toBeGreaterThanOrEqual(30);
+    const scan = await new AxeBuilder({ page }).analyze();
+    expect(scan.violations.filter(v => v.impact === "critical" || v.impact === "serious")
+      .map(v => [v.id, v.nodes.map(n => n.target)])).toEqual([]);
     if (width !== 390) {
       await expect(link).toContainText("2 queued");
       await expect(metrics.last()).toHaveCSS("font-weight", "400");
