@@ -22,6 +22,8 @@ describe("mobile More drawer (#1718)", () => {
   });
 
   it("highlights the current page", () => {
-    expect(rule(".mobile-shell__drawer-item--active")).toMatch(/color:\s*var\(--accent-blue\)/);
+    const active = rule(".mobile-shell__drawer-item--active");
+    expect(active).toContain("color: var(--text-primary)");
+    expect(active).toContain("inset 3px 0 0 currentColor");
   });
 });

@@ -1,27 +1,33 @@
 :root {
-  --bg-primary: #111113;
-  --bg-secondary: #18181b;
-  --bg-tertiary: #1f1f23;
-  --bg-card: #18181b;
-  --bg-hover: #26262b;
-  --border: #2a2a30;
-  --border-light: #34343b;
-  --text-primary: #ececef;
-  --text-secondary: #a1a1aa;
+  font-variant-numeric: tabular-nums;
+  --hairline: 1px;
+  --section-rule: 2px;
+  --bg-primary: #161615;
+  --bg-secondary: #1f1f1d;
+  --bg-tertiary: #2a2926;
+  --bg-card: #1f1f1d;
+  --bg-hover: #2a2926;
+  --border: #3a3935;
+  --border-light: #2e2d2a;
+  --text-primary: #ecebe7;
+  --text-secondary: #b3b1ab;
   /* #833/#857: muted text must clear WCAG AA 4.5:1 on every dark surface
      (axe color-contrast in tests/e2e/a11y.spec.ts). */
-  --text-muted: #8a8a93;
+  --text-muted: #94928c;
   --text-on-accent: #ffffff;
   --accent-blue: #58a6ff;
   --accent-green: #3fb950;
   --accent-red: #f85149;
-  --accent-yellow: #d29922;
+  --accent-yellow: #ffcd5a;
   --accent-purple: #bc8cff;
-  --accent-orange: #f0883e;
+  --accent-orange: #ffcd5a;
   --accent-pink: #ff7b72;
   --accent-teal: #56d364;
-  --surface-raised: #1f1f23;
-  --focus-ring: #58a6ff;
+  --surface-raised: #1f1f1d;
+  /* Tooltip surface (#5246): one token so a tap-pinned hint reads as an
+     overlay in every theme instead of borrowing a page background. */
+  --tip-bg: var(--bg-tertiary);
+  --focus-ring: #ecebe7;
   --text-prose: 15px / 1.65;
   --mobile-hit-target: 44px;
 
@@ -38,14 +44,14 @@
 
   /* Badge tints — paired bg/fg colours used by <Badge /> primitive.
      Mirror of badgeTokens in frontend/src/design/tokens.ts. */
-  --badge-success-bg: rgba(66, 168, 95, 0.15);
-  --badge-success-fg: #42a85f;
-  --badge-warning-bg: rgba(226, 179, 64, 0.15);
-  --badge-warning-fg: #e2b340;
-  --badge-danger-bg: rgba(248, 113, 113, 0.15);
-  --badge-danger-fg: #f87171;
-  --badge-info-bg: rgba(96, 165, 250, 0.15);
-  --badge-info-fg: #60a5fa;
+  --badge-success-bg: rgba(99, 196, 132, 0.15);
+  --badge-success-fg: #63c484;
+  --badge-warning-bg: rgba(255, 205, 90, 0.15);
+  --badge-warning-fg: #ffcd5a;
+  --badge-danger-bg: rgba(255, 146, 146, 0.15);
+  --badge-danger-fg: #ff9292;
+  --badge-info-bg: rgba(118, 185, 255, 0.15);
+  --badge-info-fg: #76b9ff;
   --badge-neutral-bg: rgba(161, 161, 170, 0.15);
   --badge-neutral-fg: #a1a1aa;
   /* Purple badge tint for research-type issues/complexity */
@@ -55,24 +61,24 @@
   /* Semantic status tokens — D5 / issue #724.
      The *-bg tints alias the matching --badge-*-bg tints (DRY). */
   --status-healthy-bg: var(--badge-success-bg);
-  --status-healthy-fg: #42a85f;
+  --status-healthy-fg: #63c484;
   --status-warning-bg: var(--badge-warning-bg);
-  --status-warning-fg: #e2b340;
+  --status-warning-fg: #ffcd5a;
   --status-critical-bg: var(--badge-danger-bg);
-  --status-critical-fg: #f87171;
+  --status-critical-fg: #ff9292;
   --status-unknown-bg: rgba(161, 161, 170, 0.15);
   --status-unknown-fg: #a1a1aa;
   --status-info-bg: var(--badge-info-bg);
-  --status-info-fg: #60a5fa;
+  --status-info-fg: #76b9ff;
 
   /* Elevation system — radius rhythm + shadow scale (issue #827).
      Promotes design/tokens.ts `radii`/`shadows` (previously orphaned) to
      theme-aware CSS vars. The 6/8/10/12/14px sprawl collapses onto these.
      Shadows here are tuned for dark surfaces; [data-theme="light"] below
      re-tunes them lighter so cards don't read heavy on light themes. */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-sm: 4px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
   --radius-pill: 9999px;
   --shadow-soft: 0 1px 3px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.22);
   --shadow-card: 0 4px 6px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.24);
@@ -200,48 +206,48 @@
    every light fleet theme; here we soften the elevation shadows so cards stop
    reading heavy on bright backgrounds. Radius/status vars are theme-neutral. */
 [data-theme="light"] {
-  --bg-primary: #ffffff;
-  --bg-secondary: #fafafa;
-  --bg-tertiary: #f4f4f5;
+  --bg-primary: #f3f2ef;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e9e7e2;
   --bg-card: #ffffff;
-  --bg-hover: #f4f4f5;
-  --border: #e4e4e7;
-  --border-light: #ececef;
-  --text-primary: #18181b;
-  --text-secondary: #52525b;
-  --text-muted: #6b6b74;
+  --bg-hover: #e9e7e2;
+  --border: #d9d7d1;
+  --border-light: #ebe9e4;
+  --text-primary: #1c1c1a;
+  --text-secondary: #5b5a56;
+  --text-muted: #686762;
   --text-on-accent: #ffffff;
   --accent-blue: #0969da;
   --accent-green: #1a7f37;
   --accent-red: #cf222e;
-  --accent-yellow: #9a6700;
+  --accent-yellow: #805000;
   --accent-purple: #8250df;
-  --accent-orange: #bc4c00;
+  --accent-orange: #805000;
   --surface-raised: #ffffff;
-  --focus-ring: #0969da;
+  --focus-ring: #1c1c1a;
   --text-prose: 15px / 1.65;
 
-  --badge-success-bg: rgba(27, 114, 47, 0.12);
-  --badge-success-fg: #1b722f;
-  --badge-warning-bg: rgba(127, 95, 0, 0.12);
-  --badge-warning-fg: #7f5f00;
-  --badge-danger-bg: rgba(184, 29, 44, 0.12);
-  --badge-danger-fg: #b81d2c;
-  --badge-info-bg: rgba(16, 110, 125, 0.12);
-  --badge-info-fg: #106e7d;
+  --badge-success-bg: rgba(18, 96, 42, 0.12);
+  --badge-success-fg: #12602a;
+  --badge-warning-bg: rgba(128, 80, 0, 0.12);
+  --badge-warning-fg: #805000;
+  --badge-danger-bg: rgba(161, 25, 41, 0.12);
+  --badge-danger-fg: #a11929;
+  --badge-info-bg: rgba(6, 94, 106, 0.12);
+  --badge-info-fg: #065e6a;
   --badge-neutral-bg: rgba(82, 82, 91, 0.12);
   --badge-neutral-fg: #52525b;
 
   --status-healthy-bg: var(--badge-success-bg);
-  --status-healthy-fg: #1b722f;
+  --status-healthy-fg: #12602a;
   --status-warning-bg: var(--badge-warning-bg);
-  --status-warning-fg: #7f5f00;
+  --status-warning-fg: #805000;
   --status-critical-bg: var(--badge-danger-bg);
-  --status-critical-fg: #b81d2c;
+  --status-critical-fg: #a11929;
   --status-unknown-bg: rgba(82, 82, 91, 0.12);
   --status-unknown-fg: #52525b;
   --status-info-bg: var(--badge-info-bg);
-  --status-info-fg: #106e7d;
+  --status-info-fg: #065e6a;
 
   --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.10);
   --shadow-card: 0 1px 3px rgba(16, 24, 40, 0.10), 0 4px 8px rgba(16, 24, 40, 0.08);
@@ -259,48 +265,48 @@
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
-    --bg-primary: #ffffff;
-    --bg-secondary: #fafafa;
-    --bg-tertiary: #f4f4f5;
+    --bg-primary: #f3f2ef;
+    --bg-secondary: #ffffff;
+    --bg-tertiary: #e9e7e2;
     --bg-card: #ffffff;
-    --bg-hover: #f4f4f5;
-    --border: #e4e4e7;
-    --border-light: #ececef;
-    --text-primary: #18181b;
-    --text-secondary: #52525b;
-    --text-muted: #6b6b74;
+    --bg-hover: #e9e7e2;
+    --border: #d9d7d1;
+    --border-light: #ebe9e4;
+    --text-primary: #1c1c1a;
+    --text-secondary: #5b5a56;
+    --text-muted: #686762;
     --text-on-accent: #ffffff;
     --accent-blue: #0969da;
     --accent-green: #1a7f37;
     --accent-red: #cf222e;
-    --accent-yellow: #9a6700;
+    --accent-yellow: #805000;
     --accent-purple: #8250df;
-    --accent-orange: #bc4c00;
+    --accent-orange: #805000;
     --surface-raised: #ffffff;
-    --focus-ring: #0969da;
+    --focus-ring: #1c1c1a;
     --text-prose: 15px / 1.65;
 
-    --badge-success-bg: rgba(27, 114, 47, 0.12);
-    --badge-success-fg: #1b722f;
-    --badge-warning-bg: rgba(127, 95, 0, 0.12);
-    --badge-warning-fg: #7f5f00;
-    --badge-danger-bg: rgba(184, 29, 44, 0.12);
-    --badge-danger-fg: #b81d2c;
-    --badge-info-bg: rgba(16, 110, 125, 0.12);
-    --badge-info-fg: #106e7d;
+    --badge-success-bg: rgba(18, 96, 42, 0.12);
+    --badge-success-fg: #12602a;
+    --badge-warning-bg: rgba(128, 80, 0, 0.12);
+    --badge-warning-fg: #805000;
+    --badge-danger-bg: rgba(161, 25, 41, 0.12);
+    --badge-danger-fg: #a11929;
+    --badge-info-bg: rgba(6, 94, 106, 0.12);
+    --badge-info-fg: #065e6a;
     --badge-neutral-bg: rgba(82, 82, 91, 0.12);
     --badge-neutral-fg: #52525b;
 
     --status-healthy-bg: var(--badge-success-bg);
-    --status-healthy-fg: #1b722f;
+    --status-healthy-fg: #12602a;
     --status-warning-bg: var(--badge-warning-bg);
-    --status-warning-fg: #7f5f00;
+    --status-warning-fg: #805000;
     --status-critical-bg: var(--badge-danger-bg);
-    --status-critical-fg: #b81d2c;
+    --status-critical-fg: #a11929;
     --status-unknown-bg: rgba(82, 82, 91, 0.12);
     --status-unknown-fg: #52525b;
     --status-info-bg: var(--badge-info-bg);
-    --status-info-fg: #106e7d;
+    --status-info-fg: #065e6a;
 
     --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.10);
     --shadow-card: 0 1px 3px rgba(16, 24, 40, 0.10), 0 4px 8px rgba(16, 24, 40, 0.08);
@@ -4096,6 +4102,15 @@ th.sortable.active .sort-indicator {
   color: var(--text-on-accent);
 }
 
+.remediation-mobile .segmented-control-option-active {
+  background: var(--ink);
+  color: var(--bg);
+}
+.remediation-mobile .segmented-control-option:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
 /* ── SubTabs ── */
 .subtabs { display: flex; flex-direction: row; justify-content: space-between; border-bottom: 1px solid var(--border); padding: 0 8px; }
 .subtabs-strip { display: flex; flex-direction: row; gap: 4px; }
@@ -4158,6 +4173,105 @@ th.sortable.active .sort-indicator {
   border: 1px solid rgba(88, 166, 255, 0.35);
   border-radius: var(--radius-md);
   background: rgba(88, 166, 255, 0.08);
+}
+
+/* ── Rams editorial triage (WP-12, #5256) ─────────────────────────────────
+   Failed-work triage cards get a 3px --acc left bar over a 1px --rule
+   hairline. The recommended action is solid ink (--ink fill, --bg text) with
+   an explicit RECOMMENDED eyebrow so the primary path never relies on colour
+   alone; secondary actions stay neutral on the same hairline. */
+.triage-card {
+  background: var(--sf);
+  border: 1px solid var(--rule);
+  border-left: 3px solid var(--acc);
+  border-radius: var(--radius-md);
+  color: var(--ink);
+}
+.triage-card--selected {
+  border-color: var(--ink);
+  border-left-color: var(--acc);
+}
+.triage-card:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.triage-card__state {
+  border: 1px solid var(--rule);
+  border-radius: var(--radius-pill);
+  color: var(--ink2);
+  font-size: var(--font-micro);
+  letter-spacing: 0.06em;
+  padding: 1px 8px;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+.triage-card__recommended {
+  color: var(--ink2);
+  font-size: var(--font-meta);
+}
+.triage-action {
+  align-items: flex-start;
+  background: var(--ink);
+  border: 1px solid var(--ink);
+  border-radius: var(--radius-sm);
+  color: var(--bg);
+  cursor: pointer;
+  display: inline-flex;
+  flex-direction: column;
+  gap: 1px;
+  min-height: var(--mobile-hit-target);
+  padding: 7px 14px;
+  text-align: left;
+}
+.triage-action__eyebrow {
+  font-size: var(--font-micro);
+  font-weight: 600;
+  letter-spacing: 0.085em;
+  text-transform: uppercase;
+}
+.triage-action__meta {
+  font-size: var(--font-meta);
+}
+.triage-action:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+.triage-action:disabled {
+  background: var(--plate);
+  border-color: var(--rule);
+  color: var(--ink2);
+  cursor: not-allowed;
+}
+.triage-secondary {
+  background: transparent;
+  border: 1px solid var(--rule);
+  color: var(--ink2);
+}
+.triage-secondary:hover {
+  background: var(--plate);
+  color: var(--ink);
+}
+.triage-card select:focus-visible,
+.triage-secondary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .triage-card,
+  .triage-action,
+  .triage-secondary {
+    transition: background-color var(--motion-fast) var(--easing-standard),
+      border-color var(--motion-fast) var(--easing-standard),
+      color var(--motion-fast) var(--easing-standard);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .triage-card,
+  .triage-action,
+  .triage-secondary,
+  .triage-secondary * {
+    transition: none;
+  }
 }
 @media (max-width: 768px) {
   /* Keep long section strips inside the page's horizontal viewport. */
@@ -4933,6 +5047,7 @@ th.sortable.active .sort-indicator {
 }
 
 .event-log__chip--warning {
+  color: var(--acc-ink);
   background: var(--accent-yellow);
 }
 
@@ -4990,43 +5105,49 @@ th.sortable.active .sort-indicator {
 /* ── MobileShell a11y refactor (issue #373) ──────────────────── */
 
 .mobile-shell {
+  --bottom-nav-height: 0px;
   display: flex;
   flex-direction: column;
   height: 100vh;
+  height: 100dvh;
+  padding-top: env(safe-area-inset-top);
   width: 100%;
-  background-color: var(--bg-primary);
+  background: var(--bg-primary);
 }
 
 .mobile-shell__header {
-  /* #3749: z-index was 300, above the "More" drawer (201) and its overlay
-     (200), so this row floated on top of and stayed clickable through those
-     modals. Keep it above ordinary content/nav but below any modal layer. */
-  position: relative;
+  position: sticky;
+  top: 0;
+  height: 56px;
+  flex: none;
   z-index: 150;
   display: flex;
-  min-height: 48px;
   align-items: center;
-  justify-content: flex-end;
-  padding: 0 12px;
+  padding-inline: 8px;
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-primary);
 }
 
-/* #3749: icon-only so the header reads as compact chrome, not a full-width
-   labeled pill — same 44x44 hit target, named only via aria-label. */
+.mobile-shell__ask,
 .mobile-shell__ask-barb {
   min-height: 44px;
   min-width: 44px;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  height: 100%;
+  display: grid;
+  place-content: center;
+  justify-items: center;
+  gap: 2px;
+  border: 0;
   padding: 0;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm, 6px);
-  background: var(--bg-secondary);
+  font-size: 11px;
   color: var(--text-primary);
+  background: none;
 }
-.mobile-shell__ask-barb:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: 2px;
+
+.mobile-shell__header button:focus-visible,
+.mobile-shell__drawer button:focus-visible {
+  outline: 2px solid var(--text-primary);
+  outline-offset: -3px;
 }
 
 .mobile-shell__ask-barb-icon {
@@ -5035,7 +5156,7 @@ th.sortable.active .sort-indicator {
 }
 
 .skip-link {
-  background: var(--accent-blue);
+  background: var(--text-primary);
   border-radius: 4px;
   color: var(--bg-primary);
   font-weight: 700;
@@ -5044,7 +5165,7 @@ th.sortable.active .sort-indicator {
   position: fixed;
   top: var(--space-3);
   transform: translateY(-150%);
-  transition: transform 120ms ease;
+  transition: transform var(--motion-fast, 120ms) ease;
   z-index: 400;
 }
 
@@ -5055,40 +5176,16 @@ th.sortable.active .sort-indicator {
 .mobile-shell__content {
   flex: 1;
   overflow: auto;
-  /* #3749: zero top/side padding let page content start flush against the
-     header and screen edges (e.g. Staff's "rd-barb unavailable" notice).
-     Pages that need more add their own wrapper padding on top of this.
-     Kept as separate longhands (not a `padding` shorthand) so this doesn't
-     clobber the padding-bottom contract asserted by
-     mobileNavigationLayout.test.tsx (#1805 / BR-12). */
-  padding-top: var(--space-6);
-  padding-left: var(--space-6);
-  padding-right: var(--space-6);
-  padding-bottom: calc(var(--bottom-nav-height) + env(safe-area-inset-bottom));
-}
-
-/* The Ask FAB floats 56px above this padding plus its own gap (#3751); add
-   that back in on the tabs where the FAB is visible so the last list item
-   stays fully tappable instead of sitting underneath it. */
-.mobile-shell__content.mobile-shell__content--fab-clearance {
-  padding-bottom: calc(
-    var(--bottom-nav-height) + env(safe-area-inset-bottom) + 56px + var(--space-8) + var(--space-8)
-  );
+  min-height: 0;
+  padding: 8px var(--space-6) 0;
+  padding-bottom: env(safe-area-inset-bottom);
 }
 
 .mobile-shell__nav {
-  display: flex;
-  justify-content: space-around;
-  align-items: center;
-  height: var(--bottom-nav-height);
-  background-color: var(--bg-secondary);
-  border-top: 1px solid var(--border);
-  position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
-  padding-bottom: env(safe-area-inset-bottom);
-  z-index: 100;
+  flex: 1;
+  height: 100%;
+  margin-right: 6px;
+  border-right: 1px solid var(--border);
 }
 
 .mobile-shell__tablist {
@@ -5123,24 +5220,38 @@ th.sortable.active .sort-indicator {
   }
 }
 
-.mobile-shell__tab:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
-}
-
 .mobile-shell__tab--active {
-  color: var(--accent-blue);
+  color: var(--text-primary);
+}
+.mobile-shell__queue,
+.mobile-shell__tab[data-queue] {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+  border-radius: 22px;
+  height: 44px;
+  min-width: 44px;
+  border: none;
+}
+.mobile-shell__queue { padding: 0 14px; font-size: 14px; }
+
+/* Keep all targets reachable at high zoom. */
+@media (max-width: 290px) {
+  .mobile-shell__header { height: auto; flex-wrap: wrap; justify-content: center; }
+  .mobile-shell__nav { flex-basis: 100%; margin: 0; border: 0; height: auto; }
+  .mobile-shell__tablist { flex-wrap: wrap; }
+  .mobile-shell__tab { min-width: 44px; min-height: 44px; }
+  /* 100% of an auto-height wrapped bar overflows onto the page below. */
+  .mobile-shell__ask, .mobile-shell__ask-barb { height: 44px; }
+  .mobile-shell__drawer-header strong { display: none; }
 }
 
-/* 2px top accent bar for active state (color-blind safe) */
 .mobile-shell__tab-accent {
   position: absolute;
-  top: 0;
-  left: 0;
-  right: 0;
+  bottom: 0;
+  left: 24%;
+  right: 24%;
   height: 0;
-  background-color: var(--accent-blue);
-  border-radius: 0 0 2px 2px;
+  background: currentColor;
   transition: height 0.2s ease-out;
 }
 
@@ -5164,40 +5275,36 @@ th.sortable.active .sort-indicator {
   font-weight: 500;
 }
 
-/* Drawer */
+/* The shell scrolls independently of the document. */
+html:has(.mobile-shell__drawer-overlay),
+body:has(.mobile-shell__drawer-overlay),
+.mobile-shell:has(.mobile-shell__drawer-overlay) > main { overflow: hidden; }
+
 .mobile-shell__drawer-overlay {
   position: fixed;
-  top: 0;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  background-color: rgba(0, 0, 0, 0.5);
+  inset: 0;
   z-index: 200;
-  animation: fadeIn 0.2s ease-out;
 }
 
 .mobile-shell__drawer {
-  position: fixed;
-  left: 0;
-  top: 0;
-  bottom: 0;
-  width: 280px;
-  background-color: var(--bg-secondary);
-  border-right: 1px solid var(--border);
+  height: 100%;
+  padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+  color: var(--text-primary);
+  background: var(--bg-primary);
   display: flex;
   flex-direction: column;
-  z-index: 201;
-  animation: slideInLeft 0.3s ease-out;
 }
 
 .mobile-shell__drawer-header {
   display: flex;
-  justify-content: flex-end;
   align-items: center;
-  height: 56px;
-  padding-right: var(--space-4);
+  gap: 8px;
+  min-height: 56px;
+  padding-inline: 12px;
   border-bottom: 1px solid var(--border);
 }
+.mobile-shell__drawer-header strong { margin-right: auto; font-weight: 500; }
+.mobile-shell__drawer-header .mobile-shell__queue { min-height: 48px; }
 
 .mobile-shell__drawer-close {
   background: none;
@@ -5213,19 +5320,16 @@ th.sortable.active .sort-indicator {
   justify-content: center;
 }
 
-.mobile-shell__drawer-close:focus-visible {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
-}
-
 .mobile-shell__drawer-content {
   flex: 1;
   overflow: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
 }
 
 .mobile-shell__drawer-item {
+  flex: none;
   padding: var(--space-6) var(--space-8);
   gap: var(--space-6);
   background: none;
@@ -5237,7 +5341,7 @@ th.sortable.active .sort-indicator {
   min-height: var(--mobile-hit-target);
   display: flex;
   align-items: center;
-  font-size: 14px;
+  font-size: 15px;
   transition: background-color 0.2s;
 }
 
@@ -5247,9 +5351,9 @@ th.sortable.active .sort-indicator {
 }
 
 .mobile-shell__drawer-item--active {
-  color: var(--accent-blue);
+  color: var(--text-primary);
   background-color: var(--bg-hover);
-  box-shadow: inset 3px 0 0 var(--accent-blue);
+  box-shadow: inset 3px 0 0 currentColor;
 }
 
 .mobile-shell__drawer-item-icon {

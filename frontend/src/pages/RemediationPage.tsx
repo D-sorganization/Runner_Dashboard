@@ -25,7 +25,8 @@ function normalizeObject(payload: unknown): Record<string, any> {
 function normalizeArrayPayload(payload: unknown, key: string): any[] {
   if (Array.isArray(payload)) return payload;
   if (payload && typeof payload === "object") {
-    const value = (payload as Record<string, unknown>)[key];
+    const response = payload as Record<string, unknown>;
+    const value = key === "runs" ? response.workflow_runs ?? response.runs : response[key];
     if (Array.isArray(value)) return value;
   }
   return [];
@@ -79,11 +80,21 @@ export function RemediationPage(): React.ReactElement {
   const [provider, setProvider] = useState("codex_cli");
   const [model, setModel] = useState("");
   const [plan, setPlan] = useState<any>(null);
+  const [previewing, setPreviewing] = useState(false);
+  const previewVersion = React.useRef(0);
+  const invalidatePlan = useCallback(() => {
+    // A delayed response may outlive a refresh or an edit, even if the user
+    // switches back to the original run and agent before it resolves.
+    previewVersion.current += 1;
+    setPreviewing(false);
+    setPlan(null);
+  }, []);
   const [dispatchState, setDispatchState] = useState<any>(null);
 
 
   const refresh = useCallback(
     (signal?: AbortSignal) => {
+      invalidatePlan();
       setLoading(true);
       setError(null);
       Promise.all([
@@ -126,7 +137,7 @@ export function RemediationPage(): React.ReactElement {
           if (!signal?.aborted) setLoading(false);
         });
     },
-    [registry],
+    [registry, invalidatePlan],
   );
 
   useEffect(() => {
@@ -136,6 +147,7 @@ export function RemediationPage(): React.ReactElement {
   }, [refresh]);
 
   const saveConfig = useCallback((policy: any) => {
+    invalidatePlan();
     setLoading(true);
     return legacyFetch("/api/agent-remediation/config", {
       method: "PUT",
@@ -162,7 +174,7 @@ export function RemediationPage(): React.ReactElement {
         throw err;
       })
       .finally(() => setLoading(false));
-  }, [registry]);
+  }, [registry, invalidatePlan]);
 
   const preview = useCallback(
     (run: any) => {
@@ -171,7 +183,9 @@ export function RemediationPage(): React.ReactElement {
         setError("Select a failed run before previewing remediation.");
         return;
       }
-      setLoading(true);
+      const version = ++previewVersion.current;
+      setPreviewing(true);
+      setPlan(null);
       setDispatchState(null);
       legacyFetch("/api/agent-remediation/plan", {
         method: "POST",
@@ -184,14 +198,18 @@ export function RemediationPage(): React.ReactElement {
       })
         .then((response) => parseJsonOrThrow(response, "Preview failed"))
         .then((payload) => {
+          if (previewVersion.current !== version) return;
           setPlan(payload);
           setError(null);
         })
         .catch((err: unknown) => {
+          if (previewVersion.current !== version) return;
           setPlan(null);
           setError(err instanceof Error ? err.message : "Preview failed");
         })
-        .finally(() => setLoading(false));
+        .finally(() => {
+          if (previewVersion.current === version) setPreviewing(false);
+        });
     },
     [model, provider],
   );
@@ -211,14 +229,26 @@ export function RemediationPage(): React.ReactElement {
       config={config}
       workflows={workflows}
       runs={runs}
-      loading={loading}
+      loading={loading || previewing}
       error={error}
       selectedRunId={selectedRunId}
-      setSelectedRunId={setSelectedRunId}
+      setSelectedRunId={id => {
+        if (id !== selectedRunId) invalidatePlan();
+        setSelectedRunId(id);
+      }}
       provider={provider}
-      setProvider={setProvider}
+      setProvider={id => {
+        if (id !== provider) {
+          invalidatePlan();
+          setModel("");
+        }
+        setProvider(id);
+      }}
       model={model}
-      setModel={setModel}
+      setModel={id => {
+        if (id !== model) invalidatePlan();
+        setModel(id);
+      }}
       plan={plan}
       dispatchState={dispatchState}
       onRefresh={() => refresh()}

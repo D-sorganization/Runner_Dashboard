@@ -1,7 +1,7 @@
 /**
  * MobileShell.tsx — the mobile application shell (issue #821, part of #818).
  *
- * Driven entirely by the single nav registry (DRY): the bottom tab bar renders
+ * Driven entirely by the single nav registry (DRY): the header tab bar renders
  * `mobilePrimary` items, and the "More" drawer renders `mobileDrawer` items.
  * This replaces the previously hand-synced 12-entry list that had drifted from
  * the 24-tab desktop registry, restoring ~13 missing mobile features — most
@@ -17,7 +17,6 @@
  */
 import React, { useState, ReactNode, useCallback, useEffect, useRef } from 'react'
 import { useBreakpoint } from '../hooks/useBreakpoint'
-import { FloatingActionButton } from '../primitives/FloatingActionButton'
 import { AskSheet } from './AskSheet'
 
 const LazyBarbSidebar = React.lazy(() =>
@@ -41,7 +40,7 @@ export interface MobileShellProps {
   tabContent?: Record<TabId, ReactNode>
 }
 
-// "More" pseudo-tab id — the bottom bar's final slot opens the drawer rather
+// "More" pseudo-tab id — the header's final slot opens the drawer rather
 // than navigating to a page.
 const MORE_TAB_ID = '__more__'
 
@@ -67,30 +66,30 @@ function AskBarbIcon({ className }: { className?: string }) {
 
 // Tab bar entries: the registry's mobilePrimary items plus the trailing "More"
 // trigger. Derived once from the single source of truth (DRY).
-interface BottomTab {
+interface ShellTab {
   id: TabId
   label: string
   Icon: NavItem['Icon']
   isMore: boolean
 }
 
-const PRIMARY_TABS: BottomTab[] = mobilePrimaryItems().map((it) => ({
+const PRIMARY_TABS: ShellTab[] = mobilePrimaryItems().map((it) => ({
   id: it.tabId,
   label: it.mobileLabel || it.label,
   Icon: it.Icon,
   isMore: false,
 }))
 
-const MAIN_TABS: BottomTab[] = [
+const MAIN_TABS: ShellTab[] = [
   ...PRIMARY_TABS,
   { id: MORE_TAB_ID, label: 'More', Icon: MoreIcon, isMore: true },
 ]
 
 const DRAWER_ITEMS = mobileDrawerItems()
 
-// FAB visibility: the operator-action surfaces where a quick agent dispatch
+// Ask shortcut: the operator-action surfaces where a quick agent dispatch
 // makes sense. Keyed on registry tabIds.
-const FAB_TABS = new Set<TabId>(['overview', 'workflows', 'remediation', 'queue'])
+const ASK_TABS = new Set<TabId>(['overview', 'workflows', 'remediation', 'queue'])
 
 export function MobileShell({ children, currentTab, onTabChange, onThreadSelected, tabContent }: MobileShellProps) {
   const breakpoint = useBreakpoint()
@@ -105,8 +104,12 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
   const drawerCloseRef = useRef<HTMLButtonElement>(null)
   const drawerWasOpenRef = useRef(false)
 
+  const askRef = useRef<HTMLButtonElement>(null)
   const openAsk = useCallback(() => setAskOpen(true), [])
-  const closeAsk = useCallback(() => setAskOpen(false), [])
+  const closeAsk = useCallback(() => {
+    setAskOpen(false)
+    askRef.current?.focus()
+  }, [])
   const handleBarbNavigate = useCallback((tabId: TabId) => {
     onTabChange(tabId)
     setBarbOpen(false)
@@ -137,11 +140,6 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
     return () => document.removeEventListener('keydown', handleEscape)
   }, [askOpen, closeAsk])
 
-  // Determine whether to show the FAB.
-  // Visible on Fleet, Workflows, Remediation, Queue. Hidden on Staff itself.
-  const isFabTab = FAB_TABS.has(currentTab)
-  const showAskFab = !askOpen && isFabTab
-
   const tabRefs = useRef<Record<TabId, HTMLButtonElement | null>>({})
 
   useEffect(() => {
@@ -151,6 +149,12 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
       return
     }
 
+    if (!isMobile) {
+      setDrawerOpen(false)
+      return
+    }
+    const background = drawerRef.current?.closest('.mobile-shell')?.querySelectorAll(':scope > header, :scope > main')
+    background?.forEach(el => el.setAttribute('inert', ''))
     drawerWasOpenRef.current = true
     drawerCloseRef.current?.focus()
 
@@ -185,10 +189,13 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
     }
 
     document.addEventListener('keydown', handleDrawerKeyDown)
-    return () => document.removeEventListener('keydown', handleDrawerKeyDown)
-  }, [drawerOpen])
+    return () => {
+      document.removeEventListener('keydown', handleDrawerKeyDown)
+      background?.forEach(el => el.removeAttribute('inert'))
+    }
+  }, [drawerOpen, isMobile])
 
-  const handleTabClick = useCallback((tab: BottomTab) => {
+  const handleTabClick = useCallback((tab: ShellTab) => {
     if (tab.isMore) {
       setDrawerOpen(true)
       return
@@ -244,7 +251,7 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
   // Resolve native content for the active tab, if provided.
   const nativeContent = tabContent?.[currentTab]
 
-  // The active bottom tab is whichever primary tab matches; otherwise the
+  // The active header tab is whichever primary tab matches; otherwise the
   // selection lives in the drawer, so the "More" trigger carries the active cue.
   const activeIsPrimary = PRIMARY_TABS.some((t) => t.id === currentTab)
 
@@ -254,6 +261,48 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
         <a className="skip-link" href="#main-content">
           Skip to main content
         </a>
+        <nav
+          className="mobile-shell__nav"
+          role="navigation"
+          aria-label="Main navigation"
+        >
+          <div className="mobile-shell__tablist" role="tablist" aria-label="Main navigation">
+            {MAIN_TABS.map((tab) => {
+              const isActive = tab.isMore ? !activeIsPrimary : currentTab === tab.id
+              const Icon = tab.Icon
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => { tabRefs.current[tab.id] = el }}
+                  onClick={() => handleTabClick(tab)}
+                  onKeyDown={(e) => handleKeyDown(e, tab.id)}
+                  className={`mobile-shell__tab ${isActive ? 'mobile-shell__tab--active' : ''}`}
+                  role="tab"
+                  aria-selected={isActive}
+                  tabIndex={isActive ? 0 : -1}
+                  aria-haspopup={tab.isMore ? 'dialog' : undefined}
+                  aria-expanded={tab.isMore ? drawerOpen : undefined}
+                  data-queue={tab.id === 'queue' || undefined}
+                  title={tab.label}
+                  type="button"
+                >
+                  <span className="mobile-shell__tab-accent" aria-hidden="true" />
+                  <Icon className="mobile-shell__tab-icon" />
+                  <span className="mobile-shell__tab-label">{tab.label}</span>
+                </button>
+              )
+            })}
+          </div>
+        </nav>
+        {ASK_TABS.has(currentTab) && (
+          <button type="button" data-testid="ask-fab" aria-label="Ask" aria-haspopup="dialog"
+            ref={askRef} onClick={openAsk} className="mobile-shell__ask">
+            <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path d="M10 3v14M3 10h14" stroke="currentColor" strokeWidth="2" />
+            </svg>
+            Ask
+          </button>
+        )}
         <button
           ref={barbToggleRef}
           type="button"
@@ -270,11 +319,9 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
           <AskBarbIcon className="mobile-shell__ask-barb-icon" />
         </button>
       </header>
-      {/* Main content area — native mobile component takes precedence when provided.
-          On FAB tabs, reserve room so the last card isn't hidden under the FAB (#3751). */}
       <main
         id="main-content"
-        className={`mobile-shell__content${isFabTab ? ' mobile-shell__content--fab-clearance' : ''}`}
+        className="mobile-shell__content"
         role="main"
         tabIndex={-1}
       >
@@ -283,46 +330,6 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
       <div className="visually-hidden" aria-live="polite" aria-atomic="true">
         {drawerAnnouncement}
       </div>
-
-      {/* Bottom Tab Bar — WAI-ARIA tablist */}
-      <nav
-        className="mobile-shell__nav"
-        role="navigation"
-        aria-label="Main navigation"
-      >
-        <div className="mobile-shell__tablist" role="tablist" aria-label="Main navigation">
-          {MAIN_TABS.map((tab) => {
-            const isActive = tab.isMore ? !activeIsPrimary : currentTab === tab.id
-            const Icon = tab.Icon
-            return (
-              <button
-                key={tab.id}
-                ref={(el) => { tabRefs.current[tab.id] = el }}
-                onClick={() => handleTabClick(tab)}
-                onKeyDown={(e) => handleKeyDown(e, tab.id)}
-                className={`mobile-shell__tab ${isActive ? 'mobile-shell__tab--active' : ''}`}
-                role="tab"
-                aria-selected={isActive}
-                tabIndex={isActive ? 0 : -1}
-                title={tab.label}
-                type="button"
-              >
-                <span className="mobile-shell__tab-accent" aria-hidden="true" />
-                <Icon className="mobile-shell__tab-icon" />
-                <span className="mobile-shell__tab-label">{tab.label}</span>
-              </button>
-            )
-          })}
-        </div>
-      </nav>
-
-      {/* Floating Action Button — Ask staff */}
-      <FloatingActionButton
-        aria-label="Ask"
-        visible={showAskFab}
-        onClick={openAsk}
-        data-testid="ask-fab"
-      />
 
       {/* Ask Modal Sheet */}
       <AskSheet
@@ -360,6 +367,9 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
                   <line x1="6" y1="6" x2="18" y2="18" />
                 </svg>
               </button>
+              <strong>Navigation</strong>
+              <button type="button" className="mobile-shell__queue"
+                onClick={() => handleDrawerTabClick('queue', 'Work')}>Action queue</button>
             </div>
             <div className="mobile-shell__drawer-content">
               {DRAWER_ITEMS.map((item) => {

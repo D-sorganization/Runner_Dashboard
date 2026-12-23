@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -94,7 +95,7 @@ function endpointPayload(url: string): unknown {
   }
 }
 
-function mockRemediationFetch() {
+function mockRemediationFetch(source?: "enriched" | "raw" | "empty" | "array") {
   return vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const url = String(input);
     if (url.includes("/api/providers/registry")) {
@@ -142,11 +143,23 @@ function mockRemediationFetch() {
         jsonResponse({ provider: "codex_cli", workflow: "remediation.yml" }),
       );
     }
+    if (source && url.startsWith("/api/runs")) {
+      if (source === "empty") return Promise.resolve(jsonResponse({ workflow_runs: [] }));
+      if (source === "array") return Promise.resolve(jsonResponse([FAILED_RUN]));
+      const include = url.includes("/enriched") === (source === "enriched");
+      return Promise.resolve(jsonResponse({ workflow_runs: include ? [FAILED_RUN] : [] }));
+    }
     return Promise.resolve(jsonResponse(endpointPayload(url)));
   });
 }
 
 describe("RemediationPage", () => {
+  it.each(["enriched", "raw", "array"] as const)("reads workflow runs from the %s response", async source => {
+    mockRemediationFetch(source);
+    render(<RemediationPage />);
+    expect(await screen.findByText(/alpha · CI Standard · fix\/thing #4242/)).toBeVisible();
+  });
+
   it("loads remediation controls and failed runs for the native route", async () => {
     const fetchMock = mockRemediationFetch();
 
@@ -160,6 +173,52 @@ describe("RemediationPage", () => {
       "/api/agent-remediation/config",
       expect.objectContaining({ headers: expect.any(Headers) }),
     );
+  });
+
+  it("invalidates an accepted plan after refreshing the underlying sample", async () => {
+    mockRemediationFetch();
+    render(<RemediationPage />);
+    fireEvent.click(await screen.findByText("Preview"));
+    expect(await screen.findByText("fix alpha")).toBeVisible();
+    expect(screen.getByTestId("fix-failed-run")).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByText("Preview").closest("button")).toBeEnabled());
+    expect(screen.getByTestId("fix-failed-run")).toBeDisabled();
+  });
+
+  it("keeps an empty workflow_runs list empty", async () => {
+    mockRemediationFetch("empty");
+    render(<RemediationPage />);
+    await screen.findByText("Manual Dispatch");
+    expect(screen.queryByTestId("fix-failed-run")).toBeNull();
+  });
+
+  it("forgets acceptance on agent changes even when switching back", async () => {
+    mockRemediationFetch();
+    render(<RemediationPage />);
+    fireEvent.click(await screen.findByText("Preview"));
+    await screen.findByText("fix alpha");
+    const agent = screen.getByLabelText("Agent for this failed run");
+    fireEvent.change(agent, { target: { value: "jules_api" } });
+    fireEvent.change(agent, { target: { value: "codex_cli" } });
+    expect(screen.queryByText("fix alpha")).toBeNull();
+    expect(screen.getByTestId("fix-failed-run")).toBeDisabled();
+  });
+
+  it("ignores a delayed preview that predates refresh", async () => {
+    const fetchMock = mockRemediationFetch();
+    render(<RemediationPage />);
+    const preview = await screen.findByText("Preview");
+    let complete!: (value: Response) => void;
+    fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { complete = resolve; }));
+    fireEvent.click(preview);
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(screen.getByText("Preview").closest("button")).toBeEnabled());
+    await act(async () => {
+      complete(jsonResponse({ decision: { accepted: true, prompt_preview: "expired" } }));
+    });
+    expect(screen.queryByText("expired")).toBeNull();
+    expect(screen.getByTestId("fix-failed-run")).toBeDisabled();
   });
 
   it("saves policy through the native route", async () => {
@@ -197,7 +256,9 @@ describe("RemediationPage", () => {
       fireEvent.click(screen.getByText("Preview"));
       expect(await screen.findByText("fix alpha")).toBeInTheDocument();
 
-      const fixButton = screen.getByRole("button", { name: "Fix this failed run" });
+      const fixButton = screen.getByRole("button", {
+        name: /^Fix this failed run with /,
+      });
       fireEvent.click(fixButton);
 
       expect(assignMock).toHaveBeenCalledWith(

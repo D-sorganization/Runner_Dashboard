@@ -69,8 +69,8 @@ export const FleetRowActions: React.FC<FleetRowActionsProps> = ({
         aria-expanded={isOpen}
         aria-label={`Actions for ${isMachine ? "machine" : "runner"} ${target}`}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="btn"
-        style={{
+        className={isMachine ? undefined : "btn"}
+        style={isMachine ? undefined : {
           fontSize: 11,
           padding: "2px 8px",
           background: "rgba(56, 139, 253, 0.12)",

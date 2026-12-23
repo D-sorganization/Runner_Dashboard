@@ -2,8 +2,10 @@
  * Tooltip primitive — accessible hover/focus tooltip (issue #801, part of #796).
  *
  * Wraps a single interactive child and shows a short description on hover OR
- * keyboard focus (accessibility parity), after a small delay. The tooltip is
- * associated with the trigger via `aria-describedby` so screen readers announce
+ * keyboard focus (accessibility parity), after a small delay. With `pinOnTap`,
+ * a tap/click pins it open so touch users (who never hover, and whose tap
+ * blurs) can read it; a second tap, an outside tap, or Escape dismisses it.
+ * The tooltip is associated with the trigger via `aria-describedby` so screen readers announce
  * it. It dismisses on mouseleave, blur, or Escape.
  *
  * Composition contract (LoD): the child keeps its own props and event handlers
@@ -33,11 +35,23 @@ export interface TooltipProps {
   delayMs?: number;
   /** Preferred placement relative to the trigger (default "top"). */
   placement?: TooltipPlacement;
+  /**
+   * Tap/click pins the tooltip open until it is dismissed (touch parity).
+   * Opt-in, for read-only values: action buttons must not leave their label
+   * stuck open after a mouse click. Default false.
+   */
+  pinOnTap?: boolean;
+  /**
+   * "end" right-aligns a top/bottom tooltip with its trigger, for triggers at
+   * the right edge of the viewport. Default "center".
+   */
+  align?: "center" | "end";
   /** Exactly one interactive element to attach the tooltip to. */
   children: ReactElement;
 }
 
 interface TriggerLikeProps {
+  onClick?: (e: React.MouseEvent) => void;
   onMouseEnter?: (e: React.MouseEvent) => void;
   onMouseLeave?: (e: React.MouseEvent) => void;
   onFocus?: (e: React.FocusEvent) => void;
@@ -46,17 +60,22 @@ interface TriggerLikeProps {
   "aria-describedby"?: string;
 }
 
-function placementStyle(placement: TooltipPlacement): React.CSSProperties {
+function placementStyle(
+  placement: TooltipPlacement,
+  align: "center" | "end",
+): React.CSSProperties {
+  const inline: React.CSSProperties =
+    align === "end" ? { right: 0 } : { left: "50%", transform: "translateX(-50%)" };
   switch (placement) {
     case "bottom":
-      return { top: "calc(100% + 6px)", left: "50%", transform: "translateX(-50%)" };
+      return { top: "calc(100% + 6px)", ...inline };
     case "left":
       return { right: "calc(100% + 6px)", top: "50%", transform: "translateY(-50%)" };
     case "right":
       return { left: "calc(100% + 6px)", top: "50%", transform: "translateY(-50%)" };
     case "top":
     default:
-      return { bottom: "calc(100% + 6px)", left: "50%", transform: "translateX(-50%)" };
+      return { bottom: "calc(100% + 6px)", ...inline };
   }
 }
 
@@ -64,10 +83,14 @@ export function Tooltip({
   content,
   delayMs = 250,
   placement = "top",
+  pinOnTap = false,
+  align = "center",
   children,
 }: TooltipProps): ReactElement {
   const id = useId();
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const hasContent = content.trim().length > 0;
@@ -89,15 +112,56 @@ export function Tooltip({
     timer.current = setTimeout(() => setOpen(true), delayMs);
   }, [hasContent, delayMs, clearTimer]);
 
+  /** Unpin and hide (Escape, outside tap, explicit dismiss). */
   const hide = useCallback(() => {
     clearTimer();
     setOpen(false);
+    setPinned(false);
   }, [clearTimer]);
+
+  /** Hide only transient opens: a pinned tooltip survives blur/mouseleave. */
+  const hideTransient = useCallback(() => {
+    if (pinned) return;
+    clearTimer();
+    setOpen(false);
+  }, [pinned, clearTimer]);
 
   useEffect(() => clearTimer, [clearTimer]);
 
+  // A pinned tooltip dismisses on an outside tap, or on Escape wherever focus is.
+  useEffect(() => {
+    if (!pinned) return;
+    const handleOutsidePointerDown = (event: PointerEvent) => {
+      if (!rootRef.current?.contains(event.target as Node)) hide();
+    };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") hide();
+    };
+    document.addEventListener("pointerdown", handleOutsidePointerDown);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown);
+      document.removeEventListener("keydown", handleEscape);
+    };
+  }, [pinned, hide]);
+
   const childProps = children.props as TriggerLikeProps;
 
+  const handleClick = useCallback(
+    (e: React.MouseEvent) => {
+      childProps.onClick?.(e);
+      if (!pinOnTap || !hasContent) return;
+      clearTimer();
+      if (pinned) {
+        setOpen(false);
+        setPinned(false);
+      } else {
+        setOpen(true);
+        setPinned(true);
+      }
+    },
+    [childProps, pinOnTap, hasContent, pinned, clearTimer],
+  );
   const handleMouseEnter = useCallback(
     (e: React.MouseEvent) => {
       childProps.onMouseEnter?.(e);
@@ -108,9 +172,9 @@ export function Tooltip({
   const handleMouseLeave = useCallback(
     (e: React.MouseEvent) => {
       childProps.onMouseLeave?.(e);
-      hide();
+      hideTransient();
     },
-    [childProps, hide],
+    [childProps, hideTransient],
   );
   const handleFocus = useCallback(
     (e: React.FocusEvent) => {
@@ -122,9 +186,9 @@ export function Tooltip({
   const handleBlur = useCallback(
     (e: React.FocusEvent) => {
       childProps.onBlur?.(e);
-      hide();
+      hideTransient();
     },
-    [childProps, hide],
+    [childProps, hideTransient],
   );
   const handleKeyDown = useCallback(
     (e: React.KeyboardEvent) => {
@@ -137,6 +201,7 @@ export function Tooltip({
   const describedBy = open && hasContent ? id : childProps["aria-describedby"];
 
   const trigger = cloneElement(children, {
+    onClick: handleClick,
     onMouseEnter: handleMouseEnter,
     onMouseLeave: handleMouseLeave,
     onFocus: handleFocus,
@@ -146,7 +211,7 @@ export function Tooltip({
   } as TriggerLikeProps);
 
   return (
-    <span style={{ position: "relative", display: "inline-flex" }}>
+    <span ref={rootRef} style={{ position: "relative", display: "inline-flex" }}>
       {trigger}
       {open && hasContent && (
         <span
@@ -156,8 +221,8 @@ export function Tooltip({
           style={{
             position: "absolute",
             zIndex: 10000,
-            ...placementStyle(placement),
-            background: "var(--bg-tertiary)",
+            ...placementStyle(placement, align),
+            background: "var(--tip-bg, var(--bg-tertiary))",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",
             borderRadius: "var(--radius-sm, 6px)",

@@ -11,7 +11,7 @@ unaltered design references. Product names and example values in them are illust
 ## Semantic usage
 
 [Tokens](tokens.json) uses light and dark keys. Prefix each property with `--` for CSS.
-Panel corrections take precedence over the prototype. The queued line uses `#af7850` on
+Panel corrections take precedence over the prototype. The queued line uses `#975f39` on
 Stone. Graphite amber uses `#161615` ink. Status colors differ by theme.
 
 | Purpose                        | Pairing and behavior                                                                                                                                   |
@@ -65,15 +65,15 @@ From the repository root with dependencies and Playwright Chromium installed, st
 `npm run dev -- --host 127.0.0.1 --port 5173 --strictPort`. In a second terminal run
 
 ```sh
-npm test -- --run frontend/src/design/__tests__/rams.test.ts
+npm test -- --run frontend/src/design/ frontend/src/hooks/__tests__/useTheme.test.ts
 DASHBOARD_URL=http://127.0.0.1:5173 npm run test:e2e -- --project=chromium-desktop rams-baseline
 ```
 
 Playwright freezes the clock, intercepts API calls and captures the actual Fleet page
 at 1440, 1280, 1180 and 390×844. Each case attaches a masked overview.png and checks
-page width and serious or critical axe findings in the Fleet region. The shell is separate.
-The healthy case also runs in dark mode and checks keyboard focus in both themes.
-[Before and after screenshots](baseline/) use the healthy light fixture.
+page width and serious or critical axe findings across the full document.
+The healthy case checks focus in both themes and verifies stable desktop controls at the stale cutoff.
+[WP-1 baseline](baseline/) and [WP-2 comparisons](wp-2/) use synthetic healthy fixtures.
 Cases cover healthy, two queued, paused lane, 14-minute-old telemetry and a 30% success
 rate with 95% CPU. Mobile currently renders capacity and runner status only. Pending
 and paused therefore have the same phone rendering as healthy. The floating action

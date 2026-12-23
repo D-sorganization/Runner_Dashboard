@@ -6,6 +6,7 @@ frontend contains the structural markers expected by the dashboard design contra
 
 from __future__ import annotations  # noqa: E402
 
+import json
 import re  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -433,13 +434,19 @@ def test_mobile_design_tokens_mirror_runtime_css_contract() -> None:
     runtime = _read_css()
     tokens = (_DESIGN_DIR / "tokens.ts").read_text(encoding="utf-8")
 
+    source = _FRONTEND_DIR.parent / "docs/design/rams-editorial/tokens.json"
+    graphite = json.loads(source.read_text(encoding="utf-8"))["dark"]
+    for css_name, prop, key in [
+        ("--bg-primary", "bgPrimary", "bg"),
+        ("--bg-secondary", "bgSecondary", "sf"),
+        ("--bg-card", "bgCard", "sf"),
+        ("--text-primary", "textPrimary", "ink"),
+        ("--text-secondary", "textSecondary", "ink2"),
+    ]:
+        assert f"{css_name}: {graphite[key]};" in runtime.split("}", 1)[0]
+        assert f"{prop}: rams.dark.{key}," in tokens
+
     for css_name, value in [
-        # Neutral palette from the #1719 token overhaul.
-        ("--bg-primary", "#111113"),
-        ("--bg-secondary", "#18181b"),
-        ("--bg-card", "#18181b"),
-        ("--text-primary", "#ececef"),
-        ("--text-secondary", "#a1a1aa"),
         ("--accent-blue", "#58a6ff"),
         ("--accent-green", "#3fb950"),
         ("--accent-red", "#f85149"),
