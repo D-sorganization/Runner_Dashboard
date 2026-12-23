@@ -59,6 +59,8 @@ function useQueueDepth() {
 
 const COLLAPSED_GROUPS_KEY = "dashboard.sidebar.collapsedGroups";
 const RAIL_COLLAPSED_KEY = "dashboard.sidebar.railCollapsed";
+// Written only on a toggle: the old shell auto-wrote "false" on every mount.
+const RAIL_CHOSEN_KEY = "dashboard.sidebar.railChosen";
 
 export interface SidebarProps {
   /** tabId of the currently-active category. */
@@ -81,7 +83,8 @@ function readCollapsedGroups(): Set<string> {
 function readRailCollapsed() {
   try {
     const value = window.localStorage.getItem(RAIL_COLLAPSED_KEY);
-    if (value === "true" || value === "false") return value === "true";
+    if (value === "true") return true;
+    if (value === "false" && window.localStorage.getItem(RAIL_CHOSEN_KEY)) return false;
   } catch { /* use the route default */ }
   return null;
 }
@@ -99,7 +102,10 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
   const badge = railCollapsed && Number(depth) > 99 ? "99+" : depth;
   const changeRail = useCallback(() => {
     setPreferred(!railCollapsed);
-    try { localStorage.setItem(RAIL_COLLAPSED_KEY, String(!railCollapsed)); } catch { /* session only */ }
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, String(!railCollapsed));
+      localStorage.setItem(RAIL_CHOSEN_KEY, "true");
+    } catch { /* session only */ }
     toggle.current?.focus();
   }, [railCollapsed]);
   const navRef = useRef<HTMLElement>(null);

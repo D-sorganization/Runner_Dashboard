@@ -188,6 +188,12 @@ describe("Sidebar — UI overhaul (Workstream E)", () => {
     }
   });
 
+  it("auto-tucks Kanban over a legacy auto-written expanded value", () => {
+    window.localStorage.setItem("dashboard.sidebar.railCollapsed", "false");
+    renderSidebar({ activeTabId: "kanban" });
+    expect(screen.getByLabelText("Expand sidebar")).toBeVisible();
+  });
+
   it("auto-tucks Kanban without storing it and honors explicit expansion", () => {
     const key = "dashboard.sidebar.railCollapsed";
     renderSidebar({ activeTabId: "kanban" });
