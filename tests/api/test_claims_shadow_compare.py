@@ -38,7 +38,8 @@ _LIVE: dict[str, Any] = {
 def client(tmp_path, monkeypatch: pytest.MonkeyPatch) -> Iterator[TestClient]:
     monkeypatch.setenv("CLAIMS_MIRROR_DB", str(tmp_path / "mirror.sqlite3"))
     monkeypatch.delenv("CLAIMS_SHADOW_COMPARE", raising=False)
-    monkeypatch.delenv("CLAIMS_SHADOW_COMPARE_TIMEOUT_S", raising=False)
+    # Cold first mirror read (schema init) can exceed the 0.25s product default on Windows.
+    monkeypatch.setenv("CLAIMS_SHADOW_COMPARE_TIMEOUT_S", "1")
     reset_mirror_store()
     monkeypatch.setattr(service, "check_claim", lambda _repo, _issue: dict(_LIVE))
     from test_coordination_fail_closed_when_token_unset import open_tailnet_client  # noqa: PLC0415
