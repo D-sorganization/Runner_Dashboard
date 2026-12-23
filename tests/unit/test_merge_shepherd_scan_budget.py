@@ -633,6 +633,75 @@ def test_a_draft_pr_keeps_its_first_page_without_walking_later_pages() -> None:
     assert [suite["id"] for suite in _stitched_suites(enriched[1])["nodes"]] == ["suite-9", "suite-later"]
 
 
+def test_a_failed_run_page_is_not_cached_for_the_rest_of_the_scan() -> None:
+    """#5313 review: ``fetch_run_page`` returns ``{}`` on a failed read, so caching it poisons the shared suite."""
+    shared = "s" * 40
+    calls: list[tuple[str, str]] = []
+
+    def fetch_run(suite_id: str, cursor: str) -> dict[str, Any]:
+        calls.append((suite_id, cursor))
+        if len(calls) == 1:
+            return {}
+        return {
+            "totalCount": 40,
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [{"name": f"run-{i}", "conclusion": "SUCCESS"} for i in range(20, 40)],
+        }
+
+    event = _shared_commit_removal(shared, suites_next=False, runs=40, runs_next=True)
+    enriched = enrich_open_pr_nodes(
+        [_removal_pr(1, event), _removal_pr(2, event)],
+        fetch_checks=lambda pr: [event],
+        fetch_suite_page=lambda oid, cur: {},
+        fetch_run_page=fetch_run,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == [("suite-9", "r0"), ("suite-9", "r0")]
+    first_runs = _stitched_suites(enriched[0])["nodes"][0]["checkRuns"]
+    assert len(first_runs["nodes"]) == 20
+    assert first_runs["pageInfo"]["hasNextPage"] is True  # failed read stays fail-closed
+    second_runs = _stitched_suites(enriched[1])["nodes"][0]["checkRuns"]
+    assert len(second_runs["nodes"]) == 40
+    assert second_runs["pageInfo"]["hasNextPage"] is False
+
+
+def test_two_later_suite_pages_are_keyed_by_cursor_not_oid_only() -> None:
+    """#5313 review: the cache key is (oid, cursor); an oid-only key would stitch the terminal page over page 2."""
+    shared = "s" * 40
+    calls: list[tuple[str, str]] = []
+    pages = {
+        (shared, "suite-2"): {
+            "pageInfo": {"hasNextPage": True, "endCursor": "suite-3"},
+            "nodes": [_merge_group_suite("suite-later-1")],
+        },
+        (shared, "suite-3"): {
+            "pageInfo": {"hasNextPage": False, "endCursor": None},
+            "nodes": [_merge_group_suite("suite-later-2")],
+        },
+    }
+
+    def fetch_suite(oid: str, cursor: str) -> dict[str, Any]:
+        calls.append((oid, cursor))
+        return pages[(oid, cursor)]
+
+    event = _shared_commit_removal(shared)
+    enriched = enrich_open_pr_nodes(
+        [_removal_pr(1, event), _removal_pr(2, event)],
+        fetch_checks=lambda pr: [event],
+        fetch_suite_page=fetch_suite,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == [(shared, "suite-2"), (shared, "suite-3")]
+    for node in enriched:
+        suites = _stitched_suites(node)
+        assert [suite["id"] for suite in suites["nodes"]] == ["suite-9", "suite-later-1", "suite-later-2"]
+        assert suites["pageInfo"]["hasNextPage"] is False
+
+
 def test_scan_budget_exhausted_records_distinct_ledger_outcome_and_partial_coverage(tmp_path: Path) -> None:
     from coordination.merge_shepherd_pass import SCAN_BUDGET_EXHAUSTED
 

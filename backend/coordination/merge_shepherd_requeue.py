@@ -427,7 +427,9 @@ def complete_check_runs(
     or already-complete suite costs no request. Missing or repeated cursors,
     unreadable pages, and a refused budget charge leave the connection
     incomplete. At most ``MAX_CHECK_RUN_PAGES`` extra fetches per suite, and a
-    page already in ``page_cache`` costs neither a fetch nor a charge.
+    page already in ``page_cache`` costs neither a fetch nor a charge. Only a
+    page carrying a ``pageInfo`` is stored, so a failed read is retried for the
+    next PR sharing the suite.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -468,7 +470,10 @@ def complete_check_runs(
                 fetched = fetch_page(suite_id, cursor)
                 if not isinstance(fetched, Mapping):
                     break
-                if page_cache is not None:
+                # Only a page with a pageInfo is a read page: the production
+                # fetcher returns {} on a failed read, and caching that would
+                # poison the shared suite for the rest of the scan.
+                if page_cache is not None and isinstance(fetched.get("pageInfo"), Mapping):
                     page_cache[key] = fetched
                 page = fetched
             updated_runs = append_check_run_page(current, page)
