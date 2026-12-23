@@ -152,7 +152,7 @@ def policy_provisioning_snapshot(
         "meets_issue_criterion": assessment["meets_issue_criterion"],
         "note": (
             "Jobs listed in config/public_repo_heavy_jobs.json require this label; "
-            "zero online runners with the label yields label_mismatch stalls."
+            "zero online runners with the label yields unregistered, offline or busy stalls."
         ),
     }
 
@@ -189,10 +189,16 @@ def build_wait_reason_classification(
     runners: list[dict[str, Any]],
     runner_groups: dict[str, Any] | None,
     api_findings: list[str] | None = None,
+    runner_inventory_error: str | None = None,
 ) -> dict[str, Any] | None:
-    """Run shared ``analyze_snapshot`` on live samples (read-only)."""
+    """Run shared ``analyze_snapshot`` on live samples (read-only).
+
+    Returns ``None`` when there is nothing to classify or when the runner
+    inventory snapshot is unavailable: a wait reason is only emitted with a
+    complete capacity snapshot behind it (the caller records the error).
+    """
     jobs = jobs_for_classification(sampled_jobs)
-    if not jobs:
+    if not jobs or runner_inventory_error:
         return None
     findings = list(api_findings or [])
     groups_payload = _runner_groups_for_classification(runner_groups, findings)

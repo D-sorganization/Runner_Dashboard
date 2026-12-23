@@ -95,7 +95,7 @@ def test_diagnose_includes_wait_reason_classification_for_public_heavy_mismatch(
     classification = data.get("wait_reason_classification")
     assert classification is not None
     counts = classification["classification_counts"]
-    assert counts["label_mismatch"] == 1
+    assert counts["unregistered"] == 1
     assert counts["waiting_for_runner"] == 1
     assert sum(counts.values()) == classification["classification_job_count"]
     assert classification["f5_reserved_merge_group_label"]["proceed"] is False

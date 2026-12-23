@@ -268,6 +268,7 @@ def test_diagnose_degrades_when_runner_inventory_fails(
     assert data["errors"]["runner_inventory"] == "runner api down"
     assert data["pick_runner_misconfig"] == []
     assert data["bottleneck"] == "Queue sampled, but runner inventory is degraded"
+    assert data["wait_reason_classification"] is None
 
 
 def test_diagnose_preserves_partial_job_detail_failure(
