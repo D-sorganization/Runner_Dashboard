@@ -1,3 +1,4 @@
+import { operationCount } from "./operationCount";
 import React, { useCallback, useEffect, useState } from "react";
 import { legacyFetch } from "../../lib/api";
 import { throwIfHttpError, useSubmit } from "../../hooks/useSubmit";
@@ -64,6 +65,7 @@ export function OperationsDeploySection({
         onOrchDataChange?.(orch);
       })
       .catch((e: unknown) => {
+        onDeployDataChange?.(null);
         setError(e instanceof Error ? e.message : "Failed to load deployment");
       })
       .finally(() => {
@@ -77,9 +79,12 @@ export function OperationsDeploySection({
     }
   }, [load, initialDeployData]);
 
+  const target = deployMachine || deployData?.machines?.[0]?.name;
+  const canDeploy = !loading && !error && !!target && deployData?.machines?.some(m => m.name === target)
+    && deployAction && deployConfirmed && !deploySubmit.isSubmitting;
   const handleExecuteDeploy = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!deployAction || !deployConfirmed || deploySubmit.isSubmitting) return;
+    if (!canDeploy) return;
 
     deploySubmit.submit(async ({ idempotencyKey, signal }) => {
       const response = await legacyFetch("/api/fleet/orchestration/deploy", {
@@ -91,7 +96,7 @@ export function OperationsDeploySection({
           "Idempotency-Key": idempotencyKey,
         },
         body: JSON.stringify({
-          machine: deployMachine || (deployData?.machines?.[0]?.name ?? "node-a"),
+          machine: target,
           action: deployAction,
           confirmed: deployConfirmed,
         }),
@@ -256,7 +261,7 @@ export function OperationsDeploySection({
           >
             <div style={{ fontSize: "0.75rem", color: "var(--text-muted, #8b949e)" }}>ATTENTION NEEDED</div>
             <div style={{ fontSize: "1.125rem", fontWeight: 600, color: "var(--text-primary, #c9d1d9)" }}>
-              {deployData.rollout_state?.machines_attention ?? 0} machines
+              {operationCount(deployData.rollout_state?.machines_attention) ?? "—"} machines
             </div>
           </div>
         </div>
@@ -402,7 +407,7 @@ export function OperationsDeploySection({
 
           <button
             type="submit"
-            disabled={deploySubmit.isSubmitting || !deployAction || !deployConfirmed}
+            disabled={!canDeploy}
             title="Run the selected deployment action on the chosen targets"
             style={{
               padding: "0.4rem 0.75rem",

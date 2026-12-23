@@ -32,7 +32,9 @@ export function OperationsPage(): React.ReactElement {
     if (target && typeof document !== "undefined") {
       const el = document.getElementById(target);
       if (el) {
-        el.scrollIntoView({ behavior: "smooth" });
+        el.tabIndex = -1;
+        el.focus({ preventScroll: true });
+        el.scrollIntoView({ behavior: window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ? "instant" : "smooth" });
       }
     }
   };
@@ -46,15 +48,15 @@ export function OperationsPage(): React.ReactElement {
 
   const handleJumpToSection = (sectionId: string) => {
     if (typeof window !== "undefined") {
-      window.location.hash = `#${sectionId}`;
-      scrollToHash(sectionId);
+      if (window.location.hash === `#${sectionId}`) scrollToHash(sectionId);
+      else window.location.hash = `#${sectionId}`;
     }
   };
 
   // Stable handlers: each section's loader depends on its callback, so a new
   // function per render refetched every section on every summary update.
   const handleDeployDataChange = useCallback((data: DeploymentStateData | null) => {
-    if (!data) return;
+    if (!data) return setDeploySummary(undefined);
     setDeploySummary({
       expectedVersion: data.expected_version,
       rolloutStatus: data.rollout_state?.status,
@@ -63,7 +65,7 @@ export function OperationsPage(): React.ReactElement {
   }, []);
 
   const handleAdmissionStatusChange = useCallback((status: QueueStatus | null) => {
-    if (!status) return;
+    if (!status) return setAdmissionSummary(undefined);
     setAdmissionSummary({
       mode: status.mode,
       activeLeases: status.active_leases,
@@ -72,9 +74,10 @@ export function OperationsPage(): React.ReactElement {
   }, []);
 
   const handleRunnerHoursChange = useCallback((data: RunnerScheduleData) => {
+    if (data.state?.available === false || data.state?.error) return setRunnerHoursSummary(undefined);
     setRunnerHoursSummary({
-      desiredRunners: data.state?.desired ?? 0,
-      onlineRunners: data.state?.online ?? 0,
+      desiredRunners: data.state?.desired ?? undefined,
+      onlineRunners: data.state?.online ?? undefined,
     });
   }, []);
 
@@ -83,12 +86,12 @@ export function OperationsPage(): React.ReactElement {
       totalCount: data.scheduled_workflow_count ?? data.repositories?.reduce(
         (acc, r) => acc + (r.scheduled_workflow_count || r.workflows?.length || 0),
         0,
-      ) ?? 0,
+      ),
     });
   }, []);
 
   const handleDiagnosticsChange = useCallback((data: DiagnosticsSummary | null) => {
-    if (!data) return;
+    if (!data) return setDiagnosticsSummary(undefined);
     setDiagnosticsSummary({
       gitDrift: data.is_drifted,
       memoryMb: data.dashboard_memory_mb,

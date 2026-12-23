@@ -39,18 +39,23 @@ export function OperationsDiagnosticsSection({
     setError(null);
     Promise.all([
       legacyFetch("/api/diagnostics/summary").then(
-        (r) => r.json() as Promise<DiagnosticsSummary>,
+        (r) => {
+          if (!r.ok) throw new Error(`HTTP ${r.status}`);
+          return r.json() as Promise<DiagnosticsSummary>;
+        },
       ),
       legacyFetch("/api/deployment/git-drift")
         .then((r) => r.json() as Promise<GitDrift>)
-        .catch(() => ({})),
+        .catch((): GitDrift => ({})),
     ])
       .then(([summary, drift]) => {
         setData(summary || {});
         setDriftData(drift || {});
-        onSummaryChange?.(summary || {});
+        const isDrifted = drift?.is_drifted === true ? true : summary?.is_drifted ?? drift?.is_drifted;
+        onSummaryChange?.({ ...summary, is_drifted: isDrifted });
       })
       .catch((e: unknown) => {
+        onSummaryChange?.(null);
         setError(e instanceof Error ? e.message : "Diagnostics error");
       })
       .finally(() => {
