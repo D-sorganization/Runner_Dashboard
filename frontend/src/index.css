@@ -4099,6 +4099,15 @@ th.sortable.active .sort-indicator {
   color: var(--text-on-accent);
 }
 
+.remediation-mobile .segmented-control-option-active {
+  background: var(--ink);
+  color: var(--bg);
+}
+.remediation-mobile .segmented-control-option:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+
 /* ── SubTabs ── */
 .subtabs { display: flex; flex-direction: row; justify-content: space-between; border-bottom: 1px solid var(--border); padding: 0 8px; }
 .subtabs-strip { display: flex; flex-direction: row; gap: 4px; }

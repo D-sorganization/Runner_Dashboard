@@ -19,22 +19,23 @@ export function SegmentedControl({
   options,
   value,
 }: SegmentedControlProps) {
-  function selectNext(delta: number) {
+  function selectNext(group: HTMLDivElement, delta: number) {
     const enabled = options.filter((option) => !option.disabled);
     const current = enabled.findIndex((option) => option.value === value);
     if (current < 0 || enabled.length === 0) return;
-    const next = enabled[(current + delta + enabled.length) % enabled.length];
-    onChange(next.value);
+    const next = (current + delta + enabled.length) % enabled.length;
+    group.querySelectorAll<HTMLButtonElement>('button[role="radio"]:enabled')[next]?.focus();
+    onChange(enabled[next].value);
   }
 
   function onKeyDown(event: KeyboardEvent<HTMLDivElement>) {
     if (event.key === "ArrowRight" || event.key === "ArrowDown") {
       event.preventDefault();
-      selectNext(1);
+      selectNext(event.currentTarget, 1);
     }
     if (event.key === "ArrowLeft" || event.key === "ArrowUp") {
       event.preventDefault();
-      selectNext(-1);
+      selectNext(event.currentTarget, -1);
     }
   }
 
