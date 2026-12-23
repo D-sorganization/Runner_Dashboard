@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import importlib.util
+import inspect
 import json
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -239,6 +241,94 @@ def test_idle_matching_runner_is_waiting_for_runner() -> None:
 
 def test_empty_runner_inventory_is_unknown_not_unregistered() -> None:
     assert _reason_for(["self-hosted", "Linux"], []) == "unknown"
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        pytest.param(None, id="labels-absent"),
+        pytest.param([], id="labels-empty"),
+        pytest.param(["", ""], id="labels-falsy-entries"),
+    ],
+)
+def test_label_less_job_is_github_hosted_never_unknown(labels: list[str] | None) -> None:
+    job: dict = {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j"}
+    if labels is not None:
+        job["labels"] = labels
+    report = diag.analyze_snapshot(queued_jobs=[job], runners=[_runner("self-hosted")])
+    assert report["jobs"][0]["reason"] == "github_hosted"
+
+
+_BranchCase = tuple[dict, list[frozenset[str]], list[frozenset[str]], list[frozenset[str]], dict]
+
+
+def _classify_branch_table() -> list[_BranchCase]:
+    """One input per branch of ``classify_job``, so a trace can prove each is reachable."""
+    self_hosted = frozenset({"self-hosted", "Linux"})
+    fast_io = frozenset({"d-sorg-fleet-fast-io"})
+    merge_group = frozenset({"d-sorg-fleet-merge-group"})
+    return [
+        ({"labels": ["self-hosted"], "blocked_by_needs": True}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": ["self-hosted"], "blocked_by_concurrency": True}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": []}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": ["ubuntu-latest"]}, [self_hosted], [self_hosted], [self_hosted], {}),
+        (
+            {"labels": ["d-sorg-fleet-restricted"]},
+            [self_hosted],
+            [self_hosted],
+            [self_hosted],
+            {"d-sorg-fleet-restricted": {"visibility": "selected", "repos_allowed": ["Repository_Management"]}},
+        ),
+        ({"labels": ["self-hosted", "Linux"]}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": ["self-hosted", "Linux"]}, [self_hosted], [self_hosted], [], {}),
+        ({"labels": ["self-hosted", "Linux"]}, [self_hosted], [], [], {}),
+        ({"labels": ["self-hosted", "Linux"]}, [], [], [], {}),
+        ({"labels": ["self-hosted", "Linux", "d-sorg-fleet-retired"]}, [self_hosted], [self_hosted], [self_hosted], {}),
+        (
+            {"labels": ["d-sorg-fleet-fast-io", "d-sorg-fleet-merge-group"]},
+            [fast_io, merge_group],
+            [fast_io, merge_group],
+            [fast_io, merge_group],
+            {},
+        ),
+    ]
+
+
+def test_every_classify_job_branch_is_reachable() -> None:
+    """A ``return`` in ``classify_job`` that no input can execute is dead code (#5284)."""
+    code = diag.classify_job.__code__
+    executed: set[int] = set()
+
+    def _tracer(frame: Any, event: str, _arg: Any) -> Any:
+        if frame.f_code is not code:
+            return None
+        if event == "line":
+            executed.add(frame.f_lineno)
+        return _tracer
+
+    previous = sys.gettrace()
+    sys.settrace(_tracer)
+    try:
+        for job, registered, online, idle, access in _classify_branch_table():
+            diag.classify_job(
+                {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j", **job},
+                registered=registered,
+                online=online,
+                idle=idle,
+                access=access,
+            )
+    finally:
+        sys.settrace(previous)
+
+    source_lines, first = inspect.getsourcelines(diag.classify_job)
+    returns = {
+        first + offset: line.strip()
+        for offset, line in enumerate(source_lines)
+        if line.strip().startswith("return ClassifiedJob")
+    }
+    assert len(returns) >= 10, f"expected the full branch table, saw {sorted(returns.values())}"
+    assert {line: text for line, text in returns.items() if line not in executed} == {}
+
 
 
 
