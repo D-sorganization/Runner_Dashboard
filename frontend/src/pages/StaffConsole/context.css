@@ -452,16 +452,6 @@
   box-shadow: none;
   overscroll-behavior: contain;
 }
-.staff-console .staff-console__context-close {
-  display: inline-flex;
-  min-width: 44px;
-  min-height: 44px;
-  border: 1px solid var(--rule);
-  border-radius: 4px;
-  background: transparent;
-  color: var(--ink);
-  margin: 6px 12px 0 auto;
-}
 .staff-console__context .staff-context-pane,
 .staff-mobile__drawer .staff-context-pane {
   width: 100%;

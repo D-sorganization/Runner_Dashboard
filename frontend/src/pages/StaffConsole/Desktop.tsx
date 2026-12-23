@@ -36,9 +36,9 @@ export interface StaffConsoleDesktopProps {
   onThreadSelected?: (threadId: string, role: string) => void;
 }
 
-/** True when the console is below the three-column width (see desktop.css). */
 const CONTEXT_OVERLAY = "(max-width: 1280px)";
 
+/** True when the console is below the three-column width (see desktop.css). */
 function isMediumWindow(): boolean {
   return (
     typeof window !== "undefined" &&

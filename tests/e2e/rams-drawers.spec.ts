@@ -85,6 +85,11 @@ for (const width of [390, 1180, 1280, 1440]) {
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
       await expect(trigger).toBeFocused();
+      // Exercise the shortcut after dismissal on shells with the collapsible rail.
+      if (!phone && width <= 1280 && await page.getByRole("button", { name: "Collapse sidebar" }).isVisible()) {
+        await page.keyboard.press("[");
+        await expect(page.getByRole("button", { name: "Expand sidebar" })).toBeFocused();
+      }
     });
   }
 }
