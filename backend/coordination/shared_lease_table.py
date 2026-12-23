@@ -9,6 +9,7 @@ skewed clocks) get deterministic behavior.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import time
 from pathlib import Path
@@ -44,8 +45,31 @@ class SharedLeaseTable:
     def _resolve_now(now: float | None) -> float:
         return time.time() if now is None else float(now)
 
+    @staticmethod
+    def _resolve_ttl(ttl_seconds: float) -> float:
+        """Post: a finite, strictly positive lease length, else ``ValueError``.
+
+        A non-positive or non-finite TTL would write a row that is already stale,
+        so ``claim`` would report a win while ``holder`` reads ``None`` -- the
+        caller would believe it owns the lane and write into a dead lease.
+        """
+        if isinstance(ttl_seconds, bool):
+            raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+        try:
+            ttl = float(ttl_seconds)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}") from exc
+        if not math.isfinite(ttl) or ttl <= 0.0:
+            raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+        return ttl
+
     def claim(self, pr_key: str, holder: str, ttl_seconds: float, now: float | None = None) -> bool:
-        """Take the lease if free or expired; return True when this holder won."""
+        """Take the lease if free or expired; return True when this holder won.
+
+        Pre: ``ttl_seconds`` is a finite number greater than zero. The check runs
+        before the connection opens, so a refused claim writes no row.
+        """
+        ttl = self._resolve_ttl(ttl_seconds)
         moment = self._resolve_now(now)
         conn = self._connect()
         try:
@@ -65,7 +89,7 @@ class SharedLeaseTable:
                     holder = excluded.holder,
                     expires_at = excluded.expires_at
                 """,
-                (pr_key, holder, moment + float(ttl_seconds)),
+                (pr_key, holder, moment + ttl),
             )
             conn.commit()
             return True
