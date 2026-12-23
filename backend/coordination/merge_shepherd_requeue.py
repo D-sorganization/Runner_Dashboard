@@ -28,6 +28,10 @@ from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
+# Queue-removal reasons that end the queue episode instead of bouncing the PR
+# back into it. Defined here, next to the removal receipts, because the
+# shepherd's bounce counter imports it from this module.
+NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -526,9 +530,10 @@ class RemovalReceipt(NamedTuple):
     Pre: ``created_at`` is the removal's timeline stamp and ``reason`` is
     casefolded.
     Post: ``classification`` and ``signature`` are empty when the removal is not
-    after the head commit or carried no merge-group check evidence.
-    ``checks_truncated`` is true only for an unread check connection on a
-    removal of the live head.
+    after the head commit, is manual or not a bounce, or its merge-group checks
+    were read and none failed. An after-head bounce with no merge-group check
+    evidence is ``unknown`` with an empty signature. ``checks_truncated`` is
+    true only for an unread check connection on a removal of the live head.
     """
 
     created_at: str
@@ -539,6 +544,33 @@ class RemovalReceipt(NamedTuple):
     checks_truncated: bool = False
 
 
+def _merge_group_checks_present(event: Mapping[str, Any]) -> bool:
+    """True when the removal exposed at least one merge-group check run.
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
+    Post: a missing ``beforeCommit``, no suites, only non-merge-group suites,
+    or empty check-run lists are no evidence. Green merge-group checks are
+    evidence: they positively show that no check failed (#16080).
+    """
+    before = event.get("beforeCommit")
+    if not isinstance(before, Mapping):
+        return False
+    return any(_check_nodes(suite) for suite in _suite_nodes(before) if _suite_is_merge_group(suite))
+
+
+def _unclassified_removal_is_an_attempt(reason: str) -> bool:
+    """True when a removal with no check evidence still counts as an attempt.
+
+    Pre: ``reason`` is the casefolded reason of a removal after the head commit.
+    Post: a manual dequeue and a reason that ends the queue episode are not
+    attempts; the manual gate and the bounce counter already own them. A blank
+    reason is manual: REST reports ``null`` where GraphQL reports ``manual``
+    (#6012). Every other removal bounced this head with no evidence of why, so
+    it is unknown evidence and fails closed (#5271).
+    """
+    return bool(reason) and reason not in MANUAL_REASONS and reason not in NOT_A_BOUNCE
+
+
 def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -> tuple[RemovalReceipt, ...]:
     """Record one joined receipt per queue removal.
 
@@ -546,9 +578,10 @@ def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -
     shape; ``head_sha`` and ``head_at`` identify the live head.
     Post: removals are deduplicated by ``createdAt``, the join key
     :func:`attach_removal_checks` also uses. Only a removal after the head
-    commit can carry a classification or a truncation flag. The query window is
-    removal-only, and a blank reason is still a removal: REST reports
-    ``reason: null`` where GraphQL reports ``manual`` (#6012).
+    commit can carry a classification or a truncation flag; an after-head
+    bounce with no merge-group check evidence is ``unknown``, not absent. The
+    query window is removal-only, and a blank reason is still a removal: REST
+    reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
     """
     receipts: list[RemovalReceipt] = []
     seen: set[str] = set()
@@ -560,13 +593,17 @@ def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -
             continue
         seen.add(created_at)
         after_head = bool(head_sha) and _after_head(created_at, head_at)
+        reason = _text(event.get("reason")).casefold()
         attempt = _attempt_from_removal(event) if after_head else None
         kind, signature = attempt or ("", "")
+        if after_head and not kind:
+            if _unclassified_removal_is_an_attempt(reason) and not _merge_group_checks_present(event):
+                kind = "unknown"
         before = event.get("beforeCommit")
         receipts.append(
             RemovalReceipt(
                 created_at=created_at,
-                reason=_text(event.get("reason")).casefold(),
+                reason=reason,
                 merge_group_oid=_text(before.get("oid")) if isinstance(before, Mapping) else "",
                 classification=kind,
                 signature=signature,
@@ -584,9 +621,12 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     ``beforeCommit.checkSuites`` on those events (the ``OPEN_PRS_QUERY`` shape).
     Post: ``removal_receipts`` holds one joined record per removal.
     ``merge_group_failures`` holds ``(head_sha, classification, signature)``
-    for removals after the head commit that carry classified merge-group checks.
+    for every removal after the head commit except a manual or non-bounce one:
+    a bounce with no merge-group check runs is ``unknown`` with an empty
+    signature, so it fails closed instead of disappearing, while a bounce whose
+    merge-group checks were read and passed stays unclassified and armable.
     The head is the pull request ``headRefOid``, not the merge-group commit.
-    A removal with no check runs does not become a failure. Comment records
+    Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
     for an exact owner or Barb login. ``queue_history_truncated`` is true when
     another timeline page can hide a removal newer than the head commit.

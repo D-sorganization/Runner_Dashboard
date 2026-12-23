@@ -18,11 +18,32 @@ LATER_1 = "2026-11-15T01:12:40Z"
 LATER_2 = "2026-11-15T01:46:33Z"
 
 
-def _ejection(at: str, reason: str = "failed_checks") -> dict[str, str]:
+def _ejection(at: str, reason: str = "failed_checks") -> dict[str, Any]:
     return {"createdAt": at, "reason": reason}
 
 
-def _node(number: int, ejections: list[dict[str, str]], *, head_at: str = HEAD_AT) -> dict[str, Any]:
+def _proven_ejection(at: str) -> dict[str, Any]:
+    """An ejection whose merge-group checks were read and all passed.
+
+    It is not ``unknown`` (#5271), so the bounce-limit gate is what decides it.
+    """
+    ejection = _ejection(at)
+    ejection["beforeCommit"] = {
+        "oid": "m" * 40,
+        "checkSuites": {
+            "nodes": [
+                {
+                    "conclusion": "SUCCESS",
+                    "workflowRun": {"event": "merge_group", "databaseId": 1},
+                    "checkRuns": {"nodes": [{"name": "queue check", "conclusion": "SUCCESS"}]},
+                }
+            ]
+        },
+    }
+    return ejection
+
+
+def _node(number: int, ejections: list[dict[str, Any]], *, head_at: str = HEAD_AT) -> dict[str, Any]:
     node = _open_pr_node(number)
     node["commits"]["nodes"][0]["commit"]["committedDate"] = head_at
     node["timelineItems"] = {"nodes": ejections}
@@ -83,14 +104,14 @@ def test_the_candidate_carries_the_bounce_count() -> None:
 
 
 def test_a_pr_at_the_bounce_limit_is_not_armed_again() -> None:
-    bounced = _node(100, [_ejection(LATER_1)] * BOUNCE_LIMIT)
+    bounced = _node(100, [_proven_ejection(LATER_1)] * BOUNCE_LIMIT)
     actions, skips = _plan([bounced], [_review_pass(100, "sha100")])
     assert actions == []
     assert {"repo": REPO, "pr": 100, "reason": "bounce_limit"} in skips
 
 
 def test_a_pr_below_the_bounce_limit_is_still_armed() -> None:
-    once = _node(101, [_ejection(LATER_1)] * (BOUNCE_LIMIT - 1))
+    once = _node(101, [_proven_ejection(LATER_1)] * (BOUNCE_LIMIT - 1))
     actions, _ = _plan([once], [_review_pass(101, "sha101")])
     assert [action.pr_number for action in actions] == [101]
 

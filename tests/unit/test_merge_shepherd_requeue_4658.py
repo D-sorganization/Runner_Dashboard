@@ -189,8 +189,8 @@ def test_ud_15555_replay_suppresses_requeue_and_still_arms_the_clean_control() -
     assert disarmed[FAILING_PR] in {"deterministic_merge_group", "manual_dequeue"}
 
 
-def test_ci_failures_without_check_evidence_do_not_disarm() -> None:
-    """Two CI_FAILURE removals are not deterministic until the query returns check runs."""
+def test_ci_failures_without_check_evidence_fail_closed_as_unknown() -> None:
+    """#5271: a CI_FAILURE bounce with no merge-group checks is unknown, never retried."""
     node = _with_head(_open_pr_node(72, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     node["timelineItems"] = {
@@ -200,7 +200,7 @@ def test_ci_failures_without_check_evidence_do_not_disarm() -> None:
         ]
     }
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["unknown_merge_group"]
 
 
 def test_production_query_shape_suppresses_repeated_deterministic_checks() -> None:
@@ -226,6 +226,10 @@ def test_production_query_shape_suppresses_repeated_deterministic_checks() -> No
 
 
 def test_pull_request_checks_on_the_queue_commit_are_not_merge_group_evidence() -> None:
+    """A removal whose suites are all pull_request-triggered carries no merge-group evidence.
+
+    So its bounce is unknown, not an all-green retry (#5271).
+    """
     node = _with_head(_open_pr_node(74, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     checks = [_check("unit tests")]
@@ -236,7 +240,7 @@ def test_pull_request_checks_on_the_queue_commit_are_not_merge_group_evidence() 
         ]
     }
     _, disarms = _plan([node])
-    assert disarms == []
+    assert [action.detail for action in disarms] == ["unknown_merge_group"]
 
 
 def test_a_second_transient_merge_group_removal_is_capped() -> None:
@@ -285,12 +289,18 @@ def test_repeated_deterministic_failures_block_a_fresh_arm() -> None:
 
 
 def test_repeated_transient_infrastructure_ejections_are_capped() -> None:
+    """The transient retry budget spans timeline removals and merge-group runs.
+
+    The removals carry the transient evidence; a bare CI_TIMEOUT is unknown and
+    fails closed before the cap (#5271).
+    """
     node = _with_head(_open_pr_node(70, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
+    checks = [_check("queue entry", "CANCELLED", summary="runner offline; lost communication with the server")]
     node["timelineItems"] = {
         "nodes": [
-            _removal("2026-11-24T22:05:00Z", "CI_TIMEOUT"),
-            _removal("2026-11-24T22:40:00Z", "CI_TIMEOUT"),
+            _removal_with_checks("2026-11-24T22:05:00Z", "CI_TIMEOUT", checks, run_id=1),
+            _removal_with_checks("2026-11-24T22:40:00Z", "CI_TIMEOUT", checks, run_id=2),
         ]
     }
     node["mergeGroupRuns"] = [

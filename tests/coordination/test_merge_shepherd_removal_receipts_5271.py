@@ -97,7 +97,9 @@ def test_one_joined_receipt_per_queue_removal() -> None:
     ]
     assert [receipt.reason for receipt in receipts] == ["manual", "ci_failure", "ci_failure"]
     # The pre-head removal is recorded, but it can never be this head's attempt.
-    assert [receipt.classification for receipt in receipts] == ["", "deterministic", ""]
+    # The third removal bounced the head with no merge-group checks, so it is
+    # unknown evidence rather than absent (#5271).
+    assert [receipt.classification for receipt in receipts] == ["", "deterministic", "unknown"]
     assert receipts[1].merge_group_oid == MERGE_GROUP_OID
     assert receipts[1].signature == "stale generated typescript"
     assert receipts[2].merge_group_oid == MERGE_GROUP_OID
@@ -136,6 +138,47 @@ def test_a_merge_group_run_without_a_classification_is_unknown() -> None:
     )
     assert evidence_from_node(node)["merge_group_failures"] == ((HEAD, "", ""),)
     assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"
+
+
+@pytest.mark.parametrize("with_commit", [True, False])
+def test_a_removal_without_check_evidence_fails_closed_as_unknown(with_commit: bool) -> None:
+    """#5271: an after-head bounce with no merge-group checks is unknown, not no evidence.
+
+    Neither shape may authorize a retry: an empty check-suite connection and a
+    removal with no merge-group commit at all both leave the cause unproven.
+    """
+    node = _node([_removal("2026-12-22T10:05:00Z", with_commit=with_commit)])
+    assert evidence_from_node(node)["merge_group_failures"] == ((HEAD, "unknown", ""),)
+    assert _suppress(node) == "unknown_merge_group"
+
+
+def test_a_transient_removal_then_an_unclassified_one_fails_closed() -> None:
+    """#5271: a later removal with no evidence outranks the earlier transient retry."""
+    checks = [_check("queue entry", "CANCELLED", summary="runner offline; lost communication with the server")]
+    node = _node(
+        [
+            _removal("2026-12-22T10:05:00Z", checks),
+            _removal("2026-12-22T10:20:00Z"),
+        ]
+    )
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"
+
+
+def test_a_queue_cleared_removal_is_not_an_attempt() -> None:
+    """A reason that ends the queue episode does not spend the same-head retry."""
+    checks = [_check("queue entry", "CANCELLED", summary="runner offline; lost communication with the server")]
+    node = _node(
+        [
+            _removal("2026-12-22T10:05:00Z", checks),
+            _removal("2026-12-22T10:20:00Z", reason="queue_cleared", with_commit=False),
+        ]
+    )
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == ""
+
+
+def test_a_manual_removal_without_check_evidence_keeps_its_own_gate() -> None:
+    node = _node([_removal("2026-12-22T10:05:00Z", reason="MANUAL", with_commit=False)])
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "manual_dequeue"
 
 
 def test_second_same_head_transient_removal_is_capped() -> None:
