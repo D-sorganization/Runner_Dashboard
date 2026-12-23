@@ -3,6 +3,9 @@ import type { HourlyDelivery } from "./deliveryMetricsApi";
 import "./deliveryCharts.css";
 
 const stages = ["Active work", "Queue wait", "Automated run", "Rework loop", "Review wait", "Ready", "Release"];
+// Static names so the design-token coverage guard can resolve every var().
+const stageColors = ["var(--st-1)", "var(--st-2)", "var(--st-3)", "var(--st-4)", "var(--st-5)", "var(--st-6)", "var(--st-7)"];
+const seriesColors = ["var(--series-a)", "var(--series-b)", "var(--series-c)"];
 const hour = 3600000;
 type Value = number | null;
 const valid = (n?: Value): n is number => n != null && Number.isFinite(n) && n >= 0;
@@ -57,7 +60,7 @@ function Plot({ times, names, values, medians }: ChartProps) {
   const [index, select] = useState(times.length - 1);
   const [open, show] = useState(false);
   const id = useId();
-  const color = (k: number) => medians ? `var(--st-${k+1})` : `var(--series-${"abc"[k]})`;
+  const color = (k: number) => (medians ? stageColors[k] : seriesColors[k]) ?? "currentColor";
   const total = (row: Value[], n: number) => row.slice(0, n).reduce<number>((sum,v) => sum + (v ?? 0), 0);
   const peak = Math.max(1, ...values.map(row => total(row, names.length)), ...(medians ?? []).filter(valid));
   const x = (i: number) => 10 + 20 * i;
