@@ -258,14 +258,16 @@ def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str
 
     Accepts a bare JSON list or ``{"receipts": [...]}``. Missing,
     malformed, or wrongly-shaped files raise ``RdPromptCanaryRefusal``
-    so callers fail closed instead of guessing.
+    so callers fail closed instead of guessing. A crafted deeply
+    nested document exhausts the JSON parser's own recursion budget,
+    so that crash is converted into the same typed refusal.
     """
     if path is not None and not isinstance(path, os.PathLike):
         raise RdPromptCanaryRefusal(f"canary receipt path is not a path: {type(path).__name__}")
     target = RECORDED_CANARY_PATH if path is None else Path(path)
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
         raise RdPromptCanaryRefusal(f"canary receipt file unreadable: {target}") from exc
     receipts = raw.get("receipts") if isinstance(raw, Mapping) else raw
     if not isinstance(receipts, list) or not all(isinstance(item, Mapping) for item in receipts):
