@@ -364,6 +364,7 @@ def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
             agent=agent,
             session=body.session,
             reason=body.reason,
+            lease_token=body.lease_token,
             holder_principal=caller.label.removeprefix("principal:"),
         )
     )

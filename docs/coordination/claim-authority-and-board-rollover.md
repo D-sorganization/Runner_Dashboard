@@ -22,7 +22,9 @@ before they mirror to GitHub:
 mirror. `jobs.claim_job` uses the same compare-and-set, then `post_lease`.
 
 Release (`POST /api/coordination/claims/release` → `claims.release`) still
-clears the SQLite row after the mirror release. A job claim that posted the
+clears the SQLite row after the mirror release. When the caller sends the
+`lease_token` the claim returned, a token that is not current is refused with
+`StaleLeaseTokenError` (409) before the mirror is touched (#5301). A job claim that posted the
 mirror and then failed to store its fence or lease row still rolls both back
 (`jobs._undo_unrecorded_claim`). That path is local bookkeeping, not a mirror
 failure.

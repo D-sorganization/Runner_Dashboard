@@ -131,6 +131,23 @@ class ClaimHeldError(RuntimeError):
         }
 
 
+class StaleLeaseTokenError(RuntimeError):
+    """The release names a lease that is no longer current; the API maps this to 409 (#5301)."""
+
+    def to_detail(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "reason": "stale lease token",
+            "guidance": "The lease was released or replaced; do not retry. Claim the issue again for a new token.",
+        }
+
+
+def _require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int) -> None:
+    row = claim_state_mod.get_store().read(repo, issue)
+    if row is None or (row.agent, row.session, row.token) != (agent, session, token):
+        raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{issue}")
+
+
 def reset_locks() -> None:
     """Forget per-issue locks (tests)."""
     with _locks_guard:
@@ -504,7 +521,13 @@ def claim(
             fencing_token=fencing_token,
             extra={"intent": intent},
         )
-    return {"claimed": True, "previous": status, "lease": posted["result"], "warnings": posted["warnings"]}
+    return {
+        "claimed": True,
+        "previous": status,
+        "lease": posted["result"],
+        "lease_token": cas.token,
+        "warnings": posted["warnings"],
+    }
 
 
 def release(
@@ -516,7 +539,15 @@ def release(
     reason: str,
     holder_principal: str | None = None,
     fencing_token: str | None = None,
+    lease_token: int | None = None,
 ) -> dict[str, Any]:
+    """Release the GitHub mirror, then the SQLite row.
+
+    With ``lease_token`` (returned by :func:`claim`), a token that is not current raises
+    ``StaleLeaseTokenError`` before any GitHub write. Without it, agent+session alone decide.
+    """
+    if lease_token is not None:  # refuse early: classifying the outcome below reads GitHub
+        _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token)
     outcome_reason = classify_release_reason(repo, issue, agent_reason=reason)
     args = (
         "--repo",
@@ -531,8 +562,10 @@ def release(
         outcome_reason,
     )
     with _issue_lock(repo, issue):
+        if lease_token is not None:
+            _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token)
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
-        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session)
+        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
         kind: str = "expiry" if "expired" in reason.lower() else "release"
         record_job_claim_activity(
