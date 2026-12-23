@@ -941,3 +941,106 @@ def suppression_detail(
     if _truncated_comments_may_hide_hold(comments, comments_truncated=comments_truncated):
         return "incomplete_comment_history"
     return ""
+
+
+#: Newest receipts the store keeps; one sweep sees at most 20 removals per open PR.
+MAX_REMOVAL_RECEIPTS = 2_000
+
+
+def _merge_group_suites(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    before = event.get("beforeCommit")
+    return (
+        [suite for suite in _suite_nodes(before) if _explicit_merge_group(suite)] if isinstance(before, Mapping) else []
+    )
+
+
+def _removal_fault(reason: str, failed: Sequence[Mapping[str, Any]], *, complete: bool) -> str:
+    """Classify a removal without ever guessing "transient" (#5271).
+
+    Pre: ``failed`` are the failed checks of explicit merge-group suites, and
+    ``complete`` says every page of them was read.
+    Post: ``confirmed_transient`` needs complete evidence and infrastructure text,
+    with no defect text, on every failed check. A bare cancel or timeout, a blank
+    reason, or mixed evidence is ``unknown``. This is stricter than
+    :func:`_classify_check`, whose ``transient`` also means "unclassified".
+    """
+    if reason in MANUAL_REASONS:
+        return "operator_dequeue"
+    if any((_classify_check(check) or ("", ""))[0] == "deterministic" for check in failed):
+        return "deterministic"
+    if not reason or not complete or not failed:
+        return "unknown"
+    for check in failed:
+        blob = " ".join(_text(check.get(key)) for key in ("name", "title", "summary")).casefold()
+        if any(marker in blob for marker in _DETERMINISTIC_MARKERS):
+            return "unknown"
+        if not any(marker in blob for marker in _TRANSIENT_MARKERS):
+            return "unknown"
+    return "confirmed_transient"
+
+
+def removal_receipts(repo: str, node: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """One receipt per queue removal, joined to its actor, head and merge-group checks.
+
+    Pre: ``node`` is an enriched open-PR node carrying ``number``.
+    Post: receipts are oldest first and unique by ``receipt_id``. ``head_sha`` is
+    empty unless the removal provably postdates the current head commit. A receipt
+    is a record only: it never authorizes a retry.
+    """
+    number = int(node["number"])
+    commits = (node.get("commits") or {}).get("nodes") or []
+    last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
+    head_at = _text((last.get("commit") or {}).get("committedDate"))
+    receipts: list[dict[str, Any]] = []
+    for event in (node.get("timelineItems") or {}).get("nodes") or []:
+        removed_at = _text(event.get("createdAt")) if isinstance(event, Mapping) else ""
+        if not removed_at:
+            continue
+        before = event.get("beforeCommit")
+        suites = _merge_group_suites(event)
+        failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
+        complete = bool(suites) and not _removal_checks_truncated(event)
+        reason = _text(event.get("reason")).casefold()
+        run_ids = {(suite.get("workflowRun") or {}).get("databaseId") for suite in suites}
+        receipts.append(
+            {
+                "receipt_id": f"{repo}#{number}@{removed_at}",
+                "repo": repo,
+                "pr": number,
+                "removed_at": removed_at,
+                "reason": reason,
+                "actor": _text((event.get("actor") or {}).get("login")),
+                "head_sha": _text(node.get("headRefOid")) if head_at and _after_head(removed_at, head_at) else "",
+                "merge_group_sha": _text(before.get("oid")) if isinstance(before, Mapping) else "",
+                "workflow_run_ids": sorted(run_id for run_id in run_ids if isinstance(run_id, int)),
+                "failed_checks": [
+                    {
+                        "name": _text(check.get("name") or check.get("title")),
+                        "conclusion": _text(check.get("conclusion")).casefold(),
+                    }
+                    for check in failed
+                ],
+                "evidence_complete": complete,
+                "fault": _removal_fault(reason, failed, complete=complete),
+            }
+        )
+    return merge_removal_receipts((), receipts)
+
+
+def merge_removal_receipts(
+    stored: Sequence[Mapping[str, Any]], observed: Sequence[Mapping[str, Any]]
+) -> list[dict[str, Any]]:
+    """Fold ``observed`` into ``stored``, keeping one receipt per removal.
+
+    Pre: every row carries ``receipt_id`` and ``removed_at``.
+    Post: a stored receipt is replaced only when it was incomplete and the new read
+    is complete. The newest :data:`MAX_REMOVAL_RECEIPTS` remain, oldest first.
+    """
+    by_id: dict[str, dict[str, Any]] = {}
+    for row in (*stored, *observed):
+        key = str(row["receipt_id"])
+        prior = by_id.get(key)
+        if prior is None or (row.get("evidence_complete") and not prior.get("evidence_complete")):
+            by_id[key] = dict(row)
+    ordered = sorted(by_id.values(), key=lambda row: (str(row["removed_at"]), str(row["receipt_id"])))
+    return ordered[-MAX_REMOVAL_RECEIPTS:]
