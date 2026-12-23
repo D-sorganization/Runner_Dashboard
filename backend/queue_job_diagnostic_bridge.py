@@ -38,6 +38,7 @@ def jobs_for_classification(sampled_jobs: list[dict[str, Any]]) -> list[dict[str
                 "workflow": str(job.get("workflow") or ""),
                 "job": str(job.get("job") or "unknown"),
                 "labels": labels,
+                "job_detail_unavailable": bool(job.get("job_detail_unavailable")),
             }
         )
     return out
@@ -99,6 +100,9 @@ def assess_public_heavy_provisioning(
     if not isinstance(group_label, str) or not group_label:
         raise ValueError("public-heavy policy is missing a string group_label")
     online_with_label = 0
+    registered_with_label = 0
+    offline_with_label = 0
+    busy_with_label = 0
     for runner in runners:
         if not isinstance(runner, dict):
             raise TypeError(f"runner record must be a dict, got {type(runner).__name__}")
@@ -106,8 +110,15 @@ def assess_public_heavy_provisioning(
         if status is not None and not isinstance(status, str):
             raise TypeError("runner status must be a string")
         names = _validated_label_names(runner, kind="runner")
-        if status == "online" and group_label in names:
+        if group_label not in names:
+            continue
+        registered_with_label += 1
+        if status == "online":
             online_with_label += 1
+            if bool(runner.get("busy")):
+                busy_with_label += 1
+        elif status == "offline":
+            offline_with_label += 1
     demand = 0
     for job in jobs:
         if not isinstance(job, dict):
@@ -123,6 +134,9 @@ def assess_public_heavy_provisioning(
     return {
         "group_label": group_label,
         "online_runners_with_label": online_with_label,
+        "registered_runners_with_label": registered_with_label,
+        "offline_runners_with_label": offline_with_label,
+        "busy_runners_with_label": busy_with_label,
         "queued_jobs_requiring_label": demand,
         "provisioning_verdict": verdict,
         "meets_issue_criterion": online_with_label > 0,
@@ -147,6 +161,9 @@ def policy_provisioning_snapshot(
         "environment": policy.get("environment"),
         "workflow_jobs": jobs,
         "online_runners_with_label": assessment["online_runners_with_label"],
+        "registered_runners_with_label": assessment["registered_runners_with_label"],
+        "offline_runners_with_label": assessment["offline_runners_with_label"],
+        "busy_runners_with_label": assessment["busy_runners_with_label"],
         "queued_jobs_requiring_label": assessment["queued_jobs_requiring_label"],
         "provisioning_verdict": assessment["provisioning_verdict"],
         "meets_issue_criterion": assessment["meets_issue_criterion"],
@@ -204,6 +221,7 @@ def build_wait_reason_classification(
     runner_groups: dict[str, Any] | None,
     api_findings: list[str] | None = None,
     runner_inventory_error: str | None = None,
+    snapshot_complete: bool = True,
 ) -> dict[str, Any] | None:
     """Run shared ``analyze_snapshot`` on live samples (read-only).
 
@@ -226,6 +244,7 @@ def build_wait_reason_classification(
         runners=runner_records,
         runner_groups=groups_payload,
         api_findings=findings or None,
+        snapshot_complete=snapshot_complete,
     )
     slim = {
         "classification_counts": report.get("classification_counts"),
@@ -235,5 +254,7 @@ def build_wait_reason_classification(
         "runner_groups": report.get("runner_groups"),
         "f5_reserved_merge_group_label": report.get("f5_reserved_merge_group_label"),
         "api_findings": report.get("api_findings") or [],
+        "snapshot_complete": snapshot_complete,
+        "job_classifications": report.get("jobs") or [],
     }
     return slim

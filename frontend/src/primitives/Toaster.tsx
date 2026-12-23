@@ -3,11 +3,12 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import type { CSSProperties, ReactNode } from "react";
+import type { CSSProperties, ReactNode, RefObject } from "react";
 import { useBreakpoint } from "../hooks/useBreakpoint";
 
 /**
@@ -94,6 +95,44 @@ export function useToast(): ToastApi {
       /* no-op when provider is absent */
     },
   };
+}
+
+const DOCK_HEIGHT_VAR = "--toast-dock-height";
+const DOCK_GAP_PX = 8;
+
+/**
+ * Publishes the bottom strip that persistent toasts occupy as
+ * `--toast-dock-height`, so the desktop shell ends above it: a toast that stays
+ * until dismissed must not hide page content (#5296). Timed toasts still float.
+ */
+function useToastDock(docked: boolean): RefObject<HTMLDivElement> {
+  const regionRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const region = regionRef.current;
+    if (!docked || !region) return;
+    const root = document.documentElement;
+    const publish = () => {
+      const first = region.querySelector('[data-toast-persistent="true"]');
+      if (!first) return;
+      const height = window.innerHeight - first.getBoundingClientRect().top + DOCK_GAP_PX;
+      root.style.setProperty(DOCK_HEIGHT_VAR, `${Math.ceil(height)}px`);
+    };
+    publish();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(publish);
+    observer?.observe(region);
+    return () => {
+      observer?.disconnect();
+      root.style.removeProperty(DOCK_HEIGHT_VAR);
+    };
+  }, [docked]);
+  return regionRef;
+}
+
+const isPersistent = (toast: ToastRecord): boolean => toast.durationMs === 0;
+
+/** Persistent toasts last, so timed ones stack above the dock without resizing it. */
+function persistentLast(toasts: ToastRecord[]): ToastRecord[] {
+  return [...toasts.filter((t) => !isPersistent(t)), ...toasts.filter(isPersistent)];
 }
 
 interface ToasterProps {
@@ -217,13 +256,15 @@ export function Toaster({ children }: ToasterProps = {}) {
     };
   }, [api]);
 
-  const polite = toasts.filter((toast) => !toast.assertive);
-  const assertive = toasts.filter((toast) => toast.assertive);
+  const polite = persistentLast(toasts.filter((toast) => !toast.assertive));
+  const assertive = persistentLast(toasts.filter((toast) => toast.assertive));
+  const regionRef = useToastDock(!isMobileViewport && toasts.some(isPersistent));
 
   return (
     <ToastContext.Provider value={api}>
       {children}
       <div
+        ref={regionRef}
         className="toaster-region toaster-region-polite"
         data-touch-primitive="Toaster"
         style={isMobileViewport ? mobileToasterRegionStyle : toasterRegionStyle}
@@ -269,6 +310,7 @@ function ToastItem({ toast, onDismiss }: ToastItemProps) {
       className={`toaster-toast toaster-toast-${toast.variant}`}
       data-toast-id={toast.id}
       data-toast-variant={toast.variant}
+      data-toast-persistent={isPersistent(toast)}
       style={{
         ...toastItemStyle,
         borderLeftColor: palette.border,
@@ -314,7 +356,8 @@ function ToastItem({ toast, onDismiss }: ToastItemProps) {
 
 const toasterRegionStyle: CSSProperties = {
   position: "fixed",
-  bottom: "calc(var(--bottom-nav-height, 0px) + 16px)",
+  // The desktop shell has no bottom nav, and the region's empty live stack adds 8px.
+  bottom: 8,
   right: 16,
   left: "auto",
   maxWidth: 400,

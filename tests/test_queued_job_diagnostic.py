@@ -271,6 +271,7 @@ def _classify_branch_table() -> list[_BranchCase]:
         ({"labels": ["self-hosted"], "blocked_by_needs": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": ["self-hosted"], "blocked_by_concurrency": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": []}, [self_hosted], [self_hosted], [self_hosted], {}),
+        ({"labels": [], "job_detail_unavailable": True}, [self_hosted], [self_hosted], [self_hosted], {}),
         ({"labels": ["ubuntu-latest"]}, [self_hosted], [self_hosted], [self_hosted], {}),
         (
             {"labels": ["d-sorg-fleet-restricted"]},
@@ -316,6 +317,17 @@ def test_every_classify_job_branch_is_reachable() -> None:
                 online=online,
                 idle=idle,
                 access=access,
+            )
+        # Incomplete joins (#5272) must also be reachable: absence-based
+        # branches downgrade to ``unknown`` instead of claiming a reason.
+        for job, registered, online, idle, access in _classify_branch_table():
+            diag.classify_job(
+                {"repo": "Runner_Dashboard", "run_id": 1, "workflow": "ci", "job": "j", **job},
+                registered=registered,
+                online=online,
+                idle=idle,
+                access=access,
+                snapshot_complete=False,
             )
     finally:
         sys.settrace(previous)

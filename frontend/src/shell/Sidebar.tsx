@@ -193,12 +193,12 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
           gap: 10,
           width: "100%",
           textAlign: "left",
-          height: 32,
-          minHeight: queue ? 38 : 32,
+          height: "var(--rail-row-height, 32px)",
+          minHeight: queue ? "var(--rail-queue-height, 38px)" : "var(--rail-row-height, 32px)",
           boxSizing: "border-box",
           padding: railCollapsed ? 0 : "0 10px",
           justifyContent: railCollapsed ? "center" : "flex-start",
-          margin: "1px 0",
+          margin: "var(--rail-row-gap, 1px) 0",
           borderRadius: 0,
           border: "none",
           borderLeft: isActive
@@ -264,7 +264,9 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
           flex: "1 1 auto",
           overflowY: "auto",
           overflowX: "hidden",
-          padding: railCollapsed ? "16px 4px" : "22px 8px 16px",
+          padding: railCollapsed
+            ? "16px 4px"
+            : "var(--rail-padding, 22px) 8px var(--rail-padding, 16px)",
         }}
       >
         <div role="list">
@@ -276,7 +278,7 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
           const active = items.some(item => item.tabId === activeTabId);
           const isCollapsed = collapsedGroups.has(group.id) && (!active || closedHere === group.id);
           return (
-            <div key={group.id} style={{ marginBottom: 8 }}>
+            <div key={group.id} style={{ marginBottom: "var(--rail-group-gap, 8px)" }}>
                 <button
                   type="button"
                   aria-expanded={!isCollapsed}
