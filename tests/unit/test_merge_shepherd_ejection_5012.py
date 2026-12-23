@@ -23,6 +23,27 @@ def _removal(at: str, *, reason: str = "failed_checks", login: str = "github-mer
     return {"createdAt": at, "reason": reason, "actor": {"login": login}}
 
 
+def _proven_removal(at: str) -> dict[str, Any]:
+    """A bot removal whose merge-group checks were read and all passed.
+
+    It is not ``unknown`` (#5271), so the ejection stop is what decides it.
+    """
+    removal = _removal(at)
+    removal["beforeCommit"] = {
+        "oid": "m" * 40,
+        "checkSuites": {
+            "nodes": [
+                {
+                    "conclusion": "SUCCESS",
+                    "workflowRun": {"event": "merge_group", "databaseId": 1},
+                    "checkRuns": {"nodes": [{"name": "queue check", "conclusion": "SUCCESS"}]},
+                }
+            ]
+        },
+    }
+    return removal
+
+
 def _node(number: int, removals: list[dict[str, Any]], *, head_at: str = HEAD_AT) -> dict[str, Any]:
     node = _open_pr_node(number)
     node["commits"]["nodes"][0]["commit"]["committedDate"] = head_at
@@ -69,7 +90,7 @@ def test_an_ejection_of_an_older_head_is_not_the_stop() -> None:
 
 
 def test_a_bot_ejection_blocks_the_auto_arm_action() -> None:
-    actions, skips = _plan([_node(100, [_removal(LATER)])])
+    actions, skips = _plan([_node(100, [_proven_removal(LATER)])])
     assert actions == []
     assert {"repo": REPO, "pr": 100, "reason": STOP} in skips
 
@@ -84,9 +105,7 @@ def test_a_bot_ejection_of_an_older_head_still_arms() -> None:
     assert [action.pr_number for action in actions] == [102]
 
 
-def test_a_ledger_entry_for_this_head_blocks_the_auto_arm_action(
-    tmp_path: Path, monkeypatch
-) -> None:
+def test_a_ledger_entry_for_this_head_blocks_the_auto_arm_action(tmp_path: Path, monkeypatch) -> None:
     ledger = tmp_path / "arm-refusals.json"
     ledger.write_text(
         json.dumps(
@@ -115,7 +134,7 @@ def test_a_detected_bot_ejection_is_recorded_for_every_armer(tmp_path: Path, mon
     ledger = tmp_path / "arm-refusals.json"
     monkeypatch.setenv(ENV, str(ledger))
 
-    actions, _ = _plan([_node(104, [_removal(LATER)])])
+    actions, _ = _plan([_node(104, [_proven_removal(LATER)])])
     assert actions == []
     rows = _ledger_rows(ledger)
     assert len(rows) == 1

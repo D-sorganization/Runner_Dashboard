@@ -25,6 +25,7 @@ from coordination.merge_shepherd_holds import (
 )
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
 from coordination.merge_shepherd_requeue import (
+    NOT_A_BOUNCE,
     pass_supersedes_dequeue,
     release_clears_incident,
     suppression_detail,
@@ -43,8 +44,6 @@ MERGE_QUEUE_REPOS = frozenset({"runner_dashboard", "repository_management", "gas
 HOLD_LABELS = MERGE_SHEPHERD_HOLD_LABELS
 #: Merge-queue ejections of one head after which the shepherd stops arming it (#3932).
 BOUNCE_LIMIT = 2
-#: Ejection reasons that say nothing about the PR itself.
-NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
 #: Timeline reasons that mean a person pulled the PR out of the queue.
 _MANUAL_DEQUEUE_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
 #: Owner, or Barb writing through the fleet App (RM #2376). Other agents cannot lift a hold.
@@ -108,6 +107,11 @@ _UNARMED_HOLD_REASONS = {
     "owner_unarmed": IneligibleReason.OWNER_UNARMED,
     "incomplete_comment_history": IneligibleReason.INCOMPLETE_COMMENT_HISTORY,
     "incomplete_check_page": IneligibleReason.INCOMPLETE_CHECK_PAGE,
+    # #5271: an unknown queue fault and an exhausted same-head retry are not
+    # retry-suppressed by a person, so they carry the generic retry reason.
+    "unknown_merge_group": IneligibleReason.RETRY_SUPPRESSED,
+    "same_head_retry_cap": IneligibleReason.RETRY_SUPPRESSED,
+    "transient_retry_unqualified": IneligibleReason.RETRY_SUPPRESSED,
 }
 
 
@@ -626,6 +630,7 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         ),
         owner_release_at=candidate.owner_release_at,
         labels=candidate.labels,
+        required_checks_passing=candidate.checks_status.upper() == "SUCCESS",
     )
 
 

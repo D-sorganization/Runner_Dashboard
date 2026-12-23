@@ -133,7 +133,9 @@ def test_ud16080_guard_removals_outside_comment_window_do_not_spend_bounce_cap()
     assert count_queue_bounces(failed) == 2
     arms, skips = _plan(UD, failed)
     assert arms == []
-    assert skips[0]["reason"] == "bounce_limit"
+    # #5271: the two unproven failed_checks ejections are unknown evidence, which
+    # the planner names before the bounce cap.
+    assert skips[0]["reason"] == "retry_suppressed"
 
 
 def test_real_failed_check_is_not_laundered_by_a_nearby_guard_note() -> None:

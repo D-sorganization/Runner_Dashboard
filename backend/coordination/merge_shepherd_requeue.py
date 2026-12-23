@@ -2,8 +2,9 @@
 
 A merge_group failure leaves the PR's own checks green, so an armed PR is
 pushed back into the queue. Repeated unchanged deterministic failures, and a
-manual dequeue with no later retry authorization, stop that loop. Transient
-infrastructure failures do not. A manual dequeue that a newer independent
+manual dequeue with no later retry authorization, stop that loop. A confirmed
+transient fault gets one qualified same-head retry and an unknown fault gets
+none (#5271). A manual dequeue that a newer independent
 exact-head PASS postdates is stale and stops holding (#4831). A stale
 owner-unarmed note or historical manual dequeue also stops holding when it
 is not newer than the owner's approval, an owner unblock, or a
@@ -25,6 +26,9 @@ from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
 # A CI_FAILURE reason alone is not deterministic evidence: the production query
 # has to return the merge-group check runs on ``beforeCommit``.
 MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_removed"})
+# Removal reasons that end the queue episode instead of bouncing the PR back.
+NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
+_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -515,6 +519,36 @@ def attach_removal_checks(
     return copied
 
 
+def _checks_proven_green(suites: Sequence[Mapping[str, Any]]) -> bool:
+    """True when every check run of ``suites`` passed, at least one with ``success``."""
+    conclusions = [_text(check.get("conclusion")).casefold() for suite in suites for check in _check_nodes(suite)]
+    return "success" in conclusions and _PASSING_CONCLUSIONS.issuperset(conclusions)
+
+
+def _retry_attempt(event: Mapping[str, Any]) -> tuple[str, str] | None:
+    """The attempt one after-head removal spends from the same-head retry budget.
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
+    Post: :func:`_removal_fault` decides, so only ``confirmed_transient`` is
+    ``transient`` and a bare cancel, timeout, stale or startup failure is
+    ``unknown``. Operator, blank and queue-episode reasons stay on their own
+    gates. Fully read, all-passing merge-group checks are no attempt (#16080).
+    """
+    reason = _text(event.get("reason")).casefold()
+    attempt = _attempt_from_removal(event)
+    if attempt is not None and attempt[0] == "deterministic":
+        return attempt
+    if not reason or reason in MANUAL_REASONS | NOT_A_BOUNCE:
+        return None
+    suites = _merge_group_suites(event)
+    failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
+    complete = bool(suites) and not _removal_checks_truncated(event)
+    if complete and _checks_proven_green(suites):
+        return None
+    fault = _removal_fault(reason, failed, complete=complete)
+    return ("transient" if fault == "confirmed_transient" else "unknown", attempt[1] if attempt else "")
+
+
 def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     """Read requeue evidence from a production shepherd pull-request node.
 
@@ -522,9 +556,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     ``createdAt`` and ``reason``. Merge-group checks, when GitHub has them, are
     ``beforeCommit.checkSuites`` on those events (the ``OPEN_PRS_QUERY`` shape).
     Post: ``merge_group_failures`` holds ``(head_sha, classification, signature)``
-    for removals after the head commit that carry classified merge-group checks.
+    for the attempts :func:`_retry_attempt` finds after the head commit.
     The head is the pull request ``headRefOid``, not the merge-group commit.
-    A removal with no check runs does not become a failure. Comment records
+    Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
     for an exact owner or Barb login. ``queue_history_truncated`` is true when
     another timeline page can hide a removal newer than the head commit.
@@ -536,6 +570,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     removals: list[tuple[str, str]] = []
     failures: list[tuple[str, str, str]] = []
     checks_truncated = False
+    attempted: set[str] = set()
     for event in (node.get("timelineItems") or {}).get("nodes") or []:
         if not isinstance(event, Mapping):
             continue
@@ -548,8 +583,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
         if not head_sha or not _after_head(created_at, head_at):
             continue
         checks_truncated = checks_truncated or _removal_checks_truncated(event)
-        attempt = _attempt_from_removal(event)
-        if attempt is not None:
+        attempt = _retry_attempt(event)
+        if attempt is not None and created_at not in attempted:
+            attempted.add(created_at)
             failures.append((head_sha, attempt[0], attempt[1]))
     for run in node.get("mergeGroupRuns") or []:
         if not isinstance(run, Mapping):
@@ -902,6 +938,7 @@ def suppression_detail(
     superseding_pass_at: str = "",
     owner_release_at: str = "",
     labels: Sequence[str] = (),
+    required_checks_passing: bool = False,
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
@@ -910,14 +947,17 @@ def suppression_detail(
     ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
     empty when the head has none. ``owner_release_at`` is the latest owner approval,
     owner unblock, or ready-for-review stamp. ``labels`` are the PR's label names.
+    ``required_checks_passing`` is the live head's green-check verdict.
     Post: visible deterministic evidence wins. A later ``checkSuites`` page, or
     truncated check runs on a merge-group suite, then fails closed. Then a
-    truncated timeline, then a manual dequeue. A PASS, an owner release at least
+    truncated timeline, then an attempt on this head that is neither
+    deterministic nor transient, then a second attempt, then a manual dequeue. A PASS, an owner release at least
     as new as the dequeue, or an authorized retry supersedes that dequeue unless
     ``do-not-merge`` or ``needs-canonical-model`` is present. An owner-unarmed
     instruction, including one in the pull-request description, holds across a
     new head until a later authorized retry or an owner release that is at least
-    as new. Those same labels keep the instruction in force.
+    as new. Those same labels keep the instruction in force. The one transient
+    retry also needs green required checks, the exact-head PASS and no hold label.
     A truncated comment page fails closed when that instruction could be off-page.
     """
     force_hold = stale_hold_label_present(labels)
@@ -927,6 +967,12 @@ def suppression_detail(
         return "incomplete_check_page"
     if queue_history_truncated:
         return "incomplete_queue_history"
+    head = head_sha.casefold()
+    attempts = [kind for run_head, kind, _ in failures if head and run_head.casefold() == head]
+    if any(kind not in {"deterministic", "transient"} for kind in attempts):
+        return "unknown_merge_group"
+    if len(attempts) >= 2:
+        return "same_head_retry_cap"
     if _manual_dequeue_without_authorization(
         head_committed_at=head_committed_at,
         removals=removals,
@@ -938,6 +984,8 @@ def suppression_detail(
         return "manual_dequeue"
     if _owner_unarmed_active(comments, owner_release_at=owner_release_at, force_hold=force_hold):
         return "owner_unarmed"
+    if "transient" in attempts and (force_hold or not (required_checks_passing and superseding_pass_at)):
+        return "transient_retry_unqualified"
     if _truncated_comments_may_hide_hold(comments, comments_truncated=comments_truncated):
         return "incomplete_comment_history"
     return ""

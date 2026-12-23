@@ -204,9 +204,10 @@ def test_two_failed_checks_still_hit_the_bounce_cap() -> None:
     """Required-check ejections still count; a hygiene note does not add one.
 
     RD#5032 makes the guard's own removal an unresolved manual dequeue instead of
-    exempting it, and the specific admission veto is reported ahead of the bounce
-    cap. The PR is still refused, which is what this test guarantees; only the
-    reason names the newest still-open block.
+    exempting it, and #5271 makes the unproven ``failed_checks`` ejections unknown,
+    which is reported ahead of both the bounce cap and the manual dequeue. The PR
+    is still refused, which is what this test guarantees; only the reason names
+    the newest still-open block.
     """
     node = _node(
         16080,
@@ -222,7 +223,7 @@ def test_two_failed_checks_still_hit_the_bounce_cap() -> None:
     )
     arms, skips = _plan(UD, node)
     assert arms == []
-    assert {"repo": UD, "pr": 16080, "reason": "manual_dequeue"} in skips
+    assert {"repo": UD, "pr": 16080, "reason": "retry_suppressed"} in skips
 
 
 def test_guard_arms_when_the_later_removal_is_its_own_hygiene_note() -> None:
