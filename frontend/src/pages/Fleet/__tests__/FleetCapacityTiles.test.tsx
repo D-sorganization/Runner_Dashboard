@@ -374,6 +374,8 @@ describe("FleetCapacityTiles component", () => {
 
     // Tapping the reading opens its detail, and it survives a blur (pinned).
     const gpuValue = screen.getByText("RTX 5070 · 42%");
+    expect(screen.getByRole("button", { name: /GPU details.*42%/ })).toBe(gpuValue);
+    expect(screen.getByRole("button", { name: /CLI sessions details/ })).toBeInTheDocument();
     fireEvent.click(gpuValue);
     fireEvent.blur(gpuValue);
     expect(screen.getByRole("tooltip")).toHaveTextContent(/NVIDIA GeForce RTX 5070 Laptop GPU/);

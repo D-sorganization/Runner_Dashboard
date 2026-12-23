@@ -2,7 +2,7 @@
 
 These captures use the same synthetic healthy sample and fixed clock in both themes.
 The desktop footer mask hides the address. This is a local integration preview with
-main at `3390aecf9`, WP-2b at `b3d832795` and WP-3 at `180bb6438`.
+main at `fc0cb66ab` and the WP-3 startup changes at `01d17ab49`.
 The only difference between each pair is the Overview pilot.
 
 | Width | Warm Stone                                                      | Graphite                                                              |
@@ -25,7 +25,7 @@ to check the grid, typography, keyboard-accessible link, stale state and geometr
 ## No completed runs
 
 With two queued runs and no completions, the rate is unavailable. If every completed run failed, the rate is 0% and carries an alert.
-These comparisons use main at `094a69fef`, WP-2b at `a337ddd0c` and WP-3 at `3b5d563d5` in an isolated preview.
+Both sides use the same preview as above. The before view uses the pilot header from `1b231b8ef` to reproduce the rate bug.
 
 - Stone, 1280 px · [Before](empty-1280-stone-before.png) · [After](empty-1280-stone-after.png)
 - Graphite, 1440 px · [Before](empty-1440-graphite-before.png) · [After](empty-1440-graphite-after.png)

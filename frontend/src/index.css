@@ -1828,27 +1828,13 @@ table, .tabular {
   margin-bottom: 4px;
 }
 .stat-value {
+  color: var(--ink, var(--text-primary));
   font-size: var(--font-headline);
   font-family: var(--font-display-family);
   font-weight: 700;
   line-height: 1.15;
   letter-spacing: -0.01em;
   font-variant-numeric: tabular-nums;
-}
-.stat-value--accent-blue {
-  color: var(--accent-blue);
-}
-.stat-value--accent-green {
-  color: var(--accent-green);
-}
-.stat-value--accent-orange {
-  color: var(--accent-orange);
-}
-.stat-value--accent-red {
-  color: var(--accent-red);
-}
-.stat-value--accent-yellow {
-  color: var(--accent-yellow);
 }
 .stat-sub {
   font-size: 12px;
@@ -2690,6 +2676,13 @@ table, .tabular {
   background: rgba(88, 166, 255, 0.08);
 }
 .sort-heading {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-transform: inherit;
+  cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -4251,6 +4244,7 @@ th.sortable.active .sort-indicator {
   background: var(--plate);
   color: var(--ink);
 }
+.triage-card select:focus-visible,
 .triage-secondary:focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
@@ -6295,4 +6289,47 @@ body:has(.mobile-shell__drawer-overlay),
   .demo-header { flex-direction: column; }
   .demo-metrics { grid-template-columns: 1fr; gap: 10px; }
   .demo-columns { grid-template-columns: 1fr; }
+}
+
+.mobile-signals {
+  color: var(--ink, var(--text-primary));
+  font-size: 13px;
+  line-height: 1.5;
+}
+.mobile-signals [role="status"] {
+  border-block: 1px solid var(--rule, var(--border));
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 8px;
+  padding: 6px 0;
+}
+.mobile-signals span {
+  padding: 2px 6px;
+}
+.signal-pending {
+  background: var(--plate, var(--bg-tertiary));
+  border-radius: 4px;
+}
+.mobile-signals [data-state]::before {
+  content: "";
+  display: inline-block;
+  margin-right: 6px;
+  width: 8px;
+  height: 8px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+}
+.mobile-signals [data-state="attention"]::before {
+  background: currentColor;
+}
+.mobile-signals [data-state="paused"]::before {
+  border-radius: 0;
+  border-block: 0;
+  width: 6px;
+}
+.signal-age, .mobile-signals [data-state="stale"], .mobile-signals [data-state="attention"] {
+  color: var(--acc-text, var(--accent-yellow));
+}
+.signal-age {
+  min-height: 1.5em;
 }

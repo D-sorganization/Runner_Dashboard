@@ -228,31 +228,16 @@ export function DeploymentTab({
         <Stat
           label="Rollout"
           value={rollout.status || "unknown"}
-          color={
-            rollout.status === "stable"
-              ? "var(--accent-green)"
-              : rollout.status === "blocked"
-                ? "var(--accent-red)"
-                : rollout.status === "degraded"
-                  ? "var(--accent-yellow)"
-                  : "inherit"
-          }
           sub={rollout.summary || "Deployment state across the fleet"}
         />
         <Stat
           label="Attention"
           value={attentionCount}
-          color={attentionCount > 0 ? "var(--accent-yellow)" : "inherit"}
           sub="offline, drifting, dirty, or unknown machines"
         />
         <Stat
           label="Online"
           value={onlineCount + "/" + totalCount}
-          color={
-            totalCount > 0 && onlineCount === totalCount
-              ? "var(--accent-green)"
-              : "var(--accent-yellow)"
-          }
           sub="machines reporting dashboard telemetry"
         />
         <Stat

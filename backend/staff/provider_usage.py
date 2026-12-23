@@ -99,7 +99,7 @@ def _fleet_limits(fleet: Mapping[str, Any], now: datetime) -> dict[str, dict[str
         if held is None:
             limits[row_id] = _relayed(used, iso)
         elif used is not None and (held["used_percent"] is None or used > held["used_percent"]):
-            limits[row_id] = _relayed(used, held["resets_at"] or iso)
+            limits[row_id] = _relayed(used, iso or held["resets_at"])
         elif held["resets_at"] is None and iso is not None:
             held["resets_at"] = held["reset_label"] = iso
     return limits
