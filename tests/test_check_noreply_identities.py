@@ -31,6 +31,8 @@ UNNUMBERED_GEMINI = "d-sorggeminiagent[bot]@users.noreply.github.com"
 UNKNOWN_EMAIL = "106227221+derHoizer@users.noreply.github.com"
 MISMATCHED_CLAUDE = "289268526+d-sorgclaudeagent[bot]@users.noreply.github.com"
 PUBLISHED_UNREWRITABLE = "ffa9dd720bc8e9508fb54f3177fe65fdbc5babd9"  # pragma: allowlist secret
+# PR #5265 head a61dc46 used unnumbered d-sorgclaudeagent[bot] noreply; branch rules reject force-push.
+PUBLISHED_UNREWRITABLE_5265 = "a61dc46254cbf8d49d625de6d2be21914741e932"  # pragma: allowlist secret
 
 
 def test_allowlisted_numbered_noreply_passes() -> None:
@@ -226,7 +228,7 @@ def test_allowlisted_commit_range_passes(tmp_path: Path) -> None:
 
 def test_published_unrewriteable_commit_is_the_4900_merge() -> None:
     """Branch rules reject force-push, so this published SHA cannot be rewritten."""
-    assert noreply_identities.UNREWRITABLE_COMMITS == frozenset({PUBLISHED_UNREWRITABLE})
+    assert noreply_identities.UNREWRITABLE_COMMITS == frozenset({PUBLISHED_UNREWRITABLE, PUBLISHED_UNREWRITABLE_5265})
 
 
 def test_unrewriteable_sha_skips_only_that_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

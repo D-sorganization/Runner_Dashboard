@@ -37,6 +37,7 @@ CO_AUTHORED_BY = re.compile(
 UNREWRITABLE_COMMITS = frozenset(
     {
         "ffa9dd720bc8e9508fb54f3177fe65fdbc5babd9",  # pragma: allowlist secret
+        "a61dc46254cbf8d49d625de6d2be21914741e932",  # pragma: allowlist secret
     }
 )
 
