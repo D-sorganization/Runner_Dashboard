@@ -3,8 +3,9 @@ import { SkeletonCard, SkeletonLine } from "../../primitives/Skeleton";
 import { PullToRefresh } from "../../primitives/PullToRefresh";
 import { useHaptic } from "../../hooks/useHaptic";
 import { useVisibilityInterval } from "../../hooks/useVisibilityInterval";
-import { machineTelemetry } from "../../lib/fleetTelemetry";
+import { extractHostCapacity } from "./fleetCapacity";
 import { KpiHeader } from "./KpiHeader";
+import { MobileSignals } from "./MobileSignals";
 import { FleetCapacityTiles } from "./FleetCapacityTiles";
 import type { CliInventorySummary } from "./fleetCapacity";
 import { RunnerCard } from "./RunnerCard";
@@ -14,9 +15,9 @@ import type { MachineNode } from "./FleetMachinesSection";
 interface FleetNode {
   status?: string;
   hostname?: string;
-  cpu_percent?: number;
-  memory_percent?: number;
-  uptime_seconds?: number;
+  cpu_percent: number | null;
+  memory_percent: number | null;
+  uptime_seconds: number | null;
   current_job?: string | null;
 }
 
@@ -24,7 +25,7 @@ type FilterStatus = "all" | "online" | "busy" | "offline";
 
 /** The subset of a `/api/fleet/nodes` entry this view reads. */
 interface FleetNodesEntry {
-  name?: string;
+  name: string;
   online?: boolean;
   last_seen?: string;
   system?: { hostname?: string; uptime_seconds?: number };
@@ -39,13 +40,15 @@ function cardStatus(node: FleetNode): "online" | "busy" | "offline" {
 
 /** Map one `/api/fleet/nodes` entry onto the card's flat view model. */
 function toFleetNode(node: FleetNodesEntry): FleetNode {
-  const telemetry = machineTelemetry(node);
+  const tile = extractHostCapacity(node, [], null);
+  const uptime = node.system?.uptime_seconds;
   return {
-    status: node.online ? "online" : "offline",
+    status: node.online && tile.online ? "online" : "offline",
     hostname: node.system?.hostname || node.name,
-    cpu_percent: telemetry.cpu,
-    memory_percent: telemetry.memory,
-    uptime_seconds: node.system?.uptime_seconds ?? 0,
+    cpu_percent: tile.cpuPercent,
+    memory_percent: tile.memoryPercent,
+    uptime_seconds: tile.online && !tile.stale && uptime != null && Number.isFinite(uptime) && uptime >= 0
+      ? uptime : null,
     current_job: null,
   };
 }
@@ -176,6 +179,7 @@ export function FleetMobile() {
         style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "12px", maxWidth: "100%", minWidth: 0 }}
       >
         <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+        <MobileSignals nodes={rawNodes} />
         <div
           className="status-pills"
           role="group"
@@ -220,13 +224,13 @@ export function FleetMobile() {
                       return (
                         <div key={name} style={{ flex: "1 1 calc(50% - 4px)", minWidth: "140px" }}>
                           <RunnerCard
-                            cpuPercent={node.cpu_percent ?? 0}
+                            cpuPercent={node.cpu_percent}
                             currentJob={node.current_job}
                             machine={node.hostname || name}
                             name={name}
-                            ramPercent={node.memory_percent ?? 0}
+                            ramPercent={node.memory_percent}
                             status={status}
-                            uptimeSeconds={node.uptime_seconds ?? 0}
+                            uptimeSeconds={node.uptime_seconds}
                           />
                         </div>
                       );
@@ -239,13 +243,13 @@ export function FleetMobile() {
                 return (
                   <RunnerCard
                     key={name}
-                    cpuPercent={node.cpu_percent ?? 0}
+                    cpuPercent={node.cpu_percent}
                     currentJob={node.current_job}
                     machine={node.hostname || name}
                     name={name}
-                    ramPercent={node.memory_percent ?? 0}
+                    ramPercent={node.memory_percent}
                     status={status}
-                    uptimeSeconds={node.uptime_seconds ?? 0}
+                    uptimeSeconds={node.uptime_seconds}
                   />
                 );
               })}

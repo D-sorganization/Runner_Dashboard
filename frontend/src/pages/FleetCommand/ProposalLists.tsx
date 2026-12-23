@@ -68,7 +68,7 @@ export function OpenProposalsSection({
             <tbody>
               {proposals.map((p) => (
                 <tr key={p.number}>
-                  <td>
+                  <td data-field="#">
                     <a
                       href={p.html_url || "#"}
                       target="_blank"
@@ -78,7 +78,7 @@ export function OpenProposalsSection({
                       #{p.number}
                     </a>
                   </td>
-                  <td>
+                  <td data-field="Title">
                     <strong>{p.title}</strong>
                     {p.lean ? (
                       <div className="staff-muted" style={{ fontSize: 12 }}>
@@ -86,17 +86,17 @@ export function OpenProposalsSection({
                       </div>
                     ) : null}
                   </td>
-                  <td>
+                  <td data-field="Repos">
                     {(p.target_repos || []).map((r) => (
                       <Badge key={r} tone="neutral" size="sm">
                         {r}
                       </Badge>
                     ))}
                   </td>
-                  <td>
+                  <td data-field="Source">
                     <span className="staff-muted">{p.source}</span>
                   </td>
-                  <td>
+                  <td data-field="Urgency">
                     <Badge
                       tone={
                         p.urgency === "critical" || p.urgency === "high"
@@ -156,7 +156,7 @@ export function DecidedProposalsSection({
             <tbody>
               {proposals.map((p) => (
                 <tr key={p.number}>
-                  <td>
+                  <td data-field="#">
                     <a
                       href={p.html_url || "#"}
                       target="_blank"
@@ -166,16 +166,16 @@ export function DecidedProposalsSection({
                       #{p.number}
                     </a>
                   </td>
-                  <td>
+                  <td data-field="Title">
                     <strong>{p.title}</strong>
                     <div className="staff-muted" style={{ fontSize: 12 }}>
                       {(p.target_repos || []).join(", ")}
                     </div>
                   </td>
-                  <td>
+                  <td data-field="Outcome">
                     <OutcomeBadge decision={p.decision} />
                   </td>
-                  <td>
+                  <td data-field="Meeting Decision">
                     {p.meeting_date ? (
                       p.consensus_url ? (
                         <a

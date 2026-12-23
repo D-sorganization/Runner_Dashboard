@@ -93,7 +93,7 @@ function nodesPayload(fleet: Record<string, (typeof MOCK_FLEET)[string]>) {
     nodes: Object.entries(fleet).map(([name, n]) => ({
       name,
       online: n.status !== "offline",
-      last_seen: "2026-09-28T00:00:00Z",
+      last_seen: new Date().toISOString(),
       system: {
         hostname: n.hostname,
         uptime_seconds: n.uptime_seconds,
@@ -125,6 +125,26 @@ function makeFetch(
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+it("keeps unknown and stale readings distinct from measured zeros", async () => {
+  const system = { cpu: { percent_1m_avg: 0, percent: 80 }, memory: { total_gb: 8, available_gb: 4 }, uptime_seconds: 0 };
+  globalThis.fetch = makeFetch({ nodes: [
+    { name: "Sample", online: true, system },
+    { name: "Missing", online: true, system: {} },
+    { name: "Old", online: true, last_seen: "2001-01-01T00:00:00Z", system },
+  ] });
+  render(<FleetMobile />);
+  const sample = await screen.findByRole("article", { name: /Runner Sample/ });
+  expect(sample).toHaveTextContent("0s");
+  expect(sample.querySelector('[aria-label="CPU: 0%"]')).toBeTruthy();
+  expect(sample.querySelector('[aria-label="RAM: 50%"]')).toBeTruthy();
+  for (const name of [/Runner Missing/, /Runner Old/]) {
+    const card = screen.getByRole("article", { name });
+    expect(card).toHaveTextContent("CPU unknown");
+    expect(card).toHaveTextContent("RAM unknown");
+    expect(card).toHaveTextContent("Uptime unknown");
+  }
+});
 
 describe("FleetMobile", () => {
   it("renders without throwing (smoke test)", () => {
@@ -283,5 +303,23 @@ describe("FleetMobile", () => {
     await waitFor(() => {
       expect(document.body.textContent).toMatch(/error|failed|network error/i);
     });
+  });
+});
+
+describe("Mobile fleet signals", () => {
+  it("reports missing counts and keeps the last sample age out of the live region", async () => {
+    const timestamp = new Date(Date.now() - 840_000).toISOString();
+    const nodes = [{ name: "Sample", online: true, system: { timestamp, cpu: { percent: 95 } } }];
+    globalThis.fetch = vi.fn(async (url) => String(url).startsWith("/api/fleet/nodes")
+      ? new Response(JSON.stringify({ nodes }))
+      : new Response(null, { status: 503 }));
+    render(<FleetMobile />);
+    const status = await screen.findByRole("status", { name: "Fleet signals" });
+    await waitFor(() => expect(status).toHaveTextContent("Pending unknown"));
+    expect(status).toHaveTextContent("Paused unknown");
+    expect(status).toHaveTextContent("Stale 1");
+    expect(status).toHaveTextContent("Attention 0");
+    expect(status).not.toHaveTextContent("14m");
+    expect(screen.getByText(/last sample 14m ago/)).toBeVisible();
   });
 });

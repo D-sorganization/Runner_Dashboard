@@ -85,8 +85,11 @@ describe("TabErrorBoundary", () => {
     );
     expect(screen.getByRole("alert")).toBeTruthy();
 
+    const retry = screen.getByRole("button", { name: /reload tab/i });
+    expect(retry.style.background).toContain("--accent-control-bg");
+    expect(retry.style.color).toContain("--accent-control-fg");
     shouldThrow = false;
-    fireEvent.click(screen.getByRole("button", { name: /reload tab/i }));
+    fireEvent.click(retry);
     rerender(
       <TabErrorBoundary tabName="Queue">
         <ToggleBomb />

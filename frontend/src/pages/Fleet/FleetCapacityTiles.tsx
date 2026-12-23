@@ -1,5 +1,6 @@
 import React, { useMemo } from "react";
 import { Badge } from "../../primitives/Badge";
+import "./phone.css";
 import { Tooltip } from "../../primitives/Tooltip";
 import {
   extractHostCapacity,
@@ -80,9 +81,9 @@ function MetricBarRow({
           // #5246: a native title is hover-only, so touch users never saw the
           // GPU detail. Tooltip pins on tap and keeps the same text visible.
           <Tooltip content={hint} pinOnTap align="end">
-            <span tabIndex={0} style={{ ...valueStyle, cursor: "help", textDecoration: "underline dotted", textUnderlineOffset: 2 }}>
+            <button type="button" className="capacity-detail" aria-label={`${label} details, ${valueText}`} style={valueStyle}>
               {valueText}
-            </span>
+            </button>
           </Tooltip>
         ) : (
           <span style={valueStyle}>{valueText}</span>
@@ -241,11 +242,13 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
             {runnerText}
           </strong>
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
           <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
           <Tooltip content={tile.cliDetail} pinOnTap align="end">
-            <strong
-              tabIndex={0}
+            <button
+              type="button"
+              className="capacity-detail"
+              aria-label={`CLI sessions details, ${cliText}`}
               style={{
                 color: cliAllUnknown
                   ? "var(--text-muted, #8b949e)"
@@ -253,13 +256,10 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
                 fontWeight: cliAllUnknown ? 500 : 600,
                 fontVariantNumeric: "tabular-nums",
                 textAlign: "right",
-                cursor: "help",
-                textDecoration: "underline dotted",
-                textUnderlineOffset: 2,
               }}
             >
               {cliText}
-            </strong>
+            </button>
           </Tooltip>
         </div>
         <div

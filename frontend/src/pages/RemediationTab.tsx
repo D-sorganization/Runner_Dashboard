@@ -45,7 +45,7 @@ const h = React.createElement;
 export interface RemediationTabProps {
   config?: any;
   workflows?: any;
-  runs?: any[];
+  runs?: any[] | null;
   loading?: boolean;
   error?: string | null;
   selectedRunId?: string | null;
@@ -70,6 +70,9 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
   const workflows = p.workflows || {};
   const runs = p.runs || [];
   const loading = p.loading;
+  const sampleMessage = p.runs === null
+    ? (loading ? "Loading workflow runs…" : "Workflow runs unavailable.")
+    : null;
   const error = p.error;
   const selectedRunId = p.selectedRunId;
   const setSelectedRunId = p.setSelectedRunId;
@@ -491,7 +494,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                   error,
                 )
               : null,
-            h(LiveCount, { count: failedRuns.length, noun: "failed run" }),
+            h(LiveCount, { count: sampleMessage ? null : failedRuns.length, noun: "failed run" }),
             failedRuns.length === 0
               ? h(
                   "div",
@@ -502,7 +505,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       padding: "8px 0",
                     },
                   },
-                  "No failed runs in the current dashboard sample.",
+                  sampleMessage ?? "No failed runs in the current dashboard sample.",
                 )
               : failedRuns.map(function (run: any) {
                   const isSelected =
@@ -890,7 +893,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
           ),
           h(Stat, {
             label: "Failed runs",
-            value: failedRuns.length,
+            value: sampleMessage ? "—" : failedRuns.length,
             sub: "current dashboard sample",
           }),
           h(Stat, {

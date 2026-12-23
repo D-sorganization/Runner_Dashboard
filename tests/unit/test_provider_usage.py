@@ -160,3 +160,14 @@ def test_usage_route_returns_a_row_for_every_provider(tmp_path: Path, monkeypatc
     assert rows["muse"]["limit_label"] == "Unknown"
     assert body["observed_scope"]["machine"] == "node-a" and body["observed_scope"]["since"]
     assert "usage_sources" in body and "summary" in body
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("fuller_first", [True, False], ids=["fuller-first", "fuller-last"])
+def test_reset_follows_the_fuller_reading_of_a_shared_row_in_either_order(fuller_first: bool) -> None:
+    older = {"provider": "gemini", "quota_used_pct": 12.0, "reset_at": RESET.isoformat()}
+    newer = {"provider": "antigravity", "quota_used_pct": 80.0, "reset_at": (RESET + timedelta(days=1)).isoformat()}
+    providers = [newer, older] if fuller_first else [older, newer]
+    row = _rows(fleet={"snapshot_stale": False, "providers": providers})["antigravity"]
+    assert row["used_percent"] == 80.0
+    assert row["resets_at"] == row["reset_label"] == "2026-12-22T21:00:00Z"

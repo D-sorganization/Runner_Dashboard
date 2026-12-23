@@ -131,7 +131,7 @@ export function ActiveWorkPanel({ onMessage }: ActiveWorkPanelProps) {
                 const id = r.key.slice(r.key.indexOf(":") + 1);
                 return (
                   <tr key={r.key} className={reasons ? "fleet-cmd__conflict" : undefined} data-testid={`work-${r.key}`}>
-                    <td>
+                    <td data-field="Who">
                       <Badge tone={r.source === "staff" ? "info" : "neutral"} size="sm">
                         {r.source}
                       </Badge>{" "}
@@ -144,8 +144,8 @@ export function ActiveWorkPanel({ onMessage }: ActiveWorkPanelProps) {
                         </ul>
                       ) : null}
                     </td>
-                    <td>{r.repo || "—"}</td>
-                    <td>
+                    <td data-field="Repo">{r.repo || "—"}</td>
+                    <td data-field="Issue">
                       {r.issue !== null && r.repo ? (
                         <a href={issueUrl(r.repo, r.issue)} target="_blank" rel="noreferrer noopener">
                           #{r.issue}
@@ -154,13 +154,13 @@ export function ActiveWorkPanel({ onMessage }: ActiveWorkPanelProps) {
                         "—"
                       )}
                     </td>
-                    <td>
+                    <td data-field="Branch / goals">
                       {r.branch ? <code>{r.branch}</code> : null}
                       {r.goals.length > 0 ? <div className="staff-muted">{r.goals.join(" · ")}</div> : null}
                       {!r.branch && r.goals.length === 0 ? "—" : null}
                     </td>
-                    <td>{r.source === "staff" ? `${r.provider} @ ${r.machine}` : "—"}</td>
-                    <td>
+                    <td data-field="Where">{r.source === "staff" ? `${r.provider} @ ${r.machine}` : "—"}</td>
+                    <td data-field="State">
                       {r.source === "staff" ? (
                         <Badge tone={statusTone(r.status)} size="sm">
                           {r.status}
@@ -169,7 +169,7 @@ export function ActiveWorkPanel({ onMessage }: ActiveWorkPanelProps) {
                         <span className="staff-muted">{expiryLabel(r.expires, "expires") || "—"}</span>
                       )}
                     </td>
-                    <td>
+                    <td data-field="Actions">
                       {r.source === "staff" ? (
                         <a href={staffRunHref(id)}>Open run</a>
                       ) : onMessage ? (
