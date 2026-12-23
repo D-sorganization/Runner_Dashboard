@@ -247,7 +247,7 @@ class ClaimStateStore(JobBoardRows):
                     if row is None:
                         if not is_legal_transition(ClaimState.UNHELD, ClaimState.HELD):
                             raise AssertionError("unheld->held must be legal")
-                        token = supplied_token or _mint_lease_token()
+                        token = _mint_lease_token()
                         self._db.execute(
                             "INSERT INTO issue_claims "
                             "(repo, issue, agent, session, state, updated_at, expires_at, lease_token) "
@@ -259,7 +259,7 @@ class ClaimStateStore(JobBoardRows):
                     state = ClaimState(str(row["state"]))
                     holder_agent, holder_session = str(row["agent"]), str(row["session"])
                     if state == ClaimState.UNHELD:
-                        token = supplied_token or _mint_lease_token()
+                        token = _mint_lease_token()
                         self._db.execute(
                             "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, "
                             "expires_at = ?, lease_token = ? WHERE repo = ? AND issue = ?",
@@ -288,7 +288,7 @@ class ClaimStateStore(JobBoardRows):
                     if same_holder and not is_expired(holder_expires, now=now):
                         if not is_legal_transition(ClaimState.HELD, ClaimState.HELD, same_holder=True):
                             raise AssertionError("renewal must be legal")
-                        token = holder_token or supplied_token or _mint_lease_token()
+                        token = holder_token or _mint_lease_token()
                         self._db.execute(
                             "UPDATE issue_claims SET updated_at = ?, expires_at = ?, lease_token = ? "
                             "WHERE repo = ? AND issue = ?",
@@ -304,7 +304,7 @@ class ClaimStateStore(JobBoardRows):
                             holder_session=holder_session,
                             holder_expires_at=holder_expires,
                         )
-                    token = supplied_token or _mint_lease_token()
+                    token = _mint_lease_token()
                     cur = self._db.execute(
                         "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, "
                         "expires_at = ?, lease_token = ? "
