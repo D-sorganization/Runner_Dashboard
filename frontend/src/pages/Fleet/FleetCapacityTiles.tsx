@@ -130,7 +130,6 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
         flexDirection: "column",
         justifyContent: "space-between",
         gap: 10,
-        opacity: tile.online ? 1 : 0.78,
       }}
     >
       <div>

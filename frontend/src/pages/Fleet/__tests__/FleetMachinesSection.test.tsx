@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FleetMachinesSection } from "../FleetMachinesSection";
 
@@ -198,3 +198,50 @@ describe("FleetMachinesSection", () => {
   });
 });
 
+
+describe("Machine inventory", () => {
+  it("labels the table, toggles details, and keeps measured zero distinct from missing", () => {
+    render(<FleetMachinesSection nodes={[{ name: "A", online: true, system: {
+      cpu: { percent: 0 }, memory: { percent: NaN }, storage: [{ device: "Disk A" }],
+    } }]} />);
+    const table = screen.getByRole("table", { name: "Machine inventory" });
+    expect(table).toHaveTextContent("CPU 0% · RAM Unknown");
+    const toggle = screen.getByRole("button", { name: "expand A telemetry" });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Disk A: Unknown")).toBeVisible();
+    expect(screen.queryByText(/Linux/)).not.toBeInTheDocument();
+    fireEvent.click(toggle);
+    expect(screen.queryByText("Disk A: Unknown")).not.toBeInTheDocument();
+  });
+
+  it("suppresses stale readings and never invents a reachable machine", () => {
+    render(<FleetMachinesSection nodes={[
+      { name: "Late", online: true, last_seen: new Date(Date.now() - 840000).toISOString(),
+        system: { cpu: { percent: 80 }, io_pressure: 6 } },
+      { name: "Missing", last_seen: "bad timestamp" },
+    ]} />);
+    expect(screen.getByText("Late").closest("tr")).toHaveTextContent("Stale");
+    expect(screen.getByText("Missing").closest("tr")).toHaveTextContent("Unknown");
+    expect(screen.queryByText(/Online$|80%|6.0%|Invalid Date/)).not.toBeInTheDocument();
+  });
+});
+
+it("ages a quiet machine without waiting for another response", () => {
+  vi.useFakeTimers();
+  try {
+    render(<FleetMachinesSection nodes={[{ name: "Quiet", online: true, last_seen: new Date().toISOString() }]} />);
+    expect(screen.getByText("Online")).toBeVisible();
+    act(() => vi.advanceTimersByTime(150000));
+    expect(screen.getByText("Stale")).toBeVisible();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("distinguishes an unavailable pool from zero runners and keeps actions neutral", () => {
+  render(<FleetMachinesSection nodes={[{ name: "Quiet", online: true }]} runnersUnavailable />);
+  expect(screen.getByText("Quiet").closest("tr")!.cells[3]).toHaveTextContent("Unavailable");
+  expect(screen.getByRole("button", { name: /Actions for machine/ }).style.background).toBe("");
+});
