@@ -129,3 +129,77 @@ def test_diagnose_records_runner_group_api_failure_in_classification(
 
     classification = diagnostics_client.get("/api/queue/diagnose").json()["wait_reason_classification"]
     assert any("403" in item or "selected_repositories" in item for item in classification.get("api_findings", []))
+
+
+def _diagnose_runs(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    run_ids: list[int],
+    jobs: list[dict[str, Any]],
+    failing_run: int | None = None,
+) -> dict[str, Any]:
+    """Drive the route with one offline fast-io runner and return the classification."""
+    from routers import queue_diagnostics as diag  # noqa: PLC0415
+
+    async def fake_queue_impl() -> dict[str, Any]:
+        return {"queued": [_run("Runner_Dashboard", i) for i in run_ids], "in_progress": []}
+
+    async def fake_fetch_org_runners(_api: Any, _org: str) -> dict[str, Any]:
+        offline = _runner(labels=["self-hosted", "d-sorg-fleet-fast-io"])
+        return {"runners": [{**offline, "status": "offline"}]}
+
+    async def fake_gh_api_admin(endpoint: str) -> dict[str, Any]:
+        if "runner-groups" in endpoint:
+            return {"runner_groups": []}
+        if failing_run is not None and f"/runs/{failing_run}/" in endpoint:
+            raise RuntimeError("502 Bad Gateway")
+        return {"jobs": jobs if f"/runs/{run_ids[0]}/" in endpoint else []}
+
+    monkeypatch.setattr(diag, "_queue_impl", fake_queue_impl)
+    monkeypatch.setattr(diag, "fetch_org_runners", fake_fetch_org_runners)
+    monkeypatch.setattr(diag, "gh_api_admin", fake_gh_api_admin)
+    return client.get("/api/queue/diagnose").json()["wait_reason_classification"]
+
+
+def _reasons(classification: dict[str, Any]) -> list[tuple[str, list[str]]]:
+    return [(job["reason"], job["evidence"]) for job in classification["job_classifications"]]
+
+
+_FLEET_JOB = _job("fast", ["d-sorg-fleet-fast-io"])
+_HOSTED_JOB = _job("hosted", ["ubuntu-latest"])
+_OFFLINE = ("offline", ["compatible_offline_runner"])
+_INCOMPLETE = ("unknown", ["incomplete_snapshot"])
+_HOSTED = ("github_hosted", ["no_self_hosted_labels"])
+
+
+def test_diagnose_complete_snapshot_reports_offline(
+    diagnostics_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _diagnose_runs(diagnostics_client, monkeypatch, run_ids=[1], jobs=[_FLEET_JOB])
+    assert result["snapshot_complete"] is True
+    assert _reasons(result) == [_OFFLINE]
+
+
+def test_diagnose_failed_job_fetch_marks_snapshot_incomplete(
+    diagnostics_client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _diagnose_runs(
+        diagnostics_client, monkeypatch, run_ids=[1, 2], jobs=[_FLEET_JOB, _HOSTED_JOB], failing_run=2
+    )
+    assert result["snapshot_complete"] is False
+    assert _reasons(result) == [_INCOMPLETE, _HOSTED, ("unknown", ["job_detail_unavailable"])]
+
+
+@pytest.mark.parametrize(
+    ("run_count", "job_count"),
+    [pytest.param(21, 1, id="run-sample-truncated"), pytest.param(1, 50, id="job-sample-full")],
+)
+def test_diagnose_truncated_sample_marks_snapshot_incomplete(
+    diagnostics_client: TestClient, monkeypatch: pytest.MonkeyPatch, run_count: int, job_count: int
+) -> None:
+    result = _diagnose_runs(
+        diagnostics_client, monkeypatch, run_ids=list(range(1, run_count + 1)), jobs=[_FLEET_JOB] * job_count
+    )
+    assert result["snapshot_complete"] is False
+    assert _reasons(result) == [_INCOMPLETE] * job_count
