@@ -411,6 +411,31 @@ revoked without affecting the other agents.
 3. To revoke a token, find its hash with `GET /api/admin/tokens` and call
    `DELETE /api/admin/tokens/{token_hash}`.
 
+### The Runner Host's Gate Token File (#5314)
+
+A CI job cannot read a token out of an admin mint call, so the client libraries fall back to a
+host-local file: `clients/fleet/fleet_run_jwt.py::_bootstrap_token()` and
+`scripts/barb_github_hub_token.py` both try `$FLEET_API_TOKEN`, then
+`$DASHBOARD_IDENTITY_DIR/token`, then `fleet-token`. Runner provisioning writes that file with
+`deploy/provision-runner-fleet-token.sh`, which `deploy/install-runner-maintenance.sh` installs
+and runs as the runner user:
+
+```bash
+# from this host's own agent-token store (deploy/setup-agent-token.sh wrote it)
+./deploy/provision-runner-fleet-token.sh --principal agent-grok
+
+# or from an explicit file / the environment
+./deploy/provision-runner-fleet-token.sh --from-file ~/.config/runner-dashboard/agent-tokens/agent-grok.token
+FLEET_API_TOKEN=svc_... ./deploy/provision-runner-fleet-token.sh
+```
+
+It writes mode `600` and only after `/api/coordination/briefing` and
+`/api/v1/memory/context-pack` both answer `200` for that bearer, so a token without the
+`fleet.read` scope never reaches the file. `--check` verifies the installed file without writing
+(`deploy-check.sh` records a `fleet_gate_token` verdict from it); exit `3` means this host holds
+no source token yet. Without the file, the CI Standard `consistency` gate fails closed with
+`fleet_api_error:http_401` after every runner rebuild.
+
 ### Least-Privilege Scopes (SC-F1)
 
 | Scope                | Endpoints / Capability                                                                            | Default Bearers                                                                                                 |
