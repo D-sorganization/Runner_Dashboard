@@ -87,6 +87,21 @@ def _require_exact(receipt: Mapping[str, Any], field: str, expected: str) -> str
     return value
 
 
+def _window_bounds(current: datetime) -> tuple[datetime, datetime]:
+    """Return ``(canary floor, future ceiling)`` for the reference clock.
+
+    A clock sitting on a ``datetime`` bound cannot drive the window
+    offsets, so unrepresentable arithmetic is reported as a refusal
+    instead of escaping ``OverflowError``.
+    """
+    try:
+        return current - CANARY_WINDOW, current + FUTURE_SKEW
+    except OverflowError as exc:
+        raise RdPromptCanaryRefusal(
+            f"canary validation clock {current.isoformat()} cannot span the canary window"
+        ) from exc
+
+
 def _resolve_now(now: datetime | None) -> datetime:
     if now is None:
         return datetime.now(UTC)
@@ -94,6 +109,9 @@ def _resolve_now(now: datetime | None) -> datetime:
         raise RdPromptCanaryRefusal("canary validation now is not a datetime")
     if now.tzinfo is None or now.utcoffset() is None:
         raise RdPromptCanaryRefusal("canary validation now has no timezone")
+    # Pre-check the clock here so every entry point refuses a `now` that
+    # cannot drive the window offsets, not just the validator.
+    _window_bounds(now)
     return now
 
 
@@ -109,8 +127,8 @@ def validate_rd_prompt_canary_receipt(
     native Desktop surface, the receipt is bound to #4975 and the
     canary prompt, the transcript digest is canonical lowercase hex,
     the verdict is exactly ``pass`` or ``fail``, the run window is
-    ordered, not in the future beyond a small clock skew and not
-    older than the canary window, and operator / recorded_at /
+    ordered with both ends inside the canary window and not in the
+    future beyond a small clock skew, and operator / recorded_at /
     evidence_path provenance is present. A receipt recorded after
     ``now`` (default: current UTC time) cannot describe a run that
     has happened, so it is refused.
@@ -146,10 +164,11 @@ def validate_rd_prompt_canary_receipt(
     finished_dt = _require_aware_timestamp(_require_text(receipt, "finished_at"), "finished_at")
     if finished_dt < started_dt:
         raise RdPromptCanaryRefusal("canary receipt finished_at is before started_at")
-    if started_dt > current + FUTURE_SKEW or finished_dt > current + FUTURE_SKEW:
-        raise RdPromptCanaryRefusal("canary receipt run window is in the future")
-    if finished_dt < current - CANARY_WINDOW:
+    floor, ceiling = _window_bounds(current)
+    if started_dt < floor or finished_dt < floor:
         raise RdPromptCanaryRefusal("canary receipt run window is older than the canary window")
+    if started_dt > ceiling or finished_dt > ceiling:
+        raise RdPromptCanaryRefusal("canary receipt run window is in the future")
     return RdPromptCanaryReceipt(
         schema=schema,
         client=client,

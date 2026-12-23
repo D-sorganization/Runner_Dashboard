@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from backend.rd_prompt_canary import (
+    CANARY_WINDOW,
     RECORDED_CANARY_PATH,
     RdPromptCanaryRefusal,
     is_rd_prompt_canary_satisfied,
@@ -399,3 +400,48 @@ def test_forged_pass_record_is_recomputed_and_refused() -> None:
     forged = receipt(transcript_sha256="z" * 64)
     assert forged["verdict"] == "pass"
     assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize(
+    "bad_start",
+    ["0001-01-01T00:00:00Z", "1970-01-01T00:00:00Z", "1926-12-10T01:00:00Z"],
+)
+def test_run_window_start_outside_canary_window_is_refused(bad_start: str) -> None:
+    # Spec section 1 bounds *both* window ends by the canary window. Bounding only
+    # finished_at lets a receipt claim a run that began centuries ago and
+    # "finished" yesterday, so the gate reports satisfied for a window no
+    # desktop session could have produced.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(started_at=bad_start)
+    assert not is_rd_prompt_canary_satisfied([receipt(started_at=bad_start)], now=RECEIPT_NOW)
+
+
+def test_run_window_start_just_inside_canary_window_is_accepted() -> None:
+    start = RECEIPT_NOW - CANARY_WINDOW + timedelta(minutes=1)
+    end = RECEIPT_NOW - timedelta(minutes=30)
+    validated = validate(
+        started_at=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        finished_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        recorded_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert validated.prompt_id == "rd-prompt"
+
+
+def test_recorded_canary_fixture_window_is_self_consistent(tmp_path: Any) -> None:
+    # The recorded fixture is the Section-4 human artifact; a lane that pastes
+    # an absurd started_at must not flip the gate to satisfied.
+    forged = receipt(started_at="1970-01-01T00:00:00Z")
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [forged]}), encoding="utf-8")
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize("extreme_now", [datetime.max.replace(tzinfo=UTC), datetime.min.replace(tzinfo=UTC)])
+def test_extreme_aware_now_is_refused_typed(extreme_now: datetime) -> None:
+    # Spec section 3: no OverflowError may escape the typed contract. The window
+    # arithmetic (now +/- skew) overflows at the datetime bounds, so an
+    # out-of-range now must surface as a refusal.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(receipt(), now=extreme_now)
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([receipt()], now=extreme_now)
