@@ -2,10 +2,10 @@
  * Tooltip primitive — accessible hover/focus tooltip (issue #801, part of #796).
  *
  * Wraps a single interactive child and shows a short description on hover OR
- * keyboard focus (accessibility parity), after a small delay. A tap/click pins
- * it open so touch users (who never hover, and whose tap blurs) can read it;
- * a second tap, an outside tap, or Escape dismisses it. The tooltip is
- * associated with the trigger via `aria-describedby` so screen readers announce
+ * keyboard focus (accessibility parity), after a small delay. With `pinOnTap`,
+ * a tap/click pins it open so touch users (who never hover, and whose tap
+ * blurs) can read it; a second tap, an outside tap, or Escape dismisses it.
+ * The tooltip is associated with the trigger via `aria-describedby` so screen readers announce
  * it. It dismisses on mouseleave, blur, or Escape.
  *
  * Composition contract (LoD): the child keeps its own props and event handlers
@@ -37,9 +37,15 @@ export interface TooltipProps {
   placement?: TooltipPlacement;
   /**
    * Tap/click pins the tooltip open until it is dismissed (touch parity).
-   * Default true: on a phone there is no hover, and the tap blurs the trigger.
+   * Opt-in, for read-only values: action buttons must not leave their label
+   * stuck open after a mouse click. Default false.
    */
   pinOnTap?: boolean;
+  /**
+   * "end" right-aligns a top/bottom tooltip with its trigger, for triggers at
+   * the right edge of the viewport. Default "center".
+   */
+  align?: "center" | "end";
   /** Exactly one interactive element to attach the tooltip to. */
   children: ReactElement;
 }
@@ -54,17 +60,22 @@ interface TriggerLikeProps {
   "aria-describedby"?: string;
 }
 
-function placementStyle(placement: TooltipPlacement): React.CSSProperties {
+function placementStyle(
+  placement: TooltipPlacement,
+  align: "center" | "end",
+): React.CSSProperties {
+  const inline: React.CSSProperties =
+    align === "end" ? { right: 0 } : { left: "50%", transform: "translateX(-50%)" };
   switch (placement) {
     case "bottom":
-      return { top: "calc(100% + 6px)", left: "50%", transform: "translateX(-50%)" };
+      return { top: "calc(100% + 6px)", ...inline };
     case "left":
       return { right: "calc(100% + 6px)", top: "50%", transform: "translateY(-50%)" };
     case "right":
       return { left: "calc(100% + 6px)", top: "50%", transform: "translateY(-50%)" };
     case "top":
     default:
-      return { bottom: "calc(100% + 6px)", left: "50%", transform: "translateX(-50%)" };
+      return { bottom: "calc(100% + 6px)", ...inline };
   }
 }
 
@@ -72,7 +83,8 @@ export function Tooltip({
   content,
   delayMs = 250,
   placement = "top",
-  pinOnTap = true,
+  pinOnTap = false,
+  align = "center",
   children,
 }: TooltipProps): ReactElement {
   const id = useId();
@@ -116,14 +128,21 @@ export function Tooltip({
 
   useEffect(() => clearTimer, [clearTimer]);
 
-  // A pinned tooltip dismisses on the next tap anywhere outside its trigger.
+  // A pinned tooltip dismisses on an outside tap, or on Escape wherever focus is.
   useEffect(() => {
     if (!pinned) return;
     const handleOutsidePointerDown = (event: PointerEvent) => {
       if (!rootRef.current?.contains(event.target as Node)) hide();
     };
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") hide();
+    };
     document.addEventListener("pointerdown", handleOutsidePointerDown);
-    return () => document.removeEventListener("pointerdown", handleOutsidePointerDown);
+    document.addEventListener("keydown", handleEscape);
+    return () => {
+      document.removeEventListener("pointerdown", handleOutsidePointerDown);
+      document.removeEventListener("keydown", handleEscape);
+    };
   }, [pinned, hide]);
 
   const childProps = children.props as TriggerLikeProps;
@@ -202,7 +221,7 @@ export function Tooltip({
           style={{
             position: "absolute",
             zIndex: 10000,
-            ...placementStyle(placement),
+            ...placementStyle(placement, align),
             background: "var(--tip-bg, var(--bg-tertiary))",
             color: "var(--text-primary)",
             border: "1px solid var(--border)",

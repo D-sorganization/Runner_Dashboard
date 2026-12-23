@@ -79,7 +79,7 @@ function MetricBarRow({
         {hint ? (
           // #5246: a native title is hover-only, so touch users never saw the
           // GPU detail. Tooltip pins on tap and keeps the same text visible.
-          <Tooltip content={hint}>
+          <Tooltip content={hint} pinOnTap align="end">
             <span tabIndex={0} style={{ ...valueStyle, cursor: "help", textDecoration: "underline dotted", textUnderlineOffset: 2 }}>
               {valueText}
             </span>
@@ -244,7 +244,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
         </div>
         <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }}>
           <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
-          <Tooltip content={tile.cliDetail}>
+          <Tooltip content={tile.cliDetail} pinOnTap align="end">
             <strong
               tabIndex={0}
               style={{

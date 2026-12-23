@@ -116,7 +116,7 @@ describe("Tooltip", () => {
 
   it("pins on tap and stays open after the trigger blurs (#5246)", () => {
     render(
-      <Tooltip content="Helpful hint" delayMs={0}>
+      <Tooltip content="Helpful hint" delayMs={0} pinOnTap>
         <button type="button">Do thing</button>
       </Tooltip>,
     );
@@ -128,7 +128,7 @@ describe("Tooltip", () => {
 
   it("unpins on a second tap (#5246)", () => {
     render(
-      <Tooltip content="Helpful hint" delayMs={0}>
+      <Tooltip content="Helpful hint" delayMs={0} pinOnTap>
         <button type="button">Do thing</button>
       </Tooltip>,
     );
@@ -142,7 +142,7 @@ describe("Tooltip", () => {
   it("dismisses a pinned tooltip on an outside tap (#5246)", () => {
     render(
       <div>
-        <Tooltip content="Helpful hint" delayMs={0}>
+        <Tooltip content="Helpful hint" delayMs={0} pinOnTap>
           <button type="button">Do thing</button>
         </Tooltip>
         <button type="button">Elsewhere</button>
@@ -156,12 +156,49 @@ describe("Tooltip", () => {
 
   it("paints its surface from the --tip-bg token (#5246)", () => {
     render(
-      <Tooltip content="Helpful hint" delayMs={0}>
+      <Tooltip content="Helpful hint" delayMs={0} pinOnTap>
         <button type="button">Do thing</button>
       </Tooltip>,
     );
     fireEvent.click(screen.getByRole("button", { name: "Do thing" }));
     expect(screen.getByRole("tooltip").getAttribute("style")).toContain("var(--tip-bg");
+  });
+
+  it("closes on mouseleave after a mouse click unless pinOnTap is set (#5246)", () => {
+    render(
+      <Tooltip content="Helpful hint" delayMs={0}>
+        <button type="button">Do thing</button>
+      </Tooltip>,
+    );
+    const trigger = screen.getByRole("button", { name: "Do thing" });
+    fireEvent.mouseEnter(trigger);
+    fireEvent.click(trigger);
+    fireEvent.mouseLeave(trigger);
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("dismisses a pinned tooltip on Escape after focus has moved (#5246)", () => {
+    render(
+      <Tooltip content="Helpful hint" delayMs={0} pinOnTap>
+        <button type="button">Do thing</button>
+      </Tooltip>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Do thing" }));
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("right-aligns the surface with its trigger for align=end (#5246)", () => {
+    render(
+      <Tooltip content="Helpful hint" delayMs={0} pinOnTap align="end">
+        <button type="button">Do thing</button>
+      </Tooltip>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Do thing" }));
+    const tip = screen.getByRole("tooltip");
+    expect(tip.style.right).toBe("0px");
+    expect(tip.style.left).toBe("");
+    expect(tip.style.transform).toBe("");
   });
 
   it("does not render an empty tooltip when content is blank", () => {
