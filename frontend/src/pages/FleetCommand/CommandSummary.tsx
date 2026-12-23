@@ -28,7 +28,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
     .filter(lane => lane.status.toLowerCase() === "paused").length : null;
   const age = sampledAge(stale.map(host => host.sampledAt), now);
   const data = flow.data;
-  const rule = data && data.available !== false ? ageLimit(data) : null;
+  const rule = ageLimit(data);
   const reports = reviewRows(data);
   const affected = reports.filter(report => report.breach);
   const complete = reports.length > 0 && data?.complete !== false &&
@@ -37,7 +37,10 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
   useEffect(() => {
     if (complete && data?.generated_at) setLastReport(data.generated_at);
   }, [complete, data?.generated_at]);
-  const pending = complete ? reports.reduce((total, report) => total + (report.pending ?? 0), 0) : null;
+  // A partial report can still have a measured pending total for every row;
+  // the "Partial report" label below carries the incompleteness.
+  const pendingKnown = reports.length > 0 && reports.every(report => report.pending !== null);
+  const pending = pendingKnown ? reports.reduce((total, report) => total + (report.pending ?? 0), 0) : null;
   const known = complete && reports.every(report => report.breach !== null);
   const attention = known || affected.length ? affected.length : null;
   const breach = affected.length > 0;
@@ -54,7 +57,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
       </header>
       <dl>
         <div data-breach={breach}><dt>Open PRs</dt><dd>{pending ?? "—"}</dd></div>
-        <div><dt>Age limit</dt><dd>{rule === null ? "—" : rule + "h"}</dd></div>
+        <div><dt>Age limit</dt><dd>{rule === null ? "unknown" : `${rule}h`}</dd></div>
         <div><dt>Reporting hosts</dt><dd>{hosts.length ? reporting.length : "—"}</dd></div>
         <div><dt>Paused lanes</dt><dd>{paused ?? "—"}</dd></div>
       </dl>
@@ -71,7 +74,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
         <strong role="status" aria-live="polite" aria-atomic="true" data-state="attention">
           Attention {attention ?? "unknown"}
         </strong>
-        {breach && <span>Repositories with PRs over {rule}h</span>}
+        {breach && rule !== null && <span>Repositories with PRs over {rule}h</span>}
         {affected.map(({ row, i }) => <a key={row.repo} href={"#command-age-" + i}>Review {row.repo}</a>)}
         {!complete && !flow.loading && <span>{reports.length ? "Partial report" : "PR data unavailable"}</span>}
       </div>

@@ -24,7 +24,7 @@ function burnLabel(net: number): string {
 export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }) {
   const data = res.data;
   const ruleHours = ageLimit(data);
-  const ageHeading = `>${ruleHours}h`;
+  const ageHeading = ruleHours === null ? ">—" : `>${ruleHours}h`;
   const reports = reviewRows(data);
   const unavailable = data?.available === false ? data.reason ?? "Flow metrics unavailable" : null;
 
@@ -103,7 +103,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
           </table>
           <p className="staff-muted fleet-cmd__footnote">
             Weekly burn is closed minus opened issues in the last {reports[0].row.weekly_issue_burn.window_days ?? 7}{" "}
-            days. PRs open longer than {ruleHours}h need CI diagnosis or an iterate-or-close decision (PD-4).
+            days. PRs open longer than {ruleHours === null ? "an unknown limit" : `${ruleHours}h`} need CI diagnosis or an iterate-or-close decision (PD-4).
           </p>
         </div>
       ) : null}

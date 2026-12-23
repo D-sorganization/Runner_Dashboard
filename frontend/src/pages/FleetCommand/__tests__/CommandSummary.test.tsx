@@ -114,39 +114,80 @@ it.each(["broken", [null], [{ repo: "Sample" }]].map(repos => ({ repos })))(
   },
 );
 
-it("keeps a measured age breach when an unrelated read fails", async () => {
+it("keeps a measured breach when an unrelated read errored (#5289)", async () => {
   const row = FLOW_METRICS.repos[0];
   const repos = [{ ...row, error: "issue search failed",
-    open_pr_age: { ...row.open_pr_age, count: 3, over_rule_hours: 2, max_hours: 300 } }];
+    open_pr_age: { ...row.open_pr_age, count: 3, over_rule_hours: 2, max_hours: 300 },
+    aging_prs: [{ number: 7, url: "https://example.com/pull/7", age_hours: 300, rule_hours: 48, action: "ci_diagnosis_or_iterate_or_close" }] }];
   stubFetch(url => url.includes("flow-metrics")
-    ? { status: 200, body: { ...FLOW_METRICS, complete: false, repos } } : undefined);
+    ? { status: 200, body: { ...FLOW_METRICS, complete: false, pr_age_rule_hours: 48, repos } } : undefined);
   render(<FleetCommandPage />);
-  const table = await screen.findByTestId("flow-metrics-row-Runner_Dashboard");
-  expect(within(table).getAllByRole("cell")[2]).toHaveTextContent(/^2/);
-  const summary = within(screen.getByRole("region", { name: "Command summary" }));
+  const summary = within(await screen.findByRole("region", { name: "Command summary" }));
+  expect(await summary.findByText("Pending 3")).toHaveAttribute("data-breach", "true");
   expect(summary.getByRole("status")).toHaveTextContent("Attention 1");
-  expect(summary.getByRole("link", { name: "Review Runner_Dashboard" })).toBeVisible();
   expect(summary.getByText("Partial report")).toBeVisible();
+  const review = summary.getByRole("link", { name: "Review Runner_Dashboard" });
+  expect(review).toHaveAttribute("href", "#command-age-0");
+  const tableRow = within(await screen.findByTestId("flow-metrics-row-Runner_Dashboard"));
+  expect(tableRow.getByTestId("flow-aging-Runner_Dashboard")).toHaveTextContent("2");
+  expect(tableRow.getByRole("link", { name: "#7" })).toBeVisible();
+  expect(tableRow.getByText(/\(partial\)/)).toBeVisible();
+  expect(tableRow.getByText(/review aging PRs/)).toBeVisible();
 });
 
-it("treats a zero count beside a read error as unmeasured", async () => {
-  const repos = [{ ...FLOW_METRICS.repos[0], error: "open PR read failed", aging_prs: [],
-    open_pr_age: { count: 0, over_rule_hours: 0, max_hours: 0 } }];
+it("stays unknown when an errored row reports zero PRs (#5289)", async () => {
+  const row = FLOW_METRICS.repos[0];
+  const repos = [{ ...row, error: "open pulls failed",
+    open_pr_age: { ...row.open_pr_age, count: 0, over_rule_hours: 0, max_hours: 0 }, aging_prs: [] }];
   stubFetch(url => url.includes("flow-metrics")
     ? { status: 200, body: { ...FLOW_METRICS, complete: false, repos } } : undefined);
   render(<FleetCommandPage />);
-  const row = await screen.findByTestId("flow-metrics-row-Runner_Dashboard");
-  expect(within(row).getAllByRole("cell")[2]).toHaveTextContent("—");
-  expect(screen.getByText("Attention unknown")).toBeVisible();
+  const tableRow = within(await screen.findByTestId("flow-metrics-row-Runner_Dashboard"));
+  const summary = within(screen.getByRole("region", { name: "Command summary" }));
+  expect(summary.getByText("Pending unknown")).toHaveAttribute("data-breach", "false");
+  expect(summary.getByRole("status")).toHaveTextContent("Attention unknown");
+  expect(summary.queryByRole("link")).not.toBeInTheDocument();
+  expect(tableRow.getAllByRole("cell")[2]).toHaveTextContent("—");
+  expect(tableRow.queryByTestId("flow-aging-Runner_Dashboard")).not.toBeInTheDocument();
 });
 
-it.each([
-  { status: 503, body: {} },
-  { status: 200, body: { available: false, reason: "no data" } },
-])("shows no age limit when the server limit is unknown: $status", async response => {
-  stubFetch(url => url.includes("flow-metrics") ? response : undefined);
+it("shows the age limit as unknown after a failed refresh (#5289)", async () => {
+  let ok = true;
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: ok ? 200 : 503, body: ok ? { ...FLOW_METRICS, pr_age_rule_hours: 48 } : {} }
+    : undefined);
+  render(<FleetCommandPage />);
+  await screen.findByText("Pending 2");
+  const limit = () => screen.getByText("Age limit").parentElement;
+  expect(limit()).toHaveTextContent("48h");
+  ok = false;
+  fireEvent.click(screen.getByRole("button", { name: "Refresh summary" }));
+  expect(await screen.findByText(/PRs stale/)).toBeVisible();
+  expect(limit()).toHaveTextContent("unknown");
+  expect(limit()).not.toHaveTextContent("72h");
+});
+
+it("does not invent an age limit the server did not send (#5289)", async () => {
+  const row = FLOW_METRICS.repos[0];
+  const repos = [{ ...row, open_pr_age: { count: 2, max_hours: 90 }, aging_prs: [] }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, pr_age_rule_hours: undefined, repos } } : undefined);
+  render(<FleetCommandPage />);
+  const summary = within(await screen.findByRole("region", { name: "Command summary" }));
+  expect(await summary.findByText("Pending 2")).toBeVisible();
+  expect(screen.getByText("Age limit").parentElement).toHaveTextContent("unknown");
+  expect(summary.getByRole("status")).toHaveTextContent("Attention unknown");
+  expect(summary.queryByRole("link")).not.toBeInTheDocument();
+  expect(screen.queryByText(">72h")).not.toBeInTheDocument();
+  const table = within(screen.getByTestId("flow-metrics-table"));
+  expect(table.getAllByRole("cell").map(cell => cell.getAttribute("data-field")))
+    .toEqual(table.getAllByRole("columnheader").map(header => header.textContent));
+});
+
+it("shows no age limit when flow metrics are unavailable (#5289)", async () => {
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { available: false, reason: "no data" } } : undefined);
   render(<FleetCommandPage />);
   await screen.findByText("PR data unavailable");
-  const summary = screen.getByRole("region", { name: "Command summary" });
-  expect(within(summary).getByText("Age limit").nextElementSibling).toHaveTextContent(/^—$/);
+  expect(screen.getByText("Age limit").parentElement).toHaveTextContent("unknown");
 });
