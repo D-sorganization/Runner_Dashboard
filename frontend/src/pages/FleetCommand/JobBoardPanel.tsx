@@ -136,20 +136,20 @@ export function JobBoardPanel() {
                 const rowErr = rowErrors[key];
                 return (
                   <tr key={key} data-testid={`job-row-${job.repo}-${job.issue}`}>
-                    <td>{job.repo}</td>
-                    <td>
+                    <td data-field="Repo">{job.repo}</td>
+                    <td data-field="Issue">
                       <a href={job.url || issueUrl(job.repo, job.issue)} target="_blank" rel="noreferrer">#{job.issue}</a>
                     </td>
-                    <td>{job.title}</td>
-                    <td>
+                    <td data-field="Title">{job.title}</td>
+                    <td data-field="Priority">
                       <Badge tone={job.priority ? "warning" : "neutral"} size="sm">
                         {job.priority?.trim() || "unranked"}
                       </Badge>
                     </td>
-                    <td>{(job.labels ?? []).slice(0, 4).join(", ")}</td>
-                    <td>{jobAgeLabel(job.updated_at)}</td>
+                    <td data-field="Labels">{(job.labels ?? []).slice(0, 4).join(", ")}</td>
+                    <td data-field="Age">{jobAgeLabel(job.updated_at)}</td>
                     {canWrite ? (
-                      <td>
+                      <td data-field="Claim actions">
                         <div className="fleet-cmd__row">
                           <TouchButton disabled={busyKey !== null} aria-label={`Claim ${job.repo}#${job.issue}`} onClick={() => mutate("claim", job)}>
                             {busyKey === key ? "…" : "Claim"}
