@@ -1,4 +1,4 @@
 ---
 issue: 4975
-summary: "canary receipt loader refuses a deeply nested JSON fixture as a typed refusal instead of leaking RecursionError"
+summary: "canary loader and refusal messages refuse deeply nested values as typed refusals instead of leaking RecursionError"
 ---

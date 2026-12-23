@@ -471,3 +471,20 @@ def test_loader_refuses_deeply_nested_object_without_recursion_error(tmp_path: A
     with pytest.raises(RdPromptCanaryRefusal):
         load_rd_prompt_canary_receipts(path)
     assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize("field", ["verdict", "issue_ref"])
+def test_deeply_nested_field_value_is_refused_without_recursion_error(field: str) -> None:
+    # Spec section 3: no RecursionError may escape. These two refusal
+    # messages rendered the raw value, so a nested list past the repr
+    # budget crashed instead of refusing — and because the satisfier
+    # only traps RdPromptCanaryRefusal, the crash propagated past
+    # is_rd_prompt_canary_satisfied too. A forged record must keep the
+    # canary answering False, never crash its caller.
+    deep: list = []
+    for _ in range(30_000):
+        deep = [deep]
+    forged = receipt(**{field: deep})
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(forged, now=RECEIPT_NOW)
+    assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)

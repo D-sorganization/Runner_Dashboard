@@ -87,6 +87,25 @@ def _require_exact(receipt: Mapping[str, Any], field: str, expected: str) -> str
     return value
 
 
+_SAFE_REPR_INT_LIMIT = 10**20
+
+
+def _brief(value: object) -> str:
+    """Return a refusal-message rendering that cannot recurse or overflow.
+
+    Scalars are shown verbatim; containers, oversized ints and long
+    strings only name their type, so a forged deeply nested value never
+    reaches the repr recursion or int-conversion budgets.
+    """
+    if value is None or isinstance(value, bool):
+        return repr(value)
+    if isinstance(value, int) and -_SAFE_REPR_INT_LIMIT < value < _SAFE_REPR_INT_LIMIT:
+        return repr(value)
+    if isinstance(value, str) and len(value) <= 80:
+        return repr(value)
+    return f"<{type(value).__name__}>"
+
+
 def _window_bounds(current: datetime) -> tuple[datetime, datetime]:
     """Return ``(canary floor, future ceiling)`` for the reference clock.
 
@@ -147,7 +166,7 @@ def validate_rd_prompt_canary_receipt(
     client = _require_exact(receipt, "client", DESKTOP_SURFACE)
     issue_ref = receipt.get("issue_ref")
     if type(issue_ref) is not int or issue_ref != CANARY_ISSUE_REF:
-        raise RdPromptCanaryRefusal(f"canary receipt issue_ref {issue_ref!r} is not #{CANARY_ISSUE_REF}")
+        raise RdPromptCanaryRefusal(f"canary receipt issue_ref {_brief(issue_ref)} is not #{CANARY_ISSUE_REF}")
     prompt_id = _require_exact(receipt, "prompt_id", CANARY_PROMPT_ID)
     client_version = _require_text(receipt, "client_version")
     transcript_sha256 = _require_text(receipt, "transcript_sha256")
@@ -155,7 +174,7 @@ def validate_rd_prompt_canary_receipt(
         raise RdPromptCanaryRefusal("canary receipt transcript_sha256 is not 64 lowercase hex characters")
     verdict = receipt.get("verdict")
     if not isinstance(verdict, str) or verdict not in _VERDICTS:
-        raise RdPromptCanaryRefusal(f"canary receipt verdict {verdict!r} is not exactly 'pass' or 'fail'")
+        raise RdPromptCanaryRefusal(f"canary receipt verdict {_brief(verdict)} is not exactly 'pass' or 'fail'")
     recorded_at = _require_text(receipt, "recorded_at")
     recorded_dt = _require_aware_timestamp(recorded_at, "recorded_at")
     if recorded_dt > current:
