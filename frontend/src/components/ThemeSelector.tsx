@@ -14,11 +14,12 @@ import {
   isFleetThemeDark,
   type FleetThemeId,
 } from '../design/fleetThemes';
-import type { ThemeMode } from '../hooks/useTheme';
+import type { CustomTheme, ThemeMode } from '../hooks/useTheme';
 import { GearGlyph, MoonGlyph, SunGlyph } from '../pages/decompIcons';
 
 interface ThemeSelectorProps {
   currentMode: ThemeMode;
+  customThemes?: readonly CustomTheme[];
   onThemeChange: (mode: ThemeMode) => void;
 }
 
@@ -31,7 +32,7 @@ const CATEGORY_LABELS: Record<string, string> = {
   accessibility: 'Accessibility',
 };
 
-function themeLabel(id: Parameters<typeof getFleetThemeDisplayName>[0]) {
+function themeLabel(id: ThemeMode) {
   // Retain the distinct pre-editorial graphite palette and its saved identifier.
   if (id === 'dark') return 'Graphite';
   if (id === 'light') return 'Warm Stone';
@@ -70,12 +71,20 @@ function ThemeSwatch({ themeId }: { themeId: FleetThemeId }) {
 
 export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
   currentMode,
+  customThemes = [],
   onThemeChange,
 }) => {
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const categories = getFleetThemesByCategory();
+  // Match the runtime's first palette for each ID. Older saves can lack a name.
+  const saved = new Map<string, string>();
+  for (const { id, name } of customThemes) {
+    if (saved.has(id)) continue;
+    const label = typeof name === 'string' ? name.trim() : '';
+    saved.set(id, label || `Saved theme ${saved.size + 1}`);
+  }
 
   // Close on click outside
   useEffect(() => {
@@ -103,7 +112,7 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
         <GearGlyph size={12} /> System
       </>
     ) : (
-      themeLabel(currentMode)
+      saved.get(currentMode) ?? themeLabel(currentMode)
     );
 
   return (
@@ -178,6 +187,23 @@ export const ThemeSelector: React.FC<ThemeSelectorProps> = ({
               <GearGlyph size={12} /> System
             </span>
           </button>
+
+          {saved.size > 0 && (
+            <div role="group" aria-label="Saved themes">
+              {Array.from(saved, ([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-label={`Select saved theme ${label}`}
+                  aria-pressed={currentMode === id}
+                  onClick={() => handleSelect(id)}
+                  style={{ ...optionStyle, background: currentMode === id ? 'var(--bg-hover)' : 'transparent' }}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Fleet themes by category */}
           {Object.entries(categories).map(([category, themeIds]) => (

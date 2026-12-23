@@ -36,6 +36,7 @@ export interface HostLanesHostRow {
   online: boolean;
   stale: boolean;
   sampleLabel: string;
+  sampledAt?: string;
   repos: HostLanesRepoRow[];
 }
 
@@ -131,6 +132,7 @@ function normalizeHostRow(raw: unknown): HostLanesHostRow | null {
     online: raw.online === true,
     stale: raw.stale === true,
     sampleLabel: hostSampleLabel(raw),
+    sampledAt: asString(raw._sampled_at) || undefined,
     repos: normalizeRepoRows(raw.repos),
   };
 }

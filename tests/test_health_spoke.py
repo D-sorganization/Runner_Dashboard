@@ -7,6 +7,8 @@ import secrets
 import sys
 import time
 import types
+from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import dashboard_config
@@ -14,10 +16,15 @@ import health
 import proxy_utils
 import pytest
 from fastapi import HTTPException, Request
+from runner_control_health import reset_runner_control_health
 
 
 @pytest.fixture
-def spoke(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
+def spoke(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[tuple[AsyncMock, AsyncMock]]:
+    # Health status also depends on the persisted runner-control outcome, which
+    # unrelated tests on the same xdist worker may leave degraded. Isolate it.
+    monkeypatch.setenv("RUNNER_DASHBOARD_CONFIG_DIR", str(tmp_path))
+    reset_runner_control_health()
     direct = AsyncMock(side_effect=RuntimeError("satellite has no org runner access"))
     server = types.SimpleNamespace(
         BOOT_TIME=time.time() - 60,
@@ -48,7 +55,10 @@ def spoke(monkeypatch: pytest.MonkeyPatch) -> tuple[AsyncMock, AsyncMock]:
     monkeypatch.setattr(health.dashboard_config, "MACHINE_ROLE", "node")
     monkeypatch.setattr(health.dashboard_config, "HUB_URL", "http://hub.invalid")
     monkeypatch.setattr(proxy_utils, "hub_in_cooldown", lambda: False)
-    return direct, upstream
+    try:
+        yield direct, upstream
+    finally:
+        reset_runner_control_health()
 
 
 def request(query: bytes = b"") -> Request:

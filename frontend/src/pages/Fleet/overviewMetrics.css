@@ -1,0 +1,100 @@
+.fleet-metrics {
+  color: var(--ink, var(--text-primary));
+  font-variant-numeric: tabular-nums;
+  container-type: inline-size;
+}
+.fleet-readouts {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  padding-block: 12px 20px;
+  border-bottom: 2px solid currentColor;
+  font-size: 18px;
+  font-weight: 500;
+}
+.fleet-readouts h1 {
+  margin: 0 auto 0 0;
+  font-size: 40px;
+  font-weight: 500;
+  letter-spacing: -.035em;
+}
+.fleet-readouts a {
+  color: inherit;
+  text-decoration: none;
+  text-underline-offset: 4px;
+  min-height: 44px;
+}
+.fleet-readouts > div {
+  min-width: 8em;
+  padding-inline-start: 18px;
+  border-inline-start: 1px solid var(--rule, var(--border));
+}
+.fleet-readouts span, .fleet-metrics dt {
+  display: block;
+  color: var(--ink2, var(--text-secondary));
+  text-transform: uppercase;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .085em;
+}
+.fleet-metrics dl {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  margin: 0;
+  row-gap: 8px;
+  padding-block: 20px;
+  border-bottom: 1px solid var(--rule, var(--border));
+}
+.fleet-metrics dl > div {
+  display: grid;
+  grid-row: span 2;
+  grid-template-rows: subgrid;
+  padding-inline: 14px;
+  border-inline-start: 1px solid var(--rule, var(--border));
+  overflow-wrap: anywhere;
+}
+.fleet-metrics dd {
+  margin: 0;
+  font-size: 34px;
+  line-height: 1.2;
+  font-weight: 300;
+}
+.fleet-metrics [data-alert=true] dd { font-weight: 400; }
+.fleet-metrics [data-alert=true] dt::before { content: "! "; }
+.fleet-metrics [data-alert=true] dt, .fleet-readouts [data-alert=true] {
+  color: var(--acc-text, var(--accent-orange));
+}
+@container (max-width: 1000px) {
+  .fleet-metrics dl { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@container (max-width: 620px) {
+  .fleet-readouts { flex-wrap: wrap; font-size: 15px; }
+  .fleet-readouts h1 { flex-basis: 100%; font-size: 30px; }
+  .fleet-metrics dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .fleet-metrics dd { font-size: 30px; }
+}
+.fleet-health, .fleet-health [role=status] {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.fleet-health {
+  justify-content: space-between;
+  padding-top: 16px;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+}
+.fleet-health strong { color: var(--text-primary); font-size: 16px; }
+.fleet-status-banner:not(.status-banner--nominal) strong {
+  color: var(--acc-text, var(--accent-orange));
+}
+.fleet-status-banner { margin-bottom: 20px; }
+@container (width > 1000px) {
+  .fleet-metrics dl > div:first-child { border: 0; padding-left: 0; }
+}
+@container (620px < width <= 1000px) {
+  .fleet-metrics dl > div:nth-child(3n+1) { border: 0; padding-left: 0; }
+}
+@container (width <= 620px) {
+  .fleet-metrics dl > div:nth-child(odd) { border: 0; padding-left: 0; }
+}

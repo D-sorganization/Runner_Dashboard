@@ -25,12 +25,20 @@ class DiagnosticPreconditionError(ValueError):
 
 class WaitReason(StrEnum):
     LABEL_MISMATCH = "label_mismatch"
+    UNREGISTERED = "unregistered"
+    OFFLINE = "offline"
+    BUSY = "busy"
     NEEDS_BLOCKED = "needs_blocked"
     CONCURRENCY_BLOCKED = "concurrency_blocked"
     RUNNER_GROUP_ACCESS = "runner_group_access"
     WAITING_FOR_RUNNER = "waiting_for_runner"
     GITHUB_HOSTED = "github_hosted"
     UNKNOWN = "unknown"
+
+
+# Reasons that mean "a matching runner is online but the job is still waiting".
+# ``offline`` is an outage, not a capacity shortage: it must not drive F5.
+_CAPACITY_WAIT_REASONS = frozenset({WaitReason.WAITING_FOR_RUNNER, WaitReason.BUSY})
 
 
 def is_routable(required_labels: Sequence[str], online_label_sets: list[frozenset[str]]) -> bool:
@@ -72,6 +80,11 @@ def _label_sets(runners: Sequence[Mapping[str, Any]], *, idle_only: bool) -> lis
     return sets
 
 
+def _registered_label_sets(runners: Sequence[Mapping[str, Any]]) -> list[frozenset[str]]:
+    """Label sets of every registered runner, whatever its status."""
+    return [frozenset(_runner_labels(runner)) for runner in runners]
+
+
 def _group_access_index(runner_groups: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     index: dict[str, dict[str, Any]] = {}
     for group in runner_groups.get("runner_groups") or []:
@@ -101,10 +114,24 @@ def _repo_allowed(repo: str, group: str, access: Mapping[str, Mapping[str, Any]]
 def classify_job(
     job: Mapping[str, Any],
     *,
+    registered: list[frozenset[str]],
     online: list[frozenset[str]],
     idle: list[frozenset[str]],
     access: Mapping[str, Mapping[str, Any]],
 ) -> ClassifiedJob:
+    """Classify one queued job against one complete runner snapshot.
+
+    Preconditions: ``online``/``idle`` come from the same snapshot as
+    ``registered`` and nest as ``idle`` ⊆ ``online`` ⊆ ``registered``.
+    Reasons carry their own evidence: ``unregistered`` (a required label is
+    on no runner), ``label_mismatch`` (every label exists but no single
+    runner carries the combination), ``offline`` (matching runners exist,
+    none online), ``busy`` (matching online runners are all busy) and
+    ``waiting_for_runner`` (an online idle match exists but the job was not
+    picked up).
+    """
+    if not set(idle) <= set(online) <= set(registered):
+        raise DiagnosticPreconditionError("runner label sets must nest idle ⊆ online ⊆ registered")
     labels = [str(x) for x in job.get("labels", []) or [] if x]
     base = (str(job.get("repo") or "unknown"), job.get("run_id", 0), str(job.get("workflow") or ""), str(job.get("job") or "unknown"), tuple(labels))
     if job.get("blocked_by_needs"):
@@ -116,14 +143,19 @@ def classify_job(
         return ClassifiedJob(*base, WaitReason.GITHUB_HOSTED, "github-hosted queue")
     if group and not _repo_allowed(base[0], group, access):
         return ClassifiedJob(*base, WaitReason.RUNNER_GROUP_ACCESS, f"repo blocked for {group}")
-    if labels and online and not is_routable(labels, online):
-        return ClassifiedJob(*base, WaitReason.LABEL_MISMATCH, "no online runner has all labels")
-    if labels and online and is_routable(labels, online):
-        detail = "waiting for free runner capacity"
-        if idle and is_routable(labels, idle):
-            detail = "routable; queued behind other work or pickup lag"
-        return ClassifiedJob(*base, WaitReason.WAITING_FOR_RUNNER, detail)
-    return ClassifiedJob(*base, WaitReason.UNKNOWN, "insufficient metadata")
+    if is_routable(labels, idle):
+        return ClassifiedJob(*base, WaitReason.WAITING_FOR_RUNNER, "routable; queued behind other work or pickup lag")
+    if is_routable(labels, online):
+        return ClassifiedJob(*base, WaitReason.BUSY, "matching runner(s) online but busy")
+    if is_routable(labels, registered):
+        return ClassifiedJob(*base, WaitReason.OFFLINE, "matching runner(s) registered but offline")
+    if not registered:
+        return ClassifiedJob(*base, WaitReason.UNKNOWN, "runner inventory is empty")
+    known = frozenset().union(*registered)
+    missing = sorted(frozenset(labels) - known)
+    if missing:
+        return ClassifiedJob(*base, WaitReason.UNREGISTERED, f"no registered runner carries {', '.join(missing)}")
+    return ClassifiedJob(*base, WaitReason.LABEL_MISMATCH, "labels exist but no single runner carries the full set")
 
 
 def _explain_idle(utilization: Mapping[str, Any] | None, counts: Counter[str]) -> dict[str, Any]:
@@ -135,7 +167,10 @@ def _explain_idle(utilization: Mapping[str, Any] | None, counts: Counter[str]) -
     gap_frac = max(0.0, idle - mismatch_frac)
     explained = gap_frac + mismatch_frac
     dominant = "inter_job_gap"
-    if counts["label_mismatch"] + counts["runner_group_access"] >= counts["waiting_for_runner"]:
+    access_reasons = ("label_mismatch", "unregistered", "offline", "runner_group_access")
+    access_waiting = sum(counts[reason] for reason in access_reasons)
+    capacity_waiting = counts["waiting_for_runner"] + counts["busy"]
+    if access_waiting >= capacity_waiting:
         dominant = "label_or_group_access"
     return {
         "measured_idle_fraction": idle,
@@ -232,7 +267,7 @@ def format_findings_comment(
 
 def _f5(classified: Sequence[ClassifiedJob], idle: Mapping[str, Any]) -> dict[str, Any]:
     merge = [j for j in classified if _merge_group(j.labels, j.workflow)]
-    waiting = [j for j in merge if j.reason == WaitReason.WAITING_FOR_RUNNER]
+    waiting = [j for j in merge if j.reason in _CAPACITY_WAIT_REASONS]
     proceed = len(waiting) >= max(1, len(merge) // 2) and len(waiting) >= 2
     if idle.get("dominant_cause") == "inter_job_gap" and len(waiting) <= 1:
         proceed = False
@@ -283,9 +318,10 @@ def analyze_snapshot(
 ) -> dict[str, Any]:
     if not queued_jobs:
         raise DiagnosticPreconditionError("queued_jobs must be non-empty")
+    registered = _registered_label_sets(runners)
     online, idle = _label_sets(runners, idle_only=False), _label_sets(runners, idle_only=True)
     access = _group_access_index(runner_groups or {})
-    classified = [classify_job(j, online=online, idle=idle, access=access) for j in queued_jobs]
+    classified = [classify_job(j, registered=registered, online=online, idle=idle, access=access) for j in queued_jobs]
     counts = Counter(j.reason.value for j in classified)
     idle_explanation = _explain_idle(utilization, counts)
     report = {

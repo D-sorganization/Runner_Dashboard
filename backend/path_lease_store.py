@@ -10,6 +10,7 @@ pre-publish re-check hook (S2); WAL pattern mirrors ``runner_lease_sqlite``.
 
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import time
@@ -36,6 +37,14 @@ def default_path_lease_db_path() -> Path:
 
 class LeaseConflictError(RuntimeError):
     """Another owner holds the lease, or the caller's lease id/ownership is stale."""
+
+
+def _require_positive_ttl(ttl_seconds: float) -> None:
+    """Refuse a TTL that would write an already-dead lease and still report a win."""
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
 
 
 @dataclass(frozen=True)
@@ -134,7 +143,9 @@ class PathLeaseStore:
 
         Idempotent renew when *owner* already holds it; otherwise raises
         ``LeaseConflictError`` (409) while another owner's lease is active.
+        Raises ``ValueError``, writing nothing, unless *ttl_seconds* is finite and > 0.
         """
+        _require_positive_ttl(ttl_seconds)
 
         def _body() -> PathLeaseRecord:
             now = time.time()
@@ -163,7 +174,9 @@ class PathLeaseStore:
 
     def renew(self, lease_id: str, owner: str, ttl_seconds: float) -> PathLeaseRecord:
         """Extend an active lease's TTL. Raises ``LeaseConflictError`` if it is
-        missing, expired, or held by a different owner."""
+        missing, expired, or held by a different owner, and ``ValueError`` unless
+        *ttl_seconds* is finite and > 0."""
+        _require_positive_ttl(ttl_seconds)
 
         def _body() -> PathLeaseRecord:
             rec = self._locked_lease(lease_id, owner, require_active=True)

@@ -26,7 +26,7 @@ function FleetThresholds() {
 }
 
 export function ThemeSettings() {
-  const { mode, setMode, accentColor, setAccentColor } = useThemeContext();
+  const { mode, setMode, customThemes, accentColor, setAccentColor } = useThemeContext();
 
   return (
     <div className="section theme-settings">
@@ -40,7 +40,7 @@ export function ThemeSettings() {
           ))}
         </div>
         <p>Auto follows your device. All themes are available below.</p>
-        <ThemeSelector currentMode={mode} onThemeChange={setMode} />
+        <ThemeSelector currentMode={mode} onThemeChange={setMode} customThemes={customThemes} />
       </div>
 
       <div>

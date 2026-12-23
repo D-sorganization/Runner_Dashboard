@@ -589,15 +589,16 @@ test.describe("Staff Console bottom-nav regression (#1805)", () => {
       await page.goto("/staff");
 
       const shellContent = page.locator(".mobile-shell__content");
-      const shellNav = page.locator(".mobile-shell__nav");
+      const shellNav = page.getByRole("banner");
       const staffRoot = shellContent.getByTestId("staff-mobile-root");
       await expect(staffRoot).toBeVisible();
       const reservedNav = await shellNav.boundingBox();
       const staffBounds = await staffRoot.boundingBox();
       expect(reservedNav, "fixed shell navigation is present").not.toBeNull();
       expect(staffBounds, "Staff Console has layout geometry").not.toBeNull();
-      expect(staffBounds!.y + staffBounds!.height, "Staff Console fits above shell navigation")
-        .toBeLessThanOrEqual(reservedNav!.y);
+      expect(staffBounds!.y, "Staff Console fits below shell navigation")
+        .toBeGreaterThanOrEqual(reservedNav!.y + reservedNav!.height);
+      expect(staffBounds!.y + staffBounds!.height).toBeLessThanOrEqual(422);
 
       for (const view of ["roster", "personas", "inbox", "runs"]) {
         const tab = page.getByTestId(`staff-mobile-tab-${view}`);

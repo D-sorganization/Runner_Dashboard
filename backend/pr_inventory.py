@@ -2,21 +2,20 @@
 
 This module is a thin data layer used by the ``/api/prs`` and
 ``/api/prs/{owner}/{repo}/{number}`` FastAPI routes in ``server.py``.
-All GitHub interaction goes through the ``gh`` CLI (same pattern as the rest of
-the backend) so no extra credentials are required.
+Lists use pooled GitHub reads with a shared concurrency limit and CLI fallback.
 """
 
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime as _dt_mod
 import json
 import logging
 import re
 
 from cache_utils import Cache
-from github_pagination import decode_concatenated_json, merge_page_chunks
+from inventory_reads import read_inventory
+from inventory_reads import run_gh as _run_gh
 
 UTC = getattr(_dt_mod, "UTC", _dt_mod.timezone.utc)  # noqa: UP017
 datetime = _dt_mod.datetime
@@ -28,32 +27,6 @@ _CACHE_TTL = 30.0  # seconds
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
-
-
-async def _run_gh(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
-    """Run ``gh`` with the given arguments asynchronously."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "gh",
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        return 127, "", "gh CLI not found"
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return (
-            proc.returncode or 0,
-            stdout.decode(errors="replace"),
-            stderr.decode(errors="replace"),
-        )
-    except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(ProcessLookupError):
-            await proc.wait()
-        return -1, "", "gh command timed out"
 
 
 def _age_hours(created_at: str) -> float:
@@ -117,24 +90,10 @@ async def fetch_repo_prs(full_name: str) -> tuple[list[dict], str | None]:
     aggregated response so a single unavailable repo does not fail the whole
     request.
     """
-    code, stdout, stderr = await _run_gh(
-        ["api", "--paginate", f"/repos/{full_name}/pulls?state=open&per_page=100"],
-        timeout=60,
-    )
-    if code != 0:
-        msg = f"{full_name}: gh exit {code}: {stderr.strip()[:200]}"
-        log.warning("pr_inventory: %s", msg)
-        return [], msg
-    try:
-        raw = merge_page_chunks(decode_concatenated_json(stdout))
-    except (json.JSONDecodeError, ValueError) as exc:
-        msg = f"{full_name}: JSON decode error: {exc}"
-        log.warning("pr_inventory: %s", msg)
-        return [], msg
-    if not isinstance(raw, list):
-        msg = f"{full_name}: unexpected response shape"
-        log.warning("pr_inventory: %s", msg)
-        return [], msg
+    raw, error = await read_inventory(full_name, "pulls?state=open", _run_gh)
+    if error:
+        log.warning("pr_inventory: %s", error)
+        return [], error
     items = [_normalise_pr(pr, full_name) for pr in raw]
     return items, None
 

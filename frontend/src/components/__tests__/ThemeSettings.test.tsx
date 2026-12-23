@@ -71,3 +71,27 @@ it('dismisses the full palette selector on Escape and returns focus', () => {
   expect(document.getElementById('theme-option-system')).toBeNull()
   expect(trigger).toHaveFocus()
 })
+
+it('keeps saved palettes selectable by name after switching to Auto', () => {
+  const setMode = vi.fn()
+  const custom = { id: 'studio-1', name: 'Studio', isDark: true, cssVars: {}, createdAt: '2026-01-01' }
+  const context = { theme: 'dark' as const, mode: 'system', setMode, accentColor: null, setAccentColor: vi.fn(),
+    customThemes: [custom, { ...custom, name: 'Duplicate' }] }
+  render(<ThemeContext.Provider value={context}><ThemeSettings /></ThemeContext.Provider>)
+  fireEvent.click(screen.getByTitle('Change theme'))
+  expect(screen.queryByText('Duplicate')).toBeNull()
+  fireEvent.click(screen.getByRole('button', { name: 'Select saved theme Studio' }))
+  expect(setMode).toHaveBeenCalledWith('studio-1')
+  expect(screen.getByTitle('Change theme')).toHaveFocus()
+})
+
+it('does not render a malformed saved name as a React child', () => {
+  const saved = JSON.parse('{"id":"local","name":{"label":"not text"},"isDark":false,"cssVars":{}}')
+  const context = { theme: 'light' as const, mode: saved.id, setMode: vi.fn(), accentColor: null,
+    setAccentColor: vi.fn(), customThemes: [saved] }
+  render(<ThemeContext.Provider value={context}><ThemeSettings /></ThemeContext.Provider>)
+  const trigger = screen.getByTitle('Change theme')
+  expect(trigger).toHaveTextContent('Saved theme 1')
+  fireEvent.click(trigger)
+  expect(screen.getByText('Saved theme 1', { selector: '#theme-selector-dropdown button' })).toHaveAttribute('aria-pressed', 'true')
+})

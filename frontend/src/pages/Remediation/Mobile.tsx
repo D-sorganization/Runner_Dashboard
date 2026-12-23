@@ -7,6 +7,7 @@ import { guidanceForFailure, type ApiFailure } from "../../lib/apiErrorGuidance"
 import { useProviderRegistry } from "../../lib/useProviderRegistry";
 
 import { ActionSheet } from "./ActionSheet";
+import { LiveCount } from "./LiveCount";
 import { AutomationsList, IssuesList, PRsList } from "./RemediationLists";
 import { buildPrefilledRemediationRequest } from "./remediationPrefill";
 import { errorMessage, submitStaffRequest } from "../Staff/staffApi";
@@ -222,11 +223,23 @@ export function RemediationMobile({
         value={subtab}
       />
 
-      <div
-        aria-live="polite"
-        className="remediation-list"
-        style={{ marginTop: 14 }}
-      >
+      <LiveCount
+        count={
+          subtab === "automations"
+            ? failedRuns.length
+            : subtab === "prs"
+              ? openPRs.length
+              : openIssues.length
+        }
+        noun={
+          subtab === "automations"
+            ? "failed run"
+            : subtab === "prs"
+              ? "open PR"
+              : "open issue"
+        }
+      />
+      <div className="remediation-list" style={{ marginTop: 14 }}>
         {subtab === "automations" && (
           <AutomationsList {...commonListProps} failedRuns={failedRuns} />
         )}

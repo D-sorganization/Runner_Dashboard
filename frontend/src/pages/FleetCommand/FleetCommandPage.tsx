@@ -11,11 +11,14 @@
  * a node without the coordination API still shows priorities, and vice versa.
  */
 import { useCallback, useState } from "react";
+import "./fleetCards.css";
 import { SubTabs } from "../../components/SubTabs";
 import { ActiveWorkPanel } from "./ActiveWorkPanel";
 import { ClaimsPanel } from "./ClaimsPanel";
 import { JobBoardPanel } from "./JobBoardPanel";
 import { DirectivesPanel } from "./DirectivesPanel";
+import { CommandSummary } from "./CommandSummary";
+import { fetchFlowMetrics, useResource } from "./fleetApi";
 import { FlowMetricsPanel } from "./FlowMetricsPanel";
 import { DispatchPanel } from "./DispatchPanel";
 import { MessagesPanel, type MessageTarget } from "./MessagesPanel";
@@ -77,6 +80,18 @@ function parseInitialState(): { section: FleetCommandSection; prefill: Partial<C
   return { section, prefill };
 }
 
+function CommandOverview() {
+  const flow = useResource(fetchFlowMetrics, "flow-metrics");
+  return (
+    <div className="fleet-cmd__stack">
+      <CommandSummary flow={flow} />
+      <PrioritiesPanel />
+      <DirectivesPanel />
+      <FlowMetricsPanel res={flow} />
+    </div>
+  );
+}
+
 export function FleetCommandPage() {
   // Lazy initializer: parseInitialState() reads window.location, which
   // should run once on mount, not be recomputed on every render.
@@ -108,11 +123,7 @@ export function FleetCommandPage() {
         className="staff__tabs"
       />
       {section === "priorities" ? (
-        <div className="fleet-cmd__stack">
-          <PrioritiesPanel />
-          <DirectivesPanel />
-          <FlowMetricsPanel />
-        </div>
+        <CommandOverview />
       ) : null}
       {section === "proposals" ? <ProposalsPanel initialPrefill={proposalPrefill ?? undefined} /> : null}
       {section === "work" ? <ActiveWorkPanel onMessage={messageSession} /> : null}

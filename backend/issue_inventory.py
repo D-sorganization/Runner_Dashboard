@@ -1,7 +1,7 @@
 """Issue inventory — fetch and normalise open issues across repositories.
 
 This module is a thin data layer used by the ``/api/issues`` FastAPI route in
-``server.py``.  All GitHub interaction goes through the ``gh`` CLI.
+``server.py``.  Lists use pooled GitHub reads with a CLI fallback.
 
 Taxonomy labels follow the schema in ``docs/issue-taxonomy.md``:
   ``type:*``, ``complexity:*``, ``effort:*``, ``judgement:*``,
@@ -11,15 +11,14 @@ Taxonomy labels follow the schema in ``docs/issue-taxonomy.md``:
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import datetime as _dt_mod
-import json
 import logging
 import re
 from typing import Any
 
 from cache_utils import Cache
-from github_pagination import decode_concatenated_json, merge_page_chunks
+from inventory_reads import read_inventory
+from inventory_reads import run_gh as _run_gh
 
 UTC = getattr(_dt_mod, "UTC", _dt_mod.timezone.utc)  # noqa: UP017
 datetime = _dt_mod.datetime
@@ -34,32 +33,6 @@ _CACHE_TTL = 30.0  # seconds
 _BLOCKED_JUDGEMENTS = {"design", "contested"}
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
-
-
-async def _run_gh(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
-    """Run ``gh`` with the given arguments asynchronously."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "gh",
-            *args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        return 127, "", "gh CLI not found"
-    try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-        return (
-            proc.returncode or 0,
-            stdout.decode(errors="replace"),
-            stderr.decode(errors="replace"),
-        )
-    except (TimeoutError, asyncio.TimeoutError):  # noqa: UP041
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(ProcessLookupError):
-            await proc.wait()
-        return -1, "", "gh command timed out"
 
 
 def _age_hours(created_at: str) -> float:
@@ -229,25 +202,10 @@ async def fetch_repo_issues(full_name: str, state: str = "open") -> tuple[list[d
     success.
     """
     gh_state = "open" if state == "open" else "all"
-    code, stdout, stderr = await _run_gh(
-        ["api", "--paginate", f"/repos/{full_name}/issues?state={gh_state}&per_page=100"],
-        timeout=60,
-    )
-    if code != 0:
-        msg = f"{full_name}: gh exit {code}: {stderr.strip()[:200]}"
-        log.warning("issue_inventory: %s", msg)
-        return [], msg
-    try:
-        raw = merge_page_chunks(decode_concatenated_json(stdout))
-    except (json.JSONDecodeError, ValueError) as exc:
-        msg = f"{full_name}: JSON decode error: {exc}"
-        log.warning("issue_inventory: %s", msg)
-        return [], msg
-    if not isinstance(raw, list):
-        msg = f"{full_name}: unexpected response shape"
-        log.warning("issue_inventory: %s", msg)
-        return [], msg
-
+    raw, error = await read_inventory(full_name, f"issues?state={gh_state}", _run_gh)
+    if error:
+        log.warning("issue_inventory: %s", error)
+        return [], error
     items = []
     for issue in raw:
         # Skip pull-requests which appear in the issues endpoint

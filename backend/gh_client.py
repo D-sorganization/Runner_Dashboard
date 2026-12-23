@@ -791,7 +791,7 @@ async def patch(path: str, *, json: Any = None, idempotent: bool = False) -> Any
     return resp.json()
 
 
-async def paginate(path: str, *, per_page: int = 100) -> AsyncIterator[dict]:
+async def paginate(path: str, *, per_page: int = 100, strict_list: bool = False) -> AsyncIterator[dict]:
     """Yield all items from a paginated GitHub list endpoint.
 
     Uses GitHub's ``Link: <…>; rel="next"`` header to follow pages.
@@ -799,6 +799,7 @@ async def paginate(path: str, *, per_page: int = 100) -> AsyncIterator[dict]:
     Args:
         path: Relative API path, e.g. ``/orgs/myorg/actions/runs``.
         per_page: Page size (max 100).
+        strict_list: Report missing repositories and malformed inventory pages.
 
     Yields:
         Individual item dicts.
@@ -821,10 +822,14 @@ async def paginate(path: str, *, per_page: int = 100) -> AsyncIterator[dict]:
         try:
             resp = await _request("GET", url)
         except GhNotFound:
+            if strict_list:
+                raise
             return
         from github_pagination import items_from_page, parse_next_link
 
         body = resp.json()
+        if strict_list and (not isinstance(body, list) or not all(isinstance(row, dict) for row in body)):
+            raise ValueError("Expected a list of GitHub records")
         for item in items_from_page(body):
             if isinstance(item, dict):
                 yield item
