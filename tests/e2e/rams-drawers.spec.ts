@@ -14,6 +14,7 @@ for (const width of [390, 1180, 1280, 1440]) {
       const thread = { id: "review", title: "Build review", participants: ["barb"], kind: "auto", status: "active" };
       const role = { name: "barb", title: "Coordinator", group: "leadership", valid: true, summary: "Review build results" };
       const base = "/api/v1/staff";
+      data[base + "/barb/status"] = { role: "primary", degraded: false, fenced: false };
       data[base + "/roster"] = { roles: [role] };
       data[base + "/board"] = { machine: "Example", running: [], queued: [], recent: [] };
       data["/api/staff/quota"] = { providers: [] };
@@ -47,11 +48,40 @@ for (const width of [390, 1180, 1280, 1440]) {
         await page.keyboard.press("Tab");
         await expect(close).toBeFocused();
       }
-      if (phone) await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
+      if (width <= 1280) {
+        await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
+        await expect.soft(drawer).toHaveAttribute("aria-modal", "true", { timeout: 1500 });
+        await expect.soft(drawer).toHaveRole("dialog", { timeout: 1500 });
+        expect(await trigger.evaluate(el => !!el.closest("[inert]"))).toBe(true);
+      }
       expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(width);
       const { violations } = await new AxeBuilder({ page }).analyze();
       expect(violations.filter(v => ["critical", "serious"].includes(v.impact ?? ""))
         .map(v => [v.id, v.nodes.map(n => n.target)])).toEqual([]);
+      if (!phone && width <= 1280) {
+        // The sticky reconnect banner must paint below the role details.
+        await expect(page.locator(".thread-reconnecting-banner")).toBeVisible();
+        await expect(page.locator(".staff-console__main")).toHaveCSS("isolation", "isolate");
+        const railState = () => page.evaluate(() => localStorage.getItem("dashboard.sidebar.railCollapsed"));
+        const before = await railState();
+        await page.keyboard.press("[");
+        expect.soft(await railState()).toEqual(before);
+        await page.keyboard.press("Control+k");
+        await expect(page.getByRole("dialog", { name: "Command palette" })).toHaveCount(0);
+        await page.keyboard.press("?");
+        await expect(close).toBeFocused();
+      }
+      if (width === 1440) {
+        await expect(drawer).toHaveRole("complementary");
+        await page.setViewportSize({ width: 1180, height: 900 });
+        await expect(drawer).toHaveRole("dialog");
+        await expect(page.locator("body")).toHaveCSS("overflow", "hidden");
+        await page.setViewportSize({ width, height: 900 });
+        await expect(drawer).toHaveRole("complementary");
+        await expect(drawer).not.toHaveAttribute("aria-modal", "true");
+        expect(await trigger.evaluate(el => !!el.closest("[inert]"))).toBe(false);
+        await expect(close).toBeFocused();
+      }
       await page.keyboard.press("Escape");
       await expect(drawer).toBeHidden();
       await expect(trigger).toBeFocused();

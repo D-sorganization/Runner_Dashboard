@@ -96,7 +96,8 @@ export function InboxPanel({
     };
   }, [loadInbox, autoRefreshInterval]);
 
-  const drawerRef = useDrawerFocus<HTMLDivElement>(isDrawerOpen, () => setDrawerOpen(false));
+  const openButton = React.useRef<HTMLButtonElement>(null);
+  const drawerRef = useDrawerFocus<HTMLDivElement>(isDrawerOpen, () => setDrawerOpen(false), true, openButton);
 
   const handleRequestBriefing = async (kind: "morning" | "evening" | "on_demand") => {
     try {
@@ -275,6 +276,7 @@ export function InboxPanel({
             onClick={() => setDrawerOpen(true)}
             aria-expanded={isDrawerOpen}
             aria-controls="staff-inbox-drawer"
+            ref={openButton}
             data-testid="inbox-open-btn"
           >
             Open

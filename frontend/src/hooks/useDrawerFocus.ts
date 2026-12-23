@@ -1,11 +1,12 @@
-import { useEffect, useRef } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import { getFocusable } from "../primitives/focusable";
 
 /** Keep a docked pane nonmodal. Only overlays own Tab and background scrolling. */
 export function useDrawerFocus<T extends HTMLElement>(
   open: boolean,
   onClose: () => void,
-  dockable = false,
+  modal = true,
+  trigger?: RefObject<HTMLElement | null>,
 ) {
   const panel = useRef<T>(null);
   const dismiss = useRef(onClose);
@@ -14,23 +15,25 @@ export function useDrawerFocus<T extends HTMLElement>(
   useEffect(() => {
     const root = panel.current;
     if (!open || !root) return;
-    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    const media = dockable ? window.matchMedia?.("(max-width: 1280px)") : undefined;
-    const modal = () => !dockable || !!media?.matches;
+    const active = document.activeElement;
+    const opener = trigger?.current ?? (active instanceof HTMLElement ? active : null);
     const focusables = () => getFocusable(root).filter(el => el.tabIndex >= 0 && !el.closest("[hidden],[inert]"));
-    let unlock: (() => void) | undefined;
+    const previous = document.body.style.overflow;
+    const siblings: HTMLElement[] = [];
 
-    function adapt() {
-      if (!modal()) {
-        unlock?.();
-        unlock = undefined;
-        return;
+    // Global Help and command-palette shortcuts must not open a second overlay.
+    const keepLocal = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "k") {
+        event.preventDefault();
+        event.stopPropagation();
+      } else if (event.key === "?") {
+        event.stopPropagation();
       }
-      if (unlock) return;
-      const previous = document.body.style.overflow;
+    };
+    if (modal) {
+      root.addEventListener("keydown", keepLocal);
       document.body.style.overflow = "hidden";
-      const siblings: HTMLElement[] = [];
-      for (let node: HTMLElement | null = panel.current; node?.parentElement && node !== document.body; node = node.parentElement) {
+      for (let node: HTMLElement | null = root; node?.parentElement && node !== document.body; node = node.parentElement) {
         for (const el of node.parentElement.children) {
           if (el instanceof HTMLElement && el !== node && !el.inert && !el.matches("script,style,link,[data-drawer-backdrop]")) {
             el.inert = true;
@@ -38,22 +41,16 @@ export function useDrawerFocus<T extends HTMLElement>(
           }
         }
       }
-      unlock = () => {
-        document.body.style.overflow = previous;
-        siblings.forEach(el => { el.inert = false; });
-      };
-      focusables()[0]?.focus();
     }
-    adapt();
-    // A pane visible on first paint must not steal focus from the conversation.
-    if (!modal() && opener?.matches('[aria-expanded="true"]')) focusables()[0]?.focus();
+    // Do not steal focus on first paint or reset it when a docked pane resizes.
+    if (!root.contains(active) && (modal || active === trigger?.current)) focusables()[0]?.focus();
     const keydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || (!modal() && !root.contains(document.activeElement))) return;
+      if (event.defaultPrevented || (!modal && !root.contains(document.activeElement))) return;
       if (event.key === "Escape") {
         event.preventDefault();
         dismiss.current();
       }
-      if (event.key !== "Tab" || !modal()) return;
+      if (event.key !== "Tab" || !modal) return;
       const items = focusables();
       const first = items[0], last = items[items.length - 1];
       if (!root.contains(document.activeElement) || document.activeElement === (event.shiftKey ? first : last)) {
@@ -61,14 +58,17 @@ export function useDrawerFocus<T extends HTMLElement>(
         (event.shiftKey ? last : first)?.focus();
       }
     };
-    media?.addEventListener?.("change", adapt);
     window.addEventListener("keydown", keydown);
     return () => {
-      media?.removeEventListener?.("change", adapt);
       window.removeEventListener("keydown", keydown);
-      unlock?.();
-      if (opener?.isConnected && (modal() || opener.hasAttribute("aria-expanded"))) opener.focus();
+      if (modal) {
+        root.removeEventListener("keydown", keepLocal);
+        document.body.style.overflow = previous;
+        siblings.forEach(el => { el.inert = false; });
+      }
+      // A change of mode keeps the same pane mounted.
+      if (!root.isConnected && opener?.isConnected) opener.focus();
     };
-  }, [open, dockable]);
+  }, [open, modal, trigger]);
   return panel;
 }

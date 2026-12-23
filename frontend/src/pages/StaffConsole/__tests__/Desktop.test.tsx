@@ -306,6 +306,14 @@ describe("StaffConsoleDesktop", () => {
     expect(screen.getByRole("complementary", { name: "Role context" })).toBeInTheDocument();
   });
 
+  it("returns focus to the toggle when closing a pane that started docked", () => {
+    render(<StaffConsoleDesktop roles={ROLES} />);
+    const close = screen.getByRole("button", { name: /close role context/i });
+    close.focus();
+    fireEvent.keyDown(close, { key: "Escape" });
+    expect(screen.getByRole("button", { name: /show role context/i })).toHaveFocus();
+  });
+
   it("starts with the context pane closed on medium windows (#1718)", () => {
     const original = window.matchMedia;
     window.matchMedia = ((query: string) =>
@@ -313,10 +321,12 @@ describe("StaffConsoleDesktop", () => {
     try {
       render(<StaffConsoleDesktop roles={ROLES} />);
       expect(screen.queryByRole("complementary", { name: "Role context" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Role context" })).not.toBeInTheDocument();
       const trigger = screen.getByRole("button", { name: /show role context/i });
       trigger.focus();
       fireEvent.click(trigger);
-      const pane = screen.getByRole("complementary", { name: "Role context" });
+      const pane = screen.getByRole("dialog", { name: "Role context" });
+      expect(pane).toHaveAttribute("aria-modal", "true");
       // The overlay covers the header toggle, so it carries its own close button.
       const close = within(pane).getByRole("button", { name: /close role context/i });
       expect(close).toHaveFocus();
@@ -326,6 +336,7 @@ describe("StaffConsoleDesktop", () => {
       fireEvent.click(screen.getByRole("button", { name: /close role context/i }));
       expect(trigger).toHaveFocus();
       expect(screen.queryByRole("complementary", { name: "Role context" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "Role context" })).not.toBeInTheDocument();
     } finally {
       window.matchMedia = original;
     }

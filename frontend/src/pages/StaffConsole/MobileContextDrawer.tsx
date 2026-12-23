@@ -13,10 +13,11 @@ export interface MobileContextDrawerProps {
   role: StaffRoleItem;
   threadId?: string | null;
   onClose: () => void;
+  trigger?: React.RefObject<HTMLButtonElement | null>;
 }
 
-export const MobileContextDrawer: React.FC<MobileContextDrawerProps> = ({ role, threadId, onClose }) => {
-  const drawer = useDrawerFocus<HTMLDivElement>(true, onClose);
+export const MobileContextDrawer: React.FC<MobileContextDrawerProps> = ({ role, threadId, onClose, trigger }) => {
+  const drawer = useDrawerFocus<HTMLDivElement>(true, onClose, true, trigger);
   const context = useRoleContext(role, threadId);
   return (
     <div

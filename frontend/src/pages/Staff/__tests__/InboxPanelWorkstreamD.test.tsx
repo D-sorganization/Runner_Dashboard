@@ -216,6 +216,7 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     const backdrop = screen.getByTestId("inbox-drawer-backdrop");
     fireEvent.click(backdrop);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+    expect(screen.getByTestId("inbox-open-btn")).toHaveFocus();
   });
 
   it("sorts approvals first in the drawer item list", async () => {

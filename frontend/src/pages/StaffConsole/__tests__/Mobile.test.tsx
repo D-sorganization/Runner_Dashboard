@@ -538,8 +538,11 @@ describe("StaffConsoleMobile (SC-D8)", () => {
     fireEvent.keyDown(closeDrawerBtn, { key: "Escape" });
     expect(detailsBtn).toHaveFocus();
     expect(document.body.style.overflow).not.toBe("hidden");
+    // Touch activation need not put focus on the triggering button.
+    detailsBtn.blur();
     fireEvent.click(detailsBtn);
     fireEvent.click(screen.getByTestId("staff-mobile-close-drawer"));
+    expect(detailsBtn).toHaveFocus();
 
     await waitFor(() => {
       expect(screen.queryByTestId("staff-mobile-context-drawer")).not.toBeInTheDocument();

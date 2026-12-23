@@ -512,3 +512,8 @@
 @media (prefers-reduced-motion: reduce) {
   .staff-context-pane * { transition: none; animation: none; }
 }
+
+/* Keep sticky conversation notices behind the compact context overlay. */
+@media (max-width: 1280px) {
+  .staff-console:not(.staff-console--no-context) .staff-console__main { isolation: isolate; }
+}

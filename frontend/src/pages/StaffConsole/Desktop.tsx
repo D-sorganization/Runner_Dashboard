@@ -37,10 +37,12 @@ export interface StaffConsoleDesktopProps {
 }
 
 /** True when the console is below the three-column width (see desktop.css). */
+const CONTEXT_OVERLAY = "(max-width: 1280px)";
+
 function isMediumWindow(): boolean {
   return (
     typeof window !== "undefined" &&
-    Boolean(window.matchMedia?.("(max-width: 1280px)").matches)
+    Boolean(window.matchMedia?.(CONTEXT_OVERLAY).matches)
   );
 }
 
@@ -59,9 +61,18 @@ export function StaffConsoleDesktop({
   onThreadSelected,
 }: StaffConsoleDesktopProps) {
   const sc = useStaffConsole({ roles: seedRoles, threadApi, initialThreadId });
-  // Below 1280px the context pane overlays the conversation, so it starts closed there.
+  const contextToggle = useRef<HTMLButtonElement>(null);
+  const [overlay, setOverlay] = useState(isMediumWindow);
+  useEffect(() => {
+    const media = window.matchMedia?.(CONTEXT_OVERLAY);
+    if (!media) return;
+    const sync = () => setOverlay(media.matches);
+    sync();
+    media.addEventListener?.("change", sync);
+    return () => media.removeEventListener?.("change", sync);
+  }, []);
   const [showContext, setShowContext] = useState(
-    () => !chatFirst && !isMediumWindow(),
+    () => !chatFirst && !overlay,
   );
   const [showRoster, setShowRoster] = useState(!chatFirst);
   const [composerPrefill, setComposerPrefill] = useState("");
@@ -74,7 +85,7 @@ export function StaffConsoleDesktop({
   const rosterError = sc.error?.kind === "roster" ? sc.error.message : null;
   // Readiness comes only from the backend's providers and schedule reports (#1804).
   const readiness = useRosterReadiness(roles);
-  const contextRef = useDrawerFocus<HTMLElement>(showContext, () => setShowContext(false), true);
+  const contextRef = useDrawerFocus<HTMLDivElement>(showContext, () => setShowContext(false), overlay, contextToggle);
   const context = useRoleContext(currentRole, activeThread?.id, activeThread?.meta);
 
   // The address names the open conversation, so a reload or shared link reopens it (#1783).
@@ -237,6 +248,7 @@ export function StaffConsoleDesktop({
             )}
             <button
               type="button"
+              ref={contextToggle}
               className="staff-console__context-toggle"
               aria-expanded={showContext}
               aria-label={
@@ -352,7 +364,13 @@ export function StaffConsoleDesktop({
       </section>
 
       {showContext && (
-        <aside ref={contextRef} className="staff-console__context" aria-label="Role context">
+        <div
+          ref={contextRef}
+          className="staff-console__context"
+          role={overlay ? "dialog" : "complementary"}
+          aria-modal={overlay || undefined}
+          aria-label="Role context"
+        >
           <button
             type="button"
             className="staff-console__context-close"
@@ -375,7 +393,7 @@ export function StaffConsoleDesktop({
             </svg>
           </button>
           <ContextPane {...context} />
-        </aside>
+        </div>
       )}
     </div>
   );
