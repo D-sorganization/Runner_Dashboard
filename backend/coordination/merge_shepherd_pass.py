@@ -62,6 +62,7 @@ from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_lo
 from coordination.merge_shepherd_requeue import (
     MAX_CHECK_RUN_PAGES,
     MAX_CHECK_SUITE_PAGES,
+    CheckPageCache,
     attach_removal_checks,
     complete_check_runs,
     complete_check_suites,
@@ -666,6 +667,12 @@ def enrich_open_pr_nodes(
     Post: a PR with no queue removal is unchanged. A removal's unread suite or
     run page stays ``hasNextPage`` so eligibility fails closed. A spent
     budget issues no further page requests and notifies ``on_budget_skip``.
+    A draft PR keeps the removal read and the pages already on the snapshot
+    but walks no later page: neither :func:`plan_repo_pass` nor
+    :func:`plan_repo_disarms` reads it, so the page buys no verdict (#5312).
+    Check pages are shared across every PR in one call, because a page is
+    addressed by its connection — two PRs carrying the same merge-group
+    commit or suite ask for the same page (#5312).
     """
 
     def admit(per_pr: CheckPageBudget, pr_number: int, kind: str) -> bool:
@@ -689,6 +696,8 @@ def enrich_open_pr_nodes(
                 check_page_budget.admit_suite()
         return True
 
+    suite_page_cache: CheckPageCache = {}
+    run_page_cache: CheckPageCache = {}
     enriched: list[Any] = []
     for node in nodes:
         if not isinstance(node, Mapping) or not _node_has_queue_removal(node):
@@ -706,6 +715,7 @@ def enrich_open_pr_nodes(
         merged = attach_removal_checks(node, fetch_checks(pr_number))
         timeline = dict(merged.get("timelineItems") or {})
         events: list[Any] = []
+        walk_pages = not node.get("isDraft")
 
         def admit_suite_page(bound: CheckPageBudget = per_pr, num: int = pr_number) -> bool:
             return admit(bound, num, "suite")
@@ -715,9 +725,16 @@ def enrich_open_pr_nodes(
 
         for event in timeline.get("nodes") or []:
             if isinstance(event, Mapping):
-                completed = complete_check_suites(event, fetch_suite_page, admit_page=admit_suite_page)
+                if not walk_pages:
+                    events.append(dict(event))
+                    continue
+                completed = complete_check_suites(
+                    event, fetch_suite_page, admit_page=admit_suite_page, page_cache=suite_page_cache
+                )
                 if fetch_run_page is not None:
-                    completed = complete_check_runs(completed, fetch_run_page, admit_page=admit_run_page)
+                    completed = complete_check_runs(
+                        completed, fetch_run_page, admit_page=admit_run_page, page_cache=run_page_cache
+                    )
                 events.append(completed)
             else:
                 events.append(event)
