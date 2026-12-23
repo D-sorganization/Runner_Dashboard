@@ -1,0 +1,90 @@
+.workflow-stats {
+  color: var(--ink, var(--text-primary));
+  font-variant-numeric: tabular-nums;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.workflow-trend {
+  padding-block: 14px;
+  margin-bottom: 16px;
+  border-block: 2px solid currentColor;
+}
+.duration-chart {
+  background: var(--bg, var(--bg-primary));
+  color: var(--ink, var(--text-primary));
+}
+.duration-chart [role=slider] { touch-action: pan-y; cursor: crosshair; }
+.duration-chart svg { display: block; }
+.duration-chart text { fill: currentColor; font-size: 12px; font-weight: 500; }
+.duration-detail {
+  display: inline-block;
+  padding: 8px 10px;
+  background: var(--tip-bg, var(--bg-secondary));
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 13px;
+  margin-block: 6px 12px;
+}
+.workflow-stats :focus-visible, .duration-chart [role=slider]:focus { outline: 2px solid var(--text-primary); outline-offset: 2px; }
+.workflow-table { overflow: auto; }
+.workflow-table button:focus-visible { outline-offset: -2px; }
+@media (max-width: 760px) {
+  .mobile-insights .workflow-stats { padding: 12px; }
+  .workflow-stats :is(button,select) { min-height: 44px; min-width: 44px; max-width: 100%; }
+  .workflow-stats .stat-row { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workflow-stats .stat-row > * { min-width: 0; white-space: normal; }
+  .workflow-table :is(table,tbody) { display: block; min-width: 0; }
+  .workflow-table thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .workflow-table tr {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    margin-bottom: 10px;
+  }
+  .workflow-table .run-table td { display: block; white-space: normal; padding: 10px; }
+  .workflow-table td::before {
+    content: attr(data-label) / "";
+    display: block;
+    font-size: 12px;
+    color: var(--text-secondary);
+  }
+  .workflow-table td:last-child { grid-column: 1 / -1; }
+  .workflow-table td:last-child::before { display: none; }
+  .workflow-table button { width: 100%; }
+}
+.workflow-stats { padding: 16px; }
+.workflow-stats .stat-row {
+  border-bottom: 1px solid var(--border);
+  gap: 0;
+  padding-block: 8px 16px;
+}
+.workflow-stats .stat-card {
+  background: transparent;
+  padding: 6px 14px;
+  border: 0;
+  border-left: 1px solid var(--border);
+  border-radius: 0;
+  box-shadow: none;
+}
+.workflow-stats .stat-card:first-child { padding-left: 0; border: 0; }
+.workflow-stats .stat-label { font-size: 11px; letter-spacing: .075em; }
+.workflow-stats .stat-value { font-size: 30px; font-weight: 300; color: inherit; }
+.workflow-stats .stat-card:last-child .stat-value { font-size: 18px; font-weight: 500; line-height: 34px; }
+.workflow-filters { display: flex; gap: 8px; align-items: center; margin-bottom: 16px; flex-wrap: wrap; }
+.workflow-filters label { color: var(--text-secondary); font-size: 13px; }
+.workflow-stats button { white-space: nowrap; }
+.workflow-stats .workflow-trend button { flex: none; margin-left: 12px; }
+.workflow-table .run-table :is(th, td) {
+  border-bottom: 1px solid var(--border);
+  font-size: 13px;
+  padding: 10px 6px;
+  text-align: left;
+}
+.workflow-table tr[data-selected=true] { background: var(--bg-secondary); }
+@media (max-width: 760px) {
+  .workflow-stats .stat-card:nth-child(odd) { padding-left: 0; border: 0; }
+  .workflow-stats .stat-card { padding-right: 0; }
+  .workflow-filters { display: grid; grid-template-columns: auto minmax(0, 1fr); }
+  .workflow-table td:last-child { border: 0; }
+}
