@@ -179,13 +179,18 @@ describe("RemediationTab — automations view", () => {
   });
 
   it("gates Dispatch on the plan accepted flag", () => {
+    // The provider must be available so the plan flag is the only gate.
+    const availableConfig = {
+      ...CONFIG,
+      availability: { codex_cli: { available: true, status: "ready" } },
+    };
     // Selected run with no accepting plan -> disabled.
-    const blocked = baseProps({ selectedRunId: "4242", plan: { decision: { accepted: false } } });
+    const blocked = baseProps({ config: availableConfig, selectedRunId: "4242", plan: { decision: { accepted: false } } });
     const { unmount } = render(<RemediationTab {...blocked} />);
     expect(screen.getByText("Fix this failed run").closest("button")).toBeDisabled();
     unmount();
 
-    const allowed = baseProps({ selectedRunId: "4242", plan: { decision: { accepted: true } } });
+    const allowed = baseProps({ config: availableConfig, selectedRunId: "4242", plan: { decision: { accepted: true } } });
     render(<RemediationTab {...allowed} />);
     const dispatchBtn = screen.getByText("Fix this failed run").closest("button")!;
     expect(dispatchBtn).not.toBeDisabled();
@@ -365,9 +370,51 @@ describe("RemediationTab — agent workflow health", () => {
   });
 });
 
+describe("RemediationTab — Rams triage migration (WP-12, #5256)", () => {
+  it("renders failed-run cards with the accent triage treatment and explicit state text", () => {
+    render(<RemediationTab {...baseProps({ selectedRunId: "4242" })} />);
+    const card = screen
+      .getByText(/alpha · CI Standard · fix\/thing #4242/)
+      .closest(".triage-card") as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(card).toHaveClass("triage-card--selected");
+    // State is carried by text, never colour alone.
+    expect(within(card).getByText("Failed")).toBeInTheDocument();
+    expect(within(card).getByText("Selected")).toBeInTheDocument();
+  });
+
+  it("renders the recommended action as solid ink and disables it with explicit text when the provider is unavailable", () => {
+    render(
+      <RemediationTab
+        {...baseProps({
+          selectedRunId: "4242",
+          plan: { decision: { accepted: true } },
+        })}
+      />,
+    );
+    const action = screen.getByTestId("fix-failed-run");
+    expect(action).toHaveClass("triage-action");
+    expect(action).toHaveTextContent("Recommended");
+    // CONFIG marks codex_cli unavailable.
+    expect(action).toBeDisabled();
+    expect(action).toHaveTextContent("Codex CLI · Unavailable");
+  });
+
+  it("keeps secondary run links neutral rather than accent-coloured", () => {
+    render(<RemediationTab {...baseProps()} />);
+    expect(screen.getByText("↗ Run")).toHaveClass("triage-secondary");
+  });
+});
+
 describe("RemediationTab — mobile action sheet", () => {
   it("opens the sheet on run click and dispatches from it", () => {
-    const props = baseProps();
+    // The sheet's recommended action honours availability, so make codex ready.
+    const props = baseProps({
+      config: {
+        ...CONFIG,
+        availability: { codex_cli: { available: true, status: "ready" } },
+      },
+    });
     render(<RemediationTab {...props} />);
     // Click the run card (not a button inside it).
     fireEvent.click(screen.getByText(/alpha · CI Standard · fix\/thing #4242/));

@@ -17,6 +17,7 @@ import logging
 from typing import Any, Literal
 
 from code_requests.acceptance import PrNumberProbe, record_check, unmet_conditions
+from code_requests.executor_coordination import fetch_issue_labels
 from code_requests.executor_models import AcceptanceCheck, ExecutionConfig, ExecutorRollup
 from code_requests.executor_plan import PlanNotFiledError, children_from_plan
 from code_requests.executor_stage import ExecutorPipeline
@@ -55,7 +56,7 @@ def _load_pipeline(cr_id: str) -> ExecutorPipeline:
     snap = _pipeline_store().get(cr_id)
     if snap is None:
         raise HTTPException(status_code=404, detail=f"Code Request {cr_id!r} has no executor pipeline")
-    return ExecutorPipeline.from_snapshot(snap)
+    return ExecutorPipeline.from_snapshot(snap, label_fetch_fn=fetch_issue_labels)
 
 
 def _save_pipeline(pipeline: ExecutorPipeline) -> None:
