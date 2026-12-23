@@ -343,3 +343,10 @@ describe("FleetCapacityTiles component", () => {
     expect(orangeBar).not.toBeNull();
   });
 });
+
+it("keeps offline machine text at full contrast on the inventory page", () => {
+  render(<FleetCapacityTiles nodes={[{ name: "Sample", online: false }]} runners={[]} />);
+  const tile = screen.getByRole("article", { name: "Sample capacity tile" });
+  expect(tile).toHaveTextContent(/offline/i);
+  expect(tile.style.opacity || "1").toBe("1");
+});
