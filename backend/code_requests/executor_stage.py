@@ -75,6 +75,7 @@ class ExecutorPipeline:
         claim_check_fn: Callable[..., dict[str, Any]] | None = None,
         lease_poster_fn: Callable[..., dict[str, Any]] | None = None,
         lease_releaser_fn: Callable[..., dict[str, Any]] | None = None,
+        label_fetch_fn: Callable[[str, int], list[str]] | None = None,
     ) -> None:
         self.code_request_id = code_request_id
         self.config = config or ExecutionConfig()
@@ -87,6 +88,7 @@ class ExecutorPipeline:
         self._claim_check_fn = claim_check_fn
         self._lease_poster_fn = lease_poster_fn
         self._lease_releaser_fn = lease_releaser_fn
+        self._label_fetch_fn = label_fetch_fn
 
     def initialize(
         self,
@@ -169,13 +171,34 @@ class ExecutorPipeline:
                     log.debug("Child %s deferred: repo %s at concurrency limit", key, child.repository)
         return ready
 
+    def _issue_labels_for(self, child: ChildExecutionRecord) -> tuple[list[str] | None, str]:
+        """Labels of the child's issue and why they are unavailable ("" when readable).
+
+        Post: ``(None, "")`` when the child has no filed issue yet (the claim check is
+        deferred to filing); ``(labels, "")`` when the label source answered; otherwise
+        ``(None, detail)`` so the caller refuses dispatch instead of running label-blind.
+        """
+        if child.issue_number is None:
+            return None, ""
+        if self._label_fetch_fn is None:
+            return None, "no issue label source configured"
+        try:
+            labels = self._label_fetch_fn(child.repository, child.issue_number)
+        except Exception as exc:  # noqa: BLE001
+            return None, str(exc) or exc.__class__.__name__
+        return list(labels or []), ""
+
     def dispatch_child(
         self,
         key: str,
         request: CodeRequest | None = None,
         provider_registry: dict[str, Any] | None = None,
     ) -> tuple[bool, str]:
-        """Resolve executor, perform coordination checks, and mark child as claimed."""
+        """Resolve executor, perform coordination checks, and mark child as claimed.
+
+        Post: refuses with ``labels_unreadable:`` when an issue-numbered child's labels
+        cannot be read, so a Board-deferred issue is never dispatched label-blind.
+        """
         child = self.children.get(key)
         if not child:
             return False, f"child_not_found: {key}"
@@ -190,7 +213,14 @@ class ExecutorPipeline:
         child.tier = resolved_tier
 
         # 2. Check claim
-        can_dispatch, claim_reason = can_dispatch_child(child, provider, claim_check_fn=self._claim_check_fn)
+        labels, labels_error = self._issue_labels_for(child)
+        if labels_error:
+            reason = f"labels_unreadable: {labels_error}"
+            self.audit_log.append(f"Child {key} dispatch skipped: {reason}")
+            return False, reason
+        can_dispatch, claim_reason = can_dispatch_child(
+            child, provider, labels=labels, claim_check_fn=self._claim_check_fn
+        )
         if not can_dispatch:
             self.audit_log.append(f"Child {key} dispatch skipped: {claim_reason}")
             return False, claim_reason

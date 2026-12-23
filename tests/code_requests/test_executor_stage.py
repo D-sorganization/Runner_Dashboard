@@ -15,6 +15,9 @@ Covers:
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 from code_requests.executor_coordination import (
     can_dispatch_child,
@@ -394,3 +397,78 @@ class TestExecutorPipeline:
         assert rollup.total_cost == pytest.approx(0.32)
         assert not rollup.failed_children
         assert not rollup.blocked_children
+
+    def _issue_child_pipeline(
+        self,
+        *,
+        claim_check_fn: Callable[..., dict[str, Any]] | None = None,
+        lease_poster_fn: Callable[..., dict[str, Any]] | None = None,
+        label_fetch_fn: Callable[[str, int], list[str]] | None = None,
+    ) -> ExecutorPipeline:
+        pipeline = ExecutorPipeline(
+            "cr-labels",
+            claim_check_fn=claim_check_fn,
+            lease_poster_fn=lease_poster_fn,
+            label_fetch_fn=label_fetch_fn,
+        )
+        pipeline.initialize(
+            [
+                ChildIssuePayload(
+                    key="c1",
+                    title="Child with a filed issue",
+                    repository="Runner_Dashboard",
+                    issue_number=10,
+                    acceptance_criteria=["dispatches or refuses"],
+                )
+            ]
+        )
+        return pipeline
+
+    def test_dispatch_refuses_board_deferred_child_and_posts_no_lease(self):
+        posted: list[object] = []
+        pipeline = self._issue_child_pipeline(
+            claim_check_fn=lambda _repo, _issue: {"available": True, "held": False},
+            lease_poster_fn=lambda *args, **kwargs: posted.append((args, kwargs)) or {"lease": {"receipt": "rcpt-1"}},
+            label_fetch_fn=lambda _repo, _issue: ["board:deferred"],
+        )
+        ok, reason = pipeline.dispatch_child("c1")
+        assert ok is False
+        assert "board:deferred" in reason
+        assert posted == []
+        assert pipeline.children["c1"].state == ChildExecutionState.QUEUED
+
+    def test_dispatch_refuses_when_issue_labels_cannot_be_read(self):
+        posted: list[object] = []
+
+        def unreadable(_repo: str, _issue: int) -> list[str]:
+            raise RuntimeError("github unavailable")
+
+        pipeline = self._issue_child_pipeline(
+            claim_check_fn=lambda _repo, _issue: {"available": True, "held": False},
+            lease_poster_fn=lambda *args, **kwargs: posted.append((args, kwargs)) or {"lease": {"receipt": "rcpt-1"}},
+            label_fetch_fn=unreadable,
+        )
+        ok, reason = pipeline.dispatch_child("c1")
+        assert ok is False
+        assert "labels_unreadable" in reason
+        assert "github unavailable" in reason
+        assert posted == []
+
+    def test_dispatch_refuses_without_a_label_source(self):
+        pipeline = self._issue_child_pipeline(
+            claim_check_fn=lambda _repo, _issue: {"available": True, "held": False},
+            lease_poster_fn=lambda *args, **kwargs: {"lease": {"receipt": "rcpt-1"}},
+        )
+        ok, reason = pipeline.dispatch_child("c1")
+        assert ok is False
+        assert "labels_unreadable" in reason
+
+    def test_dispatch_reads_the_issue_labels_and_still_dispatches_ordinary_ones(self):
+        pipeline = self._issue_child_pipeline(
+            claim_check_fn=lambda _repo, _issue: {"available": True, "held": False},
+            lease_poster_fn=lambda *args, **kwargs: {"lease": {"receipt": "rcpt-2"}},
+            label_fetch_fn=lambda _repo, _issue: ["bug"],
+        )
+        ok, _ = pipeline.dispatch_child("c1")
+        assert ok
+        assert pipeline.children["c1"].lease_receipt == "rcpt-2"

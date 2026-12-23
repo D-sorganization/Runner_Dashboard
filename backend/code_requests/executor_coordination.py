@@ -50,6 +50,20 @@ def is_higher_priority(holder: str, candidate: str) -> bool:
     return roster_rank(holder) < roster_rank(candidate)
 
 
+def fetch_issue_labels(repo: str, issue: int) -> list[str]:
+    """Current label names of one issue, read through the fleet gh CLI.
+
+    Pre: ``repo`` is a bare or org-qualified fleet repository and ``issue`` is positive.
+    Post: the issue's label names; raises when GitHub cannot be read so the caller
+    decides whether to dispatch.
+    """
+    from staff import claim_guard  # noqa: PLC0415 - lazy: keeps this module import-light
+
+    payload = claim_guard._gh_cli(f"/repos/{claim_guard.full_repo(repo)}/issues/{issue}")  # noqa: SLF001
+    labels = payload.get("labels") if isinstance(payload, dict) else None
+    return [str(lbl["name"]) for lbl in labels or [] if isinstance(lbl, dict) and lbl.get("name")]
+
+
 def can_dispatch_child(
     child: ChildExecutionRecord,
     candidate_agent: str,
