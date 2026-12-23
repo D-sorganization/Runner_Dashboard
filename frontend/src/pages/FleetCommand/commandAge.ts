@@ -9,7 +9,9 @@ const count = (value: number) => Number.isSafeInteger(value) && value >= 0;
 
 function reviewAge(row: FlowMetricsRepoRow, hours: number) {
   const age = row.open_pr_age;
-  if (row.error || !age || !count(age.count)) {
+  // `error` joins four reads. A failed open-PR read reports a zero count, so a
+  // positive count beside an error is still a measurement.
+  if (!age || !count(age.count) || (row.error && age.count === 0)) {
     return { pending: null, overdue: null, breach: null };
   }
   const { count: pending, over_rule_hours: overdue, max_hours: max } = age;

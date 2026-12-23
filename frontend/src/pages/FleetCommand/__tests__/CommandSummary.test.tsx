@@ -113,3 +113,40 @@ it.each(["broken", [null], [{ repo: "Sample" }]].map(repos => ({ repos })))(
     expect(screen.queryByTestId("flow-metrics-table")).not.toBeInTheDocument();
   },
 );
+
+it("keeps a measured age breach when an unrelated read fails", async () => {
+  const row = FLOW_METRICS.repos[0];
+  const repos = [{ ...row, error: "issue search failed",
+    open_pr_age: { ...row.open_pr_age, count: 3, over_rule_hours: 2, max_hours: 300 } }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, complete: false, repos } } : undefined);
+  render(<FleetCommandPage />);
+  const table = await screen.findByTestId("flow-metrics-row-Runner_Dashboard");
+  expect(within(table).getAllByRole("cell")[2]).toHaveTextContent(/^2/);
+  const summary = within(screen.getByRole("region", { name: "Command summary" }));
+  expect(summary.getByRole("status")).toHaveTextContent("Attention 1");
+  expect(summary.getByRole("link", { name: "Review Runner_Dashboard" })).toBeVisible();
+  expect(summary.getByText("Partial report")).toBeVisible();
+});
+
+it("treats a zero count beside a read error as unmeasured", async () => {
+  const repos = [{ ...FLOW_METRICS.repos[0], error: "open PR read failed", aging_prs: [],
+    open_pr_age: { count: 0, over_rule_hours: 0, max_hours: 0 } }];
+  stubFetch(url => url.includes("flow-metrics")
+    ? { status: 200, body: { ...FLOW_METRICS, complete: false, repos } } : undefined);
+  render(<FleetCommandPage />);
+  const row = await screen.findByTestId("flow-metrics-row-Runner_Dashboard");
+  expect(within(row).getAllByRole("cell")[2]).toHaveTextContent("—");
+  expect(screen.getByText("Attention unknown")).toBeVisible();
+});
+
+it.each([
+  { status: 503, body: {} },
+  { status: 200, body: { available: false, reason: "no data" } },
+])("shows no age limit when the server limit is unknown: $status", async response => {
+  stubFetch(url => url.includes("flow-metrics") ? response : undefined);
+  render(<FleetCommandPage />);
+  await screen.findByText("PR data unavailable");
+  const summary = screen.getByRole("region", { name: "Command summary" });
+  expect(within(summary).getByText("Age limit").nextElementSibling).toHaveTextContent(/^—$/);
+});

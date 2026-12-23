@@ -28,7 +28,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
     .filter(lane => lane.status.toLowerCase() === "paused").length : null;
   const age = sampledAge(stale.map(host => host.sampledAt), now);
   const data = flow.data;
-  const rule = ageLimit(data);
+  const rule = data && data.available !== false ? ageLimit(data) : null;
   const reports = reviewRows(data);
   const affected = reports.filter(report => report.breach);
   const complete = reports.length > 0 && data?.complete !== false &&
@@ -54,7 +54,7 @@ export function CommandSummary({ flow }: { flow: Resource<FlowMetricsResponse> }
       </header>
       <dl>
         <div data-breach={breach}><dt>Open PRs</dt><dd>{pending ?? "—"}</dd></div>
-        <div><dt>Age limit</dt><dd>{rule}h</dd></div>
+        <div><dt>Age limit</dt><dd>{rule === null ? "—" : rule + "h"}</dd></div>
         <div><dt>Reporting hosts</dt><dd>{hosts.length ? reporting.length : "—"}</dd></div>
         <div><dt>Paused lanes</dt><dd>{paused ?? "—"}</dd></div>
       </dl>
