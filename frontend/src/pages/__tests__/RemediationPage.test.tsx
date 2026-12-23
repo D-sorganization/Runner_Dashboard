@@ -95,6 +95,34 @@ function endpointPayload(url: string): unknown {
   }
 }
 
+async function flushAsync(): Promise<void> {
+  await act(async () => {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+  });
+}
+
+// The provider-registry response commits asynchronously; when it lands,
+// `refresh` is regenerated (registry is a useCallback dep), the mount effect
+// re-runs a second load cycle, and that cycle's invalidatePlan() silently
+// drops any preview requested before it (the previewVersion guard). Under
+// CI load the registry commit used to flush after a test's Preview click —
+// the #5306 merge-queue flake on "Unable to find an element with the text:
+// fix alpha". Wait for both load cycles and drain the queue before clicking.
+async function settleRemediationLoads(
+  fetchMock: ReturnType<typeof mockRemediationFetch>,
+): Promise<void> {
+  await waitFor(() =>
+    expect(
+      fetchMock.mock.calls.filter(([input]) =>
+        String(input).startsWith("/api/runs/enriched"),
+      ).length,
+    ).toBeGreaterThanOrEqual(2),
+  );
+  await flushAsync();
+}
+
 function mockRemediationFetch(source?: "enriched" | "raw" | "empty" | "array" | "unavailable" | Promise<void>) {
   return vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
     const url = String(input);
@@ -182,9 +210,11 @@ describe("RemediationPage", () => {
   });
 
   it("invalidates an accepted plan after refreshing the underlying sample", async () => {
-    mockRemediationFetch();
+    const fetchMock = mockRemediationFetch();
     render(<RemediationPage />);
-    fireEvent.click(await screen.findByText("Preview"));
+    await screen.findByText("Preview");
+    await settleRemediationLoads(fetchMock);
+    fireEvent.click(screen.getByText("Preview"));
     expect(await screen.findByText("fix alpha")).toBeVisible();
     expect(screen.getByTestId("fix-failed-run")).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
@@ -207,9 +237,11 @@ describe("RemediationPage", () => {
   });
 
   it("forgets acceptance on agent changes even when switching back", async () => {
-    mockRemediationFetch();
+    const fetchMock = mockRemediationFetch();
     render(<RemediationPage />);
-    fireEvent.click(await screen.findByText("Preview"));
+    await screen.findByText("Preview");
+    await settleRemediationLoads(fetchMock);
+    fireEvent.click(screen.getByText("Preview"));
     await screen.findByText("fix alpha");
     const agent = screen.getByLabelText("Agent for this failed run");
     fireEvent.change(agent, { target: { value: "jules_api" } });
@@ -221,7 +253,11 @@ describe("RemediationPage", () => {
   it("ignores a delayed preview that predates refresh", async () => {
     const fetchMock = mockRemediationFetch();
     render(<RemediationPage />);
-    const preview = await screen.findByText("Preview");
+    await screen.findByText("Preview");
+    // Settle first so the mockImplementationOnce below is consumed by the
+    // plan POST instead of a late registry-driven reload GET.
+    await settleRemediationLoads(fetchMock);
+    const preview = screen.getByText("Preview");
     let complete!: (value: Response) => void;
     fetchMock.mockImplementationOnce(() => new Promise<Response>(resolve => { complete = resolve; }));
     fireEvent.click(preview);
@@ -254,7 +290,7 @@ describe("RemediationPage", () => {
   });
 
   it("previews and navigates to prefilled Staff Console with Fix this failed run (#1499)", async () => {
-    mockRemediationFetch();
+    const fetchMock = mockRemediationFetch();
     const assignMock = vi.fn();
     const originalLocation = window.location;
     // @ts-expect-error test override
@@ -266,6 +302,7 @@ describe("RemediationPage", () => {
 
       await screen.findByText("Manual Dispatch");
       await screen.findByText(/alpha · CI Standard · fix\/thing #4242/);
+      await settleRemediationLoads(fetchMock);
       fireEvent.click(screen.getByText("Preview"));
       expect(await screen.findByText("fix alpha")).toBeInTheDocument();
 
@@ -286,5 +323,50 @@ describe("RemediationPage", () => {
     } finally {
       window.location = originalLocation;
     }
+  });
+
+  it("keeps a preview clicked after the loads settle when the registry lands late (#5304 flake)", async () => {
+    let finishRegistry!: () => void;
+    const registryGate = new Promise<void>((resolve) => {
+      finishRegistry = resolve;
+    });
+    let resolvePlan!: (value: Response) => void;
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation((input) => {
+        const url = String(input);
+        if (url.includes("/api/providers/registry")) {
+          return registryGate.then(() => jsonResponse(registryPayload()));
+        }
+        if (url === "/api/agent-remediation/plan") {
+          return new Promise<Response>((resolve) => {
+            resolvePlan = resolve;
+          });
+        }
+        return Promise.resolve(jsonResponse(endpointPayload(url)));
+      });
+
+    render(<RemediationPage />);
+    await screen.findByText("Preview");
+    // The registry — the load ordering that flaked the merge queue — lands
+    // only now; its effect re-run must fully settle before the click.
+    finishRegistry();
+    await settleRemediationLoads(fetchMock);
+    fireEvent.click(screen.getByText("Preview"));
+    resolvePlan(
+      jsonResponse({
+        decision: {
+          accepted: true,
+          provider_id: "codex_cli",
+          prompt_preview: "fix alpha",
+        },
+      }),
+    );
+    await flushAsync();
+    expect(screen.getByText("fix alpha")).toBeVisible();
+    // No queued invalidation may remain to wipe the accepted plan.
+    await flushAsync();
+    expect(screen.getByText("fix alpha")).toBeVisible();
+    expect(screen.getByTestId("fix-failed-run")).toBeEnabled();
   });
 });
