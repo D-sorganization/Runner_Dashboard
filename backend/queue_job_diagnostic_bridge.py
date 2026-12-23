@@ -183,6 +183,20 @@ def _runner_groups_for_classification(
     return payload if isinstance(payload, dict) else {}
 
 
+def _has_capacity_evidence(record: dict[str, Any]) -> bool:
+    """True when a runner record carries a field classification can evidence.
+
+    ``status``/``labels``/``busy`` are the fields the diagnostic consumes, so
+    a record with none of them (or a non-string status) proves nothing about
+    registered/online/busy capacity and must not drive a wait reason.
+    """
+    if isinstance(record.get("status"), str) and record.get("status"):
+        return True
+    if isinstance(record.get("labels"), (list, tuple)):
+        return True
+    return isinstance(record.get("busy"), bool)
+
+
 def build_wait_reason_classification(
     *,
     sampled_jobs: list[dict[str, Any]],
@@ -194,13 +208,14 @@ def build_wait_reason_classification(
     """Run shared ``analyze_snapshot`` on live samples (read-only).
 
     Returns ``None`` when there is nothing to classify or when the runner
-    inventory snapshot is unavailable or empty: a wait reason is only
-    emitted with a complete capacity snapshot behind it (the caller records
-    the error). An empty snapshot is no evidence at all, so classes such as
+    inventory snapshot is unavailable or carries no usable capacity
+    evidence: a wait reason is only emitted with a complete capacity
+    snapshot behind it (the caller records the error). An empty or
+    evidence-free snapshot proves nothing, so classes such as
     ``offline``/``unregistered`` are never separated from it (#5272).
     """
     jobs = jobs_for_classification(sampled_jobs)
-    runner_records = [runner for runner in runners if isinstance(runner, dict)]
+    runner_records = [runner for runner in runners if isinstance(runner, dict) and _has_capacity_evidence(runner)]
     if not jobs or runner_inventory_error or not runner_records:
         return None
     findings = list(api_findings or [])

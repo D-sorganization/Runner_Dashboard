@@ -1,4 +1,13 @@
-# Current handoff — PR #5255 conflict sync with main (#5238)
+# Current handoff — PR #5293 capacity-evidence fix round (#5272)
+
+- **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261223-093929-0396`.
+- **Branch / commit / PR:** `e2e-5272-low-lane`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/5293 (open). Not armed by this lane.
+- **Governing issue:** #5272 (Refs, not Closes — remaining clauses stay open). Spec: SPEC.md; change record `changes/5272-require-capacity-evidence-before-wait-re.md`.
+- **Completed:** Evidence-free runner records (`{}`, unknown keys, non-string status) no longer count as capacity evidence in `build_wait_reason_classification`; regression assertions added to `test_build_wait_reason_classification_requires_capacity_evidence`.
+- **Validation:** Targeted test failed before the fix (RED) and passes after; related bridge/diagnostic suites, ruff, and mypy run on touched files. Model: muse/muse-ember-1.1
+- **Next step:** Fresh exact-head independent review (not by the commit author identity); do not merge main in unless DIRTY/BEHIND-blocked.
+
+# Prior handoff — PR #5255 conflict sync with main (#5238)
 
 - **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261222-185835-6fc1`.
 - **Branch / commit / PR:** `codex/5238-rams-stat`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/5255 (open, was DIRTY). Not armed by this lane.
