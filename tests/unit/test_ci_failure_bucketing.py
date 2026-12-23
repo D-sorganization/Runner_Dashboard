@@ -16,7 +16,7 @@ from typing import Any
 import ci_fix_service
 import pytest
 from ci_failure_bucketing import bucket_ci_failure, resolve_bucketing_mode
-from ci_fix_dispatch import GLOBAL_CI_FIX_LOCK_MGR, CIFixLockManager
+from ci_fix_dispatch import CIFixLockManager
 from identity import Principal
 
 OPERATOR = Principal(id="op", type="human", name="Op", roles=["operator"], scopes=["remediation.dispatch"])
@@ -49,6 +49,31 @@ def test_bucket_is_deterministic(workflow_name: str, log_excerpt: str, expected:
     assert first == second
     assert first.mode == "shadow"
     assert first.signature
+
+
+@pytest.mark.parametrize(
+    ("log_excerpt", "failing_tests", "expected"),
+    [
+        ("FAILED tests/test_timeout.py::test_timeout_default - AssertionError", ["t::a"], "test"),
+        ("pytest --timeout=60\nAssertionError: a", ["t::a"], "test"),
+        ("Failed: Timeout >60.0s", ["t::a"], "timeout"),
+        ("FAILED tests/test_merge.py::test_resolves_conflict", ["t::a"], "test"),
+        ("FileNotFoundError: No such file or directory: 'x.json'", [], "test"),
+        ("runner lost communication\nNo such file or directory", ["t::a"], "runner"),
+        ("Run pytest\nAssertionError: a", [], "test"),
+    ],
+)
+def test_review_misclassifications(log_excerpt: str, failing_tests: list[str], expected: str) -> None:
+    result = bucket_ci_failure(workflow_name="CI", log_excerpt=log_excerpt, failing_tests=failing_tests)
+    assert result is not None
+    assert result.bucket == expected
+
+
+def test_signature_uses_first_error_line_not_first_line() -> None:
+    a = bucket_ci_failure(workflow_name="CI", log_excerpt="Run pytest\nAssertionError: a", failing_tests=[])
+    b = bucket_ci_failure(workflow_name="CI", log_excerpt="Run pytest\nKeyError: b", failing_tests=[])
+    assert a is not None and b is not None
+    assert a.signature != b.signature
 
 
 def test_log_cue_beats_workflow_name() -> None:
@@ -124,9 +149,13 @@ class _FakeLauncher:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("branch", ["feat/test", "cursor/test"])
 async def test_dispatch_records_shadow_bucket_without_changing_route(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, branch: str
 ) -> None:
+    from scripts import cursor_cloud_handoff
+
+    monkeypatch.setattr(cursor_cloud_handoff, "emit_handoff_checkin", lambda *a, **k: {})
     monkeypatch.setattr(ci_fix_service, "GLOBAL_CI_FIX_LOCK_MGR", CIFixLockManager(path=tmp_path / "locks.db"))
     from ci_fix_attempt_store import CIFixAttemptStore
 
@@ -136,7 +165,6 @@ async def test_dispatch_records_shadow_bucket_without_changing_route(
         ci_fix_service, "available_providers", lambda: dict.fromkeys(("claude", "codex", "antigravity"), True)
     )
     audit_path = tmp_path / "audit.json"
-    monkeypatch.setattr(ci_fix_service, "record_ci_fix_audit", ci_fix_service.record_ci_fix_audit)
     import ci_fix_dispatch
 
     monkeypatch.setattr(ci_fix_dispatch, "DEFAULT_AUDIT_PATH", audit_path)
@@ -146,13 +174,13 @@ async def test_dispatch_records_shadow_bucket_without_changing_route(
     req = ci_fix_service.CIFixDispatchRequest(
         repo="Runner_Dashboard",
         pr_number=5304,
-        branch="feat/test",
+        branch=branch,
         workflow_name="CI",
         log_tail="2026-01-01T00:00:00Z FAILED tests/test_x.py::test_y - AssertionError after 1.23s",
     )
     result = await ci_fix_service.dispatch_ci_fix(req, OPERATOR, launcher=launcher)
 
-    assert result["staff_run_id"] == "run-bucket"
+    assert result["staff_run_id"] == ("" if branch.startswith("cursor/") else "run-bucket")
     rows = json.loads(audit_path.read_text(encoding="utf-8"))
     assert len(rows) == 1
     row = rows[0]
@@ -161,4 +189,3 @@ async def test_dispatch_records_shadow_bucket_without_changing_route(
     assert row["bucketing_mode"] == "shadow"
     assert row["bucketing_bucket"] == "test"
     assert row["bucketing_signature"]
-    assert GLOBAL_CI_FIX_LOCK_MGR is not None  # lock manager import sanity for collectors

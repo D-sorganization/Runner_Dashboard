@@ -27,26 +27,34 @@ from ci_fix_dispatch import classify_failure_type
 MODE_ENV = "CI_FAILURE_BUCKETING_MODE"
 LEGACY_BUCKETS = frozenset({"lint", "conflict", "security", "spec", "test"})
 
+# A bare "no such file or directory" is deliberately absent: tests raise it too.
 _RUNNER_CUES = (
     "runner lost communication",
     "no space left on device",
     "disk full",
     "command not found",  # vanished toolchain binary on the runner (#1945)
-    "no such file or directory",  # only consulted after test cues? kept runner-scoped below
     "network is unreachable",
     "could not resolve host",
     "connection reset by peer",
     "the runner has received a shutdown",
     "runner received a shutdown",
 )
-_TIMEOUT_CUES = ("timed out", "timeout", "deadline exceeded", "operation was canceled due to timeout")
-_CONFLICT_CUES = ("merge conflict", "conflict (content)", "automatic merge failed")
+# No bare "timeout": it matches test file names and ``pytest --timeout=60``.
+_TIMEOUT_CUES = ("timed out", "timeout ><n>", "+++ timeout", "timeouterror", "timeout exceeded", "deadline exceeded")
+_CONFLICT_CUES = ("merge conflict", "conflict (", "automatic merge failed", "has conflicts")
 _SECURITY_CUES = ("codeql", "secret scanning", "security vulnerability", "dependabot alert")
 _LINT_WORKFLOW_CUES = ("lint", "ruff", "format", "style", "black")
 _TYPE_CUES = ("mypy", "incompatible types", "type error", "tsc ", "error ts", "typecheck")
 _BUILD_CUES = ("npm err!", "command failed with exit code", "build failed", "compile error", "compilation failed")
 _SPEC_WORKFLOW_CUES = ("spec", "contract")
 _TEST_WORKFLOW_CUES = ("test", "pytest", "unittest", "vitest", "jest")
+
+# Output of a test run: the runner's name, or a raised ``FooError:`` / ``FooException:``.
+_TEST_LOG_RE = re.compile(r"\b(?:pytest|vitest|jest)\b|[a-z](?:error|exception):")
+# Lines worth hashing when no test names are known (setup chatter is not).
+_ERROR_LINE_RE = re.compile(
+    r"(?:error|exception)\b|\berr!|\bfailed\b|conflict|timed out|not found|lost communication|no space"
+)
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 _HEX_RE = re.compile(r"\b[0-9a-f]{7,40}\b")
@@ -92,20 +100,19 @@ def _signature(bucket: str, workflow_name: str, failing_tests: list[str], log_ex
     detail = ",".join(sorted(set(failing_tests)))
     if not detail:
         cues = [line.strip() for line in _normalize(log_excerpt).splitlines() if line.strip()]
-        detail = cues[0][:120] if cues else bucket
+        first_error = next((line for line in cues if _ERROR_LINE_RE.search(line)), cues[0] if cues else bucket)
+        detail = first_error[:120]
     return hashlib.sha256(f"{bucket}|{workflow_name.strip().lower()}|{detail}".encode()).hexdigest()[:16]
 
 
 def _classify(bucket_hint: str, wf: str, log: str, tests: list[str], conclusion: str) -> str:
     if conclusion == "cancelled":
         return "cancelled"
-    # "no such file" alone also fires for genuine test failures; require a runner/toolchain cue.
-    if any(cue in log for cue in _RUNNER_CUES[:4]) or any(cue in log for cue in _RUNNER_CUES[4:]):
-        if "no such file or directory" not in log or not tests:
-            return "runner"
+    if any(cue in log for cue in _RUNNER_CUES):
+        return "runner"
     if any(cue in log for cue in _TIMEOUT_CUES) or "timed_out" in wf:
         return "timeout"
-    if any(cue in log for cue in _CONFLICT_CUES) or "conflict" in log:
+    if any(cue in log for cue in _CONFLICT_CUES):
         return "conflict"
     if any(cue in log for cue in _SECURITY_CUES) or any(cue in wf for cue in ("security", "audit", "secret")):
         return "security"
@@ -117,7 +124,7 @@ def _classify(bucket_hint: str, wf: str, log: str, tests: list[str], conclusion:
         return "build"
     if any(cue in wf for cue in _SPEC_WORKFLOW_CUES):
         return "spec"
-    if tests or any(cue in wf for cue in _TEST_WORKFLOW_CUES) or "failed" in log:
+    if tests or any(cue in wf for cue in _TEST_WORKFLOW_CUES) or "failed" in log or _TEST_LOG_RE.search(log):
         return "test"
     return bucket_hint if bucket_hint in LEGACY_BUCKETS and ("failed" in log or tests) else "unknown"
 
