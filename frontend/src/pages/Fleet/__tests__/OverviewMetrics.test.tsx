@@ -55,3 +55,16 @@ it("limits queue announcements to changes and masks stale statistics", () => {
   expect(screen.queryByText("99%")).toBeNull();
   updates.disconnect();
 });
+
+it.each([0, -1, 0.5, NaN, Infinity, null, "1", [], {}])("masks a rate without a valid run sample (%j)", runs_completed => {
+  render(<FleetStatusBanner {...ready} stats={{ queued: 2, runs_completed, success_rate: 0 }} />);
+  const metrics = screen.getAllByRole("definition");
+  expect(metrics[4].textContent).toBe("2");
+  expect(metrics[5].textContent).toBe("—");
+  expect(metrics[5].parentElement?.dataset.alert).toBe("false");
+});
+
+it("marks a measured zero as an alert when every completed run failed", () => {
+  render(<FleetStatusBanner {...ready} stats={{ runs_completed: 2, success_rate: 0 }} />);
+  expect(screen.getByText("0%").parentElement?.dataset.alert).toBe("true");
+});

@@ -18,14 +18,18 @@ export function KpiHeader({
   const count = ready && !stale && !stats?.stale && typeof queued === "number" &&
     Number.isSafeInteger(queued) && queued >= 0 ? queued : null;
   const rate = stats?.success_rate;
-  const percent = ready && !stale && !stats?.stale && typeof rate === "number" && rate >= 0 && rate <= 100
+  const completed = stats?.runs_completed;
+  const sampled = typeof completed === "number" && Number.isSafeInteger(completed) && completed > 0;
+  // /api/stats returns 0 for empty windows. Older rate-only payloads omit the denominator.
+  const percent = ready && !stale && !stats?.stale && (completed === undefined || sampled) &&
+    typeof rate === "number" && rate >= 0 && rate <= 100
     ? rate : null;
   const metrics: [string, number | string | null, boolean?][] = [
     ["Total", total], ["Online", online], ["Busy", busy], ["Offline", offline, offline > 0],
   ];
   if (stats) {
     metrics.push(["Queued", count], ["Success Rate", percent === null ? null : percent + "%",
-      percent !== null && percent < 70 && Number(stats.runs_completed) > 0]);
+      percent !== null && percent < 70 && sampled]);
   }
   const age = ageMinutes == null ? "Unavailable" : ageMinutes === 0 ? (stale ? "<1m" : "Just now") : ageMinutes + "m";
   return (

@@ -21,3 +21,12 @@ when a request hangs. Ask is in the navigation bar on both sides.
 Run the project dev server and point `DASHBOARD_URL` at it. Use
 `npm run test:e2e -- --project=chromium-desktop fleet-overview-metrics`
 to check the grid, typography, keyboard-accessible link, stale state and geometry.
+
+## No completed runs
+
+With two queued runs and no completions, the rate is unavailable. If every completed run failed, the rate is 0% and carries an alert.
+These comparisons use main at `094a69fef`, WP-2b at `a337ddd0c` and WP-3 at `3b5d563d5` in an isolated preview.
+
+- Stone, 1280 px · [Before](empty-1280-stone-before.png) · [After](empty-1280-stone-after.png)
+- Graphite, 1440 px · [Before](empty-1440-graphite-before.png) · [After](empty-1440-graphite-after.png)
+- Graphite, 390 × 844 · [Identical before and after](empty-390-graphite.png). The phone shows machine counts.
