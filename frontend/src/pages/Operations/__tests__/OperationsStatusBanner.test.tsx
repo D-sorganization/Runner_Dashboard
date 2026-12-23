@@ -81,3 +81,25 @@ describe("OperationsStatusBanner", () => {
     expect(screen.getByText("128 MB")).toBeInTheDocument();
   });
 });
+
+it("counts only affected sections and keeps pauses separate", () => {
+  const jump = vi.fn();
+  const { rerender } = render(<OperationsStatusBanner onJumpToSection={jump}
+    admissionSummary={{ mode: "paused" }} deploySummary={{ driftCount: 2 }}
+    runnerHoursSummary={{ onlineRunners: 6, desiredRunners: 8 }} diagnosticsSummary={{ gitDrift: true }} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Attention 3");
+  fireEvent.click(screen.getByRole("button", { name: /2 machines need review/ }));
+  expect(jump).toHaveBeenCalledWith("deploy");
+  fireEvent.click(screen.getByRole("button", { name: /2 runners short/ }));
+  expect(jump).toHaveBeenCalledWith("runner-hours");
+  rerender(<OperationsStatusBanner admissionSummary={{ mode: "paused" }} deploySummary={{ driftCount: 0 }}
+    runnerHoursSummary={{ onlineRunners: 8, desiredRunners: 8 }} diagnosticsSummary={{ gitDrift: false }} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Attention 0");
+  expect(screen.getByText("paused")).toBeVisible();
+});
+
+it("never fabricates a version, a zero or a healthy reading from missing samples", () => {
+  render(<OperationsStatusBanner deploySummary={{}} diagnosticsSummary={{}} runnerHoursSummary={{}} />);
+  expect(screen.getByRole("status")).toHaveTextContent("Attention unknown");
+  expect(screen.queryByText(/v4.10|Healthy|0\/0 online/)).toBeNull();
+});

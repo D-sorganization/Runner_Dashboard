@@ -43,12 +43,13 @@ export function OperationsDiagnosticsSection({
       ),
       legacyFetch("/api/deployment/git-drift")
         .then((r) => r.json() as Promise<GitDrift>)
-        .catch(() => ({})),
+        .catch((): GitDrift => ({})),
     ])
       .then(([summary, drift]) => {
         setData(summary || {});
         setDriftData(drift || {});
-        onSummaryChange?.(summary || {});
+        const isDrifted = drift?.is_drifted === true ? true : summary?.is_drifted ?? drift?.is_drifted;
+        onSummaryChange?.({ ...summary, is_drifted: isDrifted });
       })
       .catch((e: unknown) => {
         setError(e instanceof Error ? e.message : "Diagnostics error");
