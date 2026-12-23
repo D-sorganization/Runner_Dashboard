@@ -18,9 +18,6 @@ interface CommonProps {
 }
 
 const CARD_STYLE: React.CSSProperties = {
-  background: "var(--bg-secondary)",
-  border: "1px solid var(--border)",
-  borderRadius: 10,
   cursor: "pointer",
   display: "block",
   marginBottom: 10,
@@ -71,7 +68,7 @@ export function AutomationsList({
             <button
               key={run.id}
               aria-label={`Failed run: ${run.name ?? run.workflow_name} in ${repoName}`}
-              className="remediation-card"
+              className="remediation-card triage-card"
               onClick={() =>
                 onSelect({
                   id: run.id,
@@ -116,9 +113,9 @@ export function AutomationsList({
               >
                 {run.head_branch ?? "main"} · #{run.run_number ?? run.id}
               </div>
-              <Badge tone="info" size="sm">
+              <span className="triage-card__recommended">
                 Recommended: {getProviderLabel(providers, recommendedProviderId)}
-              </Badge>
+              </span>
             </button>
           );
         })
@@ -157,7 +154,7 @@ export function PRsList({
             <button
               key={pr.id}
               aria-label={`Open PR: ${pr.title} in ${repoName}`}
-              className="remediation-card"
+              className="remediation-card triage-card"
               onClick={() =>
                 onSelect({
                   id: pr.id,
@@ -203,9 +200,9 @@ export function PRsList({
               >
                 {repoName} · {pr.head?.ref ?? "unknown branch"}
               </div>
-              <Badge tone="info" size="sm">
+              <span className="triage-card__recommended">
                 Recommended: {getProviderLabel(providers, recommendedProviderId)}
-              </Badge>
+              </span>
             </button>
           );
         })
@@ -246,7 +243,7 @@ export function IssuesList({
             <button
               key={issue.id}
               aria-label={`Open issue: ${issue.title}`}
-              className="remediation-card"
+              className="remediation-card triage-card"
               onClick={() =>
                 onSelect({
                   id: issue.id,
@@ -290,9 +287,9 @@ export function IssuesList({
                   <> {issue.labels.map((l) => l.name).join(", ")}</>
                 )}
               </div>
-              <Badge tone="info" size="sm">
+              <span className="triage-card__recommended">
                 Recommended: {getProviderLabel(providers, recommendedProviderId)}
-              </Badge>
+              </span>
             </button>
           );
         })

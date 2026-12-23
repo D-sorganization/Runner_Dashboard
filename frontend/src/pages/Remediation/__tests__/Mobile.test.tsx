@@ -12,7 +12,7 @@
  */
 import "@testing-library/jest-dom/vitest";
 import React, { useState } from "react";
-import { cleanup, render, screen, fireEvent, waitFor, act } from "@testing-library/react";
+import { cleanup, render, screen, fireEvent, waitFor, act, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RemediationMobile } from "../Mobile";
 import type { InFlightDispatch } from "../Mobile";
@@ -103,12 +103,14 @@ function setupFetch({
   prsOk = true,
   issuesOk = true,
   dispatchOk = true,
+  available = true,
 }: {
   providersOk?: boolean;
   runsOk?: boolean;
   prsOk?: boolean;
   issuesOk?: boolean;
   dispatchOk?: boolean;
+  available?: boolean;
 } = {}) {
   const fetchMock = vi.fn((url: string, options?: RequestInit) => {
     if (url.includes("/api/agent-remediation/config")) {
@@ -118,7 +120,15 @@ function setupFetch({
         json: () =>
           Promise.resolve({
             providers: MOCK_PROVIDERS,
-            availability: MOCK_AVAILABILITY,
+            availability: available
+              ? MOCK_AVAILABILITY
+              : {
+                  claude_code_cli: {
+                    ...MOCK_AVAILABILITY.claude_code_cli,
+                    available: false,
+                    status: "unavailable",
+                  },
+                },
           }),
       } as Response);
     }
@@ -384,6 +394,56 @@ describe("RemediationMobile", () => {
     });
 
     expect(screen.getByText(/Recommended: Claude Code CLI/i)).toBeInTheDocument();
+  });
+
+  it("migrates automation cards to the triage treatment with an explicit recommended action (WP-12, #5256)", async () => {
+    setupFetch();
+    render(<Wrapper />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/CI Build/i)).toBeInTheDocument();
+    });
+
+    const card = screen.getByRole("button", { name: /Failed run: CI Build/i });
+    expect(card).toHaveClass("triage-card");
+
+    fireEvent.click(card);
+    const dialog = await screen.findByRole("dialog");
+    const action = within(dialog).getByTestId("fix-failed-run");
+    expect(action).toHaveClass("triage-action");
+    expect(action).toHaveTextContent("Recommended");
+    expect(action).not.toBeDisabled();
+  });
+
+  it("disables the recommended action with explicit text when the provider is unavailable", async () => {
+    setupFetch({ available: false });
+    render(<Wrapper />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/CI Build/i)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: /Failed run: CI Build/i }));
+    const dialog = await screen.findByRole("dialog");
+    const action = within(dialog).getByTestId("fix-failed-run");
+    expect(action).toBeDisabled();
+    expect(action).toHaveTextContent("Unavailable");
+  });
+
+  it("announces list counts through a status region instead of the whole list", async () => {
+    setupFetch();
+    render(<Wrapper />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/CI Build/i)).toBeInTheDocument();
+    });
+
+    const list = document.querySelector(".remediation-list");
+    expect(list).not.toHaveAttribute("aria-live");
+    const statuses = screen.getAllByRole("status");
+    expect(
+      statuses.some((el) => el.className.includes("visually-hidden")),
+    ).toBe(true);
   });
 
   it("shows empty state when no failed runs", async () => {

@@ -229,6 +229,12 @@ class TestAgeHours:
 
 
 class TestFetchRepoIssues:
+    @pytest.fixture(autouse=True)
+    def cli_fallback(self, monkeypatch):
+        import gh_client
+
+        monkeypatch.setattr(gh_client, "_request", AsyncMock(side_effect=gh_client.GhAuthError("CLI only")))
+
     @pytest.mark.asyncio
     async def test_gh_failure_returns_error(self) -> None:
         with patch.object(

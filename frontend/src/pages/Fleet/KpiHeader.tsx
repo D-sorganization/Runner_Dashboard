@@ -7,7 +7,7 @@ export interface KpiHeaderProps {
 
 function KpiValue({ label, value }: { label: string; value: number }) {
   return (
-    <div className="kpi-item" style={{ textAlign: "center", flex: "1 1 0" }}>
+    <div className="kpi-item" style={{ textAlign: "center", flex: "1 1 72px", minWidth: 0 }}>
       <div
         className="kpi-value"
         style={{
@@ -43,9 +43,12 @@ export function KpiHeader({ total, online, busy, offline }: KpiHeaderProps) {
       aria-label="Fleet summary"
       style={{
         display: "flex",
+        flexWrap: "wrap",
         gap: "8px",
         justifyContent: "space-around",
-        padding: "12px 8px",
+        padding: "8px",
+        maxWidth: "100%",
+        minWidth: 0,
       }}
     >
       <KpiValue label="Total" value={total} />

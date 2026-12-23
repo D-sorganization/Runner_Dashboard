@@ -1,4 +1,13 @@
-# Current handoff — quoted PASS and foreign-pin dequeue hold (#4904)
+# Current handoff — PR #5255 conflict sync with main (#5238)
+
+- **Repository / worktree:** Runner_Dashboard, `D:\fleet-worktrees\muse-cli-controltower-20261222-185835-6fc1`.
+- **Branch / commit / PR:** `codex/5238-rams-stat`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/5255 (open, was DIRTY). Not armed by this lane.
+- **Governing issue:** #5238 (Refs #5232). Spec: changes/5238-rams-stat.md.
+- **Completed:** Merged `origin/main` to resolve the dirty state. Only conflict was `frontend/src/pages/Fleet/Mobile.tsx`: kept main's #5246 telemetry strip and added this PR's `MobileSignals` inside it, so paused/attention/stale signals render alongside the strip.
+- **Validation:** `vitest Mobile.test.tsx` 13 passed; Fleet+primitives+rams suites 190 passed; `npm run typecheck` passed. Model: muse/muse-ember-1.1
+- **Next step:** Fresh exact-head independent review at the new head; do not merge main again unless DIRTY/BEHIND-blocked.
+
+# Prior handoff — quoted PASS and foreign-pin dequeue hold (#4904)
 
 - **Repository / worktree:** Runner_Dashboard, `C:\Users\diete\Repositories\Runner_Dashboard-worktrees\grok-rd-4904`.
 - **Branch / commit / PR:** `claude/rd-shepherd-bot-suffix-pass-dequeue`, commit SELF, PR https://github.com/D-sorganization/Runner_Dashboard/pull/4904 (open). Not armed.
