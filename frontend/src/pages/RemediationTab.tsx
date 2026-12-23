@@ -37,6 +37,8 @@ import {
 } from "./decompIcons";
 import { RemediationPRsSubTab } from "./RemediationPRs";
 import { RemediationIssuesSubTab } from "./RemediationIssues";
+import { TriageAction } from "./Remediation/TriageAction";
+import { LiveCount } from "./Remediation/LiveCount";
 
 const h = React.createElement;
 
@@ -367,26 +369,18 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     gap: 8,
                   },
                 },
-                h(
-                  "button",
-                  {
-                    className: "btn btn-primary",
-                    disabled: loading,
-                    onClick: function () {
-                      dispatchFromMobileSheet(sheetRun);
-                    },
-                    style: {
-                      justifyContent: "center",
-                      padding: "10px 12px",
-                      fontSize: 13,
-                    },
+                h(TriageAction, {
+                  providerLabel: providerLabel(recommendedId),
+                  available: availability[recommendedId]?.available !== false,
+                  disabled: loading,
+                  onClick: function () {
+                    dispatchFromMobileSheet(sheetRun);
                   },
-                  "Fix this failed run (" + providerLabel(recommendedId) + ")",
-                ),
+                }),
                 h(
                   "button",
                   {
-                    className: "btn",
+                    className: "btn triage-secondary",
                     onClick: function () {
                       setMobileRemediationPickerOpen(!mobileRemediationPickerOpen);
                     },
@@ -400,6 +394,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                   ? h(
                       "select",
                       {
+                        "aria-label": "Agent for this failed run",
                         value: provider,
                         onChange: function (e: any) {
                           setProvider(e.target.value);
@@ -437,7 +432,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                 h(
                   "a",
                   {
-                    className: "btn",
+                    className: "btn triage-secondary",
                     href: ghUrl,
                     target: "_blank",
                     rel: "noopener noreferrer",
@@ -496,6 +491,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                   error,
                 )
               : null,
+            h(LiveCount, { count: failedRuns.length, noun: "failed run" }),
             failedRuns.length === 0
               ? h(
                   "div",
@@ -530,6 +526,11 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     "div",
                     {
                       key: run.id,
+                      role: "group",
+                      "aria-label": remediationRunTitle(run),
+                      className:
+                        "triage-card" +
+                        (isSelected ? " triage-card--selected" : ""),
                       onClick: function () {
                         openMobileRemediationSheet(run);
                       },
@@ -537,15 +538,8 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                         display: "flex",
                         alignItems: "center",
                         gap: 10,
-                        padding: "10px 12px",
+                        padding: "10px 12px 10px 14px",
                         marginBottom: 6,
-                        borderRadius: 8,
-                        border:
-                          "1px solid " +
-                          (isSelected ? "var(--accent-green)" : "var(--border)"),
-                        background: isSelected
-                          ? "rgba(63,185,80,0.07)"
-                          : "var(--bg-secondary)",
                         cursor: "pointer",
                       },
                     },
@@ -556,20 +550,43 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                         "div",
                         {
                           style: {
-                            fontSize: 13,
-                            fontWeight: 600,
-                            overflow: "hidden",
-                            textOverflow: "ellipsis",
-                            whiteSpace: "nowrap",
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 6,
+                            minWidth: 0,
                           },
                         },
-                        repoName +
-                          " \xB7 " +
-                          workflowName +
-                          " \xB7 " +
-                          branch +
-                          " #" +
-                          run.id,
+                        h(
+                          "span",
+                          {
+                            style: {
+                              fontSize: 13,
+                              fontWeight: 600,
+                              overflow: "hidden",
+                              textOverflow: "ellipsis",
+                              whiteSpace: "nowrap",
+                            },
+                          },
+                          repoName +
+                            " \xB7 " +
+                            workflowName +
+                            " \xB7 " +
+                            branch +
+                            " #" +
+                            run.id,
+                        ),
+                        h(
+                          "span",
+                          { className: "triage-card__state" },
+                          "Failed",
+                        ),
+                        isSelected
+                          ? h(
+                              "span",
+                              { className: "triage-card__state" },
+                              "Selected",
+                            )
+                          : null,
                       ),
                       h(
                         "div",
@@ -625,6 +642,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                           "a",
                           {
                             key: link.label,
+                            className: "triage-secondary",
                             href: link.href,
                             target: "_blank",
                             rel: "noopener noreferrer",
@@ -633,10 +651,8 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                             },
                             style: {
                               fontSize: 10,
-                              color: "var(--accent-green)",
                               textDecoration: "none",
                               padding: "3px 6px",
-                              border: "1px solid var(--accent-green)",
                               borderRadius: 4,
                               whiteSpace: "nowrap",
                             },
@@ -648,6 +664,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     h(
                       "select",
                       {
+                        "aria-label": "Agent for this failed run",
                         value:
                           isSelected && provider ? provider : defaultProviderId,
                         onClick: function (e: any) {
@@ -687,6 +704,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       return h(
                         "select",
                         {
+                          "aria-label": "Model for this failed run",
                           value:
                             model || (modelOpts[0] && modelOpts[0].id) || "",
                           onClick: function (e: any) {
@@ -717,7 +735,7 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                     h(
                       "button",
                       {
-                        className: "btn",
+                        className: "btn triage-secondary",
                         onClick: function (e: any) {
                           e.stopPropagation();
                           setSelectedRunId(String(run.id));
@@ -728,28 +746,23 @@ export function RemediationTab(p: RemediationTabProps): React.ReactElement {
                       },
                       "Preview",
                     ),
-                    h(
-                      "button",
-                      {
-                        className: "btn",
-                        "aria-label": "Fix this failed run",
-                        "data-testid": "fix-failed-run",
-                        onClick: function (e: any) {
-                          e.stopPropagation();
-                          setSelectedRunId(String(run.id));
-                          onDispatch(run);
-                        },
-                        disabled: loading || (isSelected && !accepted),
-                        style: {
-                          whiteSpace: "nowrap",
-                          background:
-                            accepted && isSelected
-                              ? "rgba(63,185,80,0.2)"
-                              : undefined,
-                        },
+                    h(TriageAction, {
+                      providerLabel: providerLabel(
+                        isSelected && provider ? provider : defaultProviderId,
+                      ),
+                      available:
+                        availability[
+                          isSelected && provider ? provider : defaultProviderId
+                        ]?.available !== false,
+                      dataTestId: "fix-failed-run",
+                      disabled: loading || (isSelected && !accepted),
+                      onClick: function (e: any) {
+                        e.stopPropagation();
+                        setSelectedRunId(String(run.id));
+                        onDispatch(run);
                       },
-                      "Fix this failed run",
-                    ),
+                      style: { whiteSpace: "nowrap" },
+                    }),
                   );
                 }),
           ),

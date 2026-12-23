@@ -41,6 +41,13 @@ describe.each(["light", "dark"] as const)("Rams %s", (theme) => {
     }
   });
 
+  it("keeps the triage left bar and solid-ink recommended action legible", () => {
+    // WP-12 (#5256): the 3px left bar is an essential graphic on the card,
+    // and the recommended action inverts to solid ink with paper-coloured text.
+    check(t.acc, t.sf, 3);
+    check(t.bg, t.ink);
+  });
+
   it("preserves the seven-stage order, opacities and essential strokes", () => {
     const light = theme === "light";
     expect([t["chart-fill-activity"], t["chart-fill-stage"]]).toEqual(
