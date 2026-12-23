@@ -1,27 +1,30 @@
 :root {
-  --bg-primary: #111113;
-  --bg-secondary: #18181b;
-  --bg-tertiary: #1f1f23;
-  --bg-card: #18181b;
-  --bg-hover: #26262b;
-  --border: #2a2a30;
-  --border-light: #34343b;
-  --text-primary: #ececef;
-  --text-secondary: #a1a1aa;
+  font-variant-numeric: tabular-nums;
+  --hairline: 1px;
+  --section-rule: 2px;
+  --bg-primary: #161615;
+  --bg-secondary: #1f1f1d;
+  --bg-tertiary: #2a2926;
+  --bg-card: #1f1f1d;
+  --bg-hover: #2a2926;
+  --border: #3a3935;
+  --border-light: #2e2d2a;
+  --text-primary: #ecebe7;
+  --text-secondary: #b3b1ab;
   /* #833/#857: muted text must clear WCAG AA 4.5:1 on every dark surface
      (axe color-contrast in tests/e2e/a11y.spec.ts). */
-  --text-muted: #8a8a93;
+  --text-muted: #94928c;
   --text-on-accent: #ffffff;
   --accent-blue: #58a6ff;
   --accent-green: #3fb950;
   --accent-red: #f85149;
-  --accent-yellow: #d29922;
+  --accent-yellow: #ffcd5a;
   --accent-purple: #bc8cff;
-  --accent-orange: #f0883e;
+  --accent-orange: #ffcd5a;
   --accent-pink: #ff7b72;
   --accent-teal: #56d364;
-  --surface-raised: #1f1f23;
-  --focus-ring: #58a6ff;
+  --surface-raised: #1f1f1d;
+  --focus-ring: #ecebe7;
   --text-prose: 15px / 1.65;
   --mobile-hit-target: 44px;
 
@@ -38,14 +41,14 @@
 
   /* Badge tints — paired bg/fg colours used by <Badge /> primitive.
      Mirror of badgeTokens in frontend/src/design/tokens.ts. */
-  --badge-success-bg: rgba(66, 168, 95, 0.15);
-  --badge-success-fg: #42a85f;
-  --badge-warning-bg: rgba(226, 179, 64, 0.15);
-  --badge-warning-fg: #e2b340;
-  --badge-danger-bg: rgba(248, 113, 113, 0.15);
-  --badge-danger-fg: #f87171;
-  --badge-info-bg: rgba(96, 165, 250, 0.15);
-  --badge-info-fg: #60a5fa;
+  --badge-success-bg: rgba(99, 196, 132, 0.15);
+  --badge-success-fg: #63c484;
+  --badge-warning-bg: rgba(255, 205, 90, 0.15);
+  --badge-warning-fg: #ffcd5a;
+  --badge-danger-bg: rgba(255, 146, 146, 0.15);
+  --badge-danger-fg: #ff9292;
+  --badge-info-bg: rgba(118, 185, 255, 0.15);
+  --badge-info-fg: #76b9ff;
   --badge-neutral-bg: rgba(161, 161, 170, 0.15);
   --badge-neutral-fg: #a1a1aa;
   /* Purple badge tint for research-type issues/complexity */
@@ -55,24 +58,24 @@
   /* Semantic status tokens — D5 / issue #724.
      The *-bg tints alias the matching --badge-*-bg tints (DRY). */
   --status-healthy-bg: var(--badge-success-bg);
-  --status-healthy-fg: #42a85f;
+  --status-healthy-fg: #63c484;
   --status-warning-bg: var(--badge-warning-bg);
-  --status-warning-fg: #e2b340;
+  --status-warning-fg: #ffcd5a;
   --status-critical-bg: var(--badge-danger-bg);
-  --status-critical-fg: #f87171;
+  --status-critical-fg: #ff9292;
   --status-unknown-bg: rgba(161, 161, 170, 0.15);
   --status-unknown-fg: #a1a1aa;
   --status-info-bg: var(--badge-info-bg);
-  --status-info-fg: #60a5fa;
+  --status-info-fg: #76b9ff;
 
   /* Elevation system — radius rhythm + shadow scale (issue #827).
      Promotes design/tokens.ts `radii`/`shadows` (previously orphaned) to
      theme-aware CSS vars. The 6/8/10/12/14px sprawl collapses onto these.
      Shadows here are tuned for dark surfaces; [data-theme="light"] below
      re-tunes them lighter so cards don't read heavy on light themes. */
-  --radius-sm: 6px;
-  --radius-md: 10px;
-  --radius-lg: 14px;
+  --radius-sm: 4px;
+  --radius-md: 4px;
+  --radius-lg: 4px;
   --radius-pill: 9999px;
   --shadow-soft: 0 1px 3px rgba(0, 0, 0, 0.28), 0 1px 2px rgba(0, 0, 0, 0.22);
   --shadow-card: 0 4px 6px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.24);
@@ -200,48 +203,48 @@
    every light fleet theme; here we soften the elevation shadows so cards stop
    reading heavy on bright backgrounds. Radius/status vars are theme-neutral. */
 [data-theme="light"] {
-  --bg-primary: #ffffff;
-  --bg-secondary: #fafafa;
-  --bg-tertiary: #f4f4f5;
+  --bg-primary: #f3f2ef;
+  --bg-secondary: #ffffff;
+  --bg-tertiary: #e9e7e2;
   --bg-card: #ffffff;
-  --bg-hover: #f4f4f5;
-  --border: #e4e4e7;
-  --border-light: #ececef;
-  --text-primary: #18181b;
-  --text-secondary: #52525b;
-  --text-muted: #6b6b74;
+  --bg-hover: #e9e7e2;
+  --border: #d9d7d1;
+  --border-light: #ebe9e4;
+  --text-primary: #1c1c1a;
+  --text-secondary: #5b5a56;
+  --text-muted: #686762;
   --text-on-accent: #ffffff;
   --accent-blue: #0969da;
   --accent-green: #1a7f37;
   --accent-red: #cf222e;
-  --accent-yellow: #9a6700;
+  --accent-yellow: #805000;
   --accent-purple: #8250df;
-  --accent-orange: #bc4c00;
+  --accent-orange: #805000;
   --surface-raised: #ffffff;
-  --focus-ring: #0969da;
+  --focus-ring: #1c1c1a;
   --text-prose: 15px / 1.65;
 
-  --badge-success-bg: rgba(27, 114, 47, 0.12);
-  --badge-success-fg: #1b722f;
-  --badge-warning-bg: rgba(127, 95, 0, 0.12);
-  --badge-warning-fg: #7f5f00;
-  --badge-danger-bg: rgba(184, 29, 44, 0.12);
-  --badge-danger-fg: #b81d2c;
-  --badge-info-bg: rgba(16, 110, 125, 0.12);
-  --badge-info-fg: #106e7d;
+  --badge-success-bg: rgba(18, 96, 42, 0.12);
+  --badge-success-fg: #12602a;
+  --badge-warning-bg: rgba(128, 80, 0, 0.12);
+  --badge-warning-fg: #805000;
+  --badge-danger-bg: rgba(161, 25, 41, 0.12);
+  --badge-danger-fg: #a11929;
+  --badge-info-bg: rgba(6, 94, 106, 0.12);
+  --badge-info-fg: #065e6a;
   --badge-neutral-bg: rgba(82, 82, 91, 0.12);
   --badge-neutral-fg: #52525b;
 
   --status-healthy-bg: var(--badge-success-bg);
-  --status-healthy-fg: #1b722f;
+  --status-healthy-fg: #12602a;
   --status-warning-bg: var(--badge-warning-bg);
-  --status-warning-fg: #7f5f00;
+  --status-warning-fg: #805000;
   --status-critical-bg: var(--badge-danger-bg);
-  --status-critical-fg: #b81d2c;
+  --status-critical-fg: #a11929;
   --status-unknown-bg: rgba(82, 82, 91, 0.12);
   --status-unknown-fg: #52525b;
   --status-info-bg: var(--badge-info-bg);
-  --status-info-fg: #106e7d;
+  --status-info-fg: #065e6a;
 
   --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.10);
   --shadow-card: 0 1px 3px rgba(16, 24, 40, 0.10), 0 4px 8px rgba(16, 24, 40, 0.08);
@@ -259,48 +262,48 @@
 
 @media (prefers-color-scheme: light) {
   :root:not([data-theme="dark"]) {
-    --bg-primary: #ffffff;
-    --bg-secondary: #fafafa;
-    --bg-tertiary: #f4f4f5;
+    --bg-primary: #f3f2ef;
+    --bg-secondary: #ffffff;
+    --bg-tertiary: #e9e7e2;
     --bg-card: #ffffff;
-    --bg-hover: #f4f4f5;
-    --border: #e4e4e7;
-    --border-light: #ececef;
-    --text-primary: #18181b;
-    --text-secondary: #52525b;
-    --text-muted: #6b6b74;
+    --bg-hover: #e9e7e2;
+    --border: #d9d7d1;
+    --border-light: #ebe9e4;
+    --text-primary: #1c1c1a;
+    --text-secondary: #5b5a56;
+    --text-muted: #686762;
     --text-on-accent: #ffffff;
     --accent-blue: #0969da;
     --accent-green: #1a7f37;
     --accent-red: #cf222e;
-    --accent-yellow: #9a6700;
+    --accent-yellow: #805000;
     --accent-purple: #8250df;
-    --accent-orange: #bc4c00;
+    --accent-orange: #805000;
     --surface-raised: #ffffff;
-    --focus-ring: #0969da;
+    --focus-ring: #1c1c1a;
     --text-prose: 15px / 1.65;
 
-    --badge-success-bg: rgba(27, 114, 47, 0.12);
-    --badge-success-fg: #1b722f;
-    --badge-warning-bg: rgba(127, 95, 0, 0.12);
-    --badge-warning-fg: #7f5f00;
-    --badge-danger-bg: rgba(184, 29, 44, 0.12);
-    --badge-danger-fg: #b81d2c;
-    --badge-info-bg: rgba(16, 110, 125, 0.12);
-    --badge-info-fg: #106e7d;
+    --badge-success-bg: rgba(18, 96, 42, 0.12);
+    --badge-success-fg: #12602a;
+    --badge-warning-bg: rgba(128, 80, 0, 0.12);
+    --badge-warning-fg: #805000;
+    --badge-danger-bg: rgba(161, 25, 41, 0.12);
+    --badge-danger-fg: #a11929;
+    --badge-info-bg: rgba(6, 94, 106, 0.12);
+    --badge-info-fg: #065e6a;
     --badge-neutral-bg: rgba(82, 82, 91, 0.12);
     --badge-neutral-fg: #52525b;
 
     --status-healthy-bg: var(--badge-success-bg);
-    --status-healthy-fg: #1b722f;
+    --status-healthy-fg: #12602a;
     --status-warning-bg: var(--badge-warning-bg);
-    --status-warning-fg: #7f5f00;
+    --status-warning-fg: #805000;
     --status-critical-bg: var(--badge-danger-bg);
-    --status-critical-fg: #b81d2c;
+    --status-critical-fg: #a11929;
     --status-unknown-bg: rgba(82, 82, 91, 0.12);
     --status-unknown-fg: #52525b;
     --status-info-bg: var(--badge-info-bg);
-    --status-info-fg: #106e7d;
+    --status-info-fg: #065e6a;
 
     --shadow-soft: 0 1px 2px rgba(16, 24, 40, 0.06), 0 1px 3px rgba(16, 24, 40, 0.10);
     --shadow-card: 0 1px 3px rgba(16, 24, 40, 0.10), 0 4px 8px rgba(16, 24, 40, 0.08);
@@ -846,6 +849,9 @@ table, .tabular {
 }
 
 .desktop-shell {
+  /* Static default for the bar height DesktopShell.tsx republishes here once
+     measured, so the Barb drawer clears a wrapped bar (#5215). */
+  --desktop-topbar-height: 52px;
   display: flex;
   height: 100vh;
   min-height: 0;
@@ -859,15 +865,17 @@ table, .tabular {
   min-height: 0;
 }
 
+/* Grows past 52px when the actions or the identity banner wrap (#1713, #5215). */
 .desktop-shell__topbar {
   display: flex;
   align-items: center;
   gap: 12px;
-  height: 52px;
+  height: auto;
+  min-height: 52px;
   padding: 0 16px;
   border-bottom: 1px solid var(--border);
   background: var(--bg-primary);
-  flex: 0 0 52px;
+  flex: 0 0 auto;
   min-width: 0;
   box-sizing: border-box;
 }
@@ -972,15 +980,6 @@ table, .tabular {
   margin-left: auto;
 }
 
-/* Wrapped utility actions need room to grow without escaping the fixed desktop header. */
-@media (min-width: 901px) and (max-width: 1100px) {
-  .desktop-shell__topbar {
-    height: auto;
-    min-height: 52px;
-    flex: 0 0 auto;
-  }
-}
-
 .desktop-shell__main {
   flex: 1;
   min-width: 0;
@@ -1012,9 +1011,9 @@ table, .tabular {
   font-size: 12.5px;
   font-weight: 500;
   color: var(--text-primary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  white-space: normal;
+  text-align: right;
   max-width: 100%;
 }
 .shell-session-identity__hint {
@@ -1022,6 +1021,8 @@ table, .tabular {
   font-size: 11px;
   color: var(--text-secondary);
   text-align: right;
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .shell-action {
@@ -4935,6 +4936,7 @@ th.sortable.active .sort-indicator {
 }
 
 .event-log__chip--warning {
+  color: var(--acc-ink);
   background: var(--accent-yellow);
 }
 

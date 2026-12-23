@@ -80,3 +80,15 @@ describe('useTheme — single source of truth for CSS variables', () => {
     expect(localStorage.getItem('runner-dashboard:theme-mode')).toBe('one-dark')
   })
 })
+
+it('replaces editorial surfaces and status values when switching to another fleet theme', () => {
+  const { result } = renderHook(() => useTheme())
+  const style = document.documentElement.style
+  act(() => result.current.setMode('light'))
+  expect(style.getPropertyValue('--bg')).toBe('#f3f2ef')
+  act(() => result.current.setMode('dracula'))
+  expect(style.getPropertyValue('--bg')).toBe(FLEET_THEMES.dracula.colors.bg)
+  expect(style.getPropertyValue('--ink')).toBe(FLEET_THEMES.dracula.colors.text)
+  expect(style.getPropertyValue('--acc')).toBe(FLEET_THEMES.dracula.semantic.warning)
+  expect(style.getPropertyValue('--st-1')).toBe('#6f96a8')
+})
