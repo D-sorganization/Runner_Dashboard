@@ -225,6 +225,27 @@ if [[ -x "${SCRIPT_DIR}/migrate-runner-units.sh" ]]; then
         "${SCRIPT_DIR}/migrate-runner-units.sh"
 fi
 
+# Fleet gate token file (#5314). The CI Standard `consistency` gate reads its
+# bearer from the job environment, then from ~/.config/runner-dashboard/token;
+# no provisioning step ever wrote that file, so every rebuilt host failed the
+# gate closed with fleet_api_error:http_401 until a token was hand-placed.
+# Exit 3 means this host holds no source token yet (a fresh host whose agent
+# tokens have not been minted): say so and continue. A token that the hub
+# refuses is a real regression and fails the install.
+if [[ -x "${SCRIPT_DIR}/provision-runner-fleet-token.sh" ]]; then
+    sudo install -m 0755 "${SCRIPT_DIR}/provision-runner-fleet-token.sh" /usr/local/bin/provision-runner-fleet-token
+    token_rc=0
+    sudo -u "${RUNNER_USER}" -H env RUNNER_FLEET_TOKEN_PRINCIPAL="${RUNNER_FLEET_TOKEN_PRINCIPAL:-}" \
+        /usr/local/bin/provision-runner-fleet-token || token_rc=$?
+    case "$token_rc" in
+        0) ;;
+        3) echo "warn: no fleet gate token on this host yet — after minting this host's agent token, run:" >&2
+           echo "      sudo -u ${RUNNER_USER} -H RUNNER_FLEET_TOKEN_PRINCIPAL=agent-<name> /usr/local/bin/provision-runner-fleet-token" >&2 ;;
+        *) echo "fleet gate token provisioning failed (exit ${token_rc}) — CI Standard consistency would fail closed" >&2
+           exit "$token_rc" ;;
+    esac
+fi
+
 echo "Installed:"
 systemctl list-timers runner-cleanup.timer runner-disk-guard.timer runner-scheduler.timer runner-corruption-scan.timer wsl-cache-trim.timer --all
 echo ""

@@ -268,6 +268,24 @@ else
     record "host_metrics_probe" PASS "runner-dashboard not installed on this host"
 fi
 
+# ── 11. Fleet gate token file (#5314) ───────────────────────────────────────
+# The CI Standard `consistency` gate reads its bearer from FLEET_API_TOKEN or
+# ~/.config/runner-dashboard/token. A rebuilt host with neither fails the gate
+# closed with fleet_api_error:http_401, so a token the hub refuses is a deploy
+# failure; an absent one is a missing prerequisite the operator must satisfy.
+PROVISION_SCRIPT="$(dirname "${BASH_SOURCE[0]}")/provision-runner-fleet-token.sh"
+if [[ ! -f "$PROVISION_SCRIPT" ]]; then
+    record "fleet_gate_token" WARN "provision-runner-fleet-token.sh not found"
+else
+    GATE_RC=0
+    GATE_OUT=$(bash "$PROVISION_SCRIPT" --check 2>&1) || GATE_RC=$?
+    case "$GATE_RC" in
+        0) record "fleet_gate_token" PASS "$(printf '%s' "$GATE_OUT" | tail -n 1)" ;;
+        3) record "fleet_gate_token" WARN "no fleet gate token — CI consistency fails closed; run deploy/provision-runner-fleet-token.sh" ;;
+        *) record "fleet_gate_token" FAIL "hub refuses the gate token: $(printf '%s' "$GATE_OUT" | tail -n 2 | paste -sd ' ' -)" ;;
+    esac
+fi
+
 # ── 11. Runner job hooks (#4046) ─────────────────────────────────────────────
 HOOKS_RESTORE="${RUNNER_HOOKS_RESTORE:-/usr/local/bin/runner-hooks-restore}"
 if (( TOTAL == 0 )); then
