@@ -227,25 +227,21 @@ export function RunnerScheduleTab({
         <Stat
           label="Desired"
           value={state.desired != null ? state.desired : "-"}
-          color="var(--accent-blue)"
           sub={state.reason || "schedule"}
         />
         <Stat
           label="Online"
           value={state.online != null ? state.online : "-"}
-          color="var(--accent-green)"
           sub={"installed " + (state.installed != null ? state.installed : "-")}
         />
         <Stat
           label="Busy"
           value={state.busy != null ? state.busy : "-"}
-          color="var(--accent-orange)"
           sub={"idle " + (state.idle != null ? state.idle : "-")}
         />
         <Stat
           label="Offline"
           value={state.offline != null ? state.offline : "-"}
-          color="var(--accent-red)"
           sub={"max " + (d.max_runners || "-")}
         />
       </div>

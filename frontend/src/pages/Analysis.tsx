@@ -694,26 +694,22 @@ export function ReportsTab({ reports, loading }: ReportsTabProps): React.ReactEl
           <Stat
             label="PRs Merged"
             value={prsMerged.value || "-"}
-            color="var(--accent-blue)"
             sub={prsMerged.delta || ""}
           />
           <Stat
             label="Issues Open"
             value={issuesOpen.value || "-"}
-            color="var(--accent-orange)"
             sub={issuesOpen.delta || ""}
           />
           <Stat
             label="Fleet Score"
             value={score.value || "-"}
-            color="var(--accent-green)"
             sub={score.delta || ""}
           />
           {ciIssue.value ? (
             <Stat
               label="Failing CI Merges"
               value={ciIssue.value}
-              color="var(--accent-red)"
               sub={ciIssue.delta || ""}
             />
           ) : null}

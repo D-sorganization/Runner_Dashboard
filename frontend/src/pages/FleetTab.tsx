@@ -383,23 +383,11 @@ export function FleetTab(p: any): React.ReactElement {
       h(Stat, {
         label: "Runners Online",
         value: runnersLoaded ? on + "/" + runners.length : "—",
-        color:
-          !runnersLoaded
-            ? "var(--text-muted)"
-            : on === runners.length
-              ? "var(--accent-green)"
-              : "var(--accent-yellow)",
         sub: runnersLoaded ? busy + " busy" : "Checking…",
       }),
       h(Stat, {
         label: "Machines Online",
         value: nodesLoaded ? machineOnline + "/" + machineCount : "—",
-        color:
-          !nodesLoaded
-            ? "var(--text-muted)"
-            : machineCount > 0 && machineOnline === machineCount
-              ? "var(--accent-green)"
-              : "var(--accent-yellow)",
         sub:
           machineNodes
             .filter(function (n: any) {
@@ -429,14 +417,6 @@ export function FleetTab(p: any): React.ReactElement {
               : watchdog.status === "degraded"
                 ? "Needs attention"
                 : "Unknown",
-        color:
-          watchdog.status === "healthy"
-            ? "var(--accent-green)"
-            : watchdog.status === "legacy"
-              ? "var(--accent-red)"
-              : watchdog.status === "degraded"
-                ? "var(--accent-yellow)"
-                : "inherit",
         // Truncate the keepalive detail so a 200-character Windows
         // scheduled-task error doesn't blow out the card height. Full
         // detail stays available via tooltip + the alerts hero up top.
@@ -452,12 +432,6 @@ export function FleetTab(p: any): React.ReactElement {
         label: "Storage",
         value:
           localDisk.free_gb != null ? localDisk.free_gb + " GB" : "-",
-        color:
-          diskStatus === "critical"
-            ? "var(--accent-red)"
-            : diskStatus === "warning"
-              ? "var(--accent-yellow)"
-              : "var(--accent-green)",
         sub:
           localDisk.percent != null
             ? localDisk.percent + "% used on " + (localDisk.path || "/")
@@ -469,12 +443,6 @@ export function FleetTab(p: any): React.ReactElement {
           stats.success_rate !== undefined
             ? stats.success_rate + "%"
             : "-",
-        color:
-          stats.success_rate >= 90
-            ? "var(--accent-green)"
-            : stats.success_rate >= 70
-              ? "var(--accent-yellow)"
-              : "var(--accent-red)",
         sub: completedRuns
           ? stats.runs_success +
             "/" +
@@ -495,13 +463,11 @@ export function FleetTab(p: any): React.ReactElement {
       h(Stat, {
         label: "Workflow Queue",
         value: queued,
-        color: queued > 0 ? "var(--accent-yellow)" : "inherit",
         sub: "waiting for runners",
       }),
       h(Stat, {
         label: "Running Workflows",
         value: running,
-        color: running > 0 ? "var(--accent-yellow)" : "inherit",
         sub: "in progress now",
       }),
     ),

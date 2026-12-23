@@ -891,23 +891,15 @@ export function MachinesTab(p: any): React.ReactElement {
           "/" +
           allNodes.length +
           " online",
-        color:
-          allNodes.every(function (n: any) {
-            return n.online;
-          }) && allNodes.length > 0
-            ? "var(--accent-green)"
-            : "var(--accent-yellow)",
       }),
       h(Stat, {
         label: "Total Runners",
         value: allRunners.length,
         sub: totalOnline + " online, " + totalBusy + " busy",
-        color: totalBusy > 0 ? "var(--accent-yellow)" : "var(--accent-green)",
       }),
       h(Stat, {
         label: "GPU Nodes",
         value: gpuNodes.length,
-        color: gpuNodes.length > 0 ? "var(--accent-purple)" : "inherit",
         sub:
           gpuNodes
             .map(function (n: any) {

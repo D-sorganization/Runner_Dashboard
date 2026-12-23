@@ -450,7 +450,6 @@ export function TestsTab({ testRepos, ciResults }: TestsProps): React.ReactEleme
           label="Primary"
           value="UpstreamDrift"
           sub="MuJoCo, Drake, Pinocchio"
-          color="var(--accent-purple)"
         />
         <Stat label="Methods" value="2" sub="GitHub Actions + Docker" />
         <Stat label="Schedule" value="Weekly" sub="Sun 02:00 UTC" />

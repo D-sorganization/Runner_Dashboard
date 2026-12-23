@@ -361,13 +361,11 @@ export function QueueTab(p: QueueTabProps) {
         <Stat
           label="In Progress"
           value={firstLoadPending ? "—" : ip.length}
-          color={ip.length > 0 ? "var(--accent-yellow)" : "inherit"}
           sub={firstLoadPending ? (localError ? "unknown" : "loading") : ip.length > 0 ? "actively running" : "idle"}
         />
         <Stat
           label="Queued"
           value={firstLoadPending ? "—" : qu.length}
-          color={qu.length > 0 ? "var(--accent-blue)" : "inherit"}
           sub={firstLoadPending ? (localError ? "unknown" : "loading") : qu.length > 0 ? "waiting for runner" : "empty"}
         />
         <Stat label="Total Active" value={firstLoadPending ? "—" : (q.total ?? 0)} sub="across all repos" />

@@ -5,6 +5,7 @@ import { useHaptic } from "../../hooks/useHaptic";
 import { useVisibilityInterval } from "../../hooks/useVisibilityInterval";
 import { machineTelemetry } from "../../lib/fleetTelemetry";
 import { KpiHeader } from "./KpiHeader";
+import { MobileSignals } from "./MobileSignals";
 import { FleetCapacityTiles } from "./FleetCapacityTiles";
 import type { CliInventorySummary } from "./fleetCapacity";
 import { RunnerCard } from "./RunnerCard";
@@ -176,6 +177,7 @@ export function FleetMobile() {
         style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "12px", maxWidth: "100%", minWidth: 0 }}
       >
         <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+        <MobileSignals nodes={rawNodes} />
         <div
           className="status-pills"
           role="group"
