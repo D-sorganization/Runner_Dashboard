@@ -376,7 +376,8 @@ def test_barb_direction_lifts_a_manual_dequeue() -> None:
     assert released == []
 
 
-def test_repeated_timeouts_are_capped_after_one_retry() -> None:
+def test_repeated_bare_timeouts_fail_closed_as_unknown() -> None:
+    """#5271: a bare timeout names no cause, so no same-head retry is offered."""
     node = _with_head(_open_pr_node(76, paths=["docs/readme.md"]), HEAD, HEAD_AT)
     node["autoMergeRequest"] = {"enabledAt": HEAD_AT}
     checks = [_check("unit tests", "TIMED_OUT")]
@@ -387,7 +388,7 @@ def test_repeated_timeouts_are_capped_after_one_retry() -> None:
         ]
     }
     _, disarms = _plan([node])
-    assert [action.detail for action in disarms] == ["same_head_retry_cap"]
+    assert [action.detail for action in disarms] == ["unknown_merge_group"]
 
 
 def _manual_retry_node(number: int, login: str) -> dict:

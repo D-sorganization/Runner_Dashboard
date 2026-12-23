@@ -259,3 +259,10 @@ def test_an_operator_dequeue_still_names_its_own_reason() -> None:
     checks = [_check("queue entry", "CANCELLED", summary="runner offline; lost communication with the server")]
     node = _node([_removal("2026-12-22T10:05:00Z", checks, reason="MANUAL")])
     assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "manual_dequeue"
+
+
+@pytest.mark.parametrize("conclusion", ["CANCELLED", "TIMED_OUT", "STALE", "STARTUP_FAILURE"])
+def test_a_bare_non_success_conclusion_is_not_a_confirmed_transient(conclusion: str) -> None:
+    """#5271: the retry rule matches the stored receipt, which calls these unknown."""
+    node = _node([_removal("2026-12-22T10:05:00Z", [_check("build", conclusion)])])
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"

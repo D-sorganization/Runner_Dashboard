@@ -46,7 +46,7 @@ _TRANSIENT_MARKERS = (
     "infrastructure failure",
 )
 # Affirmative defect text. A bare FAILURE or TIMED_OUT is not enough: unknown
-# queue failures stay transient so a missing runner cause cannot disarm a PR.
+# queue failures are not deterministic, and are not retried as flakes (#5271).
 _DETERMINISTIC_MARKERS = (
     "assertionerror",
     "assertion failed",
@@ -204,7 +204,9 @@ def _attempt_from_removal(event: Mapping[str, Any]) -> tuple[str, str] | None:
     Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
     Post: the signature is the sorted unique failed check names of the winning
     class. Deterministic names win over unknown names, which win over transient
-    ones, so an unclassified failure is never retried as a flake. Removals with
+    ones, so an unclassified failure is never retried as a flake. A bounce is
+    ``transient`` only when :func:`_removal_fault`, the rule behind the stored
+    receipt, confirms it; otherwise it is ``unknown``. Removals with
     no merge-group check runs return ``None`` (a bare ``CI_FAILURE`` is not
     evidence).
     """
@@ -223,8 +225,27 @@ def _attempt_from_removal(event: Mapping[str, Any]) -> tuple[str, str] | None:
             buckets[kind].append(name)
     for kind in ("deterministic", "unknown", "transient"):
         if buckets[kind]:
-            return (kind, "+".join(sorted(set(buckets[kind]))))
+            names = buckets[kind]
+            if kind == "transient" and not _transient_confirmed(event):
+                kind = "unknown"
+            return (kind, "+".join(sorted(set(names))))
     return None
+
+
+def _transient_confirmed(event: Mapping[str, Any]) -> bool:
+    """True unless a queue bounce lacks positive evidence of a transient fault.
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
+    Post: manual and non-bounce reasons stay on their existing gates. Any other
+    removal needs :func:`_removal_fault` to say ``confirmed_transient``.
+    """
+    reason = _text(event.get("reason")).casefold()
+    if not _unclassified_removal_is_an_attempt(reason):
+        return True
+    suites = _merge_group_suites(event)
+    failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
+    complete = bool(suites) and not _removal_checks_truncated(event)
+    return _removal_fault(reason, failed, complete=complete) == "confirmed_transient"
 
 
 def _explicit_merge_group(suite: Mapping[str, Any]) -> bool:
