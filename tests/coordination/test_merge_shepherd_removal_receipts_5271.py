@@ -29,13 +29,13 @@ PASS_AT = "2026-12-22T09:55:00Z"
 MERGE_GROUP_OID = "m" * 40
 
 
-def _check(name: str, conclusion: str = "FAILURE", *, summary: str = "") -> dict[str, str]:
+def _check(name: str, conclusion: str | None = "FAILURE", *, summary: str = "") -> dict[str, Any]:
     return {"name": name, "conclusion": conclusion, "title": "", "summary": summary}
 
 
 def _removal(
     at: str,
-    checks: list[dict[str, str]] | None = None,
+    checks: list[dict[str, Any]] | None = None,
     *,
     reason: str = "CI_FAILURE",
     with_commit: bool = True,
@@ -150,6 +150,41 @@ def test_a_removal_without_check_evidence_fails_closed_as_unknown(with_commit: b
     node = _node([_removal("2026-12-22T10:05:00Z", with_commit=with_commit)])
     assert evidence_from_node(node)["merge_group_failures"] == ((HEAD, "unknown", ""),)
     assert _suppress(node) == "unknown_merge_group"
+
+
+@pytest.mark.parametrize("conclusion", [None, "ACTION_REQUIRED", "SKIPPED"])
+def test_a_merge_group_check_that_did_not_pass_is_not_proof(conclusion: str | None) -> None:
+    """#5271 review: a non-empty check list is not proof that nothing failed.
+
+    An unfinished (``null``), action-required or skipped check never shows a
+    pass, so the removal is unknown evidence and must fail closed instead of
+    being retried as if no attempt had happened.
+    """
+    node = _node([_removal("2026-12-22T10:05:00Z", [_check("Fleet Integration Gate", conclusion)])])
+    assert evidence_from_node(node)["merge_group_failures"] == ((HEAD, "unknown", ""),)
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"
+
+
+def test_a_success_alongside_an_unfinished_check_is_still_unknown() -> None:
+    """One green check does not vouch for a sibling that never finished."""
+    node = _node(
+        [
+            _removal(
+                "2026-12-22T10:05:00Z",
+                [_check("queue entry", "SUCCESS"), _check("Fleet Integration Gate", None)],
+            ),
+            _removal("2026-12-22T10:40:00Z", [_check("Fleet Integration Gate", None)]),
+        ]
+    )
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == "unknown_merge_group"
+
+
+def test_all_green_merge_group_checks_are_not_an_attempt() -> None:
+    """Control: a read, all-passing check list keeps the removal armable."""
+    checks = [_check("queue entry", "SUCCESS"), _check("optional docs", "SKIPPED")]
+    node = _node([_removal("2026-12-22T10:05:00Z", checks)])
+    assert evidence_from_node(node)["merge_group_failures"] == ()
+    assert _suppress(node, required_checks_passing=True, superseding_pass_at=PASS_AT) == ""
 
 
 def test_a_transient_removal_then_an_unclassified_one_fails_closed() -> None:

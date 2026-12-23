@@ -35,6 +35,7 @@ NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_bac
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
+_PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
 _TRANSIENT_MARKERS = (
     "runner offline",
     "waiting for a runner",
@@ -531,8 +532,9 @@ class RemovalReceipt(NamedTuple):
     casefolded.
     Post: ``classification`` and ``signature`` are empty when the removal is not
     after the head commit, is manual or not a bounce, or its merge-group checks
-    were read and none failed. An after-head bounce with no merge-group check
-    evidence is ``unknown`` with an empty signature. ``checks_truncated`` is
+    were read and all passed. An after-head bounce whose merge-group checks are
+    missing, unfinished or not all passing is ``unknown`` with an empty
+    signature. ``checks_truncated`` is
     true only for an unread check connection on a removal of the live head.
     """
 
@@ -544,18 +546,30 @@ class RemovalReceipt(NamedTuple):
     checks_truncated: bool = False
 
 
-def _merge_group_checks_present(event: Mapping[str, Any]) -> bool:
-    """True when the removal exposed at least one merge-group check run.
+def _merge_group_checks_proven_green(event: Mapping[str, Any]) -> bool:
+    """True only when every merge-group check run was read and passed.
 
     Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
-    Post: a missing ``beforeCommit``, no suites, only non-merge-group suites,
-    or empty check-run lists are no evidence. Green merge-group checks are
-    evidence: they positively show that no check failed (#16080).
+    Post: a missing ``beforeCommit``, no merge-group suites, an unread or
+    truncated check connection, any unfinished check (a null conclusion), and
+    any non-passing conclusion are all not proof. ``neutral`` and ``skipped``
+    count only alongside at least one ``success``. Green merge-group checks
+    positively show that no check failed (#16080); anything less is unknown
+    evidence and fails closed (#5271).
     """
     before = event.get("beforeCommit")
-    if not isinstance(before, Mapping):
+    if not isinstance(before, Mapping) or _removal_checks_truncated(event):
         return False
-    return any(_check_nodes(suite) for suite in _suite_nodes(before) if _suite_is_merge_group(suite))
+    conclusions: list[str] = []
+    for suite in _suite_nodes(before):
+        if not _suite_is_merge_group(suite):
+            continue
+        if _check_runs_truncated(suite):
+            return False
+        conclusions.extend(_text(check.get("conclusion")).casefold() for check in _check_nodes(suite))
+    if "success" not in conclusions:
+        return False
+    return all(conclusion in _PASSING_CONCLUSIONS for conclusion in conclusions)
 
 
 def _unclassified_removal_is_an_attempt(reason: str) -> bool:
@@ -579,7 +593,8 @@ def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -
     Post: removals are deduplicated by ``createdAt``, the join key
     :func:`attach_removal_checks` also uses. Only a removal after the head
     commit can carry a classification or a truncation flag; an after-head
-    bounce with no merge-group check evidence is ``unknown``, not absent. The
+    bounce whose merge-group checks are missing, unfinished or not all passing
+    is ``unknown``, not absent. The
     query window is removal-only, and a blank reason is still a removal: REST
     reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
     """
@@ -597,7 +612,7 @@ def _removal_receipts(node: Mapping[str, Any], *, head_sha: str, head_at: str) -
         attempt = _attempt_from_removal(event) if after_head else None
         kind, signature = attempt or ("", "")
         if after_head and not kind:
-            if _unclassified_removal_is_an_attempt(reason) and not _merge_group_checks_present(event):
+            if _unclassified_removal_is_an_attempt(reason) and not _merge_group_checks_proven_green(event):
                 kind = "unknown"
         before = event.get("beforeCommit")
         receipts.append(
