@@ -63,7 +63,9 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
                     ) : null}
                   </td>
                   <td data-field="Open PR age (p50 / max)">
-                    {formatHours(row.open_pr_age?.p50_hours)} / {formatHours(row.open_pr_age?.max_hours)}
+                    {row.open_pr_age?.count > 0
+                      ? `${formatHours(row.open_pr_age.p50_hours)} / ${formatHours(row.open_pr_age.max_hours)}`
+                      : "— / —"}
                   </td>
                   <td data-field={ageHeading}>
                     {overdue === null ? "—" : overdue > 0 ? (

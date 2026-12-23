@@ -147,6 +147,7 @@ it("stays unknown when an errored row reports zero PRs (#5289)", async () => {
   expect(summary.getByText("Pending unknown")).toHaveAttribute("data-breach", "false");
   expect(summary.getByRole("status")).toHaveTextContent("Attention unknown");
   expect(summary.queryByRole("link")).not.toBeInTheDocument();
+  expect(tableRow.getAllByRole("cell")[1]).toHaveTextContent("— / —");
   expect(tableRow.getAllByRole("cell")[2]).toHaveTextContent("—");
   expect(tableRow.queryByTestId("flow-aging-Runner_Dashboard")).not.toBeInTheDocument();
 });
