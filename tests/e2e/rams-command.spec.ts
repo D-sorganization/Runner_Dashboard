@@ -63,6 +63,12 @@ for (const width of [390, 1180, 1280, 1440]) {
       expect(await changes.jsonValue()).toEqual([]);
       await summary.getByRole("link", { name: /Review Web/ }).click();
       await expect(page.getByTestId("flow-metrics-row-Web")).toBeFocused();
+      if (width === 390) {
+        const row = page.getByTestId("flow-metrics-row-Web");
+        const badgeCell = row.locator("td").nth(2);
+        expect(await badgeCell.evaluate(cell => getComputedStyle(cell, "::before").content)).toContain(">48h");
+        await row.screenshot({ path: info.outputPath("flow-row.png") });
+      }
       flow.repos[1] = row("Web", 48);
       await refresh.click();
       await expect(status).toContainText("Attention 0");

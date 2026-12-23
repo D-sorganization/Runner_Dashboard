@@ -331,7 +331,8 @@ const toasterRegionStyle: CSSProperties = {
 // below the safe area, instead of layering on top of any of those.
 const mobileToasterRegionStyle: CSSProperties = {
   ...toasterRegionStyle,
-  top: "calc(env(safe-area-inset-top, 0px) + 12px)",
+  // 68px = the 56px sticky phone bar (#5245) plus the 12px gap, so a toast never covers it.
+  top: "calc(env(safe-area-inset-top, 0px) + 68px)",
   bottom: "auto",
 };
 

@@ -5,6 +5,7 @@
  * keyboard activation, and aria-sort/indicator rendering.
  */
 import "@testing-library/jest-dom/vitest"
+import userEvent from "@testing-library/user-event"
 import type React from "react"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { cleanup, fireEvent, render, screen } from "@testing-library/react"
@@ -50,7 +51,7 @@ describe("sortStateNext", () => {
 describe("SortTh", () => {
   it("renders an inactive header with a neutral indicator", () => {
     renderTh()
-    const th = screen.getByRole("button")
+    const th = screen.getByRole("columnheader")
     expect(th).toHaveAttribute("aria-sort", "none")
     expect(th).toHaveTextContent("↕")
     expect(th).not.toHaveClass("active")
@@ -58,7 +59,7 @@ describe("SortTh", () => {
 
   it("reflects the active ascending sort state", () => {
     renderTh({ sort: { key: "name", dir: "asc" } })
-    const th = screen.getByRole("button")
+    const th = screen.getByRole("columnheader")
     expect(th).toHaveAttribute("aria-sort", "ascending")
     expect(th).toHaveClass("active")
     expect(th).toHaveTextContent("↑")
@@ -66,7 +67,7 @@ describe("SortTh", () => {
 
   it("reflects the active descending sort state", () => {
     renderTh({ sort: { key: "name", dir: "desc" } })
-    const th = screen.getByRole("button")
+    const th = screen.getByRole("columnheader")
     expect(th).toHaveAttribute("aria-sort", "descending")
     expect(th).toHaveTextContent("↓")
   })
@@ -77,11 +78,14 @@ describe("SortTh", () => {
     expect(setSort).toHaveBeenCalledWith({ key: "name", dir: "desc" })
   })
 
-  it("cycles sort on Enter and Space keydown", () => {
+  it("cycles sort once per native keyboard activation", async () => {
     const { setSort } = renderTh()
-    const th = screen.getByRole("button")
-    fireEvent.keyDown(th, { key: "Enter" })
-    fireEvent.keyDown(th, { key: " " })
+    const user = userEvent.setup()
+    const button = screen.getByRole("button", { name: "Name" })
+    expect(button).not.toHaveAttribute("aria-sort")
+    await user.tab()
+    expect(button).toHaveFocus()
+    await user.keyboard("{Enter} ")
     expect(setSort).toHaveBeenCalledTimes(2)
     expect(setSort).toHaveBeenCalledWith({ key: "name", dir: "asc" })
   })

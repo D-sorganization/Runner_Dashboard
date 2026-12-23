@@ -181,7 +181,7 @@ const OVERVIEW_ENDPOINTS: Array<{ key: OverviewSourceKey; url: string }> = [
   { key: "driftInfo", url: "/api/deployment/git-drift" },
 ];
 
-export function OverviewPage(): React.ReactElement {
+export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolean } = {}): React.ReactElement {
   const navigate = useNavigate();
   const [state, setState] = useState<OverviewState>(EMPTY_STATE);
   const [githubStatus, setGithubStatus] = useState<Record<string, any>>({});
@@ -196,7 +196,8 @@ export function OverviewPage(): React.ReactElement {
   const [nodesLoaded, setNodesLoaded] = useState(false);
   const [failedSources, setFailedSources] = useState<string[]>([]);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
-  const [isStale, setIsStale] = useState(false);
+  const [ageMinutes, setAgeMinutes] = useState<number>();
+  const isStale = (ageMinutes ?? 0) >= 1;
 
   // Independent error states per section (SC-G2 failure mode isolation)
   const [machinesError, setMachinesError] = useState<string | null>(null);
@@ -213,8 +214,8 @@ export function OverviewPage(): React.ReactElement {
 
   useEffect(() => {
     const timer = setInterval(() => {
-      if (lastSuccessAt && Date.now() - lastSuccessAt >= 60_000) {
-        setIsStale(true);
+      if (lastSuccessAt !== null) {
+        setAgeMinutes(Math.max(0, Math.floor((Date.now() - lastSuccessAt) / 60_000)));
       }
     }, 5000);
     return () => clearInterval(timer);
@@ -223,13 +224,13 @@ export function OverviewPage(): React.ReactElement {
   // Support smooth hash scrolling for deep links (#machines, #runners, #alerts, #events)
   useEffect(() => {
     const hash = window.location.hash;
-    if (hash) {
-      const element = document.querySelector(hash);
+    if (hash && !inventoryOnly) {
+      const element = document.getElementById(hash.slice(1));
       if (element) {
-        element.scrollIntoView({ behavior: "smooth" });
+        element.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
       }
     }
-  }, []);
+  }, [inventoryOnly]);
 
   const refresh = useCallback((signal?: AbortSignal) => {
     setError(null);
@@ -264,7 +265,7 @@ export function OverviewPage(): React.ReactElement {
           const isCoreSource = ep.key === "runners" || ep.key === "machinesData";
           if (isCoreSource && coreLoaded.runners && coreLoaded.machines) {
             setLastSuccessAt(Date.now());
-            setIsStale(false);
+            setAgeMinutes(0);
           }
         })
         .catch((err: unknown) => {
@@ -408,6 +409,34 @@ export function OverviewPage(): React.ReactElement {
 
   const sourcePending = (key: OverviewSourceKey): boolean => pendingSources.includes(key);
 
+  const inventory = (
+    <FleetMachinesSection
+      nodes={state.machinesData?.nodes || []}
+      runners={state.runners}
+      runnersUnavailable={!runnersLoaded || !!runnersError}
+      loading={sourcePending("machinesData")}
+      error={machinesError}
+      onRetry={() => refresh()}
+      onAskMaintenance={onAskMaintenance}
+      onMaintenanceAction={onMaintenanceAction}
+    />
+  );
+  const maintenance = (
+    <MaintenanceActionModal
+      isOpen={modalState.isOpen}
+      target={modalState.target}
+      actionKey={modalState.actionKey}
+      isMachine={modalState.isMachine}
+      onClose={() => setModalState((prev) => ({ ...prev, isOpen: false }))}
+      onExecuteAction={handleExecuteModalAction}
+      onSuccess={() => refresh()}
+      onOpenStaffConsole={handleOpenStaffConsole}
+    />
+  );
+  if (inventoryOnly) {
+    return <><a className="inventory-link" href="/fleet">Fleet overview</a>{inventory}{maintenance}</>;
+  }
+
   return (
     <div className="overview-page" style={{ padding: "0.5rem" }}>
       {/* 1. Status Banner: tri-state health honesty (SC-A2) and jump anchors */}
@@ -417,6 +446,7 @@ export function OverviewPage(): React.ReactElement {
         nodesLoaded={nodesLoaded}
         failedSources={failedSources}
         isStale={isStale}
+        ageMinutes={ageMinutes}
         error={error}
         runners={state.runners}
         stats={state.stats}
@@ -441,16 +471,7 @@ export function OverviewPage(): React.ReactElement {
         onRetry={() => refresh()}
       />
 
-      {/* 3. Machines Section: single unified machines table with expandable telemetry */}
-      <FleetMachinesSection
-        nodes={state.machinesData?.nodes || []}
-        runners={state.runners}
-        loading={sourcePending("machinesData")}
-        error={machinesError}
-        onRetry={() => refresh()}
-        onAskMaintenance={onAskMaintenance}
-        onMaintenanceAction={onMaintenanceAction}
-      />
+      {inventory}
 
       {/* 3. Runners Section: filter pills, fleet controls, runner list with maintenance */}
       <FleetRunnersSection
@@ -485,17 +506,7 @@ export function OverviewPage(): React.ReactElement {
         />
       </div>
 
-      {/* 6. SC-E6: Maintenance Action Modal with dry-run */}
-      <MaintenanceActionModal
-        isOpen={modalState.isOpen}
-        target={modalState.target}
-        actionKey={modalState.actionKey}
-        isMachine={modalState.isMachine}
-        onClose={() => setModalState((prev) => ({ ...prev, isOpen: false }))}
-        onExecuteAction={handleExecuteModalAction}
-        onSuccess={() => refresh()}
-        onOpenStaffConsole={handleOpenStaffConsole}
-      />
+      {maintenance}
     </div>
   );
 

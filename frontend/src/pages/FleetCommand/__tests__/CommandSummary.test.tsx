@@ -20,6 +20,9 @@ it.each([[48, false], [48.01, true]])("applies the server rule at %s hours", asy
   expect(area.getByRole("status")).toHaveTextContent(breach ? "Attention 1" : "Attention 0");
   expect(area.getByText("Paused unknown")).toBeVisible();
   expect(screen.getByText(">48h")).toBeVisible();
+  const table = within(screen.getByTestId("flow-metrics-table"));
+  expect(table.getAllByRole("cell").map(cell => cell.getAttribute("data-field")))
+    .toEqual(table.getAllByRole("columnheader").map(header => header.textContent));
 });
 
 it("does not announce a healthy fleet on unavailable telemetry", async () => {

@@ -24,6 +24,7 @@ function burnLabel(net: number): string {
 export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }) {
   const data = res.data;
   const ruleHours = ageLimit(data);
+  const ageHeading = `>${ruleHours}h`;
   const reports = reviewRows(data);
   const unavailable = data?.available === false ? data.reason ?? "Flow metrics unavailable" : null;
 
@@ -44,7 +45,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
               <tr>
                 <th scope="col">Repo</th>
                 <th scope="col">Open PR age (p50 / max)</th>
-                <th scope="col">&gt;{ruleHours}h</th>
+                <th scope="col">{ageHeading}</th>
                 <th scope="col">Cycle time p50</th>
                 <th scope="col">Weekly burn</th>
               </tr>
@@ -52,7 +53,7 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
             <tbody>
               {reports.map(({ row, i, overdue, breach }) => (
                 <tr id={"command-age-" + i} tabIndex={-1} key={row.repo} data-testid={`flow-metrics-row-${row.repo}`}>
-                  <td>
+                  <td data-field="Repo">
                     {row.repo}
                     {row.error ? (
                       <span className="staff-muted" title={row.error}>
@@ -61,10 +62,10 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
                       </span>
                     ) : null}
                   </td>
-                  <td>
+                  <td data-field="Open PR age (p50 / max)">
                     {formatHours(row.open_pr_age?.p50_hours)} / {formatHours(row.open_pr_age?.max_hours)}
                   </td>
-                  <td>
+                  <td data-field={ageHeading}>
                     {overdue === null ? "—" : overdue > 0 ? (
                       <Badge tone="warning" data-testid={`flow-aging-${row.repo}`}>
                         {overdue}
@@ -85,12 +86,12 @@ export function FlowMetricsPanel({ res }: { res: Resource<FlowMetricsResponse> }
                       </ul>
                     ) : null}
                   </td>
-                  <td>
+                  <td data-field="Cycle time p50">
                     {row.pr_cycle_time.sample_size > 0
                       ? formatHours(row.pr_cycle_time.p50_hours)
                       : "—"}
                   </td>
-                  <td title={`opened ${row.weekly_issue_burn.opened}, closed ${row.weekly_issue_burn.closed}`}>
+                  <td data-field="Weekly burn" title={`opened ${row.weekly_issue_burn.opened}, closed ${row.weekly_issue_burn.closed}`}>
                     {burnLabel(row.weekly_issue_burn.net)}
                     {breach ? (
                       <span className="staff-muted"> · review aging PRs</span>

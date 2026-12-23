@@ -11,6 +11,7 @@
  * a node without the coordination API still shows priorities, and vice versa.
  */
 import { useCallback, useState } from "react";
+import "./fleetCards.css";
 import { SubTabs } from "../../components/SubTabs";
 import { ActiveWorkPanel } from "./ActiveWorkPanel";
 import { ClaimsPanel } from "./ClaimsPanel";

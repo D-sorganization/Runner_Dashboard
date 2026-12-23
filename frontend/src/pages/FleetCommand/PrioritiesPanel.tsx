@@ -56,14 +56,14 @@ function ConsensusView({
                 const url = p.tracking ? trackingUrl(p.tracking, p.project) : null;
                 return (
                   <tr key={`${p.rank}-${p.item}`}>
-                    <td className="fleet-cmd__rank">{p.rank}</td>
-                    <td>
+                    <td data-field="#" className="fleet-cmd__rank">{p.rank}</td>
+                    <td data-field="Item">
                       <strong>{p.item}</strong>
                       {p.scope ? <div className="staff-muted"><OwnerMarkdown text={p.scope} as="span" /></div> : null}
                     </td>
-                    <td>{p.project || "—"}</td>
-                    <td>{p.assigned_to ? <OwnerMarkdown text={p.assigned_to} as="span" /> : "—"}</td>
-                    <td>
+                    <td data-field="Project">{p.project || "—"}</td>
+                    <td data-field="Assigned to">{p.assigned_to ? <OwnerMarkdown text={p.assigned_to} as="span" /> : "—"}</td>
+                    <td data-field="Tracking">
                       {url ? (
                         <a
                           href={url}
@@ -131,7 +131,7 @@ function ConsensusView({
               <tbody>
                 {meetingProposals.map((p) => (
                   <tr key={p.number}>
-                    <td className="fleet-cmd__rank">
+                    <td data-field="#" className="fleet-cmd__rank">
                       <a
                         href={p.html_url || "#"}
                         target="_blank"
@@ -141,13 +141,13 @@ function ConsensusView({
                         #{p.number}
                       </a>
                     </td>
-                    <td>
+                    <td data-field="Proposal">
                       <strong>{p.title}</strong>
                       <div className="staff-muted" style={{ fontSize: 12 }}>
                         {p.target_repos.join(", ")}
                       </div>
                     </td>
-                    <td>
+                    <td data-field="Decision">
                       <OutcomeBadge decision={p.decision} />
                     </td>
                   </tr>

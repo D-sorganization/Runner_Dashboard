@@ -1,14 +1,14 @@
 import { Badge, type BadgeTone } from "../../primitives/Badge";
 
 export interface RunnerCardProps {
-  cpuPercent: number;
+  cpuPercent: number | null;
   currentJob?: string | null;
   machine: string;
   name: string;
   onAction?: (action: "drain" | "stop" | "restart") => void;
-  ramPercent: number;
+  ramPercent: number | null;
   status: "online" | "busy" | "offline";
-  uptimeSeconds: number;
+  uptimeSeconds: number | null;
 }
 
 function fmtUptime(seconds: number): string {
@@ -18,18 +18,20 @@ function fmtUptime(seconds: number): string {
   return `${Math.floor(seconds / 86400)}d`;
 }
 
-function MiniBar({ color, label, value }: { color: string; label: string; value: number }) {
+function MiniBar({ color, label, value }: { color: string; label: string; value: number | null }) {
+  if (value === null) return <span>{label} unknown</span>;
   return (
     <div
       aria-label={`${label}: ${Math.round(value)}%`}
       className="mini-bar"
       role="img"
-      style={{ display: "flex", alignItems: "center", gap: "4px", flex: "1" }}
+      style={{ display: "flex", alignItems: "center", gap: "4px", flex: "1 1 110px" }}
     >
+      {label}
       <span
         className="mini-bar-track"
         style={{
-          background: "rgba(255,255,255,0.06)",
+          background: "var(--plate, var(--bg-tertiary))",
           borderRadius: "2px",
           flex: "1",
           height: "4px",
@@ -43,12 +45,11 @@ function MiniBar({ color, label, value }: { color: string; label: string; value:
             borderRadius: "2px",
             display: "block",
             height: "100%",
-            transition: "width 300ms ease",
             width: `${Math.min(100, Math.max(0, value))}%`,
           }}
         />
       </span>
-      <span className="mini-bar-label" style={{ color: "var(--text-muted)", fontSize: "10px", minWidth: "24px", textAlign: "right" }}>
+      <span className="mini-bar-label" style={{ color: "var(--text-muted)", fontSize: "12px", minWidth: "24px", textAlign: "right" }}>
         {Math.round(value)}%
       </span>
     </div>
@@ -65,7 +66,6 @@ export function RunnerCard({
   status,
   uptimeSeconds,
 }: RunnerCardProps) {
-  const statusColor = status === "online" ? "#3fb950" : status === "busy" ? "#d29922" : "#f85149";
   const statusText = status === "online" ? "Online" : status === "busy" ? "Busy" : "Offline";
   const statusTone: BadgeTone =
     status === "online" ? "success" : status === "busy" ? "warning" : "danger";
@@ -73,9 +73,8 @@ export function RunnerCard({
   return (
     <article
       aria-label={`Runner ${name}, ${statusText}`}
-      className="runner-card glass-card"
+      className="runner-card"
       style={{
-        borderLeft: `3px solid ${statusColor}`,
         marginBottom: "8px",
         padding: "12px",
         position: "relative",
@@ -90,16 +89,16 @@ export function RunnerCard({
         </Badge>
       </div>
       <div className="runner-meta" style={{ color: "var(--text-secondary)", fontSize: "12px", marginBottom: "8px" }}>
-        {machine} · {fmtUptime(uptimeSeconds)}
+        {machine} · {uptimeSeconds === null ? "Uptime unknown" : fmtUptime(uptimeSeconds)}
       </div>
       {currentJob && (
         <div className="runner-job" style={{ color: "var(--accent-blue)", fontSize: "12px", marginBottom: "8px" }}>
           {currentJob}
         </div>
       )}
-      <div style={{ display: "flex", gap: "8px" }}>
-        <MiniBar color="#58a6ff" label="CPU" value={cpuPercent} />
-        <MiniBar color="#bc8cff" label="RAM" value={ramPercent} />
+      <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
+        <MiniBar color="var(--series-a, var(--text-primary))" label="CPU" value={cpuPercent} />
+        <MiniBar color="var(--series-b, var(--text-primary))" label="RAM" value={ramPercent} />
       </div>
       {onAction && (
         <div className="runner-actions" style={{ marginTop: "10px" }}>

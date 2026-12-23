@@ -6,6 +6,7 @@ import type { ProviderRegistry } from "../../lib/useProviderRegistry";
 import { providerSortIndex } from "../../lib/remediationProviders";
 import type { AgentProvider, ProviderAvailability } from "./mobileTypes";
 import { getProviderLabel } from "./mobileTypes";
+import { TriageAction } from "./TriageAction";
 
 interface ActionSheetProps {
   isOpen: boolean;
@@ -66,23 +67,18 @@ export function ActionSheet({
         title={itemTitle}
       >
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <TouchButton
-            aria-label={`Fix this failed run with ${getProviderLabel(providers, recommendedProviderId)}`}
-            data-testid="fix-failed-run"
-            disabled={
-              dispatching || !availability[recommendedProviderId]?.available
-            }
+          <TriageAction
+            providerLabel={getProviderLabel(providers, recommendedProviderId)}
+            available={!!availability[recommendedProviderId]?.available}
+            dataTestId="fix-failed-run"
+            dispatching={dispatching}
             onClick={() => onDispatch(recommendedProviderId)}
-            variant="primary"
-            style={{ width: "100%", minHeight: 48, fontSize: 15 }}
-          >
-            {dispatching
-              ? "Fixing failed run..."
-              : `Fix this failed run (${getProviderLabel(providers, recommendedProviderId)})`}
-          </TouchButton>
+            style={{ width: "100%" }}
+          />
 
           <TouchButton
             aria-label="Pick a different agent"
+            className="triage-secondary"
             disabled={dispatching}
             onClick={() => setShowAgentPicker(true)}
             variant="default"
@@ -93,6 +89,7 @@ export function ActionSheet({
 
           <TouchButton
             aria-label="Open on desktop in new tab"
+            className="triage-secondary"
             onClick={handleOpenDesktop}
             variant="default"
             style={{ width: "100%", minHeight: 48 }}
@@ -117,7 +114,7 @@ export function ActionSheet({
                 setShowAgentPicker(false);
                 onDispatch(id);
               }}
-              variant={id === recommendedProviderId ? "primary" : "default"}
+              variant="default"
               style={{
                 width: "100%",
                 minHeight: 44,
@@ -126,7 +123,10 @@ export function ActionSheet({
                 alignItems: "center",
               }}
             >
-              <span>{label}</span>
+              <span>
+                {label}
+                {id === recommendedProviderId ? " · Recommended" : ""}
+              </span>
               <Badge tone={available ? "success" : "danger"} size="sm">
                 {available ? "Ready" : "Unavailable"}
               </Badge>

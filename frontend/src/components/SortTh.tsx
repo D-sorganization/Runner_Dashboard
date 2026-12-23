@@ -34,29 +34,21 @@ export function SortTh({ label, sortKey, sort, setSort, thProps }: SortThProps) 
     ...thProps,
     className:
       ((thProps?.className ?? "") + " sortable" + (active ? " active" : "")).trim(),
-    role: "button",
-    tabIndex: 0,
+    scope: "col",
     "aria-sort": active ? (dir === "desc" ? "descending" : "ascending") : "none",
     title: `Sort by ${label}`,
-    onClick: () => setSort(sortStateNext(sort, sortKey)),
-    onKeyDown: (e) => {
-      if (e.key === "Enter" || e.key === " ") {
-        e.preventDefault()
-        setSort(sortStateNext(sort, sortKey))
-      }
-    },
   }
 
   return React.createElement(
     "th",
     props,
     React.createElement(
-      "span",
-      { className: "sort-heading" },
+      "button",
+      { type: "button", className: "sort-heading", onClick: () => setSort(sortStateNext(sort, sortKey)) },
       label,
       React.createElement(
         "span",
-        { className: "sort-indicator" },
+        { className: "sort-indicator", "aria-hidden": true },
         active ? (dir === "desc" ? "↓" : "↑") : "↕",
       ),
     ),
