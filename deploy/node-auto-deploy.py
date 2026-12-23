@@ -36,6 +36,7 @@ from node_auto_deploy.github_api import github_get, load_token_from_env_file  # 
 from node_auto_deploy.health import wait_for_health  # noqa: E402
 from node_auto_deploy.hub_gate import fetch_fleet_status  # noqa: E402
 from node_auto_deploy.kill_switch import auto_deploy_disabled, kill_switch_reason  # noqa: E402
+from node_auto_deploy.release_discovery import collect_releases  # noqa: E402
 from node_auto_deploy.releases import release_dir  # noqa: E402
 from node_auto_deploy.runner import CycleConfig, CycleDeps, evaluate_cycle  # noqa: E402
 from node_auto_deploy.service_scope import ServiceScopeDecision, detect_service_scope  # noqa: E402
@@ -123,6 +124,15 @@ def _wait_healthy(port: int) -> bool:
     return wait_for_health(port)
 
 
+def build_release_list(repo: str, token: str) -> list[dict[str, Any]]:
+    """Walk release pages so builds past position 15 stay discoverable (#5292)."""
+
+    def fetch_page(page: int, page_size: int) -> Any:
+        return github_get(f"/repos/{repo}/releases?page={page}&per_page={page_size}", token)
+
+    return collect_releases(fetch_page)
+
+
 def _env_number(name: str, default: float) -> float:
     try:
         value = float(os.environ.get(name, "").strip() or default)
@@ -163,8 +173,7 @@ def main(argv: list[str] | None = None) -> int:
         return github_get(path, token)
 
     def list_releases() -> list:
-        payload = github_get(f"/repos/{args.repo}/releases?per_page=15", token)
-        return payload if isinstance(payload, list) else []
+        return build_release_list(args.repo, token)
 
     def fleet_status() -> dict:
         if not hub_url:
