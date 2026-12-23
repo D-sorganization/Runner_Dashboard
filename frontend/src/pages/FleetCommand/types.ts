@@ -343,6 +343,7 @@ export interface FlowMetricsRepoRow {
 }
 
 export interface FlowMetricsResponse extends Availability {
+  generated_at?: string;
   complete?: boolean;
   repos: FlowMetricsRepoRow[];
   pr_age_rule_hours?: number;

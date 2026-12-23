@@ -170,7 +170,8 @@ describe("FleetCommandPage — directives", () => {
       { ...DIRECTIVE, set_by: undefined, priority: 2 }, // set_by is server-assigned (#1243)
       { text: "No bulk queue cancels", repo: "*", priority: 3, expires: "2026-10-01T23:59:59Z" },
     ]);
-    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Saved 2 active directives."));
+    await waitFor(() => expect(within(screen.getByTestId("fleet-directives")).getByRole("status"))
+      .toHaveTextContent("Saved 2 active directives."));
 
     fireEvent.click(screen.getByRole("button", { name: "Expire directive 1" }));
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
