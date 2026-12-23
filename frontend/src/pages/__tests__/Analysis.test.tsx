@@ -92,6 +92,21 @@ describe("StatsTab", () => {
     );
   });
 
+  it("keeps focus on Close when the user moves on before the trend loads", async () => {
+    routeFetch([
+      ["/api/stats/workflows/timeseries", { series: [{ t: "2026-01-09", p50_duration: 90, p95_duration: 120 }] }],
+      ["/api/stats/workflows", ROWS],
+    ]);
+    render(<StatsTab />);
+    const trend = await screen.findByText("Trend");
+    trend.focus();
+    fireEvent.click(trend);
+    const close = screen.getByText("Close");
+    close.focus();
+    await screen.findByRole("slider");
+    expect(close).toHaveFocus();
+  });
+
   it("omits missing values from the mean and moves focus into a loaded trend", async () => {
     const point = { t: "2026-01-09", p50_duration: 90, p95_duration: 120 };
     routeFetch([

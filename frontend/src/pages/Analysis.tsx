@@ -227,7 +227,7 @@ export function StatsTab(): React.ReactElement {
               Close
             </button>
           </div>
-          {timeseries ? <DurationChart series={timeseries.series} /> : <p role="alert">Duration data unavailable</p>}
+          {timeseries ? <DurationChart series={timeseries.series} opener={opener} /> : <p role="alert">Duration data unavailable</p>}
         </div>
       ) : null}
       {loading && rows.length === 0 ? (
@@ -295,6 +295,7 @@ export function StatsTab(): React.ReactElement {
                         className="btn"
                         onClick={event => {
                           opener.current = event.currentTarget;
+                          event.currentTarget.focus();
                           setSelected(r);
                         }}
                       >

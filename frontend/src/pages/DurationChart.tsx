@@ -28,7 +28,10 @@ function daily(series: TimeseriesPoint[]) {
   }));
 }
 
-export function DurationChart({ series }: { series: TimeseriesPoint[] }) {
+export function DurationChart({ series, opener }: {
+  series: TimeseriesPoint[];
+  opener?: React.RefObject<HTMLButtonElement | null>;
+}) {
   const days = daily(series);
   const last = days.length - 1;
   const [selected, setSelected] = useState<number>();
@@ -36,12 +39,12 @@ export function DurationChart({ series }: { series: TimeseriesPoint[] }) {
   const plot = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     if (!plot.current) return;
-    plot.current.focus();
+    if (opener?.current === document.activeElement) plot.current.focus();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(([entry]) => setWidth(Math.max(180, entry.contentRect.width)));
     observer.observe(plot.current);
     return () => observer.disconnect();
-  }, [last]);
+  }, [last, opener]);
   if (last < 0) return <p>Not enough data yet. The collector runs every 10 minutes.</p>;
 
   const peak = Math.max(1, ...days.flatMap(({ point }) =>
