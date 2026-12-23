@@ -18,6 +18,7 @@ RM shapes this module relies on (``shared_scripts/agent_coordination.py``):
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
 import re
@@ -439,6 +440,7 @@ def claim(
     holder_principal: str | None = None,
     fencing_token: str | None = None,
     paths: Sequence[str] = (),
+    lease_token: str | None = None,
 ) -> dict[str, Any]:
     """Check, then lease, serialized per ``repo#issue`` in this process.
 
@@ -473,7 +475,9 @@ def claim(
             aging_block = claim_blocked_by_aging_prs(agent, claim_repo=repo, claim_paths=paths, fetch=evidence_fetch)
             if aging_block is not None:
                 raise AgingPrBlockedError(aging_block)
-        cas = claim_state_mod.acquire_compare_and_set(repo, issue, agent=agent, session=session)
+        cas = claim_state_mod.acquire_compare_and_set(
+            repo, issue, agent=agent, session=session, lease_token=lease_token
+        )
         if not cas.acquired:
             held_status = claim_state_mod.holder_status_from_row(repo, issue, cas)
             record_job_claim_activity(
@@ -504,7 +508,13 @@ def claim(
             fencing_token=fencing_token,
             extra={"intent": intent},
         )
-    return {"claimed": True, "previous": status, "lease": posted["result"], "warnings": posted["warnings"]}
+    return {
+        "claimed": True,
+        "previous": status,
+        "lease": posted["result"],
+        "warnings": posted["warnings"],
+        "lease_token": cas.lease_token,
+    }
 
 
 def release(
@@ -516,7 +526,9 @@ def release(
     reason: str,
     holder_principal: str | None = None,
     fencing_token: str | None = None,
+    lease_token: str | None = None,
 ) -> dict[str, Any]:
+    presented_token = claim_state_mod.validate_lease_token(lease_token) if lease_token is not None else None
     outcome_reason = classify_release_reason(repo, issue, agent_reason=reason)
     args = (
         "--repo",
@@ -531,8 +543,25 @@ def release(
         outcome_reason,
     )
     with _issue_lock(repo, issue):
+        if presented_token is not None:
+            row = claim_state_mod.get_store().read(repo, issue)
+            if row is not None and row.lease_token and row.agent == agent and row.session == session:
+                if not hmac.compare_digest(presented_token, row.lease_token):
+                    raise ClaimHeldError(
+                        claim_state_mod.holder_status_from_row(
+                            repo,
+                            issue,
+                            claim_state_mod.AcquireResult(
+                                acquired=False,
+                                holder_agent=row.agent,
+                                holder_session=row.session,
+                                holder_expires_at=row.expires_at,
+                            ),
+                        )
+                        | {"reason": "lease_token does not match the current lease epoch"}
+                    )
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
-        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session)
+        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, lease_token=presented_token)
         receipt = str(done["result"].get("receipt") or "")
         kind: str = "expiry" if "expired" in reason.lower() else "release"
         record_job_claim_activity(

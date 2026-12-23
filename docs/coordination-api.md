@@ -68,20 +68,21 @@ unaffected.
 
 ## Request contracts
 
-| Field       | Rule                                                                                                          |
-| ----------- | ------------------------------------------------------------------------------------------------------------- |
-| `repo`      | repository name `^(?:owner/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`; an `owner/` prefix is stripped, `..` rejected |
-| `session`   | RM `_IDENTIFIER` `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (also `to` and `message_id`)                            |
-| `agent`     | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and in RM's roster (`shared_scripts.agent_identity.AGENT_IDS`)            |
-| `issue`     | integer > 0                                                                                                   |
-| `text`      | 1–4000 characters, not blank, no control characters except newline and tab                                    |
-| `ttl_hours` | 0.1–8 (default 2)                                                                                             |
-| `branch`    | `^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$`                                                                       |
-| `paths`     | ≤ 50 entries, each ≤ 300 characters, not starting with `-`                                                    |
-| `goals`     | ≤ 20 pairs; keys match RM `_IDENTIFIER`; outcomes 1–250 printable characters on one line                      |
-| `to`        | a session id or `*` (everyone in `repo`)                                                                      |
-| `intent`    | 1–200 printable characters on one line, not starting with `-` (default `implement`)                           |
-| `reason`    | 1–300 printable characters on one line (claim release)                                                        |
+| Field         | Rule                                                                                                          |
+| ------------- | ------------------------------------------------------------------------------------------------------------- |
+| `repo`        | repository name `^(?:owner/)?[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`; an `owner/` prefix is stripped, `..` rejected |
+| `session`     | RM `_IDENTIFIER` `^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$` (also `to` and `message_id`)                            |
+| `agent`       | `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` and in RM's roster (`shared_scripts.agent_identity.AGENT_IDS`)            |
+| `issue`       | integer > 0                                                                                                   |
+| `text`        | 1–4000 characters, not blank, no control characters except newline and tab                                    |
+| `ttl_hours`   | 0.1–8 (default 2)                                                                                             |
+| `branch`      | `^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$`                                                                       |
+| `paths`       | ≤ 50 entries, each ≤ 300 characters, not starting with `-`                                                    |
+| `goals`       | ≤ 20 pairs; keys match RM `_IDENTIFIER`; outcomes 1–250 printable characters on one line                      |
+| `to`          | a session id or `*` (everyone in `repo`)                                                                      |
+| `intent`      | 1–200 printable characters on one line, not starting with `-` (default `implement`)                           |
+| `lease_token` | optional, 1–256 characters of `[A-Za-z0-9_.-]`; minted by the CAS store when omitted on claim (#5301)         |
+| `reason`      | 1–300 printable characters on one line (claim release)                                                        |
 
 Unknown body fields are rejected (422). "One line of printable text" excludes CR, LF, NEL, U+2028/2029 and every
 other non-printable character: RM writes `intent` and `reason` into the lease comment, and a line break there
@@ -225,7 +226,7 @@ hold. The compare does not call GitHub and does not write the mirror.
 
 ### `POST /api/coordination/claims`
 
-Body `{repo, issue, agent?, session, intent}`. Check and post run under one in-process lock per `repo#issue`.
+Body `{repo, issue, agent?, session, intent, lease_token?}`. Check and post run under one in-process lock per `repo#issue`. The response carries `lease_token`: the opaque fencing token for this lease epoch, minted under the SQLite compare-and-set that is the authoritative hold (#5301). Present it on renewal and on release; a stale epoch's token is refused (409) and never reveals the current token. Omitting it keeps the legacy agent+session rule for pre-token rows and callers.
 **409** with `detail: {error, held_by, reason, expires_at, guidance}` whenever the issue is held and the holder
 is not this agent and session: an empty holder, another agent, or this agent in another session. Renewal is
 allowed only when RM reports the lease's `session` and it matches; RM's `check_agent_claim` does not report it
@@ -236,7 +237,7 @@ comment was posted it is a 502 with the errors joined. A check that cannot answe
 
 ### `POST /api/coordination/claims/release`
 
-Body `{repo, issue, agent?, session, reason}` → RM `release_agent_lease` →
+Body `{repo, issue, agent?, session, reason, lease_token?}` → RM `release_agent_lease` →
 `{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
 → 502 with RM's errors.

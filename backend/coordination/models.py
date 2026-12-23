@@ -26,6 +26,8 @@ BRANCH_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._/@+-]{0,199}$"
 MESSAGE_ID_PATTERN = rf"^{IDENTIFIER}$"
 RECIPIENT_PATTERN = rf"^(\*|{IDENTIFIER})$"
 GOAL_KEY_PATTERN = re.compile(IDENTIFIER)
+# Opaque fencing credential minted at claim time (#5301); never a path/flag.
+LEASE_TOKEN_PATTERN = r"^[A-Za-z0-9_.-]{1,256}$"
 MAX_TEXT = 4000
 MAX_GOAL_OUTCOME = 250
 MAX_GOALS = 20
@@ -142,6 +144,7 @@ class ClaimBody(_SessionRepo):
 
     issue: int = Field(gt=0)
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
+    lease_token: str | None = Field(default=None, pattern=LEASE_TOKEN_PATTERN)
     intent: str = Field(default="implement", min_length=1, max_length=200)
     # Files/dirs the claimant will touch; scopes the aging-PR check to overlapping PRs (#3892).
     paths: list[str] = Field(default_factory=list, max_length=50)
@@ -164,6 +167,7 @@ class ClaimReleaseBody(_SessionRepo):
 
     issue: int = Field(gt=0)
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
+    lease_token: str | None = Field(default=None, pattern=LEASE_TOKEN_PATTERN)
     reason: str = Field(default="work completed", min_length=1, max_length=300)
 
     @field_validator("reason")
