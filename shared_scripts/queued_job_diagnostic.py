@@ -143,8 +143,6 @@ def classify_job(
         return ClassifiedJob(*base, WaitReason.GITHUB_HOSTED, "github-hosted queue")
     if group and not _repo_allowed(base[0], group, access):
         return ClassifiedJob(*base, WaitReason.RUNNER_GROUP_ACCESS, f"repo blocked for {group}")
-    if not labels:
-        return ClassifiedJob(*base, WaitReason.UNKNOWN, "job carries no labels")
     if is_routable(labels, idle):
         return ClassifiedJob(*base, WaitReason.WAITING_FOR_RUNNER, "routable; queued behind other work or pickup lag")
     if is_routable(labels, online):
