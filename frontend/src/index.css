@@ -24,6 +24,9 @@
   --accent-pink: #ff7b72;
   --accent-teal: #56d364;
   --surface-raised: #1f1f1d;
+  /* Tooltip surface (#5246): one token so a tap-pinned hint reads as an
+     overlay in every theme instead of borrowing a page background. */
+  --tip-bg: var(--bg-tertiary);
   --focus-ring: #ecebe7;
   --text-prose: 15px / 1.65;
   --mobile-hit-target: 44px;
