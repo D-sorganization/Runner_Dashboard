@@ -1,13 +1,17 @@
 """TDD for #4975: native Codex Desktop /rd-prompt canary receipt.
 
 RD#4969 covered the headless CLI surface only. A receipt from that
-surface must never satisfy the native Desktop canary; validation is
-fail-closed on surface, evidence, and operator provenance.
+surface must never satisfy the native Desktop canary, even when
+relabelled; validation is fail-closed on the desktop client
+attestation, transcript-digest binding, explicit verdict, closed
+schema, duplicate pass windows, evidence, and operator provenance.
 """
 
 from __future__ import annotations
 
-from datetime import UTC
+import json
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -20,55 +24,257 @@ from backend.rd_prompt_canary import (
     validate_rd_prompt_canary_receipt,
 )
 
-DESKTOP_RECEIPT = {
+RECEIPT_NOW = datetime(2026, 12, 10, 1, 35, tzinfo=UTC)
+
+DESKTOP_RECEIPT: dict[str, Any] = {
+    "schema": "rd_prompt_canary.v1",
+    "client": "codex_desktop",
+    "client_version": "25.12.08",
+    "prompt_id": "rd-prompt",
+    "transcript_sha256": "a" * 64,
     "surface": "codex_desktop",
     "issue_ref": 4975,
     "operator": "muse-ogl-rd-1",
     "recorded_at": "2026-12-10T01:30:00Z",
     "evidence_path": "tests/fixtures/rd_prompt_canary_4975.json",
+    "started_at": "2026-12-10T01:00:00Z",
+    "finished_at": "2026-12-10T01:25:00Z",
+    "verdict": "pass",
 }
 
 
+def receipt(**overrides: Any) -> dict[str, Any]:
+    return {**DESKTOP_RECEIPT, **overrides}
+
+
+def validate(**overrides: Any) -> Any:
+    return validate_rd_prompt_canary_receipt(receipt(**overrides), now=RECEIPT_NOW)
+
+
 def test_valid_native_desktop_receipt_is_accepted() -> None:
-    receipt = validate_rd_prompt_canary_receipt(dict(DESKTOP_RECEIPT))
-    assert receipt.surface == "codex_desktop"
-    assert receipt.issue_ref == 4975
+    validated = validate()
+    assert validated.schema == "rd_prompt_canary.v1"
+    assert validated.client == "codex_desktop"
+    assert validated.surface == "codex_desktop"
+    assert validated.prompt_id == "rd-prompt"
+    assert validated.verdict == "pass"
+    assert validated.issue_ref == 4975
 
 
 def test_headless_cli_receipt_does_not_satisfy_desktop_canary() -> None:
-    cli_receipt = {**DESKTOP_RECEIPT, "surface": "headless_cli"}
+    cli_receipt = receipt(client="codex_cli", surface="headless_cli")
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt(cli_receipt)
-    assert not is_rd_prompt_canary_satisfied([cli_receipt])
+        validate_rd_prompt_canary_receipt(cli_receipt, now=RECEIPT_NOW)
+    assert not is_rd_prompt_canary_satisfied([cli_receipt], now=RECEIPT_NOW)
+
+
+def test_headless_receipt_relabeled_as_desktop_is_refused() -> None:
+    # RD#4969 shape running on the CLI relabelled desktop-side: the
+    # client attestation and the surface must both say desktop, so a
+    # single-field relabel fails and is never satisfied first-wins.
+    for forged in (receipt(client="codex_cli"), receipt(surface="codex_cli")):
+        with pytest.raises(RdPromptCanaryRefusal):
+            validate_rd_prompt_canary_receipt(forged, now=RECEIPT_NOW)
+        assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)
 
 
 def test_desktop_receipt_satisfies_canary() -> None:
-    assert is_rd_prompt_canary_satisfied([dict(DESKTOP_RECEIPT)])
+    assert is_rd_prompt_canary_satisfied([receipt()], now=RECEIPT_NOW)
+
+
+def test_non_pass_verdict_never_satisfies() -> None:
+    # An honestly recorded desktop *fail* is a valid receipt but does
+    # not satisfy the canary.
+    assert validate(verdict="fail").verdict == "fail"
+    assert not is_rd_prompt_canary_satisfied([receipt(verdict="fail")], now=RECEIPT_NOW)
+
+
+@pytest.mark.parametrize("field", sorted(DESKTOP_RECEIPT))
+def test_missing_required_field_is_refused(field: str) -> None:
+    incomplete = receipt()
+    del incomplete[field]
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(incomplete, now=RECEIPT_NOW)
 
 
 @pytest.mark.parametrize("field", ["operator", "recorded_at", "evidence_path"])
 def test_receipt_without_provenance_is_refused(field: str) -> None:
-    incomplete = {**DESKTOP_RECEIPT, field: "  "}
+    incomplete = receipt(**{field: "  "})
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt(incomplete)
+        validate_rd_prompt_canary_receipt(incomplete, now=RECEIPT_NOW)
 
 
 def test_receipt_for_wrong_issue_is_refused() -> None:
-    wrong = {**DESKTOP_RECEIPT, "issue_ref": 4969}
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt(wrong)
+        validate(issue_ref=4969)
 
 
 @pytest.mark.parametrize("bad_ref", [4975.0, True, "4975", None])
 def test_non_int_issue_ref_is_refused(bad_ref: object) -> None:
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "issue_ref": bad_ref})
+        validate(issue_ref=bad_ref)
+
+
+@pytest.mark.parametrize("bad_schema", ["rd_prompt_canary.v2", "codex_desktop", "RD_PROMPT_CANARY.V1"])
+def test_unknown_schema_is_refused(bad_schema: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(schema=bad_schema)
+
+
+@pytest.mark.parametrize("bad_client", [None, 123, True, "Codex_Desktop", "codex_cli", "desktop"])
+def test_client_must_be_exact_desktop_attestation(bad_client: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(client=bad_client)
+
+
+@pytest.mark.parametrize("bad_version", [True, 123, None, "", "   "])
+def test_client_version_must_be_non_blank_string(bad_version: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(client_version=bad_version)
+
+
+@pytest.mark.parametrize("bad_prompt", ["rd-prompt ", "other-prompt", True, 4975, None])
+def test_prompt_id_must_be_canary_prompt(bad_prompt: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(prompt_id=bad_prompt)
+
+
+@pytest.mark.parametrize("bad_digest", ["xyz", "A" * 64, "a" * 63, "a" * 65, "g" * 64, "", 42, None])
+def test_transcript_digest_must_be_canonical_lowercase_hex(bad_digest: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(transcript_sha256=bad_digest)
+
+
+@pytest.mark.parametrize("bad_verdict", [True, False, 1, 0, None, "PASS", "Pass", "passed"])
+def test_verdict_must_be_exact_pass_or_fail(bad_verdict: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(verdict=bad_verdict)
 
 
 @pytest.mark.parametrize("bad_at", ["banana", "2026-12-10", "2026-12-10T01:30:00", "2026-12-10 01:30:00Z"])
 def test_unparseable_or_naive_recorded_at_is_refused(bad_at: str) -> None:
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "recorded_at": bad_at})
+        validate(recorded_at=bad_at)
+
+
+@pytest.mark.parametrize("field", ["started_at", "finished_at"])
+@pytest.mark.parametrize("bad_at", ["banana", "2026-12-10T01:00:00", "2026-12-10 01:00:00Z", "99999-01-01T00:00:00Z"])
+def test_unparseable_or_naive_window_timestamp_is_refused(field: str, bad_at: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(**{field: bad_at})
+
+
+@pytest.mark.parametrize("field", ["started_at", "finished_at", "recorded_at"])
+@pytest.mark.parametrize("bad_at", [float("nan"), float("inf"), 10**30, True])
+def test_non_string_timestamp_is_refused_typed(field: str, bad_at: object) -> None:
+    # Oversized ints and NaN/inf never reach datetime coercion, so no
+    # OverflowError / ValueError escapes the typed contract.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(**{field: bad_at})
+
+
+def test_window_must_be_ordered() -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(started_at="2026-12-10T01:25:00Z", finished_at="2026-12-10T01:00:00Z")
+
+
+def test_future_window_is_refused_beyond_small_skew() -> None:
+    near = (RECEIPT_NOW + timedelta(minutes=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert validate(started_at="2026-12-10T01:31:00Z", finished_at=near).verdict == "pass"
+    far = (RECEIPT_NOW + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(started_at="2026-12-10T01:31:00Z", finished_at=far)
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(finished_at="2999-01-01T00:00:00Z")
+
+
+@pytest.mark.parametrize("age_days", [31, 400])
+def test_stale_window_beyond_canary_window_is_refused(age_days: int) -> None:
+    end = RECEIPT_NOW - timedelta(days=age_days)
+    start = end - timedelta(minutes=25)
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(
+            started_at=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            finished_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            recorded_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        )
+
+
+def test_recent_window_inside_canary_window_is_accepted() -> None:
+    end = RECEIPT_NOW - timedelta(days=29)
+    start = end - timedelta(minutes=25)
+    validated = validate(
+        started_at=start.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        finished_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        recorded_at=end.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    )
+    assert validated.prompt_id == "rd-prompt"
+
+
+def test_closed_schema_refuses_unknown_fields() -> None:
+    # A future field needs a schema bump, never silent acceptance; this
+    # is also what stops a headless-shaped record riding in on extras.
+    for extra in ({"metadata": {"x": 1}}, {"transcript_sha": "a" * 64}, {"client ": "codex_desktop"}):
+        with pytest.raises(RdPromptCanaryRefusal):
+            validate_rd_prompt_canary_receipt({**receipt(), **extra}, now=RECEIPT_NOW)
+
+
+def test_non_string_field_names_refused() -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt({**receipt(), 1: "x"}, now=RECEIPT_NOW)
+
+
+def test_cyclic_structure_is_refused_without_recursion() -> None:
+    cyclic: dict[str, Any] = {}
+    cyclic["self"] = cyclic
+    try:
+        validate_rd_prompt_canary_receipt(receipt(metadata=cyclic), now=RECEIPT_NOW)
+    except RdPromptCanaryRefusal:
+        pass
+    else:
+        pytest.fail("cyclic metadata must be refused")
+
+
+def test_duplicate_pass_receipt_same_prompt_window_is_refused() -> None:
+    # A duplicate is exactly how a relabelled headless receipt hides,
+    # so the pair raises instead of resolving first-wins.
+    first = receipt()
+    second = receipt(operator="muse-ogl-rd-2")
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([first, second], now=RECEIPT_NOW)
+
+
+def test_touching_duplicate_windows_are_refused() -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied(
+            [
+                receipt(),
+                receipt(started_at="2026-12-10T01:25:00Z", finished_at="2026-12-10T01:34:00Z"),
+            ],
+            now=RECEIPT_NOW,
+        )
+
+
+def test_disjoint_windows_for_same_prompt_are_allowed() -> None:
+    assert is_rd_prompt_canary_satisfied(
+        [
+            receipt(),
+            receipt(started_at="2026-12-09T01:00:00Z", finished_at="2026-12-09T01:25:00Z"),
+        ],
+        now=RECEIPT_NOW,
+    )
+
+
+def test_duplicate_fail_windows_do_not_block_a_pass() -> None:
+    assert is_rd_prompt_canary_satisfied(
+        [receipt(verdict="fail"), receipt(verdict="fail"), receipt()],
+        now=RECEIPT_NOW,
+    )
+
+
+def test_naive_now_is_refused() -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([receipt()], now=datetime(2026, 12, 10, 1, 35))
 
 
 def test_recorded_fixture_exists_and_does_not_yet_satisfy() -> None:
@@ -79,45 +285,64 @@ def test_recorded_fixture_exists_and_does_not_yet_satisfy() -> None:
     assert not is_recorded_rd_prompt_canary_satisfied()
 
 
-def test_loader_reads_recorded_desktop_receipt(tmp_path) -> None:  # type: ignore[no-untyped-def]
-    import json
-
+def test_loader_reads_recorded_desktop_receipt(tmp_path: Any) -> None:
     path = tmp_path / "receipts.json"
     path.write_text(json.dumps([DESKTOP_RECEIPT]), encoding="utf-8")
     assert load_rd_prompt_canary_receipts(path) == [DESKTOP_RECEIPT]
-    assert is_recorded_rd_prompt_canary_satisfied(path)
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+def test_recorded_headless_only_fixture_never_satisfies(tmp_path: Any) -> None:
+    # Negative control from the acceptance checklist: a recorded fixture
+    # holding only the RD#4969 headless shape must refuse to satisfy.
+    headless = receipt(client="codex_cli", surface="headless_cli", transcript_sha256="b" * 64)
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [headless]}), encoding="utf-8")
+    assert load_rd_prompt_canary_receipts(path) == [headless]
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+
+
+def test_recorded_duplicate_pass_fixture_fails_loudly(tmp_path: Any) -> None:
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [DESKTOP_RECEIPT, DESKTOP_RECEIPT]}), encoding="utf-8")
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
 
 
 def test_future_dated_receipt_is_refused() -> None:
-    from datetime import datetime
-
-    future = {**DESKTOP_RECEIPT, "recorded_at": "2999-01-01T00:00:00Z"}
+    future = receipt(recorded_at="2999-01-01T00:00:00Z")
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt(future)
-    assert not is_rd_prompt_canary_satisfied([future])
+        validate_rd_prompt_canary_receipt(future, now=RECEIPT_NOW)
+    assert not is_rd_prompt_canary_satisfied([future], now=RECEIPT_NOW)
 
     before = datetime(2026, 12, 10, 1, 0, 0, tzinfo=UTC)
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt(dict(DESKTOP_RECEIPT), now=before)
+        validate_rd_prompt_canary_receipt(receipt(), now=before)
     at_receipt = datetime(2026, 12, 10, 1, 30, 0, tzinfo=UTC)
-    assert validate_rd_prompt_canary_receipt(dict(DESKTOP_RECEIPT), now=at_receipt).issue_ref == 4975
+    assert validate_rd_prompt_canary_receipt(receipt(), now=at_receipt).issue_ref == 4975
 
 
 def test_non_mapping_receipt_is_refused_and_skipped() -> None:
     for junk in ["codex_desktop", 4975, None, ["codex_desktop"]]:
         with pytest.raises(RdPromptCanaryRefusal):
             validate_rd_prompt_canary_receipt(junk)  # type: ignore[arg-type]
-    assert not is_rd_prompt_canary_satisfied(["junk", 42, None])  # type: ignore[arg-type]
-    assert is_rd_prompt_canary_satisfied(["junk", dict(DESKTOP_RECEIPT)])  # type: ignore[arg-type]
+    assert not is_rd_prompt_canary_satisfied(["junk", 42, None], now=RECEIPT_NOW)  # type: ignore[arg-type]
+    assert is_rd_prompt_canary_satisfied(["junk", receipt()], now=RECEIPT_NOW)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("bad_path", ["/etc/passwd", "C:\\secret.json", "../outside.json", "tests/../../outside.json"])
 def test_non_repo_relative_evidence_path_is_refused(bad_path: str) -> None:
     with pytest.raises(RdPromptCanaryRefusal):
-        validate_rd_prompt_canary_receipt({**DESKTOP_RECEIPT, "evidence_path": bad_path})
+        validate(evidence_path=bad_path)
 
 
-def test_loader_missing_or_malformed_fails_closed(tmp_path) -> None:  # type: ignore[no-untyped-def]
+@pytest.mark.parametrize("bad_path", [None, 4975, True])
+def test_non_string_evidence_path_is_refused(bad_path: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(evidence_path=bad_path)
+
+
+def test_loader_missing_or_malformed_fails_closed(tmp_path: Any) -> None:
     missing = tmp_path / "missing.json"
     with pytest.raises(RdPromptCanaryRefusal):
         load_rd_prompt_canary_receipts(missing)
