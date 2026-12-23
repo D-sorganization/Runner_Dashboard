@@ -316,6 +316,7 @@ async def diagnose_queue() -> dict[str, Any]:
         runners=[runner for runner in runners if isinstance(runner, dict)],
         runner_groups=runner_groups_payload,
         api_findings=classification_findings or None,
+        runner_inventory_error=runner_error,
     )
 
     target_counts = Counter(str(job.get("target") or "unknown") for job in sampled_jobs)

@@ -10,7 +10,7 @@ schema, duplicate pass windows, evidence, and operator provenance.
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -359,3 +359,43 @@ def test_loader_missing_or_malformed_fails_closed(tmp_path: Any) -> None:
     with pytest.raises(RdPromptCanaryRefusal):
         load_rd_prompt_canary_receipts(wrong_shape)
     assert not is_recorded_rd_prompt_canary_satisfied(wrong_shape)
+
+
+@pytest.mark.parametrize(
+    "bad_path",
+    ["C:transcript.txt", "C:/transcript.txt", "\\\\server\\share\\t.txt", "\\t.txt", "tests\\fixtures\\t.txt"],
+)
+def test_drive_or_rooted_evidence_path_is_refused(bad_path: str) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(evidence_path=bad_path)
+
+
+@pytest.mark.parametrize(
+    "bad_now", [float("nan"), float("inf"), 10**30, True, "2026-12-10T01:35:00Z", date(2026, 12, 10)]
+)
+def test_non_datetime_now_is_refused_typed(bad_now: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(receipt(), now=bad_now)  # type: ignore[arg-type]
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied([receipt()], now=bad_now)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_path", ["receipts.json", 42, True, float("nan"), 10**30])
+def test_non_path_loader_argument_is_refused_typed(bad_path: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        load_rd_prompt_canary_receipts(bad_path)  # type: ignore[arg-type]
+    assert not is_recorded_rd_prompt_canary_satisfied(bad_path, now=RECEIPT_NOW)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_receipts", [None, 42, True, "codex_desktop", b"codex_desktop"])
+def test_non_iterable_receipts_container_is_refused_typed(bad_receipts: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_rd_prompt_canary_satisfied(bad_receipts, now=RECEIPT_NOW)  # type: ignore[arg-type]
+
+
+def test_forged_pass_record_is_recomputed_and_refused() -> None:
+    # The satisfier recomputes validity from the record itself; a stored
+    # "pass" verdict cannot override a broken digest binding.
+    forged = receipt(transcript_sha256="z" * 64)
+    assert forged["verdict"] == "pass"
+    assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)

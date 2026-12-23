@@ -210,15 +210,30 @@ function ReportDetailSheet({ report, onClose }: ReportDetailSheetProps) {
   );
 }
 
+const Delivery = lazy(() =>
+  import("../DeliveryMetrics/DeliveryMetricsPanel").then(m => ({ default: m.DeliveryMetricsPanel })),
+);
 const Durations = lazy(() => import("../Analysis").then(m => ({ default: m.StatsTab })));
 
 export function ReportsMobile() {
   const [tab, select] = useState("reports");
   return (
     <div className="mobile-insights">
-      <SubTabs tabs={[{ key: "reports", label: "Reports" }, { key: "stats", label: "Durations" }]}
-        activeKey={tab} onChange={select} ariaLabel="Insights" />
-      {tab === "reports" ? <ReportList /> : <Suspense fallback={<SkeletonLine />}><Durations /></Suspense>}
+      <SubTabs
+        tabs={[
+          { key: "reports", label: "Reports" },
+          { key: "delivery", label: "Delivery" },
+          { key: "stats", label: "Durations" },
+        ]}
+        activeKey={tab}
+        onChange={select}
+        ariaLabel="Insights"
+      />
+      {tab === "reports" ? <ReportList /> : (
+        <Suspense fallback={<SkeletonLine />}>
+          {tab === "delivery" ? <Delivery /> : <Durations />}
+        </Suspense>
+      )}
     </div>
   );
 }

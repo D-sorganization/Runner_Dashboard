@@ -1,5 +1,5 @@
 /**
- * Sidebar.tsx — GitHub-style left navigation sidebar (issue #798, part of #796).
+ * Adaptive desktop navigation (#5244).
  *
  * Renders entirely from the nav registry (DRY): one collapsible section per
  * group, every category as a nav button. Features:
@@ -13,8 +13,7 @@
  * LoD: the only inputs are the active tabId and an onSelect(tabId) callback —
  * the consumer never reaches into the registry itself.
  *
- * Orthogonality: this is a pure presentational nav; it does not fetch or own
- * page state, so a failing page cannot break it.
+ * Fresh samples renew the queue timer even when the count is unchanged.
  */
 import React, {
   useCallback,
@@ -26,29 +25,42 @@ import React, {
 import {
   NAV_GROUPS,
   itemsByGroup,
+  navItemById,
   type NavItem,
 } from "./navRegistry";
 import { Tooltip } from "../primitives/Tooltip";
 import { ConnectionIndicator } from "../primitives/ConnectionIndicator";
 
-function ProductMark({ size = 20 }: { size?: number }) {
-  return (
-    <svg
-      aria-hidden="true"
-      viewBox="0 0 512 512"
-      width={size}
-      height={size}
-      style={{ flexShrink: 0, borderRadius: "var(--radius-sm, 6px)" }}
-    >
-      <rect width="512" height="512" rx="96" fill="var(--bg-tertiary, #1c2333)" />
-      <path d="M292 78 146 304h104l-24 130 140-222H258z" fill="var(--accent-blue, #58a6ff)" />
-      <path d="M292 78 258 212h108L226 434l24-130H146z" fill="var(--accent-green, #3fb950)" opacity=".72" />
-    </svg>
-  );
+import { useThemeContext } from "../design/ThemeContext";
+import { useVisibilityInterval } from "../hooks/useVisibilityInterval";
+import "./rail.css";
+
+function useQueueDepth() {
+  const [sample, setSample] = useState({ depth: "…" });
+  useEffect(() => {
+    if (sample.depth === "—") return;
+    const timer = window.setTimeout(() => setSample({ depth: "—" }), 60_000);
+    return () => window.clearTimeout(timer);
+  }, [sample]);
+  const [tick, refresh] = React.useReducer(n => n + 1, 0);
+  useVisibilityInterval(refresh, 30_000);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    fetch("/api/stats", { signal }).then(r => r.ok ? r.json() : null).then(stats => {
+      const n = stats?.queued ?? stats?.queued_count;
+      const depth = !stats?.stale && Number.isSafeInteger(n) && n >= 0 ? String(n) : "—";
+      if (!signal.aborted) setSample({ depth });
+    }).catch(() => { if (!signal.aborted) setSample({ depth: "—" }); });
+    return () => controller.abort();
+  }, [tick]);
+  return sample.depth;
 }
 
 const COLLAPSED_GROUPS_KEY = "dashboard.sidebar.collapsedGroups";
 const RAIL_COLLAPSED_KEY = "dashboard.sidebar.railCollapsed";
+// Written only on a toggle: the old shell auto-wrote "false" on every mount.
+const RAIL_CHOSEN_KEY = "dashboard.sidebar.railChosen";
 
 export interface SidebarProps {
   /** tabId of the currently-active category. */
@@ -68,12 +80,13 @@ function readCollapsedGroups(): Set<string> {
   }
 }
 
-function readRailCollapsed(): boolean {
+function readRailCollapsed() {
   try {
-    return window.localStorage.getItem(RAIL_COLLAPSED_KEY) === "true";
-  } catch {
-    return false;
-  }
+    const value = window.localStorage.getItem(RAIL_COLLAPSED_KEY);
+    if (value === "true") return true;
+    if (value === "false" && window.localStorage.getItem(RAIL_CHOSEN_KEY)) return false;
+  } catch { /* use the route default */ }
+  return null;
 }
 
 export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactElement {
@@ -81,9 +94,20 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(() =>
     readCollapsedGroups(),
   );
-  const [railCollapsed, setRailCollapsed] = useState<boolean>(() =>
-    readRailCollapsed(),
-  );
+  const [preferred, setPreferred] = useState(readRailCollapsed);
+  const railCollapsed = preferred ?? activeTabId === "kanban";
+  const toggle = useRef<HTMLButtonElement>(null);
+  const { mode, setMode } = useThemeContext();
+  const depth = useQueueDepth();
+  const badge = railCollapsed && Number(depth) > 99 ? "99+" : depth;
+  const changeRail = useCallback(() => {
+    setPreferred(!railCollapsed);
+    try {
+      localStorage.setItem(RAIL_COLLAPSED_KEY, String(!railCollapsed));
+      localStorage.setItem(RAIL_CHOSEN_KEY, "true");
+    } catch { /* session only */ }
+    toggle.current?.focus();
+  }, [railCollapsed]);
   const navRef = useRef<HTMLElement>(null);
 
   // Persist collapsed groups.
@@ -98,20 +122,28 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
     }
   }, [collapsedGroups]);
 
-  // Persist rail collapse.
   useEffect(() => {
-    try {
-      window.localStorage.setItem(RAIL_COLLAPSED_KEY, String(railCollapsed));
-    } catch {
-      /* non-fatal */
-    }
-  }, [railCollapsed]);
+    const shortcut = (event: KeyboardEvent) => {
+      if (event.key !== "[" || event.repeat || event.defaultPrevented ||
+          event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing) return;
+      if (event.target instanceof Element && event.target.closest(
+        'input, textarea, select, [contenteditable], [role="textbox"], [role="dialog"]')) return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.preventDefault();
+      changeRail();
+    };
+    window.addEventListener("keydown", shortcut);
+    return () => window.removeEventListener("keydown", shortcut);
+  }, [changeRail]);
 
-  const toggleGroup = useCallback((groupId: string) => {
+  const [closedHere, setClosedHere] = useState<string>();
+  useEffect(() => setClosedHere(undefined), [activeTabId]);
+  const toggleGroup = useCallback((groupId: string, open: boolean, active: boolean) => {
+    if (active) setClosedHere(open ? groupId : undefined);
     setCollapsedGroups((prev) => {
       const next = new Set(prev);
-      if (next.has(groupId)) next.delete(groupId);
-      else next.add(groupId);
+      if (open) next.add(groupId);
+      else next.delete(groupId);
       return next;
     });
   }, []);
@@ -142,13 +174,16 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
 
   const renderItem = (item: NavItem) => {
     const isActive = item.tabId === activeTabId;
+    const queue = item.tabId === "queue";
     const Icon = item.Icon;
     const itemBtn = (
       <button
         type="button"
         data-nav-item="true"
         title={railCollapsed ? undefined : item.tooltip}
-        aria-label={railCollapsed ? item.label : undefined}
+        aria-label={item.label}
+        data-depth={queue ? badge : undefined}
+        aria-description={queue ? (depth === "—" ? "Queue unavailable" : depth + " queued") : undefined}
         aria-current={isActive ? "page" : undefined}
         onClick={() => onSelect(item.tabId)}
         onKeyDown={handleItemKeyDown}
@@ -159,29 +194,22 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
           width: "100%",
           textAlign: "left",
           height: 32,
-          minHeight: 32,
+          minHeight: queue ? 38 : 32,
           boxSizing: "border-box",
           padding: railCollapsed ? 0 : "0 10px",
           justifyContent: railCollapsed ? "center" : "flex-start",
           margin: "1px 0",
-          borderRadius: "var(--radius-sm, 6px)",
+          borderRadius: 0,
           border: "none",
           borderLeft: isActive
-            ? "2px solid var(--accent-blue, #58a6ff)"
+            ? "2px solid currentColor"
             : "2px solid transparent",
-          background: isActive
-            ? "var(--badge-info-bg, rgba(88, 166, 255, 0.15))"
-            : "transparent",
-          color: isActive
-            ? "var(--text-primary, #e6edf3)"
-            : "var(--text-secondary, #8b949e)",
           fontSize: "13.5px",
-          fontWeight: isActive ? 600 : 400,
+          fontWeight: isActive || queue ? 500 : 400,
           cursor: "pointer",
-          transition: "background 120ms ease, color 120ms ease",
         }}
       >
-        <Icon />
+        {!(queue && railCollapsed) && <Icon />}
         {!railCollapsed && (
           <span
             style={{
@@ -202,7 +230,7 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
     return (
       <div role="listitem" key={item.id}>
         {railCollapsed ? (
-          <Tooltip content={item.label} placement="right">
+          <Tooltip content={depth === "—" ? "Queue unavailable" : depth + " queued"} placement="right">
             {itemBtn}
           </Tooltip>
         ) : (
@@ -215,122 +243,46 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
   return (
     <nav
       ref={navRef}
+      className="desktop-rail"
+      data-compact={railCollapsed}
       aria-label="Dashboard sections"
       style={{
-        width: railCollapsed ? 56 : 240,
+        width: railCollapsed ? 44 : "var(--dn-w)",
         flex: "0 0 auto",
         height: "100%",
         boxSizing: "border-box",
         display: "flex",
         flexDirection: "column",
-        background: "var(--bg-secondary, #161b22)",
-        borderRight: "1px solid var(--border, #30363d)",
-        transition: "width 140ms ease",
+        background: "var(--bg-primary)",
+        borderRight: "1px solid var(--border)",
         overflow: "hidden",
       }}
     >
-      {/* Top Header: product mark, name, collapse button.
-          Collapsed: the mark (22px) and toggle (28px) stack vertically —
-          side-by-side they need 58px of width, more than the 56px rail has
-          after its border, which clipped/overflowed the rail (#3494). */}
-      <div
-        style={{
-          flex: "0 0 auto",
-          display: "flex",
-          flexDirection: railCollapsed ? "column" : "row",
-          alignItems: "center",
-          justifyContent: railCollapsed ? "center" : "space-between",
-          padding: railCollapsed ? "10px 0 8px" : "12px 12px 10px",
-          borderBottom: "1px solid var(--border, #30363d)",
-          gap: railCollapsed ? 6 : 8,
-          minHeight: 48,
-          boxSizing: "border-box",
-        }}
-      >
-        {!railCollapsed ? (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              gap: 8,
-              minWidth: 0,
-            }}
-          >
-            <ProductMark size={22} />
-            <span
-              style={{
-                fontWeight: 600,
-                fontSize: 14,
-                color: "var(--text-primary, #e6edf3)",
-                letterSpacing: "-0.01em",
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              Runner Dashboard
-            </span>
-          </div>
-        ) : (
-          <ProductMark size={22} />
-        )}
-        <button
-          type="button"
-          aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          aria-expanded={!railCollapsed}
-          title={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
-          onClick={() => setRailCollapsed((v) => !v)}
-          style={{
-            display: "inline-flex",
-            alignItems: "center",
-            justifyContent: "center",
-            width: 28,
-            height: 28,
-            borderRadius: "var(--radius-sm, 6px)",
-            border: "1px solid var(--border, #30363d)",
-            background: "var(--bg-primary, #0f1117)",
-            color: "var(--text-secondary, #8b949e)",
-            cursor: "pointer",
-            flexShrink: 0,
-          }}
-        >
-          <svg
-            aria-hidden="true"
-            viewBox="0 0 24 24"
-            width="16"
-            height="16"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
-            style={{ transform: railCollapsed ? "rotate(180deg)" : undefined }}
-          >
-            <polyline points="15 18 9 12 15 6" />
-          </svg>
-        </button>
-      </div>
-
       {/* Middle: Scrollable nav groups */}
       <div
         style={{
           flex: "1 1 auto",
           overflowY: "auto",
           overflowX: "hidden",
-          padding: "8px 8px 16px",
+          padding: railCollapsed ? "16px 4px" : "22px 8px 16px",
         }}
       >
-        {NAV_GROUPS.map((group) => {
-          const items = grouped[group.id] ?? [];
-          const isCollapsed = collapsedGroups.has(group.id);
+        <div role="list">
+          {!railCollapsed && renderItem(navItemById("overview")!)}
+          {renderItem(navItemById("queue")!)}
+        </div>
+        {!railCollapsed && NAV_GROUPS.map((group) => {
+          const items = grouped[group.id].filter(item => !["overview", "queue"].includes(item.tabId));
+          const active = items.some(item => item.tabId === activeTabId);
+          const isCollapsed = collapsedGroups.has(group.id) && (!active || closedHere === group.id);
           return (
-            <div key={group.id} style={{ marginBottom: railCollapsed ? 4 : 10 }}>
-              {!railCollapsed && (
+            <div key={group.id} style={{ marginBottom: 8 }}>
                 <button
                   type="button"
                   aria-expanded={!isCollapsed}
                   title={group.label}
-                  onClick={() => toggleGroup(group.id)}
+                  data-active={active}
+                  onClick={() => toggleGroup(group.id, !isCollapsed, active)}
                   style={{
                     display: "flex",
                     alignItems: "center",
@@ -339,7 +291,8 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
                     padding: "4px 8px",
                     border: "none",
                     background: "transparent",
-                    color: "var(--text-muted, #868e98)",
+                    color: active ? "inherit" : "var(--text-muted, #868e98)",
+                    borderTop: "1px solid var(--border)",
                     fontSize: 11,
                     fontWeight: 600,
                     letterSpacing: "0.06em",
@@ -359,17 +312,14 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
                     strokeLinejoin="round"
                     style={{
                       transform: isCollapsed ? "rotate(-90deg)" : undefined,
-                      transition: "transform 120ms",
                     }}
                   >
                     <polyline points="6 9 12 15 18 9" />
                   </svg>
                   <span>{group.label}</span>
+                  <span aria-hidden="true" style={{ marginLeft: "auto" }}>{items.length}</span>
                 </button>
-              )}
-              {/* In rail mode groups are always shown (icons only). When expanded,
-                  a collapsed group hides its items. */}
-              {(railCollapsed || !isCollapsed) && (
+              {!isCollapsed && (
                 <div role="list" style={{ marginTop: 2 }}>
                   {items.map(renderItem)}
                 </div>
@@ -380,23 +330,21 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
       </div>
 
       {/* Footer: Node hostname + ConnectionIndicator */}
-      <div
+      {!railCollapsed && <div
         data-testid="sidebar-footer"
         style={{
           flex: "0 0 auto",
           borderTop: "1px solid var(--border, #30363d)",
-          padding: railCollapsed ? "8px 4px" : "8px 12px",
+          padding: "8px 12px",
           display: "flex",
-          flexDirection: railCollapsed ? "column" : "row",
           alignItems: "center",
-          justifyContent: railCollapsed ? "center" : "space-between",
+          justifyContent: "space-between",
           gap: 6,
-          background: "var(--bg-secondary, #161b22)",
+          background: "var(--bg-primary)",
           minHeight: 40,
           boxSizing: "border-box",
         }}
       >
-        {!railCollapsed ? (
           <div
             style={{
               display: "flex",
@@ -430,23 +378,38 @@ export function Sidebar({ activeTabId, onSelect }: SidebarProps): React.ReactEle
               {nodeName}
             </span>
           </div>
-        ) : (
-          <Tooltip content={`Node: ${nodeName}`} placement="right">
-            <span
-              style={{
-                width: 8,
-                height: 8,
-                borderRadius: "var(--radius-pill, 9999px)",
-                background: "var(--accent-green, #3fb950)",
-                display: "inline-block",
-                cursor: "pointer",
-              }}
-              aria-label={`Node: ${nodeName}`}
-            />
-          </Tooltip>
-        )}
         <ConnectionIndicator />
+      </div>}
+      <div className="rail-tools">
+        <button type="button" title={"Theme: " + mode} aria-label={"Cycle theme: " + mode}
+          onClick={() => setMode(mode === "system" ? "light" : mode === "light" ? "dark" : "system")}>
+          <span className="rail-mode" aria-hidden="true" />{!railCollapsed && (mode === "system" ? "Auto" : mode)}
+        </button>
+        <button
+          type="button"
+          aria-label={railCollapsed ? "Expand sidebar" : "Collapse sidebar"}
+          aria-expanded={!railCollapsed}
+          ref={toggle}
+          title={(railCollapsed ? "Expand" : "Collapse") + " sidebar ([)"}
+          onClick={changeRail}
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 24 24"
+            width="16"
+            height="16"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            style={{ transform: railCollapsed ? "rotate(180deg)" : undefined }}
+          >
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+        </button>
       </div>
+
     </nav>
   );
 }
