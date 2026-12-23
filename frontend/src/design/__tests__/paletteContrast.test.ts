@@ -1,3 +1,6 @@
+import rams from '../../../../docs/design/rams-editorial/tokens.json'
+import { FLEET_THEMES, fleetThemeToCssVars } from '../fleetThemes'
+import { editorialType } from '../type'
 import { describe, expect, it } from 'vitest'
 import {
   darkColorTokens,
@@ -77,8 +80,8 @@ describe('Design Foundation: Palette WCAG AA Contrast', () => {
       // Navy would have b significantly higher than r and g
       expect(Math.abs(r - g)).toBeLessThanOrEqual(2)
       expect(b - r).toBeLessThanOrEqual(3)
-      expect(darkColorTokens.bgPrimary).toBe('#111113')
-      expect(darkColorTokens.bgCard).toBe('#18181b')
+      expect(darkColorTokens.bgPrimary).toBe('#161615')
+      expect(darkColorTokens.bgCard).toBe('#1f1f1d')
     })
   })
 
@@ -104,10 +107,10 @@ describe('Design Foundation: Palette WCAG AA Contrast', () => {
     })
 
     it('uses clean near-white base', () => {
-      expect(lightColorTokens.bgPrimary).toBe('#ffffff')
-      expect(lightColorTokens.bgSecondary).toBe('#fafafa')
-      expect(lightColorTokens.bgTertiary).toBe('#f4f4f5')
-      expect(lightColorTokens.border).toBe('#e4e4e7')
+      expect(lightColorTokens.bgPrimary).toBe('#f3f2ef')
+      expect(lightColorTokens.bgSecondary).toBe('#ffffff')
+      expect(lightColorTokens.bgTertiary).toBe('#e9e7e2')
+      expect(lightColorTokens.border).toBe('#d9d7d1')
     })
   })
 
@@ -143,5 +146,53 @@ describe('Design Foundation: Palette WCAG AA Contrast', () => {
         expect(ratio, `light ${name} fg ${fg} on tint ${blended}`).toBeGreaterThanOrEqual(4.5)
       }
     })
+  })
+})
+
+describe.each(['light', 'dark'] as const)('Rams %s theme', (id) => {
+  const t = rams[id]
+  const theme = FLEET_THEMES[id]
+  const vars = fleetThemeToCssVars(theme)
+  const surfaces = [t.bg, t.sf, t.plate, t['tip-bg']]
+  function check(fg: string, bg: string, floor = 4.5) {
+    expect(contrastRatio(fg, bg), fg + ' on ' + bg).toBeGreaterThanOrEqual(floor)
+  }
+
+  it('maps every token and uses the existing semantic warning channel', () => {
+    for (const [key, value] of Object.entries(t)) expect(vars['--' + key]).toBe(String(value))
+    expect(theme.semantic.warning).toBe(t.acc)
+    expect(vars['--accent-yellow']).toBe(theme.semantic.warning)
+    expect(vars['--acc-ink']).toBe(id === 'dark' ? '#161615' : '#ffffff')
+    expect(vars).toMatchObject({ '--bg-primary': t.bg, '--bg-card': t.sf,
+      '--bg-tertiary': t.plate, '--border': t.rule, '--text-primary': t.ink })
+    expect(editorialType.h1.fontSize).toBe('40px')
+    expect(editorialType.eyebrow.fontSize).toBe('11px')
+    expect(editorialType.hero).toMatchObject({ fontWeight: 300, color: 'var(--ink)' })
+    expect(parseFloat(editorialType.hero.fontSize)).toBeGreaterThanOrEqual(30)
+    expect(editorialType.alert.fontWeight).toBe(400)
+  })
+
+  it('checks labels, rings, keyboard focus, warning and neutral pills over each surface', () => {
+    check(t['acc-ink'], t.acc)
+    for (const bg of surfaces) {
+      for (const fg of [t.ink, t.ink2, t.acc]) check(fg, bg)
+      for (const ring of [t.ink3, vars['--focus-ring']]) check(ring, bg, 3)
+      for (const role of ['neutral', 'warning', 'danger', 'success', 'info']) {
+        const tint = vars['--badge-' + role + '-bg']
+        check(vars['--badge-' + role + '-fg'], blendHex(tint.slice(0, 7), parseInt(tint.slice(7), 16) / 255, bg))
+      }
+    }
+    check(vars['--focus-ring'], t.rule, 3)
+  })
+
+  it('checks both sides of activity strokes and ink boundaries on the mineral ramp', () => {
+    for (const bg of surfaces) {
+      for (const mark of [t['ch-primary'], t['ch-secondary']]) {
+        check(mark, bg, 3)
+        check(mark, blendHex(mark, t['chart-fill-activity'], bg), 3)
+      }
+      for (const key of ['st-1', 'st-2', 'st-3', 'st-4', 'st-5', 'st-6', 'st-7'] as const)
+        check(t.ink, blendHex(t[key], t['chart-fill-stage'], bg), 3)
+    }
   })
 })

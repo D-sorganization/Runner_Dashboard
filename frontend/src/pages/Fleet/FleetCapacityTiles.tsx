@@ -1,6 +1,7 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
-import "./phone.css";
+import React, { useMemo } from "react";
 import { Badge } from "../../primitives/Badge";
+import "./phone.css";
+import { Tooltip } from "../../primitives/Tooltip";
 import {
   extractHostCapacity,
   formatCliSessionsSummary,
@@ -43,53 +44,29 @@ function barColor(pct: number | null, kind: "default" | "io" = "default"): strin
   return "var(--accent-green, #3fb950)";
 }
 
-function DetailLabel({ label, detail }: { label: string; detail?: string }) {
-  const [open, setOpen] = useState(false);
-  const id = useId();
-  const [below, setBelow] = useState(false);
-  const root = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    function outside(event: PointerEvent) {
-      if (!root.current?.contains(event.target as Node)) setOpen(false);
-    }
-    document.addEventListener("pointerdown", outside);
-    return () => document.removeEventListener("pointerdown", outside);
-  }, [open]);
-  return (
-    <span ref={root} className="capacity-label" style={{ color: "var(--text-muted)", fontWeight: 500 }}>
-      {label}
-      {detail && <button type="button" aria-label={label + " details"} aria-expanded={open}
-        aria-describedby={open ? id : undefined} onClick={event => {
-          setBelow(event.currentTarget.getBoundingClientRect().top < 180);
-          setOpen(!open);
-        }}
-        onBlur={() => setOpen(false)} onKeyDown={e => { if (e.key === "Escape") setOpen(false); }}>
-        ⓘ
-      </button>}
-      {open && <span id={id} role="tooltip" data-below={below}>{detail}</span>}
-    </span>
-  );
-}
-
 function MetricBarRow({
   label,
   valueText,
   percent,
-  title,
+  hint,
   muted = false,
   kind = "default",
 }: {
   label: string;
   valueText: string;
   percent: number | null;
-  title?: string;
+  hint?: string;
   muted?: boolean;
   kind?: "default" | "io";
 }) {
   const widthPct = percent === null ? 0 : Math.max(0, Math.min(100, percent));
+  const valueStyle: React.CSSProperties = {
+    color: muted ? "var(--text-muted, #8b949e)" : "var(--text-primary, #c9d1d9)",
+    fontWeight: muted ? 500 : 600,
+    fontVariantNumeric: "tabular-nums",
+  };
   return (
-    <div style={{ marginBottom: 8 }} title={title}>
+    <div style={{ marginBottom: 8 }}>
       <div
         style={{
           display: "flex",
@@ -99,16 +76,18 @@ function MetricBarRow({
           marginBottom: 3,
         }}
       >
-        <DetailLabel label={label} detail={title} />
-        <span
-          style={{
-            color: muted ? "var(--text-muted, #8b949e)" : "var(--text-primary, #c9d1d9)",
-            fontWeight: muted ? 500 : 600,
-            fontVariantNumeric: "tabular-nums",
-          }}
-        >
-          {valueText}
-        </span>
+        <span style={{ color: "var(--text-muted, #8b949e)", fontWeight: 500 }}>{label}</span>
+        {hint ? (
+          // #5246: a native title is hover-only, so touch users never saw the
+          // GPU detail. Tooltip pins on tap and keeps the same text visible.
+          <Tooltip content={hint} pinOnTap align="end">
+            <button type="button" className="capacity-detail" aria-label={`${label} details, ${valueText}`} style={valueStyle}>
+              {valueText}
+            </button>
+          </Tooltip>
+        ) : (
+          <span style={valueStyle}>{valueText}</span>
+        )}
       </div>
       <div
         style={{
@@ -160,7 +139,6 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
         flexDirection: "column",
         justifyContent: "space-between",
         gap: 10,
-        opacity: tile.online ? 1 : 0.78,
       }}
     >
       <div>
@@ -243,7 +221,7 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
           label="GPU"
           valueText={gpuText}
           percent={gpuPercent}
-          title={tile.gpu.detail}
+          hint={tile.gpu.detail}
           muted={tile.gpu.kind !== "reading"}
         />
       </div>
@@ -264,20 +242,25 @@ function TileCard({ tile, rank }: { tile: HostCapacityTile; rank: number }) {
             {runnerText}
           </strong>
         </div>
-        <div style={{ display: "flex", justifyContent: "space-between", gap: 8 }} title={tile.cliDetail}>
-          <DetailLabel label="CLI sessions" detail={tile.cliDetail} />
-          <strong
-            style={{
-              color: cliAllUnknown
-                ? "var(--text-muted, #8b949e)"
-                : "var(--text-primary, #c9d1d9)",
-              fontWeight: cliAllUnknown ? 500 : 600,
-              fontVariantNumeric: "tabular-nums",
-              textAlign: "right",
-            }}
-          >
-            {cliText}
-          </strong>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+          <span style={{ color: "var(--text-muted, #8b949e)" }}>CLI sessions</span>
+          <Tooltip content={tile.cliDetail} pinOnTap align="end">
+            <button
+              type="button"
+              className="capacity-detail"
+              aria-label={`CLI sessions details, ${cliText}`}
+              style={{
+                color: cliAllUnknown
+                  ? "var(--text-muted, #8b949e)"
+                  : "var(--text-primary, #c9d1d9)",
+                fontWeight: cliAllUnknown ? 500 : 600,
+                fontVariantNumeric: "tabular-nums",
+                textAlign: "right",
+              }}
+            >
+              {cliText}
+            </button>
+          </Tooltip>
         </div>
         <div
           style={{

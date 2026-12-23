@@ -164,17 +164,31 @@ export function FleetMobile() {
   }
 
   return (
-    <section aria-label="Fleet" className="fleet-mobile" style={{ padding: "0 12px 24px" }}>
-      <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+    <section
+      aria-label="Fleet"
+      className="fleet-mobile"
+      style={{ padding: "0 12px 24px", boxSizing: "border-box", maxWidth: "100%", minWidth: 0 }}
+    >
+      {/* #5246: telemetry and filters form one secondary strip below the shell
+          controls. Wrapping (never a fixed row) keeps the page from scrolling
+          sideways at 390px. */}
       <div
-        className="status-pills"
-        role="group"
-        aria-label="Filter by status"
+        className="fleet-telemetry-strip"
+        data-testid="fleet-telemetry-strip"
+        style={{ display: "flex", flexDirection: "column", gap: "6px", marginBottom: "12px", maxWidth: "100%", minWidth: 0 }}
       >
-        <StatusPill count={total} label="All" onClick={() => setFilter("all")} selected={filter === "all"} status="online" />
-        <StatusPill count={online} label="Online" onClick={() => setFilter("online")} selected={filter === "online"} status="online" />
-        <StatusPill count={busy} label="Busy" onClick={() => setFilter("busy")} selected={filter === "busy"} status="busy" />
-        <StatusPill count={offline} label="Offline" onClick={() => setFilter("offline")} selected={filter === "offline"} status="offline" />
+        <KpiHeader total={total} online={online} busy={busy} offline={offline} />
+        <div
+          className="status-pills"
+          role="group"
+          aria-label="Filter by status"
+          style={{ display: "flex", flexWrap: "wrap", gap: "6px", justifyContent: "center", padding: "4px 0", maxWidth: "100%", minWidth: 0 }}
+        >
+          <StatusPill count={total} label="All" onClick={() => setFilter("all")} selected={filter === "all"} status="online" />
+          <StatusPill count={online} label="Online" onClick={() => setFilter("online")} selected={filter === "online"} status="online" />
+          <StatusPill count={busy} label="Busy" onClick={() => setFilter("busy")} selected={filter === "busy"} status="busy" />
+          <StatusPill count={offline} label="Offline" onClick={() => setFilter("offline")} selected={filter === "offline"} status="offline" />
+        </div>
       </div>
       {refreshing && (
         <div aria-live="polite" style={{ fontSize: "12px", padding: "8px 0", textAlign: "center" }}>

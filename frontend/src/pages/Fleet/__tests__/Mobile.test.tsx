@@ -272,6 +272,23 @@ describe("FleetMobile", () => {
     expect(screen.getByText(/node-a Pools/i)).toBeInTheDocument();
   });
 
+  it("wraps KPI and filter telemetry into a non-overflowing secondary strip (#5246)", async () => {
+    globalThis.fetch = makeFetch(nodesPayload(MOCK_FLEET));
+    render(<FleetMobile />);
+    await screen.findByText(/host-a\.local/i);
+
+    const strip = screen.getByTestId("fleet-telemetry-strip");
+    expect(strip).toContainElement(screen.getByRole("region", { name: /Fleet summary/i }));
+    expect(strip).toContainElement(screen.getByRole("group", { name: /filter by status/i }));
+    expect(strip.style.maxWidth).toBe("100%");
+    // jsdom normalizes the unitless zero to "0px".
+    expect(strip.style.minWidth).toBe("0px");
+    // Both rows wrap rather than pushing the page wider than the viewport.
+    const filterRow = screen.getByRole("group", { name: /filter by status/i });
+    expect(filterRow.style.flexWrap).toBe("wrap");
+    expect(filterRow.style.overflowX).toBe("");
+  });
+
   it("shows error state when API call fails", async () => {
     globalThis.fetch = makeFetch({}, false, 500);
     render(<FleetMobile />);

@@ -25,7 +25,7 @@ for (const width of [1440, 1280, 1180, 390]) {
       test(scenario, async ({ page }, info) => {
         const state = scenario === "dark" ? "healthy" : scenario;
         const colorScheme = scenario === "dark" ? "dark" : "light";
-        await page.emulateMedia({ colorScheme });
+        await page.emulateMedia({ colorScheme, reducedMotion: "reduce" });
         await page.clock.setFixedTime(new Date("2026-01-01T12:00:00Z"));
         const data = overviewResponses(state);
         await page.route("**/api/**", (route) =>
@@ -38,6 +38,12 @@ for (const width of [1440, 1280, 1180, 390]) {
           "data-theme",
           colorScheme,
         );
+        const canvas = colorScheme === "light" ? "#f3f2ef" : "#161615";
+        const root = page.locator("html");
+        await expect(root).toHaveCSS("--bg", canvas);
+        await expect(root).toHaveCSS("--bg-primary", canvas);
+        await expect(root).toHaveCSS("font-variant-numeric", "tabular-nums");
+        await expect(page.locator("body")).toHaveCSS("transition-duration", "0s");
         const selector = mobile ? ".fleet-mobile" : ".overview-page";
         const overview = page.locator(selector);
         if (mobile) {
@@ -63,7 +69,6 @@ for (const width of [1440, 1280, 1180, 390]) {
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
         const { violations } = await new AxeBuilder({ page })
-          .include(selector)
           .analyze();
         const blocking = violations.filter(
           (v) => v.impact === "critical" || v.impact === "serious",
@@ -78,6 +83,18 @@ for (const width of [1440, 1280, 1180, 390]) {
           const focus = overview.locator(":focus-visible");
           await expect(focus).toHaveCSS("outline-style", "solid");
           await expect(focus).not.toHaveCSS("outline-width", "0px");
+        }
+        if (!mobile && scenario === "healthy") {
+          // The retry action appears when freshness expires. Its sibling must stay put.
+          const deployment = overview.getByRole("button", { name: "Deployment state" });
+          const retry = overview.getByRole("button", { name: "Retry Check" });
+          await expect(retry).toBeHidden();
+          await expect(deployment).toBeVisible();
+          const before = await deployment.boundingBox();
+          await page.clock.setFixedTime(new Date("2026-01-01T12:01:00Z"));
+          await expect(retry).toBeVisible({ timeout: 15_000 });
+          await expect(overview).toContainText("Fleet Stale");
+          expect(await deployment.boundingBox()).toEqual(before);
         }
       });
     }

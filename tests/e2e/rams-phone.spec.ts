@@ -37,6 +37,10 @@ for (const colorScheme of ["light", "dark"] as const) {
         const trigger = page.getByRole("button", { name: "GPU details" }).first();
         await trigger.tap();
         await expect(tip).toBeVisible();
+        await trigger.tap();
+        await expect(tip).toBeHidden();
+        await trigger.tap();
+        await expect(tip).toBeVisible();
         await expect(tip).toHaveCSS("background-color", colorScheme === "dark" ? "rgb(35, 34, 32)" : "rgb(252, 251, 249)");
         await expect(tip).toBeInViewport({ ratio: 1 });
         await shot("details");
@@ -49,6 +53,8 @@ for (const colorScheme of ["light", "dark"] as const) {
         await cli.focus();
         await page.keyboard.press("Enter");
         await expect(tip).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(tip).toBeHidden();
         await page.keyboard.press("Tab");
         await expect(tip).toBeHidden();
         await expect(page.getByRole("article", { name: /Runner Unmeasured/ })).toContainText("Uptime unknown");
