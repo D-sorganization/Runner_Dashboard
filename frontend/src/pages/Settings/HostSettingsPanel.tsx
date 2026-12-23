@@ -28,7 +28,12 @@ export function HostSettingsPanel() {
         setDraft(res.settings);
         setError(null);
       })
-      .catch((e: unknown) => setError(e instanceof Error ? e.message : String(e)));
+      .catch((e: unknown) => {
+        // A torn-down effect (StrictMode remounts, navigation) cancels this
+        // request; that is not a load failure to show the operator.
+        if (signal?.aborted || (e instanceof Error && e.name === "AbortError")) return;
+        setError(e instanceof Error ? e.message : String(e));
+      });
   }, []);
 
   useEffect(() => {
