@@ -157,12 +157,46 @@ function buildOverviewAlerts(
   return alerts;
 }
 
-function getJson(url: string, signal?: AbortSignal): Promise<unknown> {
-  return legacyFetch(url, { signal }).then((response) => {
+/**
+ * Deadline for one Overview source. A request that never settles would keep
+ * its key in `pendingSources` and pin the banner on "Checking fleet…" forever,
+ * so a stall becomes a named failure the banner can report (#5297).
+ */
+export const OVERVIEW_REQUEST_TIMEOUT_MS = 10_000;
+
+function getJson(
+  url: string,
+  signal?: AbortSignal,
+  timeoutMs: number = OVERVIEW_REQUEST_TIMEOUT_MS,
+): Promise<unknown> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const abortFromCaller = () => {
+    if (timer !== undefined) clearTimeout(timer);
+    controller.abort();
+  };
+  if (signal?.aborted) {
+    controller.abort();
+  } else {
+    signal?.addEventListener("abort", abortFromCaller, { once: true });
+  }
+
+  const request = legacyFetch(url, { signal: controller.signal }).then((response) => {
     if (!response.ok) {
       throw new Error(url + " HTTP " + response.status);
     }
     return response.json();
+  });
+  const deadline = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`${url} timed out after ${timeoutMs} ms`));
+    }, timeoutMs);
+  });
+
+  return Promise.race([request, deadline]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+    signal?.removeEventListener("abort", abortFromCaller);
   });
 }
 
@@ -194,6 +228,9 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
   const [error, setError] = useState<string | null>(null);
   const [runnersLoaded, setRunnersLoaded] = useState(false);
   const [nodesLoaded, setNodesLoaded] = useState(false);
+  // Positive per-source readiness: the stats-derived readouts must not wait for
+  // node telemetry, and a failed stats call must not fabricate a zero (#5297).
+  const [statsLoaded, setStatsLoaded] = useState(false);
   const [failedSources, setFailedSources] = useState<string[]>([]);
   const [lastSuccessAt, setLastSuccessAt] = useState<number | null>(null);
   const [ageMinutes, setAgeMinutes] = useState<number>();
@@ -261,6 +298,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
             setNodesLoaded(true);
             coreLoaded.machines = true;
           }
+          if (ep.key === "stats") setStatsLoaded(true);
           // Only a core sample refreshes freshness; a late diagnostic must not.
           const isCoreSource = ep.key === "runners" || ep.key === "machinesData";
           if (isCoreSource && coreLoaded.runners && coreLoaded.machines) {
@@ -443,6 +481,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
       <FleetStatusBanner
         loading={pendingSources.length > 0}
         runnersLoaded={runnersLoaded}
+        statsLoaded={statsLoaded}
         nodesLoaded={nodesLoaded}
         failedSources={failedSources}
         isStale={isStale}

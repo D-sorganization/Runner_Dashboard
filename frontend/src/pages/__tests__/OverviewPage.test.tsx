@@ -7,10 +7,11 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
-import { OverviewPage } from "../OverviewPage";
+import { OVERVIEW_REQUEST_TIMEOUT_MS, OverviewPage } from "../OverviewPage";
 
 vi.mock("../Events", () => ({
   OverviewEventSection: () => <div data-testid="overview-events" />,
@@ -271,6 +272,72 @@ describe("OverviewPage", () => {
     expect(screen.queryByText("Fleet Operational")).not.toBeInTheDocument();
   });
 
+  it("keeps the runner and queue readouts when /api/fleet/nodes is refused (#5297)", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/fleet/nodes") {
+        return Promise.resolve(new Response("Unauthorized", { status: 401 }));
+      }
+      if (url === "/api/stats") {
+        return Promise.resolve(
+          jsonResponse({ queued: 14, runs_completed: 4, runs_success: 3, success_rate: 75 }),
+        );
+      }
+      return Promise.resolve(jsonResponse(endpointPayload(url)));
+    });
+
+    renderOverview();
+
+    // A refused source is named instead of leaving the page on "Checking fleet…".
+    expect(
+      await screen.findByText(/Fleet status unknown — \/api\/fleet\/nodes HTTP 401/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("Checking fleet…")).not.toBeInTheDocument();
+
+    // The cards whose own sources answered keep their real values.
+    expect(screen.getByRole("link", { name: /Action queue 14 queued/i })).toBeInTheDocument();
+    expect(screen.getAllByRole("definition").map((dd) => dd.textContent)).toEqual([
+      "2",
+      "1",
+      "0",
+      "1",
+      "14",
+      "75%",
+    ]);
+  });
+
+  it("turns a stalled source into a named timeout instead of checking forever (#5297)", async () => {
+    vi.useFakeTimers();
+    try {
+      vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+        const url = String(input);
+        if (url === "/api/fleet/nodes") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () =>
+              reject(new DOMException("The operation was aborted.", "AbortError")),
+            );
+          });
+        }
+        return Promise.resolve(jsonResponse(endpointPayload(url)));
+      });
+
+      renderOverview();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(OVERVIEW_REQUEST_TIMEOUT_MS + 1);
+      });
+
+      const banner = within(screen.getByRole("region", { name: "Fleet status" }));
+      expect(
+        banner.getByText(/\/api\/fleet\/nodes timed out after \d+ ms/),
+      ).toBeInTheDocument();
+      expect(screen.queryByText("Checking fleet…")).not.toBeInTheDocument();
+      // Stats and runners answered, so their cards are not blanked by the stall.
+      expect(screen.getByRole("link", { name: /Action queue 2 queued/i })).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders every source that answered while one diagnostic call is stalled (#5216)", async () => {
     // Issue #5216 acceptance: one pending diagnostic must not hold the shared
     // loading state. Host rows and run links render from the sources that
@@ -334,13 +401,20 @@ describe("OverviewPage", () => {
   it("keeps stale core data stale when a late diagnostic answers (#5216)", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     try {
-      let releaseAudit!: (value: Response) => void;
-      const auditStalled = new Promise<Response>((resolve) => {
-        releaseAudit = resolve;
-      });
       vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
         const url = String(input);
-        if (url === "/api/runner-routing-audit") return auditStalled;
+        if (url === "/api/runner-routing-audit") {
+          // Answers late relative to the core sample, but inside the #5297 deadline.
+          return new Promise<Response>((resolve) =>
+            setTimeout(
+              () =>
+                resolve(
+                  jsonResponse({ violations: [], last_checked: "2026-12-21T10:05:00Z" }),
+                ),
+              5_000,
+            ),
+          );
+        }
         return Promise.resolve(jsonResponse(endpointPayload(url)));
       });
 
@@ -350,8 +424,8 @@ describe("OverviewPage", () => {
       await act(() => vi.advanceTimersByTimeAsync(90_000));
       expect(screen.getByText("Fleet Stale")).toBeInTheDocument();
 
-      releaseAudit(jsonResponse({ violations: [], last_checked: "2026-12-21T10:05:00Z" }));
-      expect(await screen.findByText(/Last checked:/)).toBeInTheDocument();
+      // The late diagnostic landed without refreshing core freshness.
+      expect(screen.getByText(/Last checked:/)).toBeInTheDocument();
       expect(screen.getByText("Fleet Stale")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
