@@ -34,6 +34,8 @@ class FakeGitHub:
         arm_error: bool = False,
         ejections: tuple[dict[str, Any], ...] = (),
         head_committed_at: str = "2026-11-14T21:35:50Z",
+        commits: tuple[dict[str, Any], ...] = (),
+        commits_unreadable: bool = False,
     ) -> None:
         self.pr = {
             "id": "PR_node",
@@ -49,6 +51,8 @@ class FakeGitHub:
             "timelineItems": {"nodes": [dict(event) for event in ejections]},
         }
         self.removed = removed
+        self.commits = commits
+        self.commits_unreadable = commits_unreadable
         self.arm_result_head = arm_result_head
         self.arm_error = arm_error
         self.graphql_calls: list[tuple[str, dict[str, Any]]] = []
@@ -71,6 +75,10 @@ class FakeGitHub:
 
     def rest_get(self, path: str) -> Any:
         self.rest_calls.append(path)
+        if "/commits" in path:
+            if self.commits_unreadable:
+                return {"message": "Not Found"}
+            return [dict(row) for row in self.commits]
         page = int(path.rsplit("page=", 1)[1])
         files = [{"filename": f, "status": "removed"} for f in self.removed]
         files.append({"filename": "a.py", "status": "modified"})
@@ -260,6 +268,71 @@ def test_arm_succeeds_with_exact_head_review_pass() -> None:
     out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is True
     assert len(gh.mutations) == 1
+
+
+# --- #5336: the hub arm route judges independence against every PR contributor ---
+
+CLAUDE_LANE_BOT = "d-sorgclaudeagent[bot]"
+CODEX_LANE_BOT = "d-sorgcodexagent[bot]"
+
+
+def _commit_row(login: str, message: str) -> dict[str, Any]:
+    return {
+        "sha": "c" * 40,
+        "author": {"login": login},
+        "commit": {"message": message},
+        "parents": [{"sha": "p" * 40}],
+    }
+
+
+def _approve_by(model: str) -> HeadReviewPass:
+    return HeadReviewPass(
+        pr=7,
+        head_sha=HEAD,
+        verdict="approve",
+        recorded_at=datetime.now(tz=UTC).isoformat(),
+        reviewer_model=model,
+    )
+
+
+def test_an_earlier_contributors_pass_cannot_arm_through_the_hub_route() -> None:
+    """#5336: a later commit's trailer cannot launder an earlier contributor's PASS on this route."""
+    gh = FakeGitHub(
+        commits=(
+            _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5"),
+            _commit_row(CODEX_LANE_BOT, "fix: codex follow-up\n\nAgent-Id: codex"),
+        )
+    )
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("claude-opus-5-5"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_non_contributors_pass_still_arms_through_the_hub_route() -> None:
+    """The contributor set must not over-hold a genuine independent reviewer."""
+    gh = FakeGitHub(commits=(_commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex"),))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is True
+    assert len(gh.mutations) == 1
+
+
+def test_unreadable_commit_history_refuses_the_hub_arm() -> None:
+    gh = FakeGitHub(commits_unreadable=True)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_truncated_commit_history_refuses_the_hub_arm() -> None:
+    """One full REST page means more commits exist; a partly read set never authorises an arm."""
+    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(100))
+    gh = FakeGitHub(commits=rows)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
 
 
 # --- #4888: changed-file paths for the observation-only playbook shadow ---

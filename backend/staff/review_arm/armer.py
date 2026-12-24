@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 ORG = "D-sorganization"
 MAX_FILE_PAGES = 30  # 3000 files; a larger diff is refused rather than partly checked
+MAX_COMMIT_PAGES = 1  # 100 commits; a longer PR history is refused rather than truncated
 MAX_COMMENT_PAGES = 10  # 1000 comments; a PR with more has no trustworthy veto history
 MAX_REVIEW_PAGES = 10  # 1000 formal reviews; same refusal polarity as the comment history
 
@@ -129,6 +130,58 @@ class GitHubArmer:
         if rows is None:
             return None
         return tuple(str(r["filename"]) for r in rows if r.get("filename"))
+
+    def _commits(self, repo: str, pr: int) -> list[Mapping[str, Any]] | None:
+        """Every commit row on the PR, or ``None`` when unreadable or truncated (#5336)."""
+        rows_out: list[Mapping[str, Any]] = []
+        for page in range(1, MAX_COMMIT_PAGES + 1):
+            rows = self._rest_get(f"/repos/{self._owner}/{repo}/pulls/{pr}/commits?per_page=100&page={page}")
+            if not isinstance(rows, list):
+                return None
+            rows_out += [row for row in rows if isinstance(row, Mapping)]
+            if len(rows) < 100:
+                return rows_out
+        return None
+
+    def _contributor_refusal(self, repo: str, pr: int, head: str, review_passes: Sequence[HeadReviewPass]) -> str:
+        """Why the governing exact-head PASS came from a PR contributor, or ``""`` (#5336).
+
+        Pre: ``review_passes`` already satisfied :func:`pass_at_head` at ``head``.
+        The hub ledger records a PASS without re-reading who wrote the PR, and the
+        guard's ``author_model`` resolves one lane per PR, so an earlier lane
+        disappears once a later commit declares another model. Judging the governing
+        pass against every non-merge commit's own author and declared model closes
+        that route. Post: an unreadable or truncated commit history is a refusal,
+        never a silent pass.
+        """
+        from coordination.merge_shepherd_exact_head import governing_pass_at_head  # noqa: PLC0415
+
+        from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+            IndependentHeadReview,
+            contributors_from_commits,
+            reviewer_matches_contributor,
+        )
+
+        row, _detail = governing_pass_at_head(review_passes, pr=pr, head_sha=head)
+        if row is None:
+            return ""
+        commits = self._commits(repo, pr)
+        if commits is None:
+            return "PR contributor history is unreadable; not armed (#5336)"
+        reviewer = IndependentHeadReview(
+            verdict=row.verdict,
+            head_sha=row.head_sha,
+            reviewer_model=row.reviewer_model,
+            created_at=row.recorded_at,
+        )
+        for contributor in contributors_from_commits(commits):
+            if reviewer_matches_contributor(reviewer, contributor):
+                lane = contributor.login or contributor.model
+                return (
+                    f"exact-head PASS@{head[:8]} came from a contributor lane ({lane}); "
+                    "a contributor's PASS is not independent (#5336)"
+                )
+        return ""
 
     def _removed_files(self, repo: str, pr: int) -> list[str] | None:
         rows = self._files(repo, pr)
@@ -254,6 +307,9 @@ class GitHubArmer:
         veto = self._standing_veto(repo, pr, head)
         if veto:
             return ArmOutcome(False, veto)
+        contributor_stop = self._contributor_refusal(repo, pr, head, review_passes)
+        if contributor_stop:
+            return ArmOutcome(False, contributor_stop)
         ejection_stop = self._queue_ejection_refusal(repo, pr, head, node)
         if ejection_stop:
             return ArmOutcome(False, ejection_stop)
