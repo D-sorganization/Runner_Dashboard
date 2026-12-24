@@ -48,6 +48,19 @@ def test_two_lanes_of_one_holder_cannot_both_claim_a_live_lease(store: PathLease
     assert [entry["event"] for entry in rejections] == ["held"]
 
 
+@pytest.mark.parametrize(("held_run", "other_run"), [(None, "lane-b"), ("lane-a", None)])
+def test_run_identity_must_match_exactly_on_a_live_lease(
+    store: PathLeaseStore, held_run: str | None, other_run: str | None
+) -> None:
+    """A missing ``run_id`` is its own identity: it is neither adopted nor a wildcard."""
+    first = store.acquire(_REPO, _SCOPE, "cursor", ttl_seconds=600, run_id=held_run)
+    with pytest.raises(LeaseConflictError, match="held"):
+        store.acquire(_REPO, _SCOPE, "cursor", ttl_seconds=3600, run_id=other_run)
+
+    assert store.check(_REPO, _SCOPE) == first
+    assert [entry["event"] for entry in _events(store, "rejected")] == ["held"]
+
+
 def test_same_run_reacquire_stays_idempotent(store: PathLeaseStore) -> None:
     """The holder's own retry with its identity renews instead of conflicting."""
     first = store.acquire(_REPO, _SCOPE, "cursor", ttl_seconds=60, run_id="lane-a")

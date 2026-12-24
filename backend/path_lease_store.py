@@ -13,7 +13,9 @@ read -- a monotonic per-key ``epoch`` raised only by a minting claim, and an
 append-only ``path_lease_log`` with one entry per accepted or rejected claim
 decision. A mint is a compare-and-set on the row's epoch (``expect_epoch``)
 and a live lease is fenced by ``(owner, run_id)``, so a stale read cannot
-double-claim and two lanes of one holder cannot both hold the same key.
+double-claim and two lanes of one holder cannot both hold the same key. The
+``run_id`` must match exactly: a lease minted without one (legacy caller) is
+refused to a caller presenting one, and the reverse, until release or expiry.
 """
 
 from __future__ import annotations
@@ -242,8 +244,9 @@ class PathLeaseStore:
         """Atomically mint or renew the lease on ``(repo, scope)`` for *owner*.
 
         A live lease renews idempotently for its owner (same ``lease_id`` and
-        ``epoch``) unless *run_id* names a different run, which is refused as
-        ``held``. A released or expired generation is reclaimed only by a mint
+        ``epoch``) only when *run_id* equals the lease's own, ``None`` matching
+        only ``None``; any other value is refused as ``held``. A released or expired
+        generation is reclaimed only by a mint
         at ``epoch + 1`` with a fresh ``lease_id``. When *expect_epoch* is
         given it must equal the row's current epoch, else the call is refused
         as ``stale_read`` -- a decision made from a stale read never mints.
@@ -275,7 +278,7 @@ class PathLeaseStore:
                 if held_by != owner:
                     self._log(repo, scope, "conflicting_owner", "rejected", owner, raw[0], epoch)
                     return (f"{repo}:{scope} is already leased by {held_by!r}", None)
-                if run_id is not None and held_run is not None and held_run != run_id:
+                if held_run != run_id:
                     self._log(
                         repo,
                         scope,
@@ -289,8 +292,8 @@ class PathLeaseStore:
                     return (f"{repo}:{scope} is already leased by {owner!r} under a different live run (held)", None)
                 expires_at = now + ttl_seconds
                 self._db.execute(
-                    "UPDATE path_leases SET expires_at = ?, run_id = COALESCE(?, run_id) WHERE lease_id = ?",
-                    (expires_at, run_id, raw[0]),
+                    "UPDATE path_leases SET expires_at = ? WHERE lease_id = ?",
+                    (expires_at, raw[0]),
                 )
                 self._log(repo, scope, "renewed", "accepted", owner, raw[0], epoch)
                 return ("", PathLeaseRecord(raw[0], repo, scope, owner, raw[4], expires_at, epoch))
