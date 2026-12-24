@@ -51,7 +51,12 @@ from library.sources import (
 from library.submissions import create_submission, list_submissions
 from library.verify import verify_content
 from routers.library_fetch import fetch_page_locator
-from routers.library_read import library_reader_passages, require_library_reader, requires_shared_content
+from routers.library_read import (
+    library_reader_passages,
+    require_library_reader,
+    require_library_verifier,
+    requires_shared_content,
+)
 from routers.library_verify import verify_library_request
 
 router = APIRouter(prefix="/api/v1/library", tags=["library"])
@@ -478,7 +483,7 @@ async def library_search(
 @router.post("/verify")
 async def library_verify_route(
     request: Request,
-    _principal: Principal = Depends(require_library_reader),  # noqa: B008
+    _principal: Principal = Depends(require_library_verifier),  # noqa: B008
 ) -> dict[str, Any]:
     return await verify_library_request(request, _principal, _db())
 

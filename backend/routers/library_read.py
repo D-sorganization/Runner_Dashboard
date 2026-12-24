@@ -55,6 +55,33 @@ def require_library_reader(
     return require_library_peer(request, header_token, cookie_token)
 
 
+def _verify_only_principal(request: Request, header_token: str | None) -> Principal | None:
+    """Resolve a caller whose only library capability is ``library.verify`` (#5314).
+
+    Broader holders return ``None`` so their own gate still applies: a ``library.read``
+    principal keeps its active-run binding and a fleet reader keeps peer semantics.
+    """
+    principal = _resolve_principal_optional(request, header_token)
+    if principal is None or not principal_has_scope(principal, "library.verify"):
+        return None
+    if principal_has_scope(principal, "library.read") or _principal_may_read_fleet(principal):
+        return None
+    return principal
+
+
+def require_library_verifier(
+    request: Request,
+    header_token: str | None = Depends(auth_header),
+    cookie_token: str | None = Depends(auth_cookie),
+) -> Principal:
+    """Authorize ``POST /verify``: a ``library.verify`` bearer, or any library reader.
+
+    Only that route may depend on this gate; reads, sources and intake keep theirs,
+    which is what makes the scope safe to hand to CI.
+    """
+    return _verify_only_principal(request, header_token) or require_library_reader(request, header_token, cookie_token)
+
+
 def require_run_reference_reader(
     request: Request,
     header_token: str | None = Depends(auth_header),
