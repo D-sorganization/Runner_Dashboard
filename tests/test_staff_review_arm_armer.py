@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -333,6 +334,59 @@ def test_a_truncated_commit_history_refuses_the_hub_arm() -> None:
     assert out.armed is False
     assert "contributor" in out.detail
     assert gh.mutations == []
+
+
+GEMINI_LANE_BOT = "d-sorggeminiagent[bot]"
+HUB_RELAY_BOT = "d-sorg-runner-dashboard[bot]"
+
+
+def _arm_claude_then_codex_branch(review: HeadReviewPass) -> tuple[Any, FakeGitHub]:
+    """Arm a branch whose first commit is Claude's and whose latest commit is Codex's."""
+    gh = FakeGitHub(
+        commits=(
+            _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5"),
+            _commit_row(CODEX_LANE_BOT, "fix: codex follow-up\n\nAgent-Id: codex"),
+        )
+    )
+    return _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(review,)), gh
+
+
+@pytest.mark.parametrize("model", ["", "deepseek-v4.1-flash"])
+def test_a_contributors_login_cannot_arm_whatever_model_the_pass_names(model: str) -> None:
+    """#5336: the App login is authenticated; an empty or foreign model id must not hide it."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=CLAUDE_LANE_BOT))
+    assert out.armed is False
+    assert CLAUDE_LANE_BOT in out.detail
+    assert "contributor lane" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_contributors_provider_cannot_arm_behind_a_foreign_model() -> None:
+    """#5336: the run store's executing provider is provenance too, so it is judged as well."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by("deepseek-v4.1-flash"), reviewer_provider="claude"))
+    assert out.armed is False
+    assert "contributor lane" in out.detail
+    assert gh.mutations == []
+
+
+@pytest.mark.parametrize(
+    ("model", "login"),
+    [("", ""), ("unknown", ""), (" Unknown ", ""), ("unknown", HUB_RELAY_BOT)],
+)
+def test_a_pass_from_an_unidentifiable_reviewer_is_refused(model: str, login: str) -> None:
+    """#5336: independence cannot be shown for a reviewer nobody can name, so the arm fails closed."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=login))
+    assert out.armed is False
+    assert "reviewer could not be identified" in out.detail
+    assert gh.mutations == []
+
+
+@pytest.mark.parametrize("model", ["gemini-helium", ""])
+def test_an_unrelated_reviewer_login_still_arms(model: str) -> None:
+    """Control: an identified non-contributor arms, by model or by its App login alone."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=GEMINI_LANE_BOT))
+    assert (out.armed, out.detail) == (True, "armed")
+    assert len(gh.mutations) == 1
 
 
 # --- #4888: changed-file paths for the observation-only playbook shadow ---

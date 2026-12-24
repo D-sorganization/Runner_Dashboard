@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +61,9 @@ ARM_MUTATION = """mutation($id: ID!, $oid: GitObjectID!) {
     pullRequest { headRefOid autoMergeRequest { enabledAt mergeMethod } }
   }
 }"""
+
+#: Model tokens the run ledger writes when it does not know who reviewed (#5336).
+UNNAMED_MODELS = frozenset({"", "unknown", "none", "null", "n/a"})
 
 GraphQL = Callable[[str, dict[str, Any]], Mapping[str, Any]]
 RestGet = Callable[[str], Any]
@@ -151,20 +154,31 @@ class GitHubArmer:
         guard's ``author_model`` resolves one lane per PR, so an earlier lane
         disappears once a later commit declares another model. Judging the governing
         pass against every non-merge commit's own author and declared model closes
-        that route. Post: an unreadable or truncated commit history is a refusal,
-        never a silent pass.
+        that route. The pass is judged by its App login, its model and its executing
+        provider. Post: an unreadable or truncated commit history, or a pass naming no
+        model, fleet reviewer App or known provider, is a refusal, never a silent pass.
         """
         from coordination.merge_shepherd_exact_head import governing_pass_at_head  # noqa: PLC0415
 
         from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
             IndependentHeadReview,
+            author_provider_family,
             contributors_from_commits,
+            normalize_model_token,
+            reviewer_login_family,
             reviewer_matches_contributor,
         )
 
         row, _detail = governing_pass_at_head(review_passes, pr=pr, head_sha=head)
         if row is None:
             return ""
+        provider_known = bool(author_provider_family(row.reviewer_provider))
+        if (
+            normalize_model_token(row.reviewer_model) in UNNAMED_MODELS
+            and not reviewer_login_family(row.reviewer_login)
+            and not provider_known
+        ):
+            return f"exact-head PASS@{head[:8]}: the reviewer could not be identified; not armed (#5336)"
         commits = self._commits(repo, pr)
         if commits is None:
             return "PR contributor history is unreadable; not armed (#5336)"
@@ -173,9 +187,14 @@ class GitHubArmer:
             head_sha=row.head_sha,
             reviewer_model=row.reviewer_model,
             created_at=row.recorded_at,
+            reviewer_login=row.reviewer_login,
         )
+        identities = [reviewer]
+        if provider_known:
+            # The shared row has no provider field, so the provider is judged as a second identity.
+            identities.append(replace(reviewer, reviewer_model=row.reviewer_provider))
         for contributor in contributors_from_commits(commits):
-            if reviewer_matches_contributor(reviewer, contributor):
+            if any(reviewer_matches_contributor(identity, contributor) for identity in identities):
                 lane = contributor.login or contributor.model
                 return (
                     f"exact-head PASS@{head[:8]} came from a contributor lane ({lane}); "
