@@ -72,7 +72,11 @@ def _require_positive_ttl(ttl_seconds: float) -> None:
     """Refuse a TTL that would write an already-dead lease and still report a win."""
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
         raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
-    if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+    try:
+        finite = math.isfinite(ttl_seconds)
+    except OverflowError:  # huge int: unrepresentable as float, so not finite here
+        finite = False
+    if not finite or ttl_seconds <= 0:
         raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
 
 

@@ -179,6 +179,7 @@ def test_blank_identity_and_bad_ttl_over_http_are_422_and_write_nothing(client: 
         {"owner": "   "},
         {"ttl_seconds": True},
         {"ttl_seconds": "600"},
+        {"ttl_seconds": 10**400},
     ):
         assert _acquire_raw(client, **extra).status_code == 422, extra
     check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})

@@ -43,7 +43,13 @@ def _non_blank_str(field: str, value: Any) -> Any:
 
 def _plain_ttl(value: Any) -> Any:
     """TTL must be a plain finite number (422 for bool/str/NaN/inf), never coerced."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {value!r}")
+    try:
+        finite = math.isfinite(value)
+    except OverflowError:  # huge int: unrepresentable as float, so not finite here
+        finite = False
+    if not finite:
         raise ValueError(f"ttl_seconds must be a positive finite number, got {value!r}")
     return value
 

@@ -221,6 +221,15 @@ def test_invalid_lease_id_or_owner_on_mutations_is_refused(store: PathLeaseStore
     assert _events(store, "rejected") == []
 
 
+def test_huge_int_ttl_is_refused_as_value_error_before_any_write(store: PathLeaseStore) -> None:
+    # math.isfinite(10**400) raises OverflowError, not False; the contract
+    # promises ValueError (which HTTP maps to 422), never a bare OverflowError.
+    with pytest.raises(ValueError):
+        store.acquire(_REPO, _SCOPE, "host-a", ttl_seconds=10**400)  # type: ignore[arg-type]
+    assert store.read_all() == []
+    assert store.claim_log(_REPO, _SCOPE) == []
+
+
 def test_two_hosts_interleave_without_double_claim(tmp_path: Path) -> None:
     """Two store instances (hosts) over one table: epochs rise by one, one live holder."""
     db = tmp_path / "shared.db"
