@@ -69,7 +69,7 @@ async def post_fleet_run_token(
     """Mint a short-lived GitHub App token for a staff run executing on a spoke node."""
     if dashboard_config.MACHINE_ROLE != "hub":
         raise HTTPException(status_code=404, detail="run-token minting is only available on the fleet hub")
-    grant = authorize_run_mint(caller, body.run_id)
+    grant = authorize_run_mint(caller, body.run_id, caller_node=fleet_node or "")
     cred = mint_fleet_run_github_token(
         run_id=grant.run_id,
         role_name=grant.role.name,

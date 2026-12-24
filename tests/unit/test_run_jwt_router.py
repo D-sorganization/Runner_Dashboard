@@ -35,7 +35,7 @@ def client_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any
         id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"]
     )
     grant = RunMintGrant(run_id="run-1", lease_principal="agent-claude", role=_ROLE, repositories=["Runner_Dashboard"])
-    monkeypatch.setattr(run_jwt, "authorize_run_mint", lambda _caller, _rid: grant)
+    monkeypatch.setattr(run_jwt, "authorize_run_mint", lambda _caller, _rid, **_kw: grant)
     return {"app": app, "client": TestClient(app)}
 
 
