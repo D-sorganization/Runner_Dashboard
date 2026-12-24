@@ -78,6 +78,12 @@ def _require_expect_epoch(expect_epoch: int | None) -> None:
         raise ValueError(f"expect_epoch must be None or a non-negative int, got {expect_epoch!r}")
 
 
+def _require_claim_log_limit(limit: int) -> None:
+    """A claim-log page size is a plain ``int`` in ``1..1000``; anything else raises."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
+        raise ValueError(f"limit must be an int in 1..1000, got {limit!r}")
+
+
 def _require_run_id(run_id: str | None) -> None:
     """A run identity is ``None`` (legacy caller) or a non-blank string."""
     if run_id is None:
@@ -95,6 +101,7 @@ class PathLeaseRecord:
     acquired_at: float
     expires_at: float
     epoch: int = 1
+    run_id: str | None = None
 
 
 class PathLeaseStore:
@@ -159,7 +166,8 @@ class PathLeaseStore:
 
     @staticmethod
     def _row_to_record(row: tuple[Any, ...]) -> PathLeaseRecord:
-        return PathLeaseRecord(*row)
+        run_id = row[7] if len(row) > 7 else None
+        return PathLeaseRecord(row[0], row[1], row[2], row[3], row[4], row[5], row[6], run_id)
 
     def _log(
         self,
@@ -190,7 +198,7 @@ class PathLeaseStore:
         raw = self._db.execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE lease_id = ?", (lease_id,)).fetchone()
         if raw is None:
             raise LeaseConflictError(f"no lease with id {lease_id!r}")
-        rec = self._row_to_record(raw[:7])
+        rec = self._row_to_record(raw[:8])
         if rec.owner != owner or raw[8] != "held" or (require_active and is_expired(rec.expires_at, now=time.time())):
             raise LeaseConflictError(f"lease {lease_id!r} is not held by {owner!r}")
         return rec
@@ -207,7 +215,7 @@ class PathLeaseStore:
 
     def read_all(self) -> list[PathLeaseRecord]:
         """Active (unexpired, unreleased) leases; history stays in the row and the log."""
-        rows = self._execute(f"SELECT {_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
+        rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
         now = time.time()
         return [self._row_to_record(row) for row in rows if not is_expired(row[5], now=now)]
 
@@ -218,10 +226,11 @@ class PathLeaseStore:
         ).fetchone()
         if raw is None or raw[8] != "held" or is_expired(raw[5], now=time.time()):
             return None
-        return self._row_to_record(raw[:7])
+        return self._row_to_record(raw[:8])
 
     def claim_log(self, repo: str, scope: str, *, limit: int = 200) -> list[dict[str, Any]]:
         """Append-only claim-log entries for one key, oldest first (#5278)."""
+        _require_claim_log_limit(limit)
         rows = self._execute(
             f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
             (repo, scope, limit),
@@ -296,7 +305,7 @@ class PathLeaseStore:
                     (expires_at, raw[0]),
                 )
                 self._log(repo, scope, "renewed", "accepted", owner, raw[0], epoch)
-                return ("", PathLeaseRecord(raw[0], repo, scope, owner, raw[4], expires_at, epoch))
+                return ("", PathLeaseRecord(raw[0], repo, scope, owner, raw[4], expires_at, epoch, held_run))
 
             event = "minted" if raw is None else "reclaimed"
             reason = None if raw is None else ("released" if raw[8] == "released" else "expired")
@@ -324,7 +333,7 @@ class PathLeaseStore:
                 reason,
                 raw[0] if raw is not None else None,
             )
-            return ("", PathLeaseRecord(lease_id, repo, scope, owner, now, expires_at, new_epoch))
+            return ("", PathLeaseRecord(lease_id, repo, scope, owner, now, expires_at, new_epoch, run_id))
 
         message, record = self._in_transaction(_body)
         if record is not None:
@@ -345,7 +354,9 @@ class PathLeaseStore:
             expires_at = time.time() + ttl_seconds
             self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (expires_at, lease_id))
             self._log(rec.repo, rec.scope, "renewed", "accepted", owner, lease_id, rec.epoch)
-            return PathLeaseRecord(rec.lease_id, rec.repo, rec.scope, rec.owner, rec.acquired_at, expires_at, rec.epoch)
+            return PathLeaseRecord(
+                rec.lease_id, rec.repo, rec.scope, rec.owner, rec.acquired_at, expires_at, rec.epoch, rec.run_id
+            )
 
         return self._in_transaction(_body)
 
