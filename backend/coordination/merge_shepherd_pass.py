@@ -639,6 +639,21 @@ class CheckRetrievalProfile:
         }
 
 
+def _check_walk_terminal(node: Mapping[str, Any]) -> bool:
+    """True when no later check page can change this PR's verdict (#5312 scope 2).
+
+    Reads the GraphQL snapshot fields the pass actually selects: ``isDraft``,
+    ``reviewDecision`` and hold ``labels``. A ``BLOCKED`` merge state is not
+    terminal — it covers failing/pending checks whose removal verdict needs
+    the walk — so it (and unknown states) still walk.
+    """
+    if node.get("isDraft"):
+        return True
+    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED":
+        return True
+    return bool(label_blocks_shepherd(node))
+
+
 def _node_has_queue_removal(node: Mapping[str, Any]) -> bool:
     timeline = node.get("timelineItems")
     events = timeline.get("nodes") if isinstance(timeline, Mapping) else ()
@@ -667,9 +682,11 @@ def enrich_open_pr_nodes(
     Post: a PR with no queue removal is unchanged. A removal's unread suite or
     run page stays ``hasNextPage`` so eligibility fails closed. A spent
     budget issues no further page requests and notifies ``on_budget_skip``.
-    A draft PR keeps the removal read and the pages already on the snapshot
-    but walks no later page: neither :func:`plan_repo_pass` nor
-    :func:`plan_repo_disarms` reads it, so the page buys no verdict (#5312).
+    A terminal PR (draft, changes-requested, or hold-labelled) keeps the
+    removal read and the pages already on the snapshot but walks no later
+    page: no planner reads it for a verdict, so the page buys nothing
+    (#5312). A ``BLOCKED`` merge state still walks — failing or pending
+    checks are exactly what its removal verdict needs.
     Check pages are shared across every PR in one call, because a page is
     addressed by its connection — two PRs carrying the same merge-group
     commit or suite ask for the same page (#5312).
@@ -715,7 +732,7 @@ def enrich_open_pr_nodes(
         merged = attach_removal_checks(node, fetch_checks(pr_number))
         timeline = dict(merged.get("timelineItems") or {})
         events: list[Any] = []
-        walk_pages = not node.get("isDraft")
+        walk_pages = not _check_walk_terminal(node)
 
         def admit_suite_page(bound: CheckPageBudget = per_pr, num: int = pr_number) -> bool:
             return admit(bound, num, "suite")
