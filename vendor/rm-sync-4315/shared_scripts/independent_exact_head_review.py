@@ -58,13 +58,21 @@ _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 _REVIEWER_MODEL = re.compile(
     rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
-    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
+    r"(?:`(?P<qualified>[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)?)`"
+    r"|(?P<model>[a-z0-9][a-z0-9._-]*))[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
 _AGENT_LABEL = re.compile(r"^agent:(.+)$", re.IGNORECASE)
 _MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _AGENT_ID_TRAILER = re.compile(r"^Agent-Id:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _matched_reviewer_model(match: re.Match[str] | None) -> str:
+    """The model token a marker heading matched — qualified form included — or ``""``."""
+    if match is None:
+        return ""
+    return (match.group("qualified") or match.group("model") or "").strip()
 
 
 @dataclass(frozen=True)
@@ -176,7 +184,7 @@ def parse_independent_review_comment(
     # The last marker block alone declares the reviewer; match anchors at the
     # block start so a later case-variant heading cannot hijack the model.
     model_match = _REVIEWER_MODEL.match(segment)
-    reviewer_model = model_match.group("model").strip() if model_match else ""
+    reviewer_model = _matched_reviewer_model(model_match)
     verdict_match = _VERDICT_AT_SHA.search(segment)
     if verdict_match is None:
         return None
@@ -282,7 +290,7 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             if not head_sha:
                 continue
             model_match = _REVIEWER_MODEL.search(body)
-            reviewer_model = model_match.group("model").strip() if model_match else login
+            reviewer_model = _matched_reviewer_model(model_match) or login
             rows.append(
                 IndependentHeadReview(
                     verdict="FIX-NEEDED",
