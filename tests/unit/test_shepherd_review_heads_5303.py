@@ -38,6 +38,16 @@ def test_invalid_candidate_does_not_excuse_manual_dequeue() -> None:
     )
 
 
+def test_unvalidatable_head_still_anchors_a_deterministic_failure_hold() -> None:
+    """Validation restricts what a head can grant; it must not silently drop a hold (#4784)."""
+    short = "abc123"
+    comment = {"body": f"deterministic failure on head {short} in merge_group", "createdAt": STAMP}
+    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=short) == (
+        True,
+        "deterministic_failure_unchanged_head",
+    )
+
+
 def test_bad_evidence_cannot_make_a_valid_prefix_ambiguous() -> None:
     assert head_sha_matches(f" {HEAD[:7].upper()} ", HEAD, known_shas=(HEAD, HEAD[:-1] + "z"))
 
