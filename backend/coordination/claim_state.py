@@ -70,6 +70,22 @@ def normalize_kind(kind: object) -> str:
     raise ValueError(f"lease kind must be one of {sorted(CLAIM_KINDS)}, got {kind!r}")
 
 
+def _require_positive_int(value: object, name: str) -> int:
+    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
+
+    ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
+    forged token or issue number match epoch 1 by accident (#5301).
+    """
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
+
+
+def validate_lease_token(token: object) -> int:
+    """Contract: a lease token is a positive ``int`` epoch (#5301); anything else raises."""
+    return _require_positive_int(token, "lease_token")
+
+
 class ClaimState(StrEnum):
     UNHELD = "unheld"
     HELD = "held"
@@ -193,7 +209,9 @@ class ClaimStateStore(JobBoardRows):
 
     @staticmethod
     def _key(repo: str, issue: int, kind: str = "issue") -> tuple[str, str, int]:
-        return repo.casefold(), normalize_kind(kind), int(issue)
+        if not isinstance(repo, str) or not repo.strip():
+            raise ValueError(f"repo must be a non-empty string, got {repo!r}")
+        return repo.casefold(), normalize_kind(kind), _require_positive_int(issue, "issue")
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
@@ -342,6 +360,7 @@ class ClaimStateStore(JobBoardRows):
         self, repo: str, issue: int, *, agent: str, session: str, kind: str = "issue", token: int | None = None
     ) -> bool:
         """Mark the row unheld for its holder; with ``token``, only while that lease is still current."""
+        expected_token = None if token is None else validate_lease_token(token)
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         now = time.time()
 
@@ -361,7 +380,7 @@ class ClaimStateStore(JobBoardRows):
                     if str(row["agent"]) != agent or str(row["session"]) != session:
                         self._db.execute("ROLLBACK")
                         return False
-                    if token is not None and int(row["token"]) != token:
+                    if expected_token is not None and int(row["token"]) != expected_token:
                         self._db.execute("ROLLBACK")
                         return False
                     self._db.execute(
@@ -376,13 +395,16 @@ class ClaimStateStore(JobBoardRows):
 
             return self._retry(_mutate)
 
-    def abandon_acquire(self, repo: str, issue: int, *, agent: str, session: str, kind: str = "issue") -> None:
+    def abandon_acquire(
+        self, repo: str, issue: int, *, agent: str, session: str, kind: str = "issue", token: int | None = None
+    ) -> None:
         """Drop a CAS row after a successful mirror when local bookkeeping could not record it.
 
         A failed ``post_agent_lease`` is a mirror failure. Call ``keep_authoritative_claim``
-        for that case and leave this row held.
+        for that case and leave this row held. With ``token``, only the epoch that token
+        minted is dropped — a newer epoch that replaced it is left held (#5301).
         """
-        self.release(repo, issue, agent=agent, session=session, kind=kind)
+        self.release(repo, issue, agent=agent, session=session, kind=kind, token=token)
 
     def close(self) -> None:
         self._db.close()

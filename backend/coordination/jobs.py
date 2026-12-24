@@ -456,7 +456,15 @@ def _assert_claimable(repo: str, issue: int) -> None:
         raise JobIneligibleError(reason)
 
 
-def _undo_unrecorded_claim(repo: str, issue: int, *, agent: str, session: str, holder_principal: str | None) -> None:
+def _undo_unrecorded_claim(
+    repo: str,
+    issue: int,
+    *,
+    agent: str,
+    session: str,
+    holder_principal: str | None,
+    lease_token: int | None = None,
+) -> None:
     """Release the lease just posted when its fence or lease row could not be stored (#4270 B-09).
 
     Without the fence the holder can neither heartbeat nor release, and without the row
@@ -464,10 +472,18 @@ def _undo_unrecorded_claim(repo: str, issue: int, *, agent: str, session: str, h
     """
     undo = (
         lambda: claims_mod.release(
-            repo, issue, agent=agent, session=session, reason="claim not recorded", holder_principal=holder_principal
+            repo,
+            issue,
+            agent=agent,
+            session=session,
+            reason="claim not recorded",
+            holder_principal=holder_principal,
+            lease_token=lease_token,
         ),
         lambda: job_board_lease.drop_lease(repo, issue),
-        lambda: claim_state_mod.get_store().abandon_acquire(repo, issue, agent=agent, session=session),
+        lambda: claim_state_mod.get_store().abandon_acquire(
+            repo, issue, agent=agent, session=session, token=lease_token
+        ),
     )
     for step in undo:
         try:
@@ -523,6 +539,7 @@ def claim_job(
                         session=session,
                         reason="race loser",
                         holder_principal=holder_principal,
+                        lease_token=cas.token,
                     )
                 except Exception:  # noqa: BLE001 — best-effort rollback; caller still gets 409
                     log.warning("jobs: race rollback release failed for %s#%s", repo, issue, exc_info=True)
@@ -544,7 +561,7 @@ def claim_job(
                     f"(held={after['held']!r}); treating the claim as unverified, not successful"
                 )
         except Exception:
-            claim_state_mod.get_store().abandon_acquire(repo, issue, agent=agent, session=session)
+            claim_state_mod.get_store().abandon_acquire(repo, issue, agent=agent, session=session, token=cas.token)
             raise
         lease = posted["result"]
         receipt = str(lease.get("receipt") or "")
@@ -558,7 +575,9 @@ def claim_job(
             )
             # fmt: on
         except Exception:
-            _undo_unrecorded_claim(repo, issue, agent=agent, session=session, holder_principal=holder_principal)
+            _undo_unrecorded_claim(
+                repo, issue, agent=agent, session=session, holder_principal=holder_principal, lease_token=cas.token
+            )
             raise
         # fmt: off
         record_job_claim_activity(
@@ -583,6 +602,8 @@ def claim_job(
             "session": session,
             "expires_at": expires_at or None,
             "fence": fence,
+            # Atomic CAS epoch minted for this claim (#5301); rollbacks above are fenced by it.
+            "lease_token": cas.token,
             "warnings": posted.get("warnings") or [],
         }
 

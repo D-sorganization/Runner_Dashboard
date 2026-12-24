@@ -324,6 +324,10 @@ renew TTL with `POST /api/coordination/jobs/heartbeat`.
 
 Fleet Job Board S3 (#2784): atomic claim with monotonic **fence**. Body: `{session, repo, issue, agent?, intent, ttl_hours?}`.
 Re-runs list eligibility and launch gate; 409 when ineligible or held; 502 when claim check fails open.
+The response also carries `lease_token`, the atomic CAS epoch minted for this claim (#5301);
+internal rollbacks are fenced by it so a stale epoch cannot retire a newer lease. A token
+presented for release must be a positive `int` — bool/float/str/NaN/inf tokens are a 422-class
+contract error before any GitHub write, never coerced by equality.
 
 ### `POST /api/coordination/jobs/release`
 
