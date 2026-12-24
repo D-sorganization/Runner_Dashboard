@@ -19,6 +19,7 @@ import logging
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,32 @@ def _claude_oauth(path: Path) -> dict[str, Any] | None:
     return oauth
 
 
+def _claude_expiry_ms(oauth: dict[str, Any]) -> float:
+    try:
+        return float(oauth.get("expiresAt") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _claude_expired(oauth: dict[str, Any], *, now_ms: float | None = None) -> bool:
+    """True when a copy cannot serve as a sync source: no expiry at all, or one already passed.
+
+    A zeroed/missing ``expiresAt`` (#3971) and a timestamp in the past are the same defect in
+    practice: the file cannot authenticate. Mirroring such a copy is what hid OGLaptop's dead
+    login behind fresh-looking mtimes on 2026-12-24, so both are now rejected as sources.
+    """
+    expires_at = _claude_expiry_ms(oauth)
+    if expires_at <= 0:
+        return True
+    reference = now_ms if now_ms is not None else time.time() * 1000.0
+    return expires_at <= reference
+
+
+def _claude_source_is_live(path: Path, *, now_ms: float | None = None) -> bool:
+    oauth = _claude_oauth(path)
+    return oauth is not None and not _claude_expired(oauth, now_ms=now_ms)
+
+
 def _claude_score(path: Path) -> tuple[tuple[bool, float, float, str], Path] | None:
     try:
         mtime = path.stat().st_mtime
@@ -157,10 +184,7 @@ def _claude_score(path: Path) -> tuple[tuple[bool, float, float, str], Path] | N
         return None
     refresh = str(oauth.get("refreshToken") or "")
     refresh_fp = hashlib.sha256(refresh.encode("utf-8")).hexdigest()[:16] if refresh else ""
-    try:
-        expires_at = float(oauth.get("expiresAt") or 0.0)
-    except (TypeError, ValueError):
-        expires_at = 0.0
+    expires_at = _claude_expiry_ms(oauth)
     # A zeroed/missing expiresAt must never outrank a real expiry (#3971); among copies
     # with a real expiry, prefer the newest file (refresh rotation) over stale expiresAt.
     has_expiry = expires_at > 0
@@ -256,7 +280,13 @@ def audit_credential_mirrors(
         _, best_claude = max(scored_claude, key=lambda item: item[0])
         valid_claude = {p for _, p in scored_claude}
         stale = _stale_mirror_rows(claude_paths, best_claude, valid=valid_claude)
-        providers["claude"] = {"source_path": str(best_claude), "stale_copies": stale, "ok": not stale}
+        source_expired = not _claude_source_is_live(best_claude)
+        providers["claude"] = {
+            "source_path": str(best_claude),
+            "stale_copies": stale,
+            "source_expired": source_expired,
+            "ok": not stale and not source_expired,
+        }
 
     codex_paths = [
         home / ".codex" / "auth.json",
@@ -325,13 +355,21 @@ def sync_all_credentials(
         *[w / ".claude" / ".credentials.json" for w in windows],
     ]
     scored_claude = [(s, p) for p in claude_paths if (s := _claude_score(p)) is not None]
-    if scored_claude:
-        best_pair = max(scored_claude, key=lambda item: item[0])
+    live_claude = [(s, p) for s, p in scored_claude if _claude_source_is_live(p)]
+    if live_claude:
+        best_pair = max(live_claude, key=lambda item: item[0])
         (score_tuple, _best_claude_dup), best_claude = best_pair
         expires_at_positive = score_tuple[1] > 0
         for target in claude_paths:
             if _atomic_copy(best_claude, target, audit_expires_at_positive=expires_at_positive):
                 synced["claude"].append(str(target))
+    elif scored_claude:
+        # Every copy is expired or has no expiry: writing one over the others only makes a
+        # dead login look fresh, so refuse and say so (OGLaptop, 2026-12-24).
+        log.warning(
+            "every claude credential copy is expired or missing an expiry; refusing to mirror (%d copy/copies)",
+            len(scored_claude),
+        )
 
     # 2. Codex credentials
     codex_paths = [

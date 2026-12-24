@@ -15,6 +15,12 @@ assert _SPEC and _SPEC.loader
 sync_mod = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(sync_mod)
 
+# expiresAt is epoch milliseconds, so the fixtures need real deadlines: a small integer such
+# as 2000 is 1970 (already expired) and the sync now refuses those as sources.
+_FUTURE_EXPIRY_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z
+_OLDER_FUTURE_EXPIRY_MS = 4_102_444_700_000  # ten minutes earlier than _FUTURE_EXPIRY_MS
+_EXPIRED_EXPIRY_MS = 1_600_000_000_000  # 2020-09-13T12:26:40Z
+
 
 def _assert_owner_only(path: Path) -> None:
     # Windows has no POSIX permission bits (files report 0o666), so only check 0600 on POSIX.
@@ -52,13 +58,13 @@ def test_sync_all_credentials_mirrors_newest_between_windows_and_wsl(tmp_path: P
     win_claude = win_home / ".claude" / ".credentials.json"
     win_claude.parent.mkdir(parents=True)
     win_claude.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": 2000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     wsl_claude = wsl_home / ".claude" / ".credentials.json"
     wsl_claude.parent.mkdir(parents=True)
     wsl_claude.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": 1000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": _OLDER_FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     os.utime(wsl_claude, (1_000_000, 1_000_000))
@@ -82,8 +88,8 @@ def test_sync_all_credentials_mirrors_newest_between_windows_and_wsl(tmp_path: P
 
     rd_claude = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
     assert rd_claude.is_file()
-    assert json.loads(rd_claude.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == 2000
-    assert json.loads(wsl_claude.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == 2000
+    assert json.loads(rd_claude.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _FUTURE_EXPIRY_MS
+    assert json.loads(wsl_claude.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _FUTURE_EXPIRY_MS
     _assert_owner_only(rd_claude)
     _assert_owner_only(wsl_claude)
 
@@ -107,14 +113,14 @@ def test_claude_prefers_newer_refresh_token_over_higher_expires_at(tmp_path: Pat
     hub = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
     hub.parent.mkdir(parents=True)
     hub.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": 9000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
 
     win_claude = win_home / ".claude" / ".credentials.json"
     win_claude.parent.mkdir(parents=True)
     win_claude.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": 1000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": _OLDER_FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     # Windows file is newer even though expiresAt is lower — hub must follow the refresh source.
@@ -133,7 +139,7 @@ def _zeroed_newer_copy_over_valid_hub(tmp_path: Path) -> tuple[Path, Path, Path]
     hub = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
     hub.parent.mkdir(parents=True)
     hub.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-valid", "accessToken": "a-valid", "expiresAt": 9000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-valid", "accessToken": "a-valid", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     win_claude = win_home / ".claude" / ".credentials.json"
@@ -154,7 +160,7 @@ def test_claude_sync_never_mirrors_expires_at_zero_over_valid_seat(tmp_path: Pat
     synced = sync_mod.sync_all_credentials(wsl_home=wsl_home, win_homes=[win_home])
 
     assert str(hub) not in synced["claude"]
-    assert json.loads(hub.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == 9000
+    assert json.loads(hub.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _FUTURE_EXPIRY_MS
 
 
 @pytest.mark.unit
@@ -176,14 +182,14 @@ def test_sync_skips_unreadable_source_without_crashing(tmp_path: Path, caplog: p
     good = wsl_home / ".claude" / ".credentials.json"
     good.parent.mkdir(parents=True)
     good.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-ok", "accessToken": "a-ok", "expiresAt": 2000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-ok", "accessToken": "a-ok", "expiresAt": _OLDER_FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
 
     blocked = win_home / ".claude" / ".credentials.json"
     blocked.parent.mkdir(parents=True)
     blocked.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-blocked", "accessToken": "a-blocked", "expiresAt": 9999}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-blocked", "accessToken": "a-blocked", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     blocked.chmod(0o000)
@@ -210,13 +216,13 @@ def test_audit_flags_stale_claude_mirror(tmp_path: Path) -> None:
     win_claude = win_home / ".claude" / ".credentials.json"
     win_claude.parent.mkdir(parents=True)
     win_claude.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": 2000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-new", "accessToken": "a-new", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     wsl_claude = wsl_home / ".claude" / ".credentials.json"
     wsl_claude.parent.mkdir(parents=True)
     wsl_claude.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": 1000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-old", "accessToken": "a-old", "expiresAt": _OLDER_FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     os.utime(wsl_claude, (1_000_000, 1_000_000))
@@ -240,7 +246,7 @@ def test_audit_ignores_subsecond_mtime_truncation_on_identical_copy(tmp_path: Pa
     wsl_home.mkdir()
     win_home.mkdir()
 
-    content = json.dumps({"claudeAiOauth": {"refreshToken": "r-same", "accessToken": "a-same", "expiresAt": 2000}})
+    content = json.dumps({"claudeAiOauth": {"refreshToken": "r-same", "accessToken": "a-same", "expiresAt": _FUTURE_EXPIRY_MS}})
     win_claude = win_home / ".claude" / ".credentials.json"
     win_claude.parent.mkdir(parents=True)
     win_claude.write_text(content, encoding="utf-8")
@@ -266,7 +272,7 @@ def test_audit_ok_after_sync(tmp_path: Path) -> None:
     cred = wsl_home / ".claude" / ".credentials.json"
     cred.parent.mkdir(parents=True)
     cred.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-only", "accessToken": "a-only", "expiresAt": 3000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-only", "accessToken": "a-only", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     sync_mod.sync_all_credentials(wsl_home=wsl_home, win_homes=[])
@@ -281,7 +287,7 @@ def test_sync_result_json_lists_paths_only(tmp_path: Path) -> None:
     cred = wsl_home / ".claude" / ".credentials.json"
     cred.parent.mkdir(parents=True)
     cred.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-out", "accessToken": "acc", "expiresAt": 3000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-out", "accessToken": "acc", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     synced = sync_mod.sync_all_credentials(wsl_home=wsl_home, win_homes=[])
@@ -300,7 +306,7 @@ def test_claude_mirror_write_logs_audit_line_with_caller_and_expiry_flag(
     cred = wsl_home / ".claude" / ".credentials.json"
     cred.parent.mkdir(parents=True)
     cred.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-secret", "accessToken": "a-secret", "expiresAt": 3000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-secret", "accessToken": "a-secret", "expiresAt": _FUTURE_EXPIRY_MS}}),
         encoding="utf-8",
     )
     with caplog.at_level("INFO"):
@@ -333,3 +339,73 @@ def test_cli_reports_structured_error_and_exits_nonzero_on_sync_failure(
     assert payload["ok"] is False
     assert payload["error"].startswith("RuntimeError:")
     assert "Traceback" not in out
+
+
+@pytest.mark.unit
+def test_claude_sync_refuses_expired_source_and_writes_nothing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """2026-12-24 OGLaptop incident: every stored copy carried an expiry that had already
+    passed, and the sync happily copied one over the others, hiding a dead login behind a
+    fresh-looking file. An expired copy must never be a source and must never be written."""
+    wsl_home = tmp_path / "wsl_home"
+    win_home = tmp_path / "win_home"
+    wsl_home.mkdir()
+    win_home.mkdir()
+
+    cleared = wsl_home / ".claude" / ".credentials.json"
+    cleared.parent.mkdir(parents=True)
+    cleared.write_text(
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-cleared", "accessToken": "a-cleared", "expiresAt": 0}}),
+        encoding="utf-8",
+    )
+    expired = win_home / ".claude" / ".credentials.json"
+    expired.parent.mkdir(parents=True)
+    expired.write_text(
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-expired", "accessToken": "a-expired", "expiresAt": _EXPIRED_EXPIRY_MS}}),
+        encoding="utf-8",
+    )
+    os.utime(cleared, (1_000_000, 1_000_000))
+    os.utime(expired, (2_000_000, 2_000_000))
+
+    with caplog.at_level("WARNING"):
+        synced = sync_mod.sync_all_credentials(wsl_home=wsl_home, win_homes=[win_home])
+
+    hub = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
+    assert synced["claude"] == []
+    assert not hub.exists(), "an expired credential must not be mirrored into a fresh-looking copy"
+    assert json.loads(expired.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _EXPIRED_EXPIRY_MS
+    assert json.loads(cleared.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == 0
+    assert any("expired" in rec.message.lower() for rec in caplog.records)
+    assert "r-expired" not in caplog.text and "r-cleared" not in caplog.text
+
+
+@pytest.mark.unit
+def test_claude_sync_keeps_valid_seat_when_other_copies_are_expired(tmp_path: Path) -> None:
+    """A newer but expired copy must not overwrite a copy whose expiry is still in the future;
+    the live copy is the source and the expired mirror gets repaired from it."""
+    wsl_home = tmp_path / "wsl_home"
+    win_home = tmp_path / "win_home"
+    wsl_home.mkdir()
+    win_home.mkdir()
+
+    seat = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
+    seat.parent.mkdir(parents=True)
+    seat.write_text(
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-seat", "accessToken": "a-seat", "expiresAt": _FUTURE_EXPIRY_MS}}),
+        encoding="utf-8",
+    )
+    newer_expired = win_home / ".claude" / ".credentials.json"
+    newer_expired.parent.mkdir(parents=True)
+    newer_expired.write_text(
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-stale", "accessToken": "a-stale", "expiresAt": _EXPIRED_EXPIRY_MS}}),
+        encoding="utf-8",
+    )
+    os.utime(seat, (1_000_000, 1_000_000))
+    os.utime(newer_expired, (2_000_000, 2_000_000))
+
+    synced = sync_mod.sync_all_credentials(wsl_home=wsl_home, win_homes=[win_home])
+
+    assert json.loads(seat.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _FUTURE_EXPIRY_MS
+    assert json.loads(newer_expired.read_text(encoding="utf-8"))["claudeAiOauth"]["expiresAt"] == _FUTURE_EXPIRY_MS
+    assert str(seat) not in synced["claude"], "the live seat is the source and must not be rewritten"

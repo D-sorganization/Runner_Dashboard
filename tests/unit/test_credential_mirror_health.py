@@ -46,7 +46,7 @@ def test_probe_includes_mirror_audit_in_provider_auth(tmp_path: Path, monkeypatc
     cred = wsl_home / ".claude" / ".credentials.json"
     cred.parent.mkdir(parents=True)
     cred.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-x", "accessToken": "a-x", "expiresAt": 4000}}),
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-x", "accessToken": "a-x", "expiresAt": 4_102_444_800_000}}),
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(wsl_home))
