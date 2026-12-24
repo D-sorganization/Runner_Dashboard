@@ -110,14 +110,18 @@ def _job_sample(
     }
 
 
-async def _queued_jobs_for_run(run: dict[str, Any]) -> list[dict[str, Any]]:
+async def _queued_jobs_for_run(run: dict[str, Any]) -> tuple[list[dict[str, Any]], str | None]:
+    """Return the run's queued jobs, plus a finding when its job list was cut at one page."""
     repo = _repo_name(run)
     run_id = run.get("id")
     if not repo or run_id is None:
-        return []
+        return [], None
     data = await gh_api_admin(f"/repos/{ORG}/{repo}/actions/runs/{run_id}/jobs?per_page=100")
     jobs = data.get("jobs", []) if isinstance(data, dict) else []
-    return [job for job in jobs if isinstance(job, dict) and job.get("status") == "queued"]
+    total = data.get("total_count") if isinstance(data, dict) else None
+    truncated = isinstance(total, int) and total > len(jobs)
+    finding = f"{repo}#{run_id}: only {len(jobs)} of {total} jobs were sampled" if truncated else None
+    return [job for job in jobs if isinstance(job, dict) and job.get("status") == "queued"], finding
 
 
 async def _fetch_runner_groups_payload() -> tuple[dict[str, Any], list[str]]:
@@ -157,8 +161,26 @@ async def _sample_queued_jobs(runs: list[dict[str, Any]]) -> tuple[list[dict[str
                 )
                 jobs.append({**placeholder, "job_detail_unavailable": True})
             continue
-        jobs.extend(_job_sample(run=run, job=job) for job in result)
+        queued_jobs, finding = result
+        if finding:
+            errors.append(finding)
+        jobs.extend(_job_sample(run=run, job=job) for job in queued_jobs)
     return jobs[:_MAX_JOBS_TO_RETURN], errors
+
+
+def _queue_snapshot(queue_data: dict[str, Any], *, sample_truncated: bool) -> dict[str, Any]:
+    """Provenance of the queue data, since ``_queue_impl()`` absorbs its own failures (#3995).
+
+    ``complete`` is separate from ``data_source``: a cached partial result is
+    served with ``data_source: "cache"``.
+    """
+    stats = queue_data.get("stats")
+    return {
+        "data_source": queue_data.get("data_source"),
+        "complete": isinstance(stats, dict) and stats.get("complete") is True,
+        "generated_at": queue_data.get("generated_at"),
+        "sample_truncated": sample_truncated,
+    }
 
 
 def _label_breakdown(jobs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
@@ -312,11 +334,11 @@ async def diagnose_queue() -> dict[str, Any]:
     classification_findings = list(runner_group_findings)
     # Join completeness (#5272): partial job-detail failures or a truncated
     # sample mean absence-based reasons are not evidenced for this join.
-    snapshot_complete = (
-        not job_errors
-        and len([run for run in active_runs if isinstance(run, dict)]) <= _MAX_RUNS_TO_SAMPLE
-        and len(sampled_jobs) < _MAX_JOBS_TO_RETURN
+    sample_truncated = (
+        len([run for run in active_runs if isinstance(run, dict)]) > _MAX_RUNS_TO_SAMPLE
+        or len(sampled_jobs) >= _MAX_JOBS_TO_RETURN
     )
+    snapshot_complete = not job_errors and not sample_truncated
     wait_reason_classification = build_wait_reason_classification(
         sampled_jobs=sampled_jobs,
         runners=[runner for runner in runners if isinstance(runner, dict)],
@@ -387,6 +409,7 @@ async def diagnose_queue() -> dict[str, Any]:
         },
         "wait_reason_classification": wait_reason_classification,
         "workflow_label_policy": workflow_label_policy,
+        "queue_snapshot": _queue_snapshot(queue_data, sample_truncated=sample_truncated),
         "generated_at": datetime.now(UTC).isoformat(),
     }
     cache_set(_DIAGNOSE_CACHE_KEY, result)

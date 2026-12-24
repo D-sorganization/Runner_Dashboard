@@ -165,7 +165,7 @@ reconfiguration happens here):**
    `ci-self-hosted-heavy-public` environment (repository settings →
    Environments) if an extra approval gate is wanted before a heavy job runs.
 3. Verify with the offline provisioning audit. Save two unedited
-   `GET /api/queue/diagnose` responses taken during a heavy backlog, one
+   `GET /api/queue/diagnose` responses taken while heavy jobs are queued, one
    before and one after provisioning. Record the group settings (name,
    visibility, allows_public_repositories, environment, and
    selected_repositories) and the repo visibility map. Then run
@@ -177,9 +177,14 @@ reconfiguration happens here):**
    the response: online runners from `workflow_label_policy`, label
    mismatches from the `pick_runner_misconfig` entries requesting this
    label, and serving pools from the online label plus any
-   `runner_group_name` on sampled heavy jobs. A response with `errors` set
-   is refused; record it again. The endpoint samples at most 20 runs and 50
-   jobs, so mismatch counts are lower bounds.
+   `runner_group_name` on sampled heavy jobs. A response is refused with
+   exit 2, and must be recorded again, when `errors` is set or when
+   `queue_snapshot` shows that the queue data was unavailable, stale, partial
+   or only partly sampled. Record both responses while the queue holds
+   at most 20 active runs and fewer than 50 queued jobs, because the endpoint
+   samples no further. The before response must contain at least one queued job
+   requesting this label, and the after response must be recorded later.
+   There is no override.
 
 Until that owner step runs, `d-sorg-fleet-public-heavy` behaves like any
 other as-yet-unregistered label: matching jobs queue and time out rather

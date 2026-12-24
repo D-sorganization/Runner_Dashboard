@@ -12,15 +12,19 @@ import asyncio
 import json
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
+
+import pytest
 
 _BACKEND = Path(__file__).resolve().parents[1] / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
-from routers import queue_diagnostics  # noqa: E402
+from routers import queue, queue_diagnostics  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "scripts" / "public_heavy_provisioning_audit.py"
@@ -58,26 +62,64 @@ def _group_payload(**overrides: Any) -> dict[str, Any]:
     return base
 
 
-def _diagnose_payload(*, online: Any = 2, starved_jobs: int = 0, **overrides: Any) -> dict[str, Any]:
-    """A real ``diagnose_queue()`` response for a pool with that inventory, after a JSON round trip."""
+def _diagnose_payload(
+    *,
+    online: Any = 2,
+    starved_jobs: int = 0,
+    queued_runs: int = 1,
+    jobs_total_count: int | None = None,
+    listing_fails: bool = False,
+    failing_repo: str | None = None,
+    queue_cache: dict[str, Any] | None = None,
+    at: datetime | None = None,
+    **overrides: Any,
+) -> dict[str, Any]:
+    """A ``diagnose_queue()`` response at ``at``, after a JSON round trip.
+
+    Only the GitHub calls, the cache and the clock are faked: the real
+    ``_queue_impl()`` runs, including the failures it absorbs.
+    """
     fleet_runner = {"id": 1, "name": "fleet", "status": "online", "busy": False, "labels": [{"name": "d-sorg-fleet"}]}
     heavy_runner = {**fleet_runner, "name": "heavy", "labels": [{"name": POOL}]}
     runners = [fleet_runner, *[{**heavy_runner, "id": 2 + n} for n in range(online)]]
-    run = {"id": 7, "name": "Frontend Tests", "status": "queued", "repository": {"name": "Runner_Dashboard"}}
     job = {"name": "Playwright e2e", "status": "queued", "labels": [POOL], "runner_group_name": None}
+    clock = SimpleNamespace(now=lambda _tz: at or datetime.now(UTC))
+    cache = queue_cache if queue_cache is not None else {}
 
-    async def _gh(path: str) -> dict[str, Any]:
-        return {"jobs": [job] * starved_jobs} if path.startswith("/repos/") else {"runner_groups": []}
+    async def _gh(path: str) -> Any:
+        if path.startswith("/orgs/") and "/repos?" in path:
+            if listing_fails:
+                raise RuntimeError("GitHub 502")
+            return [{"name": "Runner_Dashboard"}, {"name": "Tools"}]
+        if "/jobs?" in path:
+            jobs = [job] * starved_jobs if "/runs/0/" in path else []
+            return {"jobs": jobs, "total_count": len(jobs) if jobs_total_count is None else jobs_total_count}
+        if "/actions/runs?" in path:
+            if failing_repo is not None and f"/{failing_repo}/" in path:
+                raise RuntimeError("GitHub 502")
+            has_runs = "/Runner_Dashboard/" in path and "status=queued" in path
+            return {"workflow_runs": [{"id": n, "status": "queued"} for n in range(queued_runs if has_runs else 0)]}
+        return {"runner_groups": []}
 
     with (
+        patch.object(queue, "_gh_api", _gh),
+        patch.object(queue, "cache_get", lambda key, _ttl: cache.get(key)),
+        patch.object(queue, "cache_set", cache.__setitem__),
+        patch.object(queue, "datetime", clock),
+        patch.object(queue_diagnostics, "datetime", clock),
         patch.object(queue_diagnostics, "cache_get", return_value=None),
         patch.object(queue_diagnostics, "cache_set"),
-        patch.object(queue_diagnostics, "_queue_impl", AsyncMock(return_value={"queued": [run], "in_progress": []})),
         patch.object(queue_diagnostics, "fetch_org_runners", AsyncMock(return_value={"runners": runners})),
         patch.object(queue_diagnostics, "gh_api_admin", _gh),
     ):
         response = asyncio.run(queue_diagnostics.diagnose_queue())
     return {**json.loads(json.dumps(response)), **overrides}
+
+
+def _starved_before(**kwargs: Any) -> dict[str, Any]:
+    """The pre-provisioning snapshot: 12 starved heavy jobs, recorded a minute ago."""
+    kwargs.setdefault("at", datetime.now(UTC) - timedelta(minutes=1))
+    return _diagnose_payload(online=0, starved_jobs=12, **kwargs)
 
 
 def _inputs(
@@ -91,7 +133,7 @@ def _inputs(
     files = [
         ("group.json", group if group is not None else _group_payload()),
         ("visibility.json", visibility if visibility is not None else {REPO: False}),
-        ("before.json", before if before is not None else _diagnose_payload(online=0, starved_jobs=12)),
+        ("before.json", before if before is not None else _starved_before()),
         ("after.json", after if after is not None else _diagnose_payload()),
     ]
     flags: list[str] = []
@@ -184,10 +226,8 @@ def test_missing_input_file_is_reported(tmp_path: Path) -> None:
 
 def test_snapshot_age_is_derived_from_generated_at(tmp_path: Path) -> None:
     """The CLI computes snapshot age from generated_at against --now."""
-    before = _diagnose_payload(online=0, starved_jobs=12)
-    before["generated_at"] = "2026-12-23T18:00:00+00:00"
-    after = _diagnose_payload()
-    after["generated_at"] = "2026-12-23T18:04:30+00:00"
+    before = _starved_before(at=datetime(2026, 12, 23, 18, 0, tzinfo=UTC))
+    after = _diagnose_payload(at=datetime(2026, 12, 23, 18, 4, 30, tzinfo=UTC))
     result = _run(
         *_inputs(tmp_path, before=before, after=after),
         "--now",
@@ -201,9 +241,8 @@ def test_snapshot_age_is_derived_from_generated_at(tmp_path: Path) -> None:
 
 
 def test_generated_at_older_than_budget_flags_stale(tmp_path: Path) -> None:
-    after = _diagnose_payload()
-    after["generated_at"] = "2026-12-23T17:00:00+00:00"
-    before = _diagnose_payload(online=0, starved_jobs=12, generated_at="2026-12-23T18:04:00+00:00")
+    before = _starved_before(at=datetime(2026, 12, 23, 16, 59, tzinfo=UTC))
+    after = _diagnose_payload(at=datetime(2026, 12, 23, 17, 0, tzinfo=UTC))
     result = _run(
         *_inputs(tmp_path, before=before, after=after),
         "--now",
@@ -218,10 +257,87 @@ def test_generated_at_older_than_budget_flags_stale(tmp_path: Path) -> None:
 def test_generated_at_in_the_future_is_refused(tmp_path: Path) -> None:
     after = _diagnose_payload()
     after["generated_at"] = "2026-12-23T19:00:00+00:00"
-    before = _diagnose_payload(generated_at="2026-12-23T18:04:00+00:00")
+    before = _starved_before(at=datetime(2026, 12, 23, 18, 4, tzinfo=UTC))
     result = _run(*_inputs(tmp_path, before=before, after=after), "--now", "2026-12-23T18:05:00+00:00")
     assert result.returncode == 2
     assert "INVALID_TIMESTAMP" in result.stderr
+
+
+def _assert_refused(result: subprocess.CompletedProcess[str], code: str) -> None:
+    assert result.returncode == 2, result.stdout
+    assert "PASS" not in result.stdout
+    assert code in result.stderr
+
+
+@pytest.mark.parametrize("snapshot", ["before", "after"])
+def test_queue_source_down_is_refused(tmp_path: Path, snapshot: str) -> None:
+    """An unreachable queue reads as empty; that is not an observed mismatch count (#3995)."""
+    at = datetime.now(UTC) - timedelta(minutes=1) if snapshot == "before" else None
+    down = _diagnose_payload(listing_fails=True, at=at)
+    assert down["jobs_sampled"] == 0
+    result = _run(*_inputs(tmp_path, **{snapshot: down}))
+    _assert_refused(result, "INCOMPLETE_SNAPSHOT")
+    assert "unavailable" in result.stderr
+
+
+def test_stale_queue_cache_is_refused(tmp_path: Path) -> None:
+    """The fallback cache may be up to a year old while ``generated_at`` is current."""
+    cache: dict[str, Any] = {}
+    _diagnose_payload(queue_cache=cache, at=datetime.now(UTC) - timedelta(hours=1))
+    del cache["queue"]
+    after = _diagnose_payload(queue_cache=cache, listing_fails=True)
+    result = _run(*_inputs(tmp_path, after=after))
+    _assert_refused(result, "INCOMPLETE_SNAPSHOT")
+    assert "stale" in result.stderr
+
+
+def test_partial_repository_listing_is_refused(tmp_path: Path) -> None:
+    result = _run(*_inputs(tmp_path, after=_diagnose_payload(failing_repo="Tools")))
+    _assert_refused(result, "INCOMPLETE_SNAPSHOT")
+    assert "partial" in result.stderr
+
+
+def test_partial_queue_served_from_cache_is_refused(tmp_path: Path) -> None:
+    """``_queue_impl()`` relabels a cached partial result as ``cache``; it is still partial."""
+    cache: dict[str, Any] = {}
+    _diagnose_payload(queue_cache=cache, failing_repo="Tools")
+    result = _run(*_inputs(tmp_path, after=_diagnose_payload(queue_cache=cache)))
+    _assert_refused(result, "INCOMPLETE_SNAPSHOT")
+
+
+def test_complete_queue_served_from_cache_still_passes(tmp_path: Path) -> None:
+    cache: dict[str, Any] = {}
+    _diagnose_payload(queue_cache=cache)
+    result = _run(*_inputs(tmp_path, after=_diagnose_payload(queue_cache=cache)))
+    assert result.returncode == 0, result.stderr
+
+
+def test_same_snapshot_as_before_and_after_is_refused(tmp_path: Path) -> None:
+    snapshot = _diagnose_payload(starved_jobs=1)
+    _assert_refused(_run(*_inputs(tmp_path, before=snapshot, after=snapshot)), "SNAPSHOT_ORDER")
+
+
+def test_after_snapshot_recorded_first_is_refused(tmp_path: Path) -> None:
+    after = _diagnose_payload(at=datetime.now(UTC) - timedelta(minutes=2))
+    _assert_refused(_run(*_inputs(tmp_path, after=after)), "SNAPSHOT_ORDER")
+
+
+@pytest.mark.parametrize(
+    "sample",
+    [{"queued_runs": 45}, {"online": 1, "starved_jobs": 60}, {"jobs_total_count": 130}],
+    ids=["runs", "jobs", "job-page"],
+)
+def test_truncated_sample_is_refused(tmp_path: Path, sample: dict[str, int]) -> None:
+    """Jobs outside the sample were never checked, so the mismatch count is only a lower bound."""
+    result = _run(*_inputs(tmp_path, after=_diagnose_payload(**sample)))
+    _assert_refused(result, "INCOMPLETE_SNAPSHOT")
+    assert "sampled" in result.stderr
+
+
+def test_before_without_a_heavy_job_is_refused(tmp_path: Path) -> None:
+    """With no heavy job observed there is no mismatch whose drop could be shown."""
+    before = _diagnose_payload(online=0, at=datetime.now(UTC) - timedelta(minutes=1))
+    _assert_refused(_run(*_inputs(tmp_path, before=before)), "NO_HEAVY_JOBS_OBSERVED")
 
 
 def test_runner_labels_doc_documents_the_cli() -> None:

@@ -45,10 +45,13 @@ DIAGNOSE_FIELDS: Final[frozenset[str]] = frozenset(
         "errors",
         "wait_reason_classification",
         "workflow_label_policy",
+        "queue_snapshot",
         "generated_at",
     }
 )
 DIAGNOSE_ERROR_FIELDS: Final[tuple[str, ...]] = ("runner_inventory", "job_details", "provisioning")
+# "cache" is at most 60 s old; "stale", "partial" and "unavailable" are never evidence.
+COMPLETE_QUEUE_SOURCES: Final[tuple[str, ...]] = ("live", "cache")
 
 
 def _reject_constant(constant: str) -> float:
@@ -127,14 +130,32 @@ def parse_timestamp(value: Any, label: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _recorded_at(data: dict[str, Any], label: str) -> tuple[datetime, datetime]:
+    """When the response was built, and when the queue data inside it was."""
+    queue = _object(data, "queue_snapshot", label)
+    return (
+        parse_timestamp(data.get("generated_at"), f"{label}.generated_at"),
+        parse_timestamp(queue.get("generated_at"), f"{label}.queue_snapshot.generated_at"),
+    )
+
+
 def _snapshot_age_sec(data: dict[str, Any], label: str, now: datetime) -> float:
-    age = (now - parse_timestamp(data.get("generated_at"), f"{label}.generated_at")).total_seconds()
-    if age < 0.0:
+    recorded = _recorded_at(data, label)
+    if max(recorded) > now:
         raise PublicHeavyAuditError(
             "INVALID_TIMESTAMP",
-            f"{label}.generated_at is in the future relative to --now: {data['generated_at']!r}",
+            f"{label}.generated_at is in the future relative to --now: {max(recorded).isoformat()!r}",
         )
-    return age
+    return (now - min(recorded)).total_seconds()
+
+
+def _require_ordered(before: dict[str, Any], after: dict[str, Any]) -> None:
+    """Refuse one snapshot used twice, or a pair recorded in the wrong order."""
+    pairs = zip(_recorded_at(before, "diagnose-before"), _recorded_at(after, "diagnose-after"), strict=True)
+    if any(later <= earlier for earlier, later in pairs):
+        raise PublicHeavyAuditError(
+            "SNAPSHOT_ORDER", "diagnose-after must be a new snapshot recorded later than diagnose-before"
+        )
 
 
 def _require_complete(data: dict[str, Any], label: str) -> None:
@@ -147,10 +168,32 @@ def _require_complete(data: dict[str, Any], label: str) -> None:
             raise PublicHeavyAuditError(
                 "INCOMPLETE_SNAPSHOT", f"{label}.errors.{field} is set; record a new snapshot: {errors[field]!r}"
             )
+    queue = _object(data, "queue_snapshot", label)
+    source = queue.get("data_source")
+    if source not in COMPLETE_QUEUE_SOURCES or queue.get("complete") is not True:
+        raise PublicHeavyAuditError(
+            "INCOMPLETE_SNAPSHOT",
+            f"{label} queue data is not complete (data_source={source!r}, complete={queue.get('complete')!r}); "
+            "record a new snapshot",
+        )
+    if queue.get("sample_truncated") is not False:
+        raise PublicHeavyAuditError(
+            "INCOMPLETE_SNAPSHOT",
+            f"{label} sampled only part of the queue, so its mismatch count is a lower bound; record a new snapshot",
+        )
 
 
 def _heavy_jobs(data: dict[str, Any], key: str, label: str, pool: str) -> list[dict[str, Any]]:
     return [job for job in _objects(data, key, label) if pool in _str_tuple(job, "labels", f"{label}.{key}[]")]
+
+
+def _require_heavy_backlog(before: dict[str, Any]) -> None:
+    """Refuse a "before" with no heavy job: there is no mismatch whose drop could be shown."""
+    pool = before["workflow_label_policy"]["group_label"]
+    if not _heavy_jobs(before, "sampled_jobs", "diagnose-before", pool):
+        raise PublicHeavyAuditError(
+            "NO_HEAVY_JOBS_OBSERVED", f"diagnose-before sampled no queued job requesting {pool!r}"
+        )
 
 
 def _build_diagnose(data: dict[str, Any], label: str, now: datetime) -> DiagnoseSnapshot:
@@ -204,8 +247,12 @@ def audit_recorded_evidence(
     manifest = load_public_heavy_manifest(manifest_path)
     group = _build_group(_load_json_object(group_path, "runner-group"))
     visibility = _load_json_object(visibility_path, "repo-visibility")
-    before = _build_diagnose(_load_json_object(before_path, "diagnose-before"), "diagnose-before", now)
-    after = _build_diagnose(_load_json_object(after_path, "diagnose-after"), "diagnose-after", now)
+    before_data = _load_json_object(before_path, "diagnose-before")
+    after_data = _load_json_object(after_path, "diagnose-after")
+    before = _build_diagnose(before_data, "diagnose-before", now)
+    after = _build_diagnose(after_data, "diagnose-after", now)
+    _require_ordered(before_data, after_data)
+    _require_heavy_backlog(before_data)
     return audit_public_heavy_readiness(
         manifest=manifest,
         runner_group=group,

@@ -18,7 +18,7 @@ REPO = "D-sorganization/Runner_Dashboard"
 NOW = datetime(2026, 12, 23, 18, 5, tzinfo=UTC)
 
 
-def _diagnose(*, online: int, starved_jobs: int) -> dict[str, Any]:
+def _diagnose(*, online: int, starved_jobs: int, generated_at: str) -> dict[str, Any]:
     """The fields of a recorded ``GET /api/queue/diagnose`` response the loader reads."""
     jobs = [{"repo": "Runner_Dashboard", "run_id": n, "job": "e2e", "labels": [POOL]} for n in range(starved_jobs)]
     return {
@@ -30,7 +30,13 @@ def _diagnose(*, online: int, starved_jobs: int) -> dict[str, Any]:
             "online_runners_with_label": online,
             "provisioning_verdict": "provisioned",
         },
-        "generated_at": "2026-12-23T18:04:00+00:00",
+        "queue_snapshot": {
+            "data_source": "live",
+            "complete": True,
+            "generated_at": generated_at,
+            "sample_truncated": False,
+        },
+        "generated_at": generated_at,
     }
 
 
@@ -44,8 +50,8 @@ def _evidence() -> dict[str, dict[str, Any]]:
             "selected_repositories": [REPO],
         },
         "visibility": {REPO: False},
-        "before": _diagnose(online=0, starved_jobs=12),
-        "after": _diagnose(online=2, starved_jobs=0),
+        "before": _diagnose(online=0, starved_jobs=12, generated_at="2026-12-23T18:03:00+00:00"),
+        "after": _diagnose(online=2, starved_jobs=0, generated_at="2026-12-23T18:04:00+00:00"),
     }
 
 
@@ -84,6 +90,7 @@ def test_recorded_evidence_recomputes_a_passing_report(tmp_path: Path) -> None:
         ("after", "sampled_jobs", [{"labels": [1]}], "INVALID_INPUT"),
         ("after", "sampled_jobs", [{"labels": [POOL], "runner_group_name": 7}], "INVALID_INPUT"),
         ("after", "errors", {}, "INVALID_INPUT"),
+        ("after", "queue_snapshot", None, "INVALID_INPUT"),
         ("after", "generated_at", "2026-12-23T18:04:00", "INVALID_TIMESTAMP"),
         ("after", "generated_at", "2026-12-23T19:00:00Z", "INVALID_TIMESTAMP"),
     ],
@@ -96,7 +103,9 @@ def test_malformed_evidence_fails_closed(tmp_path: Path, record: str, field: str
     assert caught.value.code == code
 
 
-@pytest.mark.parametrize(("record", "field"), [("group", "environment"), ("after", "pick_runner_misconfig")])
+@pytest.mark.parametrize(
+    ("record", "field"), [("group", "environment"), ("after", "pick_runner_misconfig"), ("after", "queue_snapshot")]
+)
 def test_missing_raw_field_fails_closed(tmp_path: Path, record: str, field: str) -> None:
     evidence = _evidence()
     del evidence[record][field]
@@ -116,6 +125,37 @@ def test_degraded_snapshot_is_refused(tmp_path: Path, field: str, value: Any) ->
     with pytest.raises(PublicHeavyAuditError) as caught:
         _audit(tmp_path, evidence)
     assert caught.value.code == "INCOMPLETE_SNAPSHOT"
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "code"),
+    [
+        ("data_source", "unavailable", "INCOMPLETE_SNAPSHOT"),
+        ("data_source", "stale", "INCOMPLETE_SNAPSHOT"),
+        ("data_source", "partial", "INCOMPLETE_SNAPSHOT"),
+        ("data_source", None, "INCOMPLETE_SNAPSHOT"),
+        ("data_source", ["live"], "INCOMPLETE_SNAPSHOT"),
+        ("complete", False, "INCOMPLETE_SNAPSHOT"),
+        ("complete", 1, "INCOMPLETE_SNAPSHOT"),
+        ("sample_truncated", True, "INCOMPLETE_SNAPSHOT"),
+        ("sample_truncated", None, "INCOMPLETE_SNAPSHOT"),
+        ("generated_at", None, "INVALID_TIMESTAMP"),
+        ("generated_at", "2026-12-23T18:03:00+00:00", "SNAPSHOT_ORDER"),
+    ],
+)
+def test_unproven_queue_data_is_refused(tmp_path: Path, field: str, value: Any, code: str) -> None:
+    evidence = _evidence()
+    evidence["after"]["queue_snapshot"][field] = value
+    with pytest.raises(PublicHeavyAuditError) as caught:
+        _audit(tmp_path, evidence)
+    assert caught.value.code == code
+
+
+def test_snapshot_age_counts_from_the_queue_data(tmp_path: Path) -> None:
+    """Old queue data in a fresh response is still old."""
+    evidence = _evidence()
+    evidence["before"]["queue_snapshot"]["generated_at"] = "2026-12-23T17:00:00+00:00"
+    assert _audit(tmp_path, evidence).violations == ("STALE_DIAGNOSE_SNAPSHOT",)
 
 
 def test_only_public_heavy_mismatches_are_counted(tmp_path: Path) -> None:
