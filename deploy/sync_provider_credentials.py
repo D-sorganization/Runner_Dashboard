@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -159,10 +160,16 @@ def _claude_score(path: Path) -> tuple[bool, bool, float, float, str] | None:
         return None
     refresh = str(oauth.get("refreshToken") or "")
     refresh_fp = hashlib.sha256(refresh.encode("utf-8")).hexdigest()[:16] if refresh else ""
-    try:
-        expires_at = float(oauth.get("expiresAt") or 0.0)
-    except (TypeError, ValueError):
+    raw_expires_at = oauth.get("expiresAt")
+    if isinstance(raw_expires_at, bool):
         expires_at = 0.0
+    else:
+        try:
+            expires_at = float(raw_expires_at or 0.0)
+        except (TypeError, ValueError):
+            expires_at = 0.0
+        if not math.isfinite(expires_at):
+            expires_at = 0.0
     # A zeroed/missing expiresAt must never outrank a real expiry (#3971); among copies
     # with a real expiry, prefer the newest file (refresh rotation) over stale expiresAt.
     has_expiry = expires_at > 0
