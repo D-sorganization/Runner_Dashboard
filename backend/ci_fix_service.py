@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from functools import partial
 from typing import Any, Literal
 
 import gh_client
@@ -34,6 +35,7 @@ from ci_fix_dispatch import (
     truncate_log_tail,
 )
 from ci_fix_events import ACCEPTED_RUN_CONCLUSIONS, FAILED_CONCLUSIONS, CIFixEvent
+from ci_fix_shadow_buckets import submit_shadow_sample
 from ci_fix_sweep import count_stale_red_prs_without_fix_attempts, select_sweep_candidates
 from dashboard_config import ORG
 from fastapi import HTTPException
@@ -309,6 +311,17 @@ async def _route_and_launch(
     failing_tests = req.failing_tests if req.failing_tests is not None else extract_failing_test_names(log_tail)
     workflow_name = req.workflow_name or (MERGE_QUEUE_WORKFLOW if is_conflict else "")
     signature = failure_signature(workflow_name, failing_tests, failure_type)
+    # #5304: shadow only; submitted once a launch succeeded and never read by this dispatch.
+    shadow_sample = partial(
+        submit_shadow_sample,
+        repo=req.repo,
+        pr_number=req.pr_number,
+        head_sha=req.head_sha,
+        run_id=req.run_id,
+        workflow_name=workflow_name,
+        live_failure_type=failure_type,
+        log_text=log_tail,
+    )
     attempt_store = global_ci_fix_attempt_store()
     cap = attempt_store.reserve_attempt(req.repo, req.pr_number, req.head_sha)
     if not cap.allowed:
@@ -338,7 +351,7 @@ async def _route_and_launch(
         prompt = f"{_pr_head_note(req.branch)}\n{prompt}"
 
         if route.provider == "cursor_cloud":
-            return await _dispatch_cursor_cloud_handoff(
+            handed_off = await _dispatch_cursor_cloud_handoff(
                 req,
                 caller,
                 session_id,
@@ -349,6 +362,8 @@ async def _route_and_launch(
                 signature=signature,
                 failing_tests=failing_tests,
             )
+            shadow_sample()
+            return handed_off
 
         if route.tier == "infra":
             # #2766 item 4: an infra failure is an ops escalation, not a code fix; it goes to the
@@ -387,6 +402,7 @@ async def _route_and_launch(
                 head_ref=req.branch,
             )
         launched = await launcher(cmd, caller)
+        shadow_sample()
         run = launched.get("run") or {}
         staff_run_id = str(run.get("id") or "")
         launched_provider = str(run.get("provider") or route.provider)
