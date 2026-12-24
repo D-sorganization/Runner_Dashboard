@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
+from functools import partial
 from itertools import permutations
 
 import pytest
@@ -816,3 +818,43 @@ def test_a_contributor_is_matched_by_login_model_or_provider_family() -> None:
         )
         is False
     )
+
+
+def _claude_slice_contributors() -> list:
+    return contributors_from_commits(
+        [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: no trailer"}}]
+    )
+
+
+def test_a_contributors_objection_still_holds_over_an_outside_pass() -> None:
+    """#5336 narrows who may approve; it must never narrow who may object."""
+    veto = IndependentHeadReview(
+        verdict="FIX-NEEDED",
+        head_sha=_HEAD,
+        reviewer_model="claude-opus-5-5",
+        created_at="2026-11-10T07:00:00Z",
+        reviewer_login=_CLAUDE_BOT,
+    )
+    identical_id = replace(veto, reviewer_model="codex")
+    assert unresolved_veto_at_head([identical_id], head_sha=_HEAD, author_model="codex") == identical_id
+    rows = [veto, _contributor_pass(model="gemini-4-neon-high", login=_GEMINI_BOT)]
+    verdict, _detail = latest_independent_verdict_at_head(
+        rows, head_sha=_HEAD, author_model="codex", contributors=_claude_slice_contributors()
+    )
+    assert verdict == "FIX-NEEDED"
+
+
+def test_a_contributors_pass_holds_when_no_author_model_resolves() -> None:
+    """#5336: the unknown-author fallback (#4954) must also refuse a contributor."""
+    contributors = _claude_slice_contributors()
+    own = _contributor_pass(model="claude-opus-5-5", login=_CLAUDE_BOT)
+    outside = _contributor_pass(model="gemini-4-neon-high", login=_GEMINI_BOT)
+    hold = partial(
+        independent_review_hold_reason,
+        head_sha=_HEAD,
+        author_model="",
+        author_login="a-human",
+        contributors=contributors,
+    )
+    assert hold([own])
+    assert hold([outside]) == []

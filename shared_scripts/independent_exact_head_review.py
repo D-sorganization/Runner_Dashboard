@@ -679,7 +679,12 @@ def verdict_is_independent(
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
-def non_author_pass_for_unknown_author(row: IndependentHeadReview, author_login: str) -> bool:
+def non_author_pass_for_unknown_author(
+    row: IndependentHeadReview,
+    author_login: str,
+    *,
+    contributors: Sequence[PullContributor] = (),
+) -> bool:
     """Whether ``row`` is a PASS provably filed by someone other than a modelless author (#4954).
 
     Pre: no author *model* resolved (no ``agent-model`` label, no ``Model:``/``Agent-Id:``
@@ -690,7 +695,10 @@ def non_author_pass_for_unknown_author(row: IndependentHeadReview, author_login:
     commenter cannot forge; the hub relay stays excluded because it republishes other
     reviewers' verdicts, which could be the author's own (#4746). An empty author login
     compares against nothing, so callers without one keep the fail-closed hold.
+    A commit contributor is never a non-author (#5336).
     """
+    if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
+        return False
     if row.verdict != ACCEPT_VERDICT:
         return False
     reviewer = normalize_model_token(row.reviewer_login)
@@ -933,12 +941,25 @@ def withdrawn_reviewer_models(
     return frozenset(retired - standing)
 
 
+def _objection_binds(row: IndependentHeadReview, author_model: str) -> bool:
+    """Whether an objection counts against a head written by ``author_model``.
+
+    Post: independent by model id, or by authenticated provider family. Deliberately
+    wider than :func:`verdict_is_independent`: the contributor rule (#5336) narrows who
+    may approve, and must never silence who may object.
+    """
+    if models_are_independent(author_model, row.reviewer_model):
+        return True
+    reviewer_family = reviewer_login_family(row.reviewer_login)
+    author_family = author_provider_family(author_model)
+    return bool(reviewer_family and author_family and reviewer_family != author_family)
+
+
 def unresolved_veto_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
     head_sha: str,
     author_model: str = "",
-    contributors: Sequence[PullContributor] = (),
 ) -> IndependentHeadReview | None:
     """The standing objection at ``head_sha``, or ``None`` when the head is clear.
 
@@ -957,7 +978,7 @@ def unresolved_veto_at_head(
         if row.verdict in VETO_VERDICTS
         and not _veto_is_retired(row, withdrawals, approvals)
         and head_sha_matches(row.head_sha, head_sha)
-        and (not author_model or verdict_is_independent(row, author_model, contributors=contributors))
+        and (not author_model or _objection_binds(row, author_model))
     ]
     if not vetoes:
         return None
@@ -979,7 +1000,7 @@ def latest_independent_verdict_record_at_head(
     can cite *when* the verdict was recorded (#4831). With no resolvable author
     model, a PASS published by another fleet App login still governs (#4954).
     """
-    veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model, contributors=contributors)
+    veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
         return veto, veto.html_url
     if author_model:
@@ -995,7 +1016,8 @@ def latest_independent_verdict_record_at_head(
         eligible = [
             row
             for row in reviews
-            if head_sha_matches(row.head_sha, head_sha) and non_author_pass_for_unknown_author(row, author_login)
+            if head_sha_matches(row.head_sha, head_sha)
+            and non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
         ]
     if not eligible:
         return None, "no_independent_verdict_at_head"
@@ -1074,7 +1096,7 @@ def _pass_clears_review_abort_barrier(
         return verdict_is_independent(
             row, author_model, contributors=contributors
         ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
-    return non_author_pass_for_unknown_author(row, author_login)
+    return non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
 
 
 def _format_review_abort_reason(head_sha: str, row: IndependentHeadReview) -> str:
@@ -1168,7 +1190,7 @@ def independent_review_hold_reason(
     if barrier:
         return [barrier] + unbound
     if not author_model:
-        veto = unresolved_veto_at_head(reviews, head_sha=head_sha, contributors=contributors)
+        veto = unresolved_veto_at_head(reviews, head_sha=head_sha)
         if veto is not None:
             return [_format_veto_reason(head_sha, veto)]
         row, _detail = latest_independent_verdict_record_at_head(

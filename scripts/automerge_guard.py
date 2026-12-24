@@ -752,7 +752,7 @@ def _stale_pass_head_sha(
                 row, author_model, contributors=contributors
             ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
         else:
-            eligible = non_author_pass_for_unknown_author(row, author_login)
+            eligible = non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
         if eligible:
             candidates.append(row)
     if not candidates:
