@@ -166,6 +166,7 @@ describe.each(['light', 'dark'] as const)('Rams %s theme', (id) => {
     expect(vars).toMatchObject({ '--bg-primary': t.bg, '--bg-card': t.sf,
       '--bg-tertiary': t.plate, '--border': t.rule, '--text-primary': t.ink })
     expect(editorialType.h1.fontSize).toBe('40px')
+    expect(editorialType.drawerTitle).toEqual({ fontSize: '20px', fontWeight: 500, letterSpacing: '-0.01em' })
     expect(editorialType.eyebrow.fontSize).toBe('11px')
     expect(editorialType.hero).toMatchObject({ fontWeight: 300, color: 'var(--ink)' })
     expect(parseFloat(editorialType.hero.fontSize)).toBeGreaterThanOrEqual(30)

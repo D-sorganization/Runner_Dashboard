@@ -1,6 +1,7 @@
 /** Staff inbox "Waiting on you" panel and drawer (SC-C5). */
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { editorialType } from "../../design/type";
 import { Badge } from "../../primitives/Badge";
 import { useDrawerFocus } from "../../hooks/useDrawerFocus";
 import { TimeAgo } from "../../primitives/TimeAgo";
@@ -73,23 +74,28 @@ export function InboxPanel({
     }
   }, []);
 
+  // A pending poll must not suppress a slow response. Only a newer result supersedes it.
+  const nextRequest = React.useRef(0);
+  const lastApplied = React.useRef(0);
   const loadInbox = useCallback(async (signal?: AbortSignal) => {
+    const request = ++nextRequest.current;
+    let result: { data: InboxAggregate } | { error: string };
     try {
-      setError(null);
-      const res = await fetchStaffInbox(signal);
-      setData(res);
+      result = { data: await fetchStaffInbox(signal) };
     } catch (err: unknown) {
-      if (signal?.aborted) return;
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
+      result = { error: (err instanceof Error ? err.message : String(err)) || "Request failed" };
     }
+    if (signal?.aborted || request < lastApplied.current) return;
+    lastApplied.current = request;
+    if ("data" in result) setData(result.data);
+    setError("error" in result ? result.error : null);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
     const ac = new AbortController();
     loadInbox(ac.signal);
-    const timer = setInterval(() => loadInbox(), autoRefreshInterval);
+    const timer = setInterval(() => loadInbox(ac.signal), autoRefreshInterval);
     return () => {
       ac.abort();
       clearInterval(timer);
@@ -214,6 +220,13 @@ export function InboxPanel({
 
   const otherItems = useMemo(() => nonAuthItems.filter((i) => i.source !== "project_decision"), [nonAuthItems]);
 
+  const complete = !error && unavailableSources.length === 0;
+  const failure = error && (
+    <div className="staff-inbox-panel__error" role="alert" data-testid="inbox-error">
+      Inbox {data ? "refresh" : "load"} failed: {error}
+    </div>
+  );
+
   return (
     <aside className={`staff-inbox-panel ${className}`} aria-label="Waiting on you inbox" data-testid="staff-inbox-panel">
       <div className="staff-inbox-bar">
@@ -221,7 +234,7 @@ export function InboxPanel({
           <div className="staff-inbox-bar__title-group">
             <h3 className="staff-inbox-bar__title">Waiting on You</h3>
             {data ? (
-              <Badge tone={data.count > 0 ? "warning" : "success"} size="sm" data-testid="inbox-total-badge">
+              <Badge tone={complete && data.count === 0 ? "success" : "neutral"} size="sm" data-testid="inbox-total-badge">
                 {data.count}
               </Badge>
             ) : null}
@@ -235,7 +248,7 @@ export function InboxPanel({
               {data.counts.project_decisions > 0 ? <span className="staff-inbox-bar__chip">Decisions {data.counts.project_decisions}</span> : null}
               {data.counts.board_proposals > 0 ? <span className="staff-inbox-bar__chip">Proposals {data.counts.board_proposals}</span> : null}
             </div>
-          ) : data ? (
+          ) : data && complete ? (
             <span className="staff-inbox-bar__all-clear">All clear</span>
           ) : null}
         </div>
@@ -283,6 +296,7 @@ export function InboxPanel({
           </button>
         </div>
       </div>
+      {!isDrawerOpen && failure}
       {unavailableSources.length > 0 ? <InboxDegradedBanner unavailableSources={unavailableSources} /> : null}
 
       {isDrawerOpen ? (
@@ -306,7 +320,7 @@ export function InboxPanel({
           >
             <div className="staff-inbox-drawer__header">
               <div className="staff-inbox-drawer__title-group">
-                <h3 className="staff-inbox-drawer__title">Waiting on you</h3>
+                <h3 className="staff-inbox-drawer__title" style={editorialType.drawerTitle}>Waiting on you</h3>
                 {data ? <span className="staff-inbox-drawer__count">{data.count}</span> : null}
               </div>
               <button
@@ -321,7 +335,7 @@ export function InboxPanel({
             </div>
 
             <div className="staff-inbox-drawer__content">
-              {error ? <div className="staff-inbox-panel__error" role="alert" data-testid="inbox-error">Failed: {error}</div> : null}
+              {failure}
 
               {data && data.items.length > 0 ? (
                 <div className="staff-inbox-tabs" role="tablist" aria-label="Inbox filters">
@@ -402,7 +416,9 @@ export function InboxPanel({
                 <p className="staff-muted">Loading inbox items...</p>
               ) : filteredItems.length === 0 ? (
                 <div className="staff-inbox-panel__empty" data-testid="inbox-empty">
-                  <CheckCircleIcon /> All clear! Nothing is waiting on you.
+                  {!complete ? "Inbox results unavailable." : data?.count ? "No items in this filter." : (
+                    <><CheckCircleIcon /> All clear! Nothing is waiting on you.</>
+                  )}
                 </div>
               ) : (
                 <ul className="staff-inbox-panel__list" data-testid="inbox-item-list">

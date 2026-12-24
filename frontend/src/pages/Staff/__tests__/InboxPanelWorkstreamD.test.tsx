@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -130,6 +130,92 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     cleanup();
   });
 
+  const empty = {
+    ...mockDiverseInbox, items: [], count: 0, sources: {},
+    counts: { total: 0, approvals: 0, auth_sign_ins: 0, needs_input: 0,
+      escalations: 0, board_proposals: 0, project_decisions: 0 },
+  };
+
+  it("distinguishes failed loads and refreshes from a verified empty inbox", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox")
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce(empty)
+      .mockRejectedValueOnce(new Error("Disconnected"));
+
+    render(<InboxPanel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+    const refresh = screen.getByTestId("refresh-inbox-btn");
+    fireEvent.click(refresh);
+    expect(await screen.findByText("All clear")).toBeVisible();
+    fireEvent.click(refresh);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disconnected");
+    expect(screen.queryByText(/All clear/)).toBeNull();
+    fireEvent.click(screen.getByTestId("inbox-open-btn"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Disconnected");
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it("keeps showing progress when every response takes longer than a poll interval", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<(data: InboxAggregate) => void> = [];
+      vi.spyOn(staffApi, "fetchStaffInbox").mockImplementation(
+        () => new Promise<InboxAggregate>((resolve) => pending.push(resolve)),
+      );
+      render(<InboxPanel defaultOpen autoRefreshInterval={30_000} />);
+      await act(async () => vi.advanceTimersByTimeAsync(31_000));
+      expect(pending).toHaveLength(2);
+      await act(async () => pending[0](mockDiverseInbox));
+      expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("6");
+      expect(screen.getByTestId("refresh-inbox-btn")).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(pending).toHaveLength(3);
+      await act(async () => pending[1](empty));
+      expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("0");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["a newer error", () => Promise.reject(new Error("Disconnected")), "Disconnected"],
+    ["a newer partial result", () => Promise.resolve({
+      ...empty, sources: { approval: { status: "unavailable" as const, count: 0 } },
+    }), "1 source unavailable"],
+  ])("ignores an older empty response that resolves after %s", async (_name, newer, expected) => {
+    let resolveOlder!: (value: InboxAggregate) => void;
+    vi.spyOn(staffApi, "fetchStaffInbox")
+      .mockResolvedValueOnce(empty)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOlder = resolve; }))
+      .mockImplementationOnce(newer);
+
+    render(<InboxPanel defaultOpen />);
+    await screen.findByTestId("inbox-empty");
+    fireEvent.click(screen.getByTestId("refresh-inbox-btn"));
+    fireEvent.click(screen.getByTestId("refresh-inbox-btn"));
+    expect(await screen.findByText(new RegExp(expected))).toBeVisible();
+    await act(async () => resolveOlder(empty));
+
+    expect(screen.getByText(new RegExp(expected))).toBeVisible();
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it("reports a failed request even if the error has no message", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox").mockRejectedValue(new Error());
+    render(<InboxPanel defaultOpen />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/load failed/i);
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it("distinguishes no results from unavailable sources", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox").mockResolvedValue({
+      ...empty, sources: { approval: { status: "unavailable", count: 0 } },
+    });
+    render(<InboxPanel defaultOpen />);
+    expect(await screen.findByTestId("inbox-empty")).toHaveTextContent(/unavailable/i);
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
   it("renders collapsed bar with per-kind counts and an Open button", async () => {
     vi.spyOn(staffApi, "fetchStaffInbox").mockResolvedValue(mockDiverseInbox);
     render(<InboxPanel />);
@@ -137,6 +223,7 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     await waitFor(() => {
       expect(screen.getByText(/Waiting on you/i)).toBeInTheDocument();
       expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("6");
+      expect(screen.getByTestId("inbox-total-badge")).toHaveClass("badge-tone-neutral");
     });
 
     // Check per-kind chips in collapsed bar
