@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
@@ -152,6 +152,29 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     expect(screen.queryByText(/All clear/)).toBeNull();
     fireEvent.click(screen.getByTestId("inbox-open-btn"));
     expect(screen.getByRole("alert")).toHaveTextContent("Disconnected");
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it.each([
+    ["a newer error", () => Promise.reject(new Error("Disconnected")), "Disconnected"],
+    ["a newer partial result", () => Promise.resolve({
+      ...empty, sources: { approval: { status: "unavailable" as const, count: 0 } },
+    }), "1 source unavailable"],
+  ])("ignores an older empty response that resolves after %s", async (_name, newer, expected) => {
+    let resolveOlder!: (value: InboxAggregate) => void;
+    vi.spyOn(staffApi, "fetchStaffInbox")
+      .mockResolvedValueOnce(empty)
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveOlder = resolve; }))
+      .mockImplementationOnce(newer);
+
+    render(<InboxPanel defaultOpen />);
+    await screen.findByTestId("inbox-empty");
+    fireEvent.click(screen.getByTestId("refresh-inbox-btn"));
+    fireEvent.click(screen.getByTestId("refresh-inbox-btn"));
+    expect(await screen.findByText(new RegExp(expected))).toBeVisible();
+    await act(async () => resolveOlder(empty));
+
+    expect(screen.getByText(new RegExp(expected))).toBeVisible();
     expect(screen.queryByText(/All clear/)).toBeNull();
   });
 

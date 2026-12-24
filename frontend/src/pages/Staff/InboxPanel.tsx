@@ -74,16 +74,20 @@ export function InboxPanel({
     }
   }, []);
 
+  // Only the newest request may update state: a slow older one can settle last.
+  const latestRequest = React.useRef(0);
   const loadInbox = useCallback(async (signal?: AbortSignal) => {
+    const request = ++latestRequest.current;
     try {
       const res = await fetchStaffInbox(signal);
+      if (signal?.aborted || request !== latestRequest.current) return;
       setData(res);
       setError(null);
     } catch (err: unknown) {
-      if (signal?.aborted) return;
+      if (signal?.aborted || request !== latestRequest.current) return;
       setError((err instanceof Error ? err.message : String(err)) || "Request failed");
     } finally {
-      setLoading(false);
+      if (request === latestRequest.current) setLoading(false);
     }
   }, []);
 
