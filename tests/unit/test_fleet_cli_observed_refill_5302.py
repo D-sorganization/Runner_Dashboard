@@ -269,7 +269,7 @@ def test_read_observed_state_accepts_explicit_empty_collections(tmp_path: Path) 
         '{"lanes": [], "vacancies": {}}',  # vacancies is an object, not an array
     ],
 )
-def test_read_observed_state_fails_closed_on_malformed_input(tmp_path: Path, content) -> None:
+def test_read_observed_state_fails_closed_on_malformed_input(tmp_path: Path, content: str | None) -> None:
     done = _read_observed_state(tmp_path, content)
     assert done.returncode != 0, f"malformed observed state {content!r} must raise, got {done.stdout!r}"
     assert "observed state" in done.stderr.lower()
