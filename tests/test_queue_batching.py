@@ -54,27 +54,37 @@ def _clean_state(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_compute_observed_group_metrics_groups_runs_by_head_sha() -> None:
     now = datetime(2026, 10, 28, 20, 0, 0, tzinfo=UTC)
+    head_a = "a" * 40  # pragma: allowlist secret
+    head_b = "b" * 40  # pragma: allowlist secret
+    head_old = "c" * 40  # pragma: allowlist secret
+    # #5303 started-at semantics: groups are timed from run_started_at, and heads
+    # pass through the shared validator, so fixtures carry real object ids.
     runs = [
         {
             "id": 101,
-            "head_sha": "sha-a",
+            "head_sha": head_a,
             "run_started_at": "2026-10-28T19:00:00Z",
             "updated_at": "2026-10-28T19:08:00Z",
         },
         {
             "id": 102,
-            "head_sha": "sha-a",
+            "head_sha": head_a,
             "run_started_at": "2026-10-28T19:01:00Z",
             "updated_at": "2026-10-28T19:10:00Z",
         },
-        {"id": 201, "head_sha": "sha-b", "created_at": "2026-10-28T19:30:00Z", "updated_at": "2026-10-28T19:50:00Z"},
+        {
+            "id": 201,
+            "head_sha": head_b,
+            "run_started_at": "2026-10-28T19:30:00Z",
+            "updated_at": "2026-10-28T19:50:00Z",
+        },
         {
             "id": 301,
-            "head_sha": "sha-old",
+            "head_sha": head_old,
             "run_started_at": "2026-10-28T10:00:00Z",
             "updated_at": "2026-10-28T10:05:00Z",
         },
-        {"id": 401, "head_sha": "sha-incomplete"},
+        {"id": 401, "head_sha": "e" * 40},  # pragma: allowlist secret
     ]
 
     metrics = compute_observed_group_metrics(runs, since=now - timedelta(hours=6))

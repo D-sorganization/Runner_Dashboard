@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import gh_client
+from head_sha import head_sha_or_empty
 
 log = logging.getLogger("dashboard.coordination.queue_batching")
 
@@ -75,22 +76,31 @@ async def fetch_completed_merge_group_runs(
 def compute_observed_group_metrics(
     runs: Sequence[Mapping[str, Any]], *, since: datetime | None = None
 ) -> dict[str, Any]:
-    """Compute observed merge-group count and average duration from completed ``merge_group`` runs."""
+    """Compute observed merge-group count and average duration from completed ``merge_group`` runs.
+
+    Started-at semantics (#5303): a group is timed from ``run_started_at`` (when the
+    merge-group build actually began) to ``updated_at``. ``created_at`` is the
+    queue-enqueue stamp, so falling back to it would fold queue wait into the
+    observed group time and bias the batching recommendation; a row without a
+    usable ``run_started_at`` contributes no duration.
+    """
     group_bounds: dict[str, tuple[datetime, datetime]] = {}
     for idx, run in enumerate(runs):
         if not isinstance(run, Mapping):
             continue
-        started = _parse_iso_utc(run.get("run_started_at") or run.get("created_at"))
+        started = _parse_iso_utc(run.get("run_started_at"))
         finished = _parse_iso_utc(run.get("updated_at"))
         if started is None or finished is None or finished < started:
             continue
         if since is not None and finished < since:
             continue
-        raw_sha = run.get("head_sha")
-        # A missing ID falls back to row position in a separate namespace:
+        # One shared validator decides what a checkable head is; an invalid or
+        # absent head can never join (or pose as) a real head's group (#5303).
+        key = head_sha_or_empty(run.get("head_sha"))
+        # A missing head falls back to row position in a separate namespace:
         # index 1 must not collide with another workflow run whose ID is 1.
         fallback_key = f"run:{run['id']}" if run.get("id") is not None else f"row:{idx}"
-        key = raw_sha.strip() if isinstance(raw_sha, str) and raw_sha.strip() else fallback_key
+        key = key or fallback_key
         if key in group_bounds:
             prev_start, prev_end = group_bounds[key]
             group_bounds[key] = (min(prev_start, started), max(prev_end, finished))
