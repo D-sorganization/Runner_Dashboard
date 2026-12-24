@@ -674,6 +674,34 @@ def test_a_terminal_pr_keeps_its_first_page_without_walking_later_pages(terminal
     assert [suite["id"] for suite in _stitched_suites(enriched[1])["nodes"]] == ["suite-9", "suite-later"]
 
 
+def test_superseded_change_requests_still_walk_later_check_pages() -> None:
+    """#4852: change requests only on older heads stay armable, so the removal verdict needs the walk."""
+    calls: list[str] = []
+
+    def fetch_suite(oid: str, cursor: str) -> dict[str, Any]:
+        calls.append(oid)
+        return {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [_merge_group_suite("suite-later")]}
+
+    event = _shared_commit_removal("s" * 40)
+    node = _removal_pr(1, event, review_decision="CHANGES_REQUESTED")
+    node["headRefOid"] = "h" * 40
+    node["reviews"] = {
+        "totalCount": 1,
+        "pageInfo": {"hasPreviousPage": False, "hasNextPage": False},
+        "nodes": [{"state": "CHANGES_REQUESTED", "commit": {"oid": "o" * 40}}],
+    }
+    enriched = enrich_open_pr_nodes(
+        [node],
+        fetch_checks=lambda pr: [event],
+        fetch_suite_page=fetch_suite,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == ["s" * 40]
+    assert [suite["id"] for suite in _stitched_suites(enriched[0])["nodes"]] == ["suite-9", "suite-later"]
+
+
 def test_a_blocked_pr_still_walks_later_check_pages() -> None:
     """BLOCKED (failing/pending checks) is not terminal: its removal verdict needs the walk."""
     calls: list[str] = []

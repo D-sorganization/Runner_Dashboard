@@ -649,7 +649,8 @@ def _check_walk_terminal(node: Mapping[str, Any]) -> bool:
     """
     if node.get("isDraft"):
         return True
-    if str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED":
+    changes_requested = str(node.get("reviewDecision") or "").upper() == "CHANGES_REQUESTED"
+    if changes_requested and not _only_older_head_change_requests(node):
         return True
     return bool(label_blocks_shepherd(node))
 
@@ -682,7 +683,8 @@ def enrich_open_pr_nodes(
     Post: a PR with no queue removal is unchanged. A removal's unread suite or
     run page stays ``hasNextPage`` so eligibility fails closed. A spent
     budget issues no further page requests and notifies ``on_budget_skip``.
-    A terminal PR (draft, changes-requested, or hold-labelled) keeps the
+    A terminal PR (draft, changes-requested on the current head or unproven
+    as superseded, or hold-labelled) keeps the
     removal read and the pages already on the snapshot but walks no later
     page: no planner reads it for a verdict, so the page buys nothing
     (#5312). A ``BLOCKED`` merge state still walks — failing or pending
