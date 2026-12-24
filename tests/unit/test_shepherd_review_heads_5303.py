@@ -157,7 +157,7 @@ def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
         verdict.fetch_pull_head_sha("Runner_Dashboard", 1)
 
 
-@pytest.mark.parametrize("pin", [HEAD + "f" * 25, HEAD[:7] + "oops", HEAD + "-old", HEAD[:7] + "/other"])
+@pytest.mark.parametrize("pin", [HEAD[:6], HEAD + "f" * 25, HEAD[:7] + "oops", HEAD + "-old", HEAD[:7] + "/other"])
 @pytest.mark.parametrize(
     "template",
     [
@@ -168,6 +168,7 @@ def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
 )
 def test_review_ingest_never_truncates_an_invalid_pin(template: str, pin: str) -> None:
     from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+
     from shared_scripts.independent_exact_head_review import parse_github_reviews
 
     reviewer = {"login": "d-sorggeminiagent[bot]"}
@@ -192,3 +193,21 @@ def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
     assert parse_independent_exact_head_staff_result(line) is None
     assert not parse_review_verdict(line).head_sha
     assert not parse_review_verdict(f"STAFF_RESULT: review approve #1 @{pin}").head_sha
+
+
+def test_long_review_pin_is_preserved_and_never_approves_a_different_full_id() -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+
+    from shared_scripts import independent_exact_head_review as guard
+
+    long_id = HEAD + "b" * 24
+    body = f"Independent Exact-Head Acceptance Review\nVerdict: PASS @{long_id}."
+    parsed = guard.parse_independent_review_comment(body)
+    assert parsed and parsed.head_sha == long_id
+    assert not guard.head_sha_matches(parsed.head_sha, HEAD)
+    review = {"state": "APPROVED", "body": body, "author": {"login": "d-sorggeminiagent[bot]"}}
+    for oid in (long_id, HEAD):
+        rows = collect_review_passes_from_github_reviews(
+            [{**review, "commit": {"oid": oid}}], pr=1, author_login="d-sorgcodexagent[bot]"
+        )
+        assert bool(rows) == (oid == long_id)

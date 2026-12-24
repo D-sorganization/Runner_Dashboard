@@ -18,6 +18,10 @@ HEAD_MAX_CHARS = 64
 #: A full (sha1) object id, the width the arm contracts require.
 FULL_SHA_CHARS = 40
 
+# Use the same widths in review text. Require a token boundary before
+# Markdown or prose punctuation, never a prefix of a malformed object ID.
+REVIEW_PIN = rf"[0-9a-fA-F]{{{HEAD_MIN_CHARS},{HEAD_MAX_CHARS}}}(?=$|[\s`*'\",;:!?)\]]|\.(?!\w))"
+
 _HEX_ONLY = re.compile(r"[0-9a-fA-F]+\Z")
 
 

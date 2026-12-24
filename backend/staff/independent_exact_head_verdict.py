@@ -23,7 +23,7 @@ import httpx
 from coordination.merge_shepherd_exact_head import head_sha_matches
 from dashboard_config import ORG
 from github_app_auth import github_app_auth_configured, mint_installation_access_token
-from head_sha import head_sha_or_empty
+from head_sha import REVIEW_PIN, head_sha_or_empty
 from security import validate_repo_slug
 from staff.github_run_env import StaffGithubToken
 
@@ -43,7 +43,7 @@ VERDICT_COMMENT_PERMISSIONS = {
 }
 
 _STAFF_RESULT_INDEPENDENT_RE = re.compile(
-    r"STAFF_RESULT:\s*independent_review\s+(?P<verdict>PASS|FIX-NEEDED)\s+#(?P<pr>\d+)\s+@(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"STAFF_RESULT:\s*independent_review\s+(?P<verdict>PASS|FIX-NEEDED)\s+#(?P<pr>\d+)\s+@(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 
@@ -172,7 +172,7 @@ _BOUND_MODEL = re.compile(
     re.IGNORECASE,
 )
 _BOUND_VERDICT = re.compile(
-    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 

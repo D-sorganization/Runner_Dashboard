@@ -35,7 +35,7 @@ def _app_token_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GH_TOKEN", FAKE_APP_TOKEN)
 
 
-HEAD_SHA = "abc123"
+HEAD_SHA = "abc1234"
 HEAD_DATE = "2026-08-13T20:35:02Z"
 
 

@@ -62,8 +62,11 @@ WITHDRAWN_VERDICT = "WITHDRAWN"
 #: strictly later independent PASS at the same head is a genuine re-review that clears it.
 REVIEW_ABORTED_VERDICT = "REVIEW-ABORTED"
 
+# Mirror backend/head_sha.py for the standalone guard (no backend imports).
+REVIEW_PIN = r"[0-9a-fA-F]{7,64}(?=$|[\s`*'\",;:!?)\]]|\.(?!\w))"
+
 _VERDICT_AT_SHA = re.compile(
-    r"(?P<verdict>REVIEW-ABORTED|FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"(?P<verdict>REVIEW-ABORTED|FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 #: Structured backend verdict line, mirroring ``staff.review.parse_review_verdict``.
@@ -72,7 +75,7 @@ _VERDICT_AT_SHA = re.compile(
 _STAFF_RESULT = re.compile(
     r"STAFF_RESULT:\s*(?:review\s+(?P<word>approve|changes|escalate)"
     r"|independent_review\s+(?P<std>PASS|FIX-NEEDED))"
-    r"\s+#(?P<pr>\d+)\s+@(?P<sha>[0-9a-fA-F]{7,40})\b",
+    rf"\s+#(?P<pr>\d+)\s+@(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
@@ -94,7 +97,7 @@ _UNMARKED_VERDICT = re.compile(
 _UNMARKED_APPROVAL = re.compile(
     r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS)"
     r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|APPROVE|PASS)[ \t*`]*\))?"
-    r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"[ \t*`.!]*@[ \t`]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 #: A prose exact-head declaration (``head 95514d69``, ``Exact Head SHA: `35058efd` ``). It only
@@ -105,7 +108,7 @@ _UNMARKED_APPROVAL = re.compile(
 _HEAD_DECLARATION = re.compile(
     r"\bhead(?:[ \t_-]*sha)?"
     r"(?:[ \t:*`\u2014\u2013-]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at))?"
-    r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    rf"[ \t:*`\u2014\u2013-]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 #: Field-list verdict form (``- Commit: <sha>`` ... ``- Verdict: FIX-NEEDED``) used by acceptance
@@ -174,12 +177,12 @@ def head_sha_matches(recorded: str, head: str, *, known_shas: Sequence[str] = ()
         return False
     pool = {normalize_model_token(s) for s in known_shas if normalize_model_token(s)}
     pool.update({rec, act})
-    full_shas = {s for s in pool if len(s) == 40}
+    full_shas = {s for s in pool if len(s) in (40, 64)}
     if not full_shas:
         return True
     prefix = shorter
     matches = [s for s in full_shas if s.startswith(prefix)]
-    return len(matches) == 1
+    return len(matches) == 1 and matches[0].startswith(longer)
 
 
 def _bare_model_id(value: str) -> str:
@@ -485,6 +488,8 @@ def _unmarked_approval_verdict(
     approval = _UNMARKED_APPROVAL.match(line)
     if approval is not None:
         declared = approval.group("sha")
+    elif "@" in line:
+        return None
     else:
         heads = {found.group("sha").lower() for found in _HEAD_DECLARATION.finditer(text)}
         if len(heads) != 1:

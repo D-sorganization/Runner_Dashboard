@@ -30,7 +30,7 @@ from coordination.merge_shepherd_requeue import (
     release_clears_incident,
     suppression_detail,
 )
-from head_sha import head_sha_or_empty
+from head_sha import REVIEW_PIN, head_sha_or_empty
 
 
 class _StrEnum(str, enum.Enum):  # noqa: UP042
@@ -64,7 +64,7 @@ _MANUAL_COMMENT_PHRASES = (
 #: A verdict line of its own, as reviewers post it. At most three leading spaces.
 #: A four-space indent is a markdown code block and does not match. Blockquotes
 #: and inline mentions do not match. Fenced blocks are removed before matching.
-_PASS_VERDICT_LINE = re.compile(r"^[ \t]{0,3}verdict:[ \t]*pass[ \t]*@([0-9a-f]{7,40})\b", re.MULTILINE)
+_PASS_VERDICT_LINE = re.compile(rf"^[ \t]{{0,3}}verdict:[ \t]*pass[ \t]*@({REVIEW_PIN})", re.MULTILINE)
 _MARKDOWN_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _UNARMED_PHRASES = (
     "not armed; not merged",

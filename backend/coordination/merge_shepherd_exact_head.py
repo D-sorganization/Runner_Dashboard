@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
-from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, head_sha_or_empty
+from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, REVIEW_PIN, head_sha_or_empty
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
@@ -647,8 +647,8 @@ def _strip_quoted_text(body: str) -> str:
 
 
 _HOLD_VERDICT_RE = re.compile(
-    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@([0-9a-fA-F]{7,40})\b"
-    r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
+    rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@({REVIEW_PIN})"
+    rf"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@({REVIEW_PIN})",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -878,7 +878,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
 
 # MIRRORED from shared_scripts.independent_exact_head_review._VERDICT_AT_SHA (#4359).
 _MARKER_VERDICT_AT_SHA = re.compile(
-    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 
@@ -894,13 +894,13 @@ _APPROVED_ANY_VERDICT = re.compile(
 _APPROVED_VERDICT_AT_SHA = re.compile(
     r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS)"
     r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|APPROVE|PASS)[ \t*`]*\))?"
-    r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"[ \t*`.!]*@[ \t`]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 _APPROVED_HEAD_DECLARATION = re.compile(
     r"\bhead(?:[ \t_-]*sha)?"
     r"(?:[ \t:*`\u2014\u2013-]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at))?"
-    r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    rf"[ \t:*`\u2014\u2013-]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 
@@ -928,6 +928,8 @@ def _fleet_approved_review_names_head(text: str, commit_sha: str, reviewer_login
     inline = _APPROVED_VERDICT_AT_SHA.match(line)
     if inline is not None:
         return head_sha_matches(inline.group("sha"), commit_sha)
+    if "@" in line:  # A malformed inline pin cannot fall back to a prose head.
+        return False
     heads = {found.group("sha").lower() for found in _APPROVED_HEAD_DECLARATION.finditer(text)}
     return len(heads) == 1 and head_sha_matches(next(iter(heads)), commit_sha)
 
