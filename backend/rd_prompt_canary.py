@@ -243,8 +243,8 @@ def _require_aware_timestamp(value: str, field: str) -> datetime:
 def _is_canary_transcript_path(value: str) -> bool:
     """True only for a #4975 desktop transcript artifact path.
 
-    Single source of truth for the transcript naming rule so the closed
-    schema and the evidence recompute cannot drift apart.
+    One place states which file may serve as the transcript, so the rule
+    and its refusal message cannot drift apart.
     """
     parts = PurePosixPath(value)
     if parts.parent != CANARY_EVIDENCE_DIR:
