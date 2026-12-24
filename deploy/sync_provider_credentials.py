@@ -16,9 +16,11 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -146,7 +148,8 @@ def _claude_oauth(path: Path) -> dict[str, Any] | None:
     return oauth
 
 
-def _claude_score(path: Path) -> tuple[tuple[bool, float, float, str], Path] | None:
+def _claude_score(path: Path) -> tuple[bool, bool, float, float, str] | None:
+    """Rank a Claude copy; the first element is True only while its expiry is still in the future."""
     try:
         mtime = path.stat().st_mtime
     except OSError as exc:
@@ -157,14 +160,22 @@ def _claude_score(path: Path) -> tuple[tuple[bool, float, float, str], Path] | N
         return None
     refresh = str(oauth.get("refreshToken") or "")
     refresh_fp = hashlib.sha256(refresh.encode("utf-8")).hexdigest()[:16] if refresh else ""
-    try:
-        expires_at = float(oauth.get("expiresAt") or 0.0)
-    except (TypeError, ValueError):
+    raw_expires_at = oauth.get("expiresAt")
+    if isinstance(raw_expires_at, bool):
         expires_at = 0.0
+    else:
+        try:
+            expires_at = float(raw_expires_at or 0.0)
+        except (TypeError, ValueError):
+            expires_at = 0.0
+        if not math.isfinite(expires_at):
+            expires_at = 0.0
     # A zeroed/missing expiresAt must never outrank a real expiry (#3971); among copies
     # with a real expiry, prefer the newest file (refresh rotation) over stale expiresAt.
     has_expiry = expires_at > 0
-    return ((has_expiry, mtime, expires_at, refresh_fp), path)
+    # ``expiresAt`` is epoch milliseconds. A live copy outranks any expired one (#5339).
+    is_live = expires_at > time.time() * 1000
+    return (is_live, has_expiry, mtime, expires_at, refresh_fp)
 
 
 def _codex_score(path: Path) -> float | None:
@@ -253,10 +264,16 @@ def audit_credential_mirrors(
     ]
     scored_claude = [(s, p) for p in claude_paths if (s := _claude_score(p)) is not None]
     if scored_claude:
-        _, best_claude = max(scored_claude, key=lambda item: item[0])
+        best_score, best_claude = max(scored_claude, key=lambda item: item[0])
+        source_expired = not best_score[0]
         valid_claude = {p for _, p in scored_claude}
         stale = _stale_mirror_rows(claude_paths, best_claude, valid=valid_claude)
-        providers["claude"] = {"source_path": str(best_claude), "stale_copies": stale, "ok": not stale}
+        providers["claude"] = {
+            "source_path": str(best_claude),
+            "source_expired": source_expired,
+            "stale_copies": stale,
+            "ok": not stale and not source_expired,
+        }
 
     codex_paths = [
         home / ".codex" / "auth.json",
@@ -313,7 +330,11 @@ def sync_all_credentials(
     wsl_home: Path | None = None,
     win_homes: list[Path] | None = None,
 ) -> dict[str, list[str]]:
-    """Mirror the newest valid claude, codex, and antigravity credentials across WSL & Windows."""
+    """Mirror the newest valid claude, codex, and antigravity credentials across WSL & Windows.
+
+    An expired or expiry-less Claude copy is never a source: when no copy is live, nothing is
+    written and the host needs an interactive sign-in (#5339).
+    """
     home = (wsl_home or Path.home()).expanduser()
     windows = discover_windows_homes() if win_homes is None else win_homes
     synced: dict[str, list[str]] = {"claude": [], "codex": [], "antigravity": []}
@@ -326,12 +347,13 @@ def sync_all_credentials(
     ]
     scored_claude = [(s, p) for p in claude_paths if (s := _claude_score(p)) is not None]
     if scored_claude:
-        best_pair = max(scored_claude, key=lambda item: item[0])
-        (score_tuple, _best_claude_dup), best_claude = best_pair
-        expires_at_positive = score_tuple[1] > 0
-        for target in claude_paths:
-            if _atomic_copy(best_claude, target, audit_expires_at_positive=expires_at_positive):
-                synced["claude"].append(str(target))
+        best_score, best_claude = max(scored_claude, key=lambda item: item[0])
+        if best_score[0]:
+            for target in claude_paths:
+                if _atomic_copy(best_claude, target, audit_expires_at_positive=True):
+                    synced["claude"].append(str(target))
+        else:
+            log.warning("no unexpired claude credential on this host; mirroring skipped, sign in again")
 
     # 2. Codex credentials
     codex_paths = [
