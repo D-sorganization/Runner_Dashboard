@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from private_context_audit import PrivateModeAuditEvent, get_audit_store
 from private_mode import (
     DISABLED,
@@ -30,7 +31,6 @@ _UTC = getattr(_dt_mod, "UTC", _dt_mod.timezone.utc)  # noqa: UP017
 DEFAULT_SLA_SECONDS = 900
 DEFAULT_PRIVATE_RUNNER_LABELS: frozenset[str] = frozenset({"private-pool", "self-hosted-private"})
 _HOSTED_RUNNER_PREFIXES = ("ubuntu-", "windows-", "macos-")
-_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
@@ -49,7 +49,7 @@ class ManualFallbackApproval:
             val = getattr(self, name)
             if not isinstance(val, str) or not val.strip():
                 raise ClassificationError(f"ManualFallbackApproval: {name} must be a non-empty str")
-        if not _REPO_RE.match(self.repo) or not _SHA_RE.match(self.sha):
+        if not _REPO_RE.match(self.repo) or not is_canonical_head_sha(self.sha, max_chars=FULL_SHA_CHARS):
             raise ClassificationError("ManualFallbackApproval: invalid repo or sha")
         if self.target_kind not in TARGET_KINDS:
             raise ClassificationError(f"ManualFallbackApproval: invalid target_kind {self.target_kind!r}")
@@ -218,7 +218,11 @@ class PrivateRequiredCheckWiring:
         attested_state: str = "success",
         now: str | None = None,
     ) -> RequiredCheckResult:
-        if not _REPO_RE.match(repo) or not _SHA_RE.match(sha) or target_kind not in TARGET_KINDS:
+        if (
+            not _REPO_RE.match(repo)
+            or not is_canonical_head_sha(sha, max_chars=FULL_SHA_CHARS)
+            or target_kind not in TARGET_KINDS
+        ):
             raise ClassificationError("evaluate_check: invalid repo, sha, or target_kind")
         if attested_state not in VALID_STATES:
             raise ClassificationError(f"evaluate_check: invalid attested_state {attested_state!r}")

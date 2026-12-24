@@ -136,3 +136,11 @@ def test_flag_off_behaviour_unchanged(tmp_path: Path) -> None:
     )
     res = controller.run_target("run004", "example-corp/widgets", PR_HEAD_SHA, "pr_head", False)
     assert res.enabled is False and res.ran is False and runner.calls == [] and published == []
+
+
+@pytest.mark.parametrize("sha", [PR_HEAD_SHA + "\n", "abc1234\n", PR_HEAD_SHA.upper(), " " + PR_HEAD_SHA])
+def test_attestation_refuses_a_non_canonical_sha(sha: str) -> None:
+    """#5303: the SHA gate is whole-value; a trailing newline must not slip past ``$``."""
+    m_dig, e_dig = pcc.compute_manifest_digest(GATES), pcc.compute_environment_digest(IMAGE_DIGEST)
+    with pytest.raises(ClassificationError, match="invalid repo or sha"):
+        pcc.create_attestation("run005", "example-corp/widgets", sha, "pr_head", m_dig, e_dig, "success", SIGNING_KEY)

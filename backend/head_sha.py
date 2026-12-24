@@ -69,6 +69,27 @@ def is_head_sha(value: object, *, min_chars: int = HEAD_MIN_CHARS, max_chars: in
     return True
 
 
+def is_canonical_head_sha(
+    value: object,
+    *,
+    min_chars: int = HEAD_MIN_CHARS,
+    max_chars: int = HEAD_MAX_CHARS,
+) -> bool:
+    """Strict total predicate for whole-value gates that demand the canonical form.
+
+    Pre: both bounds are positive ints, ordered (else :class:`HeadShaError`).
+    Post: True exactly when ``value`` is a str equal to its own
+    :func:`normalize_head_sha` result — lowercase hex of an in-range length
+    with no surrounding whitespace (so ``"abc1234\\n"`` is refused). Never
+    raises for a bad ``value``.
+    """
+    low, high = _bounds(min_chars, max_chars)
+    try:
+        return normalize_head_sha(value, min_chars=low, max_chars=high) == value
+    except HeadShaError:
+        return False
+
+
 def head_sha_or_empty(value: object, *, min_chars: int = HEAD_MIN_CHARS, max_chars: int = HEAD_MAX_CHARS) -> str:
     """Lenient adapter for tolerant ingest paths: the canonical SHA or ``""``."""
     try:

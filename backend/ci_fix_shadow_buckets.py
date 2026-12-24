@@ -151,9 +151,29 @@ def submit_shadow_sample(**sample: Any) -> None:
 
 
 def shadow_summary() -> dict[str, Any]:
-    """Sample counts for the canary decision (#5305); every bucket is present, zero-filled."""
+    """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
+
+    Post: every bucket is present in ``by_bucket`` (zero-filled); ``by_bucket_and_live_type``
+    holds only observed pairs and its cells sum to ``samples``; the ``*_recorded_at`` span is
+    ``None`` for an empty store.
+    Raises: :class:`sqlite3.Error` when the store cannot be read.
+    """
     by_bucket = dict.fromkeys(BUCKETS, 0)
+    cross_tab: dict[str, dict[str, int]] = {}
     with closing(_connect()) as db:
-        by_bucket.update(db.execute("SELECT bucket, COUNT(*) FROM ci_fix_shadow_buckets GROUP BY bucket").fetchall())
+        pairs = db.execute(
+            "SELECT bucket, live_failure_type, COUNT(*) FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall()
+        first, last = db.execute("SELECT MIN(recorded_at), MAX(recorded_at) FROM ci_fix_shadow_buckets").fetchone()
+    for bucket, live_type, count in pairs:
+        by_bucket[bucket] = by_bucket.get(bucket, 0) + count
+        cross_tab.setdefault(bucket, {})[live_type] = count
     samples = sum(by_bucket.values())
-    return {"samples": samples, "classified": samples - by_bucket[UNCLASSIFIED], "by_bucket": by_bucket}
+    return {
+        "samples": samples,
+        "classified": samples - by_bucket[UNCLASSIFIED],
+        "by_bucket": by_bucket,
+        "by_bucket_and_live_type": cross_tab,
+        "first_recorded_at": first,
+        "last_recorded_at": last,
+    }

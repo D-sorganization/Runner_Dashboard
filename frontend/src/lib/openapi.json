@@ -21147,6 +21147,36 @@
         "tags": ["remediation", "agents", "remediation", "ci-fix"]
       }
     },
+    "/api/remediation/ci-fix/shadow-buckets": {
+      "get": {
+        "description": "Shadow-bucket sample evidence for the #5305 canary gate. Read-only: no dispatch reads it.",
+        "operationId": "ci_fix_shadow_buckets_endpoint_api_remediation_ci_fix_shadow_buckets_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Ci Fix Shadow Buckets Endpoint Api Remediation Ci Fix Shadow Buckets Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Ci Fix Shadow Buckets Endpoint",
+        "tags": ["remediation", "agents", "remediation", "ci-fix"]
+      }
+    },
     "/api/remediation/ci-fix/sweep": {
       "post": {
         "description": "Cron-style sweep entry point: dispatch a fix for every red, armed PR with no active lock.",

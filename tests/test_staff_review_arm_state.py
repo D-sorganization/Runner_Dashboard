@@ -299,3 +299,10 @@ def test_approved_providers_is_empty_after_a_sticky_block_or_override(ledger: Le
     assert ledger.approved_providers("Tools", 7, HEAD) == ()
     ledger.override("Tools", 7, HEAD, operator="dieter", reason="cleared")
     assert ledger.approved_providers("Tools", 7, HEAD) == ()
+
+
+def test_blocked_rows_need_a_lowercase_7_to_40_hex_head(ledger: Ledger) -> None:
+    """#5303 pin: box rows keep the same head gate after moving to the shared validator."""
+    rows = f"Tools 1 {HEAD[:7]} ok\nTools 2 {HEAD} ok\nTools 3 {HEAD[:6]} short\nTools 4 {'A' * 8} upper\n"
+    rows += f"Tools 5 {HEAD}a long\nTools 6 xyz12345 nonhex\n"
+    assert ledger.import_box_state(holds="", blocked=rows, overrides="") == {"holds": 0, "blocked": 2, "overrides": 0}

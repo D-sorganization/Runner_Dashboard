@@ -204,15 +204,12 @@ def build_independent_verdict_comment_body(
     reviewer_model: str,
     seat: str = "code-reviewer",
 ) -> str:
-    """Marker body an exact-head verdict is published under.
+    """The marker heading every verdict reader in this repository parses.
 
-    Contract for the model slot (#5332): name a **bare model id with no slash** —
-    ``gemini-4-neon-high``, never ``agy/gemini-4-neon-high``. The provider belongs to ``seat``, which
-    the parsers cap at one segment, so a slashed model id makes the heading ambiguous. A
-    provider-qualified model still parses in ``shared_scripts.independent_exact_head_review`` so
-    already-published verdicts bind, but independence for one is decided by the publishing App's
-    login family rather than the model string, and a model slot with spaces or a second slash
-    segment yields no reviewer at all and holds the head.
+    ``reviewer_model`` is written inside backticks, the only form the shared Signal 5 parser
+    (``shared_scripts.independent_exact_head_review``) reads a provider-qualified id from:
+    ``claude-sonnet-4-6`` and ``agy/gemini-4-neon-high`` both resolve there, while an unquoted
+    or multi-slash token resolves to no reviewer and leaves the PASS inert (#5332).
     """
     v = verdict.upper()
     sha = head_sha.lower()

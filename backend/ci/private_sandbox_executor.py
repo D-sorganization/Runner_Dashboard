@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from vuln_scan.docker_ops import docker_ids, image_digest, inspect_argv
 from vuln_scan.sandbox import (
     MAX_OUTPUT_BYTES,
@@ -52,7 +53,6 @@ EGRESS_ALLOWLIST_HOSTS: frozenset[str] = frozenset(
     }
 )
 _JOB_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,48}$")
-_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _FORBIDDEN_DOCKER_SUBSTRINGS = (
     "-v",
@@ -114,7 +114,7 @@ def container_name(job_id: str) -> str:
 def image_tag(job_id: str, sha: str) -> str:
     if not isinstance(job_id, str) or not _JOB_ID_RE.match(job_id):
         raise SandboxError(f"invalid sandbox job_id: {job_id!r}")
-    if not isinstance(sha, str) or not _SHA_RE.match(sha):
+    if not is_canonical_head_sha(sha, max_chars=FULL_SHA_CHARS):
         raise SandboxError(f"invalid commit sha: {sha!r}")
     return f"pci-job/{job_id}:{sha[:12]}"
 
