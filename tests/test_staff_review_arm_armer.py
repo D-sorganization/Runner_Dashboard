@@ -329,6 +329,27 @@ def test_an_earlier_contributors_pass_cannot_arm_through_the_hub_route() -> None
     assert gh.mutations == []
 
 
+def test_a_hand_resolved_merge_with_an_ordinary_message_cannot_arm() -> None:
+    """#5337: a conflict-resolved merge lacking 'Conflicts:' and a trailer is not a pure merge."""
+    earlier = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    earlier["sha"] = "d" * 40
+    merge = {
+        "sha": HEAD,
+        "author": {"login": CLAUDE_LANE_BOT},
+        "commit": {
+            "message": "Merge branch 'main' into feature",
+            "committer": {"date": "2026-11-14T21:35:50Z"},
+            "tree": {"sha": "e" * 40},
+        },
+        "parents": [{"sha": "d" * 40}, {"sha": "c" * 40}],
+    }
+    gh = FakeGitHub(commits=(earlier, merge))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("claude-opus-5-5"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
 def test_a_non_contributors_pass_still_arms_through_the_hub_route() -> None:
     """The contributor set must not over-hold a genuine independent reviewer."""
     gh = FakeGitHub(commits=(_commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex"),))

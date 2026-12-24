@@ -305,10 +305,10 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
 
     Pre: ``commits`` holds REST rows from ``/pulls/{pr}/commits``.
     Post: one :class:`PullContributor` per distinct ``(author.login, declared model)``
-    pair, in commit order. A pure merge commit only brings base-branch history onto
-    the branch, so its author is not a contributor and is skipped; a merge that
-    declares a model trailer or a ``Conflicts:`` section is a hand-resolved merge
-    and its author *is* a contributor.
+    pair, in commit order. Every multi-parent commit counts: its author is a
+    contributor unless the merge is proven pure by merge-tree equality against its
+    actual parents, and REST commit rows carry no such proof (#5337). A message
+    lacking ``Conflicts:`` or a trailer therefore never drops a hand-resolved merge.
 
     Raises ``ValueError`` (fail closed, #5337 review): an empty history, a
     non-mapping or half-formed row (no SHA, a non-mapping ``author``/``commit``, a
@@ -350,10 +350,6 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
         if not isinstance(parents, Sequence) or isinstance(parents, (str, bytes)):
             raise ValueError("commit row parents is not a list")
         model = author_model_from_commit_messages([message])
-        is_merge = len(parents) > 1
-        hand_resolved = "Conflicts:" in message or bool(model)
-        if is_merge and not hand_resolved:
-            continue
         key = (normalize_model_token(login), normalize_model_token(model))
         if key == ("", ""):
             raise ValueError("commit row names neither an author login nor a model")

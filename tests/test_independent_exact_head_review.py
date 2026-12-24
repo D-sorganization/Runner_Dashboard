@@ -898,23 +898,34 @@ def test_contributors_from_commits_requires_the_named_head() -> None:
     assert contributors_from_commits([_valid_row(sha="a" * 40)], head_sha="a" * 40)
 
 
-def test_a_conflict_resolution_merge_is_a_contributor_but_a_pure_merge_is_not() -> None:
-    pure = {
+def test_a_conflict_resolution_merge_is_a_contributor() -> None:
+    merge = {
         "sha": "2" * 40,
         "author": {"login": _CLAUDE_BOT},
         "parents": [{"sha": "1" * 40}, {"sha": "9" * 40}],
         "commit": {"message": "Merge branch 'main' into feature"},
     }
     conflict = {
-        **pure,
+        **merge,
         "sha": "3" * 40,
         "commit": {
             "message": "Merge branch 'main' into feature\n\nConflicts:\n\tbackend/x.py\n\nModel: claude-opus-5-6"
         },
     }
-    rows = contributors_from_commits([_valid_row(), pure, conflict])
-    assert ("claude-opus-5-6" in [c.model for c in rows]) is True
-    assert [c.model for c in contributors_from_commits([pure, _valid_row(sha="4" * 40)])] == ["claude-opus-5-5"]
+    rows = contributors_from_commits([_valid_row(), conflict])
+    assert "claude-opus-5-6" in [c.model for c in rows]
+
+
+def test_a_hand_resolved_merge_with_an_ordinary_message_keeps_its_author() -> None:
+    """#5337: without a merge-tree proof a multi-parent commit is never a pure base merge."""
+    merge = {
+        "sha": "2" * 40,
+        "author": {"login": _GEMINI_BOT},
+        "parents": [{"sha": "1" * 40}, {"sha": "9" * 40}],
+        "commit": {"message": "Merge branch 'main' into feature"},
+    }
+    rows = contributors_from_commits([_valid_row(), merge])
+    assert (_GEMINI_BOT, "") in [(c.login, c.model) for c in rows]
 
 
 def test_github_review_marker_on_a_different_commit_yields_no_row() -> None:
