@@ -214,7 +214,11 @@ def test_claim_acquisition_stays_on_the_live_fence(mirror: None, monkeypatch: py
 
     monkeypatch.setattr(claims, "claim", fake_claim)
     monkeypatch.setattr(service, "_bind", lambda *_a, **_k: "codex")
-    body = type("B", (), {"repo": "Tools", "issue": 12, "session": "s", "agent": "codex", "intent": "", "paths": None})
+    body = type(
+        "B",
+        (),
+        {"repo": "Tools", "issue": 12, "session": "s", "agent": "codex", "intent": "", "paths": None, "kind": "issue"},
+    )
     caller = type("C", (), {"label": "principal:codex"})
     service.claim_issue(body(), caller())  # type: ignore[arg-type]
     assert calls == [("Tools", 12)]

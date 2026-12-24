@@ -348,6 +348,7 @@ def claim_issue(body: ClaimBody, caller: Caller) -> dict[str, Any]:
             intent=body.intent,
             holder_principal=caller.label.removeprefix("principal:"),
             paths=body.paths,
+            kind=body.kind,
         )
     )
     claims_check_cache.invalidate(body.repo, body.issue)
@@ -366,6 +367,7 @@ def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
             reason=body.reason,
             lease_token=body.lease_token,
             holder_principal=caller.label.removeprefix("principal:"),
+            kind=body.kind,
         )
     )
     claims_check_cache.invalidate(body.repo, body.issue)

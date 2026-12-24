@@ -10872,7 +10872,7 @@ export interface components {
         ChildExecutionState: "queued" | "claimed" | "pr_open" | "ci" | "merged" | "failed" | "blocked" | "paused_for_human";
         /**
          * ClaimBody
-         * @description Lease ``repo#issue`` for ``agent``; 409 when another agent holds it.
+         * @description Lease ``repo#kind#issue`` for ``agent``; 409 when another agent holds it.
          */
         ClaimBody: {
             /** Agent */
@@ -10884,6 +10884,11 @@ export interface components {
             intent: string;
             /** Issue */
             issue: number;
+            /**
+             * Kind
+             * @default issue
+             */
+            kind: string;
             /** Paths */
             paths?: string[];
             /** Repo */
@@ -10910,13 +10915,18 @@ export interface components {
         };
         /**
          * ClaimReleaseBody
-         * @description Release this agent's lease on ``repo#issue``.
+         * @description Release this agent's lease on ``repo#kind#issue``.
          */
         ClaimReleaseBody: {
             /** Agent */
             agent?: string | null;
             /** Issue */
             issue: number;
+            /**
+             * Kind
+             * @default issue
+             */
+            kind: string;
             /** Lease Token */
             lease_token?: number | null;
             /**

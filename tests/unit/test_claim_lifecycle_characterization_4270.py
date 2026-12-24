@@ -246,7 +246,7 @@ def test_concurrent_claim_reservations_yield_one_winner_under_cas(rm: FakeRM, mo
     monkeypatch.setattr(claims_mod, "evidence_fetch", lambda _path: [])
 
     # Fresh lock per ``claim()`` call — no cross-thread serialization (multi-worker / multi-process).
-    monkeypatch.setattr(claims_mod, "_issue_lock", lambda _repo, _issue: threading.Lock())
+    monkeypatch.setattr(claims_mod, "_issue_lock", lambda _repo, _issue, _kind="issue": threading.Lock())
 
     store_guard = threading.Lock()
     durable_holder: dict[str, Any] = {"session": "", "posted": 0}

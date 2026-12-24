@@ -1,0 +1,145 @@
+"""Issue claims and PR claims occupy separate lease key spaces (#5301).
+
+PR #5309 minted the token; the issue body also requires the typed lease path:
+``repo#number`` alone must not decide ownership, so the two kinds fence independently.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from coordination import claim_state as claim_state_mod
+from coordination import claims as claims_mod
+
+from tests.api.coordination_fake_rm import FakeRM, claim_status, install, lease_result, release_result
+
+REPO = "Tools"
+ISSUE = 5301
+AGENT = "codex"
+SESSION = f"{AGENT}-lane"
+
+
+@pytest.fixture
+def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
+    generator = install(tmp_path, monkeypatch, {}, repos=REPO)
+    fake = next(generator)
+    claim_state_mod.reset_claim_state_store()
+    monkeypatch.setattr(claims_mod, "evidence_fetch", lambda _path: [])
+    monkeypatch.setattr(claims_mod, "classify_release_reason", lambda *_a, **_k: "completed")
+    monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **_k: None)
+    fake.respond("check_agent_claim", claim_status(False))
+    fake.respond("post_agent_lease", lease_result())
+    fake.respond("release_agent_lease", release_result())
+    try:
+        yield fake
+    finally:
+        claim_state_mod.reset_claim_state_store()
+        next(generator, None)
+
+
+def _claim(kind: str) -> int:
+    result = claims_mod.claim(REPO, ISSUE, agent=AGENT, session=SESSION, intent="test", kind=kind)
+    assert result["kind"] == kind
+    return int(result["lease_token"])
+
+
+def _release(kind: str, token: int | None) -> dict[str, object]:
+    return claims_mod.release(REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", lease_token=token, kind=kind)
+
+
+def _row(kind: str):
+    return claim_state_mod.get_store().read(REPO, ISSUE, kind=kind)
+
+
+def _expire(kind: str) -> None:
+    claim_state_mod.get_store()._execute("UPDATE issue_claims SET expires_at = 1 WHERE kind = ?", (kind,))
+
+
+def _release_calls(rm: FakeRM) -> int:
+    return sum(name == "release_agent_lease" for name, _argv in rm.calls())
+
+
+@pytest.mark.unit
+def test_issue_and_pr_claims_do_not_share_a_lease_key_space(rm: FakeRM) -> None:
+    """Both kinds on one repo#number are independent holdings with independent renewals."""
+    issue_token = _claim("issue")
+    pr_token = _claim("pr")
+    assert _row("issue").token == issue_token
+    assert _row("pr").token == pr_token
+    assert _claim("pr") == pr_token  # renewal stays inside its key space
+    assert _row("issue").token == issue_token
+    assert _release("issue", issue_token)["released"] is True
+    assert _row("issue") is None
+    assert _row("pr").token == pr_token
+
+
+@pytest.mark.unit
+def test_release_token_is_fenced_to_its_kind(rm: FakeRM) -> None:
+    """Key-space epochs advance apart; a newer issue token cannot retire the PR lease."""
+    _claim("issue")
+    pr_token = _claim("pr")
+    _expire("issue")
+    newer_issue_token = _claim("issue")
+    assert newer_issue_token != pr_token
+    with pytest.raises(claims_mod.StaleLeaseTokenError):
+        _release("pr", newer_issue_token)
+    assert _release_calls(rm) == 0
+    assert _release("pr", pr_token)["released"] is True
+    assert _release_calls(rm) == 1
+    assert _row("issue").token == newer_issue_token
+
+
+@pytest.mark.unit
+def test_release_without_token_only_touches_its_kind(rm: FakeRM) -> None:
+    """No-token release is still key-space-local; epochs of the two kinds advance apart."""
+    first = _claim("issue")
+    assert _claim("pr") == 1
+    _release("issue", first)
+    assert _claim("issue") == first + 1
+    assert _row("pr").token == 1
+    assert _release("pr", None)["released"] is True
+    assert _row("pr") is None
+    assert _row("issue") is not None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["pull", "", "issue-pr", None, True, 1, float("nan"), float("inf"), "ISSIES"])
+def test_invalid_kind_is_refused_before_any_write(rm: FakeRM, kind: object) -> None:
+    with pytest.raises(ValueError):
+        claims_mod.claim(REPO, ISSUE, agent=AGENT, session=SESSION, intent="test", kind=kind)
+    with pytest.raises(ValueError):
+        claims_mod.release(REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", kind=kind)
+    assert rm.calls() == []
+
+
+@pytest.mark.unit
+def test_legacy_database_rows_become_issue_claims(tmp_path: Path) -> None:
+    """Pre-#5301 rows (PK repo,issue, no kind column) migrate to the issue key space only."""
+    kinds = (claim_state_mod.normalize_kind("PR"), claim_state_mod.normalize_kind(" issue "))
+    assert kinds == ("pr", "issue")  # the wire accepts case-folded spellings
+    path = tmp_path / "claims.sqlite3"
+    with sqlite3.connect(path) as db:
+        db.execute(
+            "CREATE TABLE issue_claims (repo TEXT NOT NULL, issue INTEGER NOT NULL, agent TEXT NOT NULL,"
+            " session TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL, expires_at REAL,"
+            " token INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (repo, issue))"
+        )
+        db.execute(
+            "INSERT INTO issue_claims VALUES (?, ?, ?, ?, 'held', 1, 9999999999, 4)",
+            (REPO.casefold(), ISSUE, AGENT, SESSION),
+        )
+    store = claim_state_mod.ClaimStateStore(path)
+    assert store.read(REPO, ISSUE).token == 4
+    assert store.read(REPO, ISSUE, kind="pr") is None
+    assert store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).renewed
+    fresh = store.try_acquire(REPO, ISSUE, agent="gemini", session="gemini-1", kind="pr")
+    assert fresh.acquired and fresh.token == 1
+    assert store.read(REPO, ISSUE, kind="issue").token == 4
+    store.close()
+    reopened = claim_state_mod.ClaimStateStore(path)  # reopening never re-runs the migration
+    assert reopened.read(REPO, ISSUE, kind="pr").token == 1
+    assert reopened.read(REPO, ISSUE, kind="issue").agent == AGENT
+    reopened.close()

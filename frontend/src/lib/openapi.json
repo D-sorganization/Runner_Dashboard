@@ -1582,7 +1582,7 @@
       },
       "ClaimBody": {
         "additionalProperties": false,
-        "description": "Lease ``repo#issue`` for ``agent``; 409 when another agent holds it.",
+        "description": "Lease ``repo#kind#issue`` for ``agent``; 409 when another agent holds it.",
         "properties": {
           "agent": {
             "anyOf": [
@@ -1607,6 +1607,12 @@
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
+          },
+          "kind": {
+            "default": "issue",
+            "pattern": "^(issue|pr)$",
+            "title": "Kind",
+            "type": "string"
           },
           "paths": {
             "items": {
@@ -1689,7 +1695,7 @@
       },
       "ClaimReleaseBody": {
         "additionalProperties": false,
-        "description": "Release this agent's lease on ``repo#issue``.",
+        "description": "Release this agent's lease on ``repo#kind#issue``.",
         "properties": {
           "agent": {
             "anyOf": [
@@ -1707,6 +1713,12 @@
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
+          },
+          "kind": {
+            "default": "issue",
+            "pattern": "^(issue|pr)$",
+            "title": "Kind",
+            "type": "string"
           },
           "lease_token": {
             "anyOf": [
