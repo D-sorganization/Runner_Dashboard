@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
-from backend.fleet.public_heavy_visibility_audit import (
+from .public_heavy_visibility_audit import (
     DiagnoseSnapshot,
     PoolReadinessAuditReport,
     PublicHeavyAuditError,
