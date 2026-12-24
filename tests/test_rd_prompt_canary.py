@@ -29,6 +29,10 @@ from backend.rd_prompt_canary import (
 
 RECEIPT_NOW = datetime(2026, 12, 10, 1, 35, tzinfo=UTC)
 
+# Spec section 4 names this file for the captured desktop transcript, so the
+# base receipt binds the artifact the human capture actually produces.
+TRANSCRIPT_EVIDENCE_PATH = "tests/fixtures/rd_prompt_canary_4975_transcript.txt"
+
 DESKTOP_RECEIPT: dict[str, Any] = {
     "schema": "rd_prompt_canary.v1",
     "client": "codex_desktop",
@@ -39,7 +43,7 @@ DESKTOP_RECEIPT: dict[str, Any] = {
     "issue_ref": 4975,
     "operator": "muse-ogl-rd-1",
     "recorded_at": "2026-12-10T01:30:00Z",
-    "evidence_path": "tests/fixtures/rd_prompt_canary_4975.json",
+    "evidence_path": TRANSCRIPT_EVIDENCE_PATH,
     "started_at": "2026-12-10T01:00:00Z",
     "finished_at": "2026-12-10T01:25:00Z",
     "verdict": "pass",
@@ -363,7 +367,6 @@ def test_recorded_fixture_exists_and_does_not_yet_satisfy() -> None:
 
 
 TRANSCRIPT_BYTES = b"native Codex Desktop /rd-prompt canary transcript\n"
-TRANSCRIPT_EVIDENCE_PATH = "tests/fixtures/rd_prompt_canary_4975_transcript.txt"
 
 
 def bound_receipt(**overrides: Any) -> dict[str, Any]:
@@ -636,3 +639,61 @@ def test_recorded_receipt_recorded_before_its_run_does_not_satisfy(tmp_path: Pat
     # claimed run finished must not flip the recorded gate.
     path = write_bound_fixture(tmp_path, [bound_receipt(recorded_at="2020-01-01T00:00:00Z")])
     assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Any file already sitting in the repository whose bytes a lane can hash
+# without ever running the desktop canary.
+NON_TRANSCRIPT_PATHS = [
+    "README.md",
+    "SPEC.md",
+    "backend/rd_prompt_canary.py",
+    "tests/fixtures/rd_prompt_canary_4975.json",
+]
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    NON_TRANSCRIPT_PATHS + ["docs/rd_prompt_canary_4975_notes.md", "tests/fixtures/session_context_notes.md"],
+)
+def test_evidence_path_must_name_a_canary_transcript(evidence: str) -> None:
+    # Spec section 1 defines evidence_path as the path to the *transcript*
+    # file, so a path that cannot hold the #4975 desktop transcript is a
+    # schema violation, not merely a missing-evidence condition: the file
+    # must sit beside the receipt document and carry the issue ref.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(evidence_path=evidence)
+
+
+@pytest.mark.parametrize("evidence", NON_TRANSCRIPT_PATHS)
+def test_recorded_digest_of_an_existing_repo_file_does_not_satisfy(tmp_path: Path, evidence: str) -> None:
+    # Forged-record control: the digest binding must pin a desktop
+    # transcript, not any committed file. Before this rule the recorded
+    # gate returned True for sha256(README.md), so a lane could report the
+    # native Desktop canary satisfied with no transcript at all.
+    digest = hashlib.sha256((REPO_ROOT / evidence).read_bytes()).hexdigest()
+    forged = receipt(evidence_path=evidence, transcript_sha256=digest)
+    assert (REPO_ROOT / evidence).is_file()
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [forged]}), encoding="utf-8")
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=REPO_ROOT) is False
+
+
+def test_recorded_empty_transcript_does_not_satisfy(tmp_path: Path) -> None:
+    # The digest of zero bytes is public knowledge, so a committed
+    # empty "transcript" proves nothing about a desktop run.
+    transcript = tmp_path / TRANSCRIPT_EVIDENCE_PATH
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_bytes(b"")
+    forged = bound_receipt(transcript_sha256=hashlib.sha256(b"").hexdigest())
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [forged]}), encoding="utf-8")
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path) is False
+
+
+def test_canary_transcript_path_convention_is_accepted() -> None:
+    # Positive control: the section 4 human artifact path stays valid, so
+    # the transcript rule cannot over-reject the real capture.
+    validated = validate(evidence_path=TRANSCRIPT_EVIDENCE_PATH)
+    assert validated.evidence_path == TRANSCRIPT_EVIDENCE_PATH
