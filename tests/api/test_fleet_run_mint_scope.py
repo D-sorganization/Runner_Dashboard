@@ -328,3 +328,72 @@ def test_mint_audit_log_never_contains_raw_token(
     assert _FAKE_GHS not in text
     assert "a.b.c" not in text
     assert _FLEET_SECRET not in text
+
+
+# --- RM#2855 follow-up (named in RD#5158): bind the presented fleet node to the run's machine ---
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_foreign_caller_node_cannot_mint_for_a_spoke_run(hub_env: dict[str, Any], route: str) -> None:
+    """A mint-scoped caller presenting another registered node gets 403, no mint."""
+    hub_env["store"].update_run("run-scope-1", machine="node-d")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_matching_caller_node_mints_for_a_spoke_run(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", machine="node-c")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+    assert (gh_mint.called, jwt_mint.called) in ((True, False), (False, True))
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_spoke_run_mint_without_node_header_is_403(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", machine="node-c")
+    headers = {"Authorization": f"Bearer {_FLEET_SECRET}", **_XHR}
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, headers)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_node_name_aliases_bind_by_canonical_token(hub_env: dict[str, Any], route: str) -> None:
+    """Registry token normalization ('Node_C' == 'node-c') must not break the binding."""
+    hub_env["store"].update_run("run-scope-1", machine="Node_C")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, _gh, _jwt = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_malformed_caller_node_is_403_for_a_spoke_run(hub_env: dict[str, Any], route: str) -> None:
+    hub_env["store"].update_run("run-scope-1", machine="node-c")
+    headers = {"Authorization": f"Bearer {_FLEET_SECRET}", "X-Fleet-Node": "../../etc", **_XHR}
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, gh_mint, jwt_mint = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, headers)
+    assert resp.status_code == 403
+    gh_mint.assert_not_called()
+    jwt_mint.assert_not_called()
+
+
+def test_hub_local_runs_are_exempt_from_node_binding(hub_env: dict[str, Any]) -> None:
+    """machine='local' runs (minted hub-side, never via a spoke) keep minting (RD#5158 contract)."""
+    assert hub_env["store"].get_run("run-scope-1") is not None
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, _gh, jwt_mint = _post_mint(hub_env, "/api/fleet/run-jwt", {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+    jwt_mint.assert_called_once()

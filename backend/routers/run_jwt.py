@@ -41,7 +41,7 @@ async def post_run_jwt(
     """Mint a short-lived, run-scoped JWT for a staff run executing on a spoke node."""
     if dashboard_config.MACHINE_ROLE != "hub":
         raise HTTPException(status_code=404, detail="run-jwt minting is only available on the fleet hub")
-    grant = authorize_run_mint(caller, body.run_id)
+    grant = authorize_run_mint(caller, body.run_id, caller_node=fleet_node or "")
     cred = mint_run_jwt(
         identity_manager,
         run_id=grant.run_id,

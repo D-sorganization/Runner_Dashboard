@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from fastapi import HTTPException
 from identity import Principal, identity_manager, principal_has_scope
+from machine_registry import canonical_node_token, load_machine_registry, machines_claiming_node_token
 from staff.adapters import ADAPTERS
 from staff.dispatch_self_claim import expected_staff_session
 from staff.fleet_run_token_service import assert_repositories_allowed_for_role
@@ -75,6 +76,33 @@ def assert_run_lease_bound(rec: RunRecord) -> None:
         raise HTTPException(status_code=403, detail="run not found or not authorized")
 
 
+def assert_caller_node_bound_to_run(rec: RunRecord, caller_node: str) -> None:
+    """The node presenting the request must be the machine that runs the run (RD#5158 follow-up).
+
+    Hub-local runs are exempt: their credentials are minted in-process, never through
+    the spoke endpoints. A missing or malformed node name, and any node that is not
+    the run's machine (compared on registry canonical tokens, alias-resolved), is 403.
+    """
+    node = str(caller_node or "").strip()
+    if not node:
+        raise HTTPException(status_code=403, detail="run not found or not authorized")
+    machine = str(rec.machine or "").strip()
+    if not machine or machine.lower() == "local":
+        return
+    try:
+        node_token = canonical_node_token(node)
+        machine_token = canonical_node_token(machine)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="run not found or not authorized") from None
+    if node_token == machine_token:
+        return
+    registry = load_machine_registry()
+    node_owners = set(machines_claiming_node_token(registry, node_token))
+    machine_owners = set(machines_claiming_node_token(registry, machine_token))
+    if not node_owners or node_owners != machine_owners:
+        raise HTTPException(status_code=403, detail="run not found or not authorized")
+
+
 def assert_lease_principal_mintable(lease_principal: str) -> None:
     """The credential subject must exist and never be admin / wildcard (fail closed, 403)."""
     target = identity_manager.get_principal(lease_principal)
@@ -92,16 +120,18 @@ class RunMintGrant:
     repositories: list[str]
 
 
-def authorize_run_mint(caller: Principal, run_id: str) -> RunMintGrant:
+def authorize_run_mint(caller: Principal, run_id: str, *, caller_node: str) -> RunMintGrant:
     """Single policy gate for ``/api/fleet/run-token`` and ``/api/fleet/run-jwt`` (RM#2855 F-01/F-02).
 
     Pre: ``caller`` already holds ``fleet.run_credential.mint``.
-    Post: the run is active and lease-bound, the caller is bound to it, the lease
-    principal is mintable, and the repository is inside the role's repo list.
+    Post: the run is active and lease-bound, presented on the run's own machine,
+    the caller is bound to it, the lease principal is mintable, and the repository
+    is inside the role's repo list.
     Every denial is an HTTP 403 raised before any credential is minted.
     """
     rec = load_active_run_for_mint(run_id)
     assert_run_lease_bound(rec)
+    assert_caller_node_bound_to_run(rec, caller_node)
     lease_principal = lease_principal_id_for_run(rec)
     assert_mint_caller_bound_to_run(caller, run_id=rec.id, role=rec.role, lease_principal=lease_principal)
     assert_lease_principal_mintable(lease_principal)
