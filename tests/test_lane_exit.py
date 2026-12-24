@@ -520,3 +520,26 @@ def test_bad_or_regressing_sweeps_cannot_replace_a_fresh_snapshot(tmp_path: Path
         assert _sweep(client, {**snapshot, **change}).status_code == 422
     assert _sweep(client, {**snapshot, "observed_at": clock.t - 1}).status_code == 409
     assert _sweep(client).json()["inventory"]["observed"]["active_lanes"] == 1
+
+
+def test_busy_host_is_online_and_e2e_takes_only_the_next_compatible_slot(tmp_path: Path) -> None:
+    client, _, clock, _ = _world(tmp_path)
+    busy = _snapshot(clock, {"run_id": "worker"})
+    assert _sweep(client, busy).json()["inventory"]["refill"]["reason"] == "refill_at_capacity"
+    clock.t += 1
+    rows = [{"host": "other", "run_id": f"run-{i}"} for i in range(17)]
+    snapshot = _snapshot(clock, {}, {"accepts_e2e": True}, {"accepts_e2e": True}, *rows)
+    plan = _sweep(client, snapshot).json()["inventory"]
+    assert plan["refill"]["launch_kinds"] == ["e2e"]
+    assert plan["launch_slots"] == ["slot-1"]
+    assert plan["observed_at"] == clock.t
+
+
+def test_replayed_census_survives_restart_but_conflicting_replay_fails(tmp_path: Path) -> None:
+    client, _, clock, _ = _world(tmp_path)
+    snapshot = _snapshot(clock, {"run_id": "worker"})
+    first = _sweep(client, snapshot).json()["inventory"]
+    restarted, _, _, _ = _world(tmp_path)
+    assert _sweep(restarted, snapshot).json()["inventory"] == first
+    assert _sweep(restarted, _snapshot(clock, {})).status_code == 409
+    assert _sweep(restarted, _snapshot(clock, {"run_id": "a"}, {"run_id": "a"})).status_code == 422
