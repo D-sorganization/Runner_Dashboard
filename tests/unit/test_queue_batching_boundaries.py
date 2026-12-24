@@ -98,12 +98,18 @@ def test_metrics_ignore_non_mapping_rows() -> None:
 
 @pytest.mark.parametrize("missing_id", [{}, {"id": None}])
 def test_missing_id_cannot_collide_with_explicit_id_and_normalizes_timezones(missing_id: dict[str, Any]) -> None:
+    # #5303 started-at semantics: rows carry run_started_at; created_at no longer times a group.
     runs = [
-        {"id": 1, "head_sha": " ", "created_at": "2026-11-16T10:00:00", "updated_at": "2026-11-16T10:01:00"},
+        {
+            "id": 1,
+            "head_sha": " ",
+            "run_started_at": "2026-11-16T10:00:00",
+            "updated_at": "2026-11-16T10:01:00",
+        },
         {
             **missing_id,
             "head_sha": None,
-            "created_at": "2026-11-16T12:00:00+02:00",
+            "run_started_at": "2026-11-16T12:00:00+02:00",
             "updated_at": "2026-11-16T12:03:00+02:00",
         },
     ]
@@ -117,7 +123,7 @@ def test_missing_id_cannot_collide_with_explicit_id_and_normalizes_timezones(mis
 
 def test_zero_duration_group_does_not_divide_by_zero() -> None:
     metrics = compute_observed_group_metrics(
-        [{"created_at": "2026-11-16T10:00:00Z", "updated_at": "2026-11-16T10:00:00Z"}]
+        [{"run_started_at": "2026-11-16T10:00:00Z", "updated_at": "2026-11-16T10:00:00Z"}]
     )
     assert metrics == {
         "observed_group_count": 1,

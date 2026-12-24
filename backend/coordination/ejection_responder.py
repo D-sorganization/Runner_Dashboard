@@ -23,6 +23,7 @@ from typing import Any, Protocol
 
 from coordination.ejection_store import EjectionLedger
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS as HOLD_LABELS
+from head_sha import is_head_sha
 from staff.idempotency import payload_fingerprint
 from staff.retry_policy import compute_backoff
 
@@ -44,7 +45,6 @@ _ACTIONS = {
     "reconcile": frozenset({"destroyed", "failed_checks", "completed", "failure"}),
 }
 FAILURE_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
-_HEAD = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _IDENTITY = (
     "resource not accessible by integration",
     "http 403",
@@ -255,7 +255,7 @@ def validate_event(event: FailureEvent) -> None:
         raise ContractError(f"unsupported source {event.source}")
     if event.action not in _ACTIONS[event.source]:
         raise ContractError(f"unsupported action {event.action} for {event.source}")
-    if _HEAD.match(event.head_oid) is None:
+    if not is_head_sha(event.head_oid):
         raise ContractError("head_oid must be a 7-64 character hex sha")
     if not event.evidence and _is_failure(event):
         raise ContractError("failure evidence required")
@@ -428,7 +428,7 @@ class EjectionResponder:
         """
         if pr < 1:
             raise ContractError("pr must be >= 1")
-        if _HEAD.match(head_oid) is None:
+        if not is_head_sha(head_oid):
             raise ContractError("head_oid must be a 7-64 character hex sha")
         if not repo.strip():
             raise ContractError("repo required")

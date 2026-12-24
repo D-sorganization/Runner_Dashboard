@@ -20,7 +20,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -33,9 +32,9 @@ from coordination.ejection_responder import (
     FailureEvidence,
     classify,
 )
+from head_sha import head_sha_or_empty
 
 FAILURE_CATEGORIES: tuple[str, ...] = ("timeout", "flake", "real_test", "identity_check")
-_HEAD = re.compile(r"^[0-9a-fA-F]{7,64}$")
 _QUEUE_ACTIONS = frozenset({"destroyed", "failed_checks"})
 
 
@@ -56,8 +55,8 @@ def _text(value: Any) -> str:
 
 
 def _head_sha(value: Any) -> str:
-    sha = _text(value)
-    return sha if _HEAD.match(sha) else ""
+    """Shared-validator head check: canonical lowercase SHA, or ``""`` when unusable."""
+    return head_sha_or_empty(value)
 
 
 def _repo_name(payload: Mapping[str, Any]) -> str:

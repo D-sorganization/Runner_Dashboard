@@ -16,6 +16,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from head_sha import FULL_SHA_CHARS, is_head_sha
 from private_topology_guard import _BLOCKED_HOSTNAME_TOKENS as _PRIVATE_HOSTS
 
 Action = Literal["arm", "retoggle", "skip"]
@@ -53,7 +54,6 @@ OWNER_HOLD_PHRASES: tuple[str, ...] = (
     _DO_NOT_ARM,
 )
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
-_SHA = re.compile(r"^[0-9a-fA-F]{40}$")
 _AUDIT_MARKER = "<!-- auto-arm-audit #4919 -->"
 _FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -109,7 +109,7 @@ class ArmCandidate:
             raise AutoArmContractError("repo must be owner/name")
         if self.pr <= 0:
             raise AutoArmContractError("pr must be positive")
-        if not _SHA.match(self.head_sha):
+        if not is_head_sha(self.head_sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS):
             raise AutoArmContractError("head_sha must be a 40-character hex SHA")
         if self.in_merge_queue is not None and not isinstance(self.in_merge_queue, bool):
             raise AutoArmContractError("in_merge_queue must be bool or unknown")
