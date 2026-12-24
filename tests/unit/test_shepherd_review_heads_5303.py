@@ -155,3 +155,40 @@ def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
         pytest.raises(verdict.VerdictPostError),
     ):
         verdict.fetch_pull_head_sha("Runner_Dashboard", 1)
+
+
+@pytest.mark.parametrize("pin", [HEAD + "f" * 25, HEAD[:7] + "oops", HEAD + "-old", HEAD[:7] + "/other"])
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Independent Exact-Head Acceptance Review\nVerdict: PASS @{pin}",
+        "Verdict: APPROVED @{pin}\nHead: {head}",
+        "Verdict: APPROVE.\nHead: {pin}",
+    ],
+)
+def test_review_ingest_never_truncates_an_invalid_pin(template: str, pin: str) -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+    from shared_scripts.independent_exact_head_review import parse_github_reviews
+
+    reviewer = {"login": "d-sorggeminiagent[bot]"}
+    review = {"state": "APPROVED", "body": template.format(pin=pin, head=HEAD)}
+    graphql = {**review, "author": reviewer, "commit": {"oid": HEAD}}
+    rest = {**review, "user": reviewer, "commit_id": HEAD}
+    assert not collect_review_passes_from_github_reviews([graphql], pr=1, author_login="d-sorgcodexagent[bot]")
+    assert not parse_github_reviews([rest])
+
+
+def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_comments
+    from staff.independent_exact_head_verdict import parse_independent_exact_head_staff_result
+    from staff.review import parse_review_verdict
+
+    pin = HEAD[:7] + "-old"
+    body = f"Independent Exact-Head Acceptance Review\nVerdict: PASS @{pin}\nclearing prior manual dequeue"
+    comment = {"body": body, "author": {"login": "d-sorggeminiagent[bot]"}, "createdAt": STAMP}
+    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD)[0]
+    assert not collect_review_passes_from_comments([comment], pr=1, author_login="d-sorgcodexagent[bot]")
+    line = f"STAFF_RESULT: independent_review PASS #1 @{pin}"
+    assert parse_independent_exact_head_staff_result(line) is None
+    assert not parse_review_verdict(line).head_sha
+    assert not parse_review_verdict(f"STAFF_RESULT: review approve #1 @{pin}").head_sha
