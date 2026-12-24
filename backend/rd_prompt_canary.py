@@ -7,11 +7,13 @@ Desktop canary. A satisfying receipt attests the desktop client and
 the desktop surface together, binds a transcript digest, carries an
 explicit verdict and lies inside the live canary window; the schema
 is closed, so extra fields require a schema bump instead of silent
-acceptance. Validation performs no I/O and executes nothing.
+acceptance. Pure validation performs no I/O; only the recorded-fixture
+gate reads the evidence transcript to recompute its digest binding.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -30,7 +32,9 @@ FUTURE_SKEW = timedelta(minutes=5)
 _VERDICTS = frozenset({"pass", "fail"})
 _PASS_VERDICT = "pass"
 _TRANSCRIPT_DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
-RECORDED_CANARY_PATH = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "rd_prompt_canary_4975.json"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+RECORDED_CANARY_PATH = _REPO_ROOT / "tests" / "fixtures" / "rd_prompt_canary_4975.json"
+_EVIDENCE_CHUNK_SIZE = 1024 * 1024
 KNOWN_RECEIPT_FIELDS = frozenset(
     {
         "schema",
@@ -294,15 +298,61 @@ def load_rd_prompt_canary_receipts(path: Path | None = None) -> list[Mapping[str
     return list(receipts)
 
 
-def is_recorded_rd_prompt_canary_satisfied(path: Path | None = None, *, now: datetime | None = None) -> bool:
-    """True only when the recorded fixture holds a valid Desktop pass.
+def _resolve_evidence_root(evidence_root: Path | None) -> Path:
+    if evidence_root is None:
+        return _REPO_ROOT
+    if not isinstance(evidence_root, os.PathLike):
+        raise RdPromptCanaryRefusal(f"canary evidence root is not a path: {type(evidence_root).__name__}")
+    return Path(evidence_root).resolve()
 
-    A duplicated pass window propagates ``RdPromptCanaryRefusal`` so a
-    forged or double-recorded fixture fails loudly instead of reading
-    as satisfied.
+
+def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
+    """True only when the evidence file under ``root`` hashes to the claim.
+
+    The digest alone is a claim; the recorded gate recomputes it from the
+    transcript bytes so a forged or relabelled record cannot satisfy on
+    stored fields. Unreadable, escaping, or mismatched evidence is False.
     """
+    evidence_path = receipt.get("evidence_path")
+    digest = receipt.get("transcript_sha256")
+    if not isinstance(evidence_path, str) or not evidence_path.strip():
+        return False
+    if not isinstance(digest, str) or not _TRANSCRIPT_DIGEST.fullmatch(digest.strip()):
+        return False
+    relative = PurePosixPath(evidence_path.strip())
+    if "\\" in evidence_path or relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        return False
+    try:
+        target = (root / Path(*relative.parts)).resolve()
+        if not target.is_relative_to(root) or not target.is_file():
+            return False
+        hasher = hashlib.sha256()
+        with target.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(_EVIDENCE_CHUNK_SIZE), b""):
+                hasher.update(chunk)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    return hasher.hexdigest() == digest.strip()
+
+
+def is_recorded_rd_prompt_canary_satisfied(
+    path: Path | None = None,
+    *,
+    now: datetime | None = None,
+    evidence_root: Path | None = None,
+) -> bool:
+    """True only when the recorded fixture holds a digest-bound Desktop pass.
+
+    Each receipt's ``transcript_sha256`` is recomputed from the evidence
+    file under ``evidence_root`` (default: the repository root); a forged
+    digest or missing transcript never satisfies. A duplicated pass window
+    propagates ``RdPromptCanaryRefusal`` so a double-recorded fixture fails
+    loudly instead of reading as satisfied.
+    """
+    root = _resolve_evidence_root(evidence_root)
     try:
         receipts = load_rd_prompt_canary_receipts(path)
     except RdPromptCanaryRefusal:
         return False
-    return is_rd_prompt_canary_satisfied(receipts, now=now)
+    bound = [receipt for receipt in receipts if _evidence_digest_matches(receipt, root)]
+    return is_rd_prompt_canary_satisfied(bound, now=now)

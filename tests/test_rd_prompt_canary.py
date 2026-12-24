@@ -9,8 +9,10 @@ schema, duplicate pass windows, evidence, and operator provenance.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -286,11 +288,64 @@ def test_recorded_fixture_exists_and_does_not_yet_satisfy() -> None:
     assert not is_recorded_rd_prompt_canary_satisfied()
 
 
-def test_loader_reads_recorded_desktop_receipt(tmp_path: Any) -> None:
+TRANSCRIPT_BYTES = b"native Codex Desktop /rd-prompt canary transcript\n"
+TRANSCRIPT_EVIDENCE_PATH = "tests/fixtures/rd_prompt_canary_4975_transcript.txt"
+
+
+def bound_receipt(**overrides: Any) -> dict[str, Any]:
+    """A receipt whose digest is bound to the real transcript bytes."""
+    bound: dict[str, Any] = {
+        "evidence_path": TRANSCRIPT_EVIDENCE_PATH,
+        "transcript_sha256": hashlib.sha256(TRANSCRIPT_BYTES).hexdigest(),
+    }
+    return receipt(**{**bound, **overrides})
+
+
+def write_bound_fixture(tmp_path: Path, receipts: list[dict[str, Any]]) -> Path:
+    transcript = tmp_path / TRANSCRIPT_EVIDENCE_PATH
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_bytes(TRANSCRIPT_BYTES)
     path = tmp_path / "receipts.json"
-    path.write_text(json.dumps([DESKTOP_RECEIPT]), encoding="utf-8")
-    assert load_rd_prompt_canary_receipts(path) == [DESKTOP_RECEIPT]
-    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+    path.write_text(json.dumps({"receipts": receipts}), encoding="utf-8")
+    return path
+
+
+def test_recorded_receipt_with_matching_transcript_digest_satisfies(tmp_path: Path) -> None:
+    # Spec section 4: the recorded receipt carries the sha256 of the saved
+    # desktop transcript file; the recorded gate recomputes it from disk.
+    path = write_bound_fixture(tmp_path, [bound_receipt()])
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
+
+
+def test_forged_recorded_digest_is_recomputed_and_refused(tmp_path: Path) -> None:
+    # Forged-record control: a stored "pass" plus a plausible digest cannot
+    # satisfy when the evidence bytes hash to something else.
+    forged = bound_receipt(transcript_sha256="a" * 64)
+    path = write_bound_fixture(tmp_path, [forged])
+    assert forged["verdict"] == "pass"
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
+
+
+def test_recorded_receipt_with_missing_transcript_does_not_satisfy(tmp_path: Path) -> None:
+    path = tmp_path / "receipts.json"
+    path.write_text(json.dumps({"receipts": [bound_receipt()]}), encoding="utf-8")
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
+
+
+@pytest.mark.parametrize("bad_root", ["tests", 42, True, float("nan"), 10**30])
+def test_non_path_evidence_root_is_refused_typed(bad_root: object) -> None:
+    with pytest.raises(RdPromptCanaryRefusal):
+        is_recorded_rd_prompt_canary_satisfied(
+            evidence_root=bad_root,  # type: ignore[arg-type]
+            now=RECEIPT_NOW,
+        )
+
+
+def test_loader_reads_recorded_desktop_receipt(tmp_path: Path) -> None:
+    bound = bound_receipt()
+    path = write_bound_fixture(tmp_path, [bound])
+    assert load_rd_prompt_canary_receipts(path) == [bound]
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
 
 
 def test_recorded_headless_only_fixture_never_satisfies(tmp_path: Any) -> None:
@@ -303,11 +358,11 @@ def test_recorded_headless_only_fixture_never_satisfies(tmp_path: Any) -> None:
     assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
 
 
-def test_recorded_duplicate_pass_fixture_fails_loudly(tmp_path: Any) -> None:
-    path = tmp_path / "receipts.json"
-    path.write_text(json.dumps({"receipts": [DESKTOP_RECEIPT, DESKTOP_RECEIPT]}), encoding="utf-8")
+def test_recorded_duplicate_pass_fixture_fails_loudly(tmp_path: Path) -> None:
+    bound = bound_receipt()
+    path = write_bound_fixture(tmp_path, [bound, bound])
     with pytest.raises(RdPromptCanaryRefusal):
-        is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW)
+        is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
 
 
 def test_future_dated_receipt_is_refused() -> None:
