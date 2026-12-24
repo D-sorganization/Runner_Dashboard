@@ -165,7 +165,7 @@ def check_lease(
     repo: str = Query(min_length=1, max_length=200),
     scope: str = Query(min_length=1, max_length=500),
 ) -> CheckOut:
-    rec = _store().check(repo, scope)
+    rec = _or_handled(lambda: _store().check(repo, scope))
     return CheckOut(held=rec is not None, lease=LeaseOut.from_record(rec) if rec else None)
 
 
