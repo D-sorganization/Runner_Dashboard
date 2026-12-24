@@ -82,7 +82,8 @@
 }
 
 .staff-inbox-panel__error {
-  color: var(--accent-red);
+  overflow-wrap: anywhere;
+  color: var(--acc-text);
   font-size: 12px;
   margin: 0;
 }
@@ -267,21 +268,22 @@
 
 /* ── Underline tabs ── */
 .staff-inbox-tabs {
+  grid-template-columns: repeat(auto-fit, minmax(min(114px, 100%), 1fr));
   background: var(--bg-secondary);
   border-bottom: 1px solid var(--border);
-  display: flex;
+  display: grid;
   flex: none;
   gap: 4px;
-  overflow-x: auto;
   padding: 0 14px;
   position: sticky;
-  scrollbar-width: none;
   top: 0;
   z-index: 1;
 }
 
 .staff-inbox-tab {
   align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
   background: none;
   border: 0;
   border-bottom: 2px solid transparent;
@@ -293,8 +295,8 @@
   font-weight: 500;
   gap: 6px;
   margin-bottom: -1px;
-  padding: 10px 6px;
-  white-space: nowrap;
+  padding: 8px 2px;
+  overflow-wrap: anywhere;
 }
 
 .staff-inbox-tab:hover {
@@ -519,6 +521,8 @@
 }
 
 .staff-inbox-row__action {
+  display: inline-flex;
+  align-items: center;
   align-self: center;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -592,6 +596,57 @@
   .staff-inbox-drawer {
     width: 100vw;
   }
+}
+
+.staff-inbox-bar__title-group .badge-tone-neutral {
+  color: var(--ink);
+  background: var(--plate);
+}
+
+/* The drawer is narrow even on desktop. Keep all filters within reach. */
+.staff-inbox-drawer :is(button, a) {
+  min-height: 44px;
+  min-width: 44px;
+}
+
+@media (max-width: 720px) {
+  .staff-inbox-panel {
+    margin: 8px 0 0;
+    border: none;
+    border-block: 2px solid var(--ink);
+    border-radius: 0;
+    padding: 16px 12px;
+    background: var(--sf);
+    overflow-wrap: anywhere;
+  }
+
+  .staff-inbox-bar__main,
+  .staff-inbox-bar__actions {
+    flex-basis: 100%;
+    min-width: 0;
+  }
+
+  .staff-inbox-bar__title {
+    font-size: 18px;
+    font-weight: 500;
+  }
+
+  .staff-inbox-bar__actions {
+    border-top: 1px solid var(--rule);
+    padding-top: 12px;
+    flex-wrap: wrap;
+  }
+
+  .staff-inbox-panel__briefing-status { flex-basis: 100%; }
+  .staff-inbox-bar__open-btn { margin-left: auto; }
+  .staff-inbox-bar .button,
+  .staff-inbox-panel summary {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .staff-inbox-panel summary { line-height: 44px; }
+  .staff-inbox-bar :focus-visible { outline: 2px solid var(--ink); }
 }
 
 .staff-inbox-drawer :focus-visible {

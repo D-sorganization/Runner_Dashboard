@@ -130,6 +130,47 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     cleanup();
   });
 
+  const empty = {
+    ...mockDiverseInbox, items: [], count: 0, sources: {},
+    counts: { total: 0, approvals: 0, auth_sign_ins: 0, needs_input: 0,
+      escalations: 0, board_proposals: 0, project_decisions: 0 },
+  };
+
+  it("distinguishes failed loads and refreshes from a verified empty inbox", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox")
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce(empty)
+      .mockRejectedValueOnce(new Error("Disconnected"));
+
+    render(<InboxPanel />);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Offline");
+    const refresh = screen.getByTestId("refresh-inbox-btn");
+    fireEvent.click(refresh);
+    expect(await screen.findByText("All clear")).toBeVisible();
+    fireEvent.click(refresh);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Disconnected");
+    expect(screen.queryByText(/All clear/)).toBeNull();
+    fireEvent.click(screen.getByTestId("inbox-open-btn"));
+    expect(screen.getByRole("alert")).toHaveTextContent("Disconnected");
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it("reports a failed request even if the error has no message", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox").mockRejectedValue(new Error());
+    render(<InboxPanel defaultOpen />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(/load failed/i);
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
+  it("distinguishes no results from unavailable sources", async () => {
+    vi.spyOn(staffApi, "fetchStaffInbox").mockResolvedValue({
+      ...empty, sources: { approval: { status: "unavailable", count: 0 } },
+    });
+    render(<InboxPanel defaultOpen />);
+    expect(await screen.findByTestId("inbox-empty")).toHaveTextContent(/unavailable/i);
+    expect(screen.queryByText(/All clear/)).toBeNull();
+  });
+
   it("renders collapsed bar with per-kind counts and an Open button", async () => {
     vi.spyOn(staffApi, "fetchStaffInbox").mockResolvedValue(mockDiverseInbox);
     render(<InboxPanel />);
@@ -137,6 +178,7 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     await waitFor(() => {
       expect(screen.getByText(/Waiting on you/i)).toBeInTheDocument();
       expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("6");
+      expect(screen.getByTestId("inbox-total-badge")).toHaveClass("badge-tone-neutral");
     });
 
     // Check per-kind chips in collapsed bar
