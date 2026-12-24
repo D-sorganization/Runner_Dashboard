@@ -171,6 +171,21 @@ def test_invalid_cas_inputs_over_http_are_422_and_write_nothing(client: Any) -> 
     assert _claim_log(client).json()["entries"] == []
 
 
+def test_blank_identity_and_bad_ttl_over_http_are_422_and_write_nothing(client: Any) -> None:
+    for extra in (
+        {"repo": "   "},
+        {"scope": "   "},
+        {"owner": ""},
+        {"owner": "   "},
+        {"ttl_seconds": True},
+        {"ttl_seconds": "600"},
+    ):
+        assert _acquire_raw(client, **extra).status_code == 422, extra
+    check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})
+    assert check.json() == {"held": False, "lease": None}
+    assert _claim_log(client).json()["entries"] == []
+
+
 def test_claim_log_limit_is_bounded(client: Any) -> None:
     _acquire_raw(client)
     assert _claim_log(client, limit=0).status_code == 422

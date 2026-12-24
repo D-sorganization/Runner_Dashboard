@@ -14,6 +14,7 @@ Auth: reads use ``require_fleet_peer``; writes need ``coordination.write``
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from dataclasses import asdict
 from typing import Annotated, Any, TypeVar
@@ -31,6 +32,20 @@ _T = TypeVar("_T")
 
 def _store() -> PathLeaseStore:
     return PathLeaseStore(default_path_lease_db_path())
+
+
+def _non_blank_str(field: str, value: Any) -> Any:
+    """Claim-key text must be a non-blank string (422), never coerced."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-blank string, got {value!r}")
+    return value
+
+
+def _plain_ttl(value: Any) -> Any:
+    """TTL must be a plain finite number (422 for bool/str/NaN/inf), never coerced."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {value!r}")
+    return value
 
 
 def _or_handled(call: Callable[[], _T]) -> _T:
@@ -88,6 +103,16 @@ class AcquireBody(BaseModel):
     run_id: str | None = Field(default=None, max_length=128)
     expect_epoch: int | None = Field(default=None, ge=0)
 
+    @field_validator("repo", "scope", "owner", mode="before")
+    @classmethod
+    def _identity_must_be_non_blank(cls, value: Any, info: Any) -> Any:
+        return _non_blank_str(info.field_name, value)
+
+    @field_validator("ttl_seconds", mode="before")
+    @classmethod
+    def _ttl_must_be_plain_number(cls, value: Any) -> Any:
+        return _plain_ttl(value)
+
     @field_validator("expect_epoch", mode="before")
     @classmethod
     def _expect_epoch_must_be_plain_int(cls, value: Any) -> Any:
@@ -113,10 +138,25 @@ class RenewBody(BaseModel):
     owner: str = Field(min_length=1, max_length=128)
     ttl_seconds: float = Field(gt=0, le=86400)
 
+    @field_validator("lease_id", "owner", mode="before")
+    @classmethod
+    def _identity_must_be_non_blank(cls, value: Any, info: Any) -> Any:
+        return _non_blank_str(info.field_name, value)
+
+    @field_validator("ttl_seconds", mode="before")
+    @classmethod
+    def _ttl_must_be_plain_number(cls, value: Any) -> Any:
+        return _plain_ttl(value)
+
 
 class ReleaseBody(BaseModel):
     lease_id: str = Field(min_length=1, max_length=64)
     owner: str = Field(min_length=1, max_length=128)
+
+    @field_validator("lease_id", "owner", mode="before")
+    @classmethod
+    def _identity_must_be_non_blank(cls, value: Any, info: Any) -> Any:
+        return _non_blank_str(info.field_name, value)
 
 
 @router.get("/check")

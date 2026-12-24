@@ -174,6 +174,53 @@ def test_invalid_run_id_is_refused_before_any_write(store: PathLeaseStore, bad_r
     assert store.claim_log(_REPO, _SCOPE) == []
 
 
+# -- DbC: identity fields are the claim key; blank/wrong-type must write nothing --
+
+_BAD_TEXT = ["", "   ", None, True, 7, float("nan"), object()]
+
+
+@pytest.mark.parametrize("field", ["repo", "scope", "owner"])
+@pytest.mark.parametrize("bad_value", _BAD_TEXT)
+def test_invalid_identity_field_is_refused_before_any_write(
+    store: PathLeaseStore, field: str, bad_value: object
+) -> None:
+    kwargs: dict[str, object] = {"repo": _REPO, "scope": _SCOPE, "owner": "host-a"}
+    kwargs[field] = bad_value
+    with pytest.raises(ValueError):
+        store.acquire(kwargs["repo"], kwargs["scope"], kwargs["owner"], ttl_seconds=600)  # type: ignore[arg-type]
+    assert store.read_all() == []
+    assert store.claim_log(_REPO, _SCOPE) == []
+
+
+@pytest.mark.parametrize("bad_value", _BAD_TEXT)
+def test_invalid_key_on_reads_is_refused(store: PathLeaseStore, bad_value: object) -> None:
+    with pytest.raises(ValueError):
+        store.check(bad_value, _SCOPE)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.check(_REPO, bad_value)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.claim_log(bad_value, _SCOPE)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.claim_log(_REPO, bad_value)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad_value", _BAD_TEXT)
+def test_invalid_lease_id_or_owner_on_mutations_is_refused(store: PathLeaseStore, bad_value: object) -> None:
+    lease = store.acquire(_REPO, _SCOPE, "host-a", ttl_seconds=600)
+    with pytest.raises(ValueError):
+        store.renew(bad_value, "host-a", ttl_seconds=600)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.renew(lease.lease_id, bad_value, ttl_seconds=600)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.release(bad_value, "host-a")  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        store.release(lease.lease_id, bad_value)  # type: ignore[arg-type]
+    # The live lease is untouched and no forged decision reached the log.
+    assert store.check(_REPO, _SCOPE) == lease
+    assert [entry["event"] for entry in _events(store)] == ["minted"]
+    assert _events(store, "rejected") == []
+
+
 def test_two_hosts_interleave_without_double_claim(tmp_path: Path) -> None:
     """Two store instances (hosts) over one table: epochs rise by one, one live holder."""
     db = tmp_path / "shared.db"

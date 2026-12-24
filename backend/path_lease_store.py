@@ -62,6 +62,12 @@ class LeaseConflictError(RuntimeError):
     """Another owner holds the lease, or the caller's lease id/ownership is stale."""
 
 
+def _require_text(field: str, value: str) -> None:
+    """A claim-key/identity text field is a non-blank ``str``; anything else raises before any write."""
+    if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-blank string, got {value!r}")
+
+
 def _require_positive_ttl(ttl_seconds: float) -> None:
     """Refuse a TTL that would write an already-dead lease and still report a win."""
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
@@ -221,6 +227,8 @@ class PathLeaseStore:
 
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
         """The active lease on ``(repo, scope)``, or ``None`` if free/expired/released."""
+        _require_text("repo", repo)
+        _require_text("scope", scope)
         raw = self._execute(
             f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
         ).fetchone()
@@ -230,6 +238,8 @@ class PathLeaseStore:
 
     def claim_log(self, repo: str, scope: str, *, limit: int = 200) -> list[dict[str, Any]]:
         """Append-only claim-log entries for one key, oldest first (#5278)."""
+        _require_text("repo", repo)
+        _require_text("scope", scope)
         _require_claim_log_limit(limit)
         rows = self._execute(
             f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
@@ -262,9 +272,13 @@ class PathLeaseStore:
         Every decision appends one claim-log entry (accepted or rejected);
         rejections change no lease state.
 
-        Raises ``ValueError``, writing nothing, unless *ttl_seconds* is finite
-        and > 0 and *run_id*/*expect_epoch* satisfy their contracts.
+        Raises ``ValueError``, writing nothing, unless *repo*/*scope*/*owner*
+        are non-blank strings, *ttl_seconds* is finite and > 0, and
+        *run_id*/*expect_epoch* satisfy their contracts.
         """
+        _require_text("repo", repo)
+        _require_text("scope", scope)
+        _require_text("owner", owner)
         _require_positive_ttl(ttl_seconds)
         _require_run_id(run_id)
         _require_expect_epoch(expect_epoch)
@@ -347,6 +361,8 @@ class PathLeaseStore:
         released, superseded, or held by a different owner, and ``ValueError``
         unless *ttl_seconds* is finite and > 0.
         """
+        _require_text("lease_id", lease_id)
+        _require_text("owner", owner)
         _require_positive_ttl(ttl_seconds)
 
         def _body() -> PathLeaseRecord:
@@ -367,6 +383,8 @@ class PathLeaseStore:
         released/superseded, or held by a different owner (an
         expired-but-current generation may still be released).
         """
+        _require_text("lease_id", lease_id)
+        _require_text("owner", owner)
 
         def _body() -> None:
             rec = self._locked_lease(lease_id, owner, require_active=False)
