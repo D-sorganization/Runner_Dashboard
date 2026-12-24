@@ -94,7 +94,9 @@ class FakeGitHub:
         if "/commits" in path:
             if self.commits_unreadable:
                 return {"message": "Not Found"}
-            return [dict(row) if isinstance(row, dict) else row for row in self.commits]
+            number = int(path.rsplit("page=", 1)[1])
+            rows = self.commits[(number - 1) * 100 : number * 100]
+            return [dict(row) if isinstance(row, dict) else row for row in rows]
         page = int(path.rsplit("page=", 1)[1])
         files = [{"filename": f, "status": "removed"} for f in self.removed]
         files.append({"filename": "a.py", "status": "modified"})
@@ -366,14 +368,21 @@ def test_unreadable_commit_history_refuses_the_hub_arm() -> None:
     assert gh.mutations == []
 
 
-def test_a_truncated_commit_history_refuses_the_hub_arm() -> None:
-    """One full REST page means more commits exist; a partly read set never authorises an arm."""
-    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(100))
+def test_a_commit_history_at_the_endpoint_cap_refuses_the_hub_arm() -> None:
+    """GitHub lists at most 250 PR commits; a list that long may be partial and never arms."""
+    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(250))
     gh = FakeGitHub(commits=rows)
     out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
     assert out.armed is False
-    assert "contributor" in out.detail
-    assert gh.mutations == []
+    assert "unreadable" in out.detail
+
+
+@pytest.mark.parametrize("count", [100, 101, 249])
+def test_a_multi_page_commit_history_is_read_whole_and_arms(count: int) -> None:
+    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(count))
+    gh = FakeGitHub(commits=rows)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is True, out.detail
 
 
 GEMINI_LANE_BOT = "d-sorggeminiagent[bot]"

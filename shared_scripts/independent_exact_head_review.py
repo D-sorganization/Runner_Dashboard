@@ -300,6 +300,10 @@ def resolve_author_model(
     )
 
 
+#: GitHub lists at most this many commits for a PR, so a list this long may be partial.
+PR_COMMITS_ENDPOINT_CAP = 250
+
+
 def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha: str = "") -> list[PullContributor]:
     """Every lane that authored a commit on the PR, with the model that commit declares (#5336).
 
@@ -323,6 +327,8 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
     """
     if isinstance(commits, (str, bytes)) or not isinstance(commits, Sequence) or len(commits) == 0:
         raise ValueError("empty or unreadable commit history")
+    if len(commits) >= PR_COMMITS_ENDPOINT_CAP:
+        raise ValueError("commit history reaches the endpoint cap and may be partial")
     contributors: list[PullContributor] = []
     seen: set[tuple[str, str]] = set()
     shas: list[str] = []

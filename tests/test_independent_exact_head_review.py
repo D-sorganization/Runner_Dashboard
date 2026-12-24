@@ -941,3 +941,17 @@ def test_github_review_marker_on_a_different_commit_yields_no_row() -> None:
         }
     ]
     assert parse_github_reviews(reviews) == []
+
+
+@pytest.mark.parametrize(("count", "readable"), [(249, True), (250, False)])
+def test_commit_history_at_the_endpoint_cap_is_refused(count: int, readable: bool) -> None:
+    """GitHub lists at most 250 PR commits, so a list that long may be partial (#5336)."""
+    rows = [
+        {"sha": f"{i:040x}", "author": {"login": "d-sorgcodexagent[bot]"}, "commit": {"message": "fix"}, "parents": []}
+        for i in range(count)
+    ]
+    if readable:
+        assert contributors_from_commits(rows)
+    else:
+        with pytest.raises(ValueError, match="endpoint cap"):
+            contributors_from_commits(rows)

@@ -36,7 +36,7 @@ log = logging.getLogger(__name__)
 
 ORG = "D-sorganization"
 MAX_FILE_PAGES = 30  # 3000 files; a larger diff is refused rather than partly checked
-MAX_COMMIT_PAGES = 1  # 100 commits; a longer PR history is refused rather than truncated
+MAX_COMMIT_PAGES = 3  # GitHub lists at most 250 PR commits; a list that long is refused as partial
 MAX_COMMENT_PAGES = 10  # 1000 comments; a PR with more has no trustworthy veto history
 MAX_REVIEW_PAGES = 10  # 1000 formal reviews; same refusal polarity as the comment history
 
@@ -137,13 +137,13 @@ class GitHubArmer:
     def _commits(self, repo: str, pr: int) -> list[Mapping[str, Any]] | None:
         """Every commit row on the PR, or ``None`` when unreadable or truncated (#5336).
 
-        An empty page or a non-mapping row is unreadable, never an empty
+        An empty first page or a non-mapping row is unreadable, never an empty
         contributor set: dropping such rows armed over an unknown history (#5337).
         """
         rows_out: list[Mapping[str, Any]] = []
         for page in range(1, MAX_COMMIT_PAGES + 1):
             rows = self._rest_get(f"/repos/{self._owner}/{repo}/pulls/{pr}/commits?per_page=100&page={page}")
-            if not isinstance(rows, list) or not rows:
+            if not isinstance(rows, list) or not (rows or rows_out):
                 return None
             if not all(isinstance(row, Mapping) for row in rows):
                 return None
