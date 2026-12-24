@@ -365,7 +365,7 @@ def _write_claude(path: Path, *, token: str, expires_at: int | None, mtime: int)
 def test_claude_sync_writes_nothing_when_every_copy_is_expired(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """#5339: the OGLaptop state (zeroed, expired, expiry-less copies) must be left as evidence."""
+    """#5339: a host whose copies are all zeroed, expired or expiry-less must be left as evidence."""
     wsl_home, win_home = tmp_path / "wsl_home", tmp_path / "win_home"
     other_win = tmp_path / "other_win"
     hub = wsl_home / ".config" / "runner-dashboard" / "claude" / ".credentials.json"
