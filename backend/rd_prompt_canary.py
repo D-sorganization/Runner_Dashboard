@@ -195,11 +195,10 @@ def validate_rd_prompt_canary_receipt(
         raise RdPromptCanaryRefusal("canary receipt run window is in the future")
     # recorded_at is provenance: a receipt cannot have been recorded
     # before the run it attests finished, beyond the same small clock
-    # skew allowed on the window itself. ``recorded_dt <= current``
-    # was enforced above and ``_window_bounds`` proved
-    # ``current + FUTURE_SKEW`` representable, so this addition cannot
-    # overflow.
-    if recorded_dt + FUTURE_SKEW < finished_dt:
+    # skew allowed on the window itself. Compare the difference, not a
+    # shifted timestamp: ``recorded_dt`` keeps its own UTC offset, so
+    # adding to it can leave the datetime range.
+    if finished_dt - recorded_dt > FUTURE_SKEW:
         raise RdPromptCanaryRefusal("canary receipt recorded_at is before finished_at beyond clock skew")
     return RdPromptCanaryReceipt(
         schema=schema,

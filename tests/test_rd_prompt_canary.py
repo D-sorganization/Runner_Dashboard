@@ -228,6 +228,18 @@ def test_recorded_at_run_finish_is_accepted() -> None:
     assert validate(recorded_at="2026-12-10T01:25:00Z").verdict == "pass"
 
 
+def test_recorded_at_near_datetime_max_offset_does_not_overflow() -> None:
+    # recorded_at keeps its own UTC offset, so adding the skew to it can
+    # leave the datetime range even though it is before ``now``.
+    near_max = receipt(
+        recorded_at="9999-12-31T23:59:00+14:00",
+        started_at="9999-12-31T09:00:00Z",
+        finished_at="9999-12-31T09:30:00Z",
+    )
+    validated = validate_rd_prompt_canary_receipt(near_max, now=datetime(9999, 12, 31, 23, 0, tzinfo=UTC))
+    assert validated.verdict == "pass"
+
+
 @pytest.mark.parametrize("age_days", [31, 400])
 def test_stale_window_beyond_canary_window_is_refused(age_days: int) -> None:
     end = RECEIPT_NOW - timedelta(days=age_days)
