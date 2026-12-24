@@ -120,9 +120,16 @@ _FIELD_VETO = re.compile(
     r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?P<verdict>FIX-NEEDED|BLOCKED)`?[ 	]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+#: One provider-qualified segment of a model token (``agy/gemini-4-neon-high`` is two).
+_MODEL_SEGMENT = r"[a-z0-9][a-z0-9._-]*"
+#: The heading names the reviewer's model. A backtick-quoted token may be provider-qualified with
+#: a slash, the form fleet reviewer lanes publish (#5332, replay of RM#3307); an unquoted token
+#: stays single-segment so an ambiguous heading such as ``(agy-lane / agy/gemini)`` still resolves
+#: to no model, and only a quoted token can never smuggle a second verdict-bearing segment in.
 _REVIEWER_MODEL = re.compile(
     rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
-    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
+    rf"(?:`(?P<quoted_model>{_MODEL_SEGMENT}(?:/{_MODEL_SEGMENT})*)`|(?P<bare_model>{_MODEL_SEGMENT}))"
+    r"[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -149,6 +156,18 @@ class IndependentHeadReview:
 
 def normalize_model_token(value: str) -> str:
     return value.strip().lower()
+
+
+def reviewer_model_from(match: re.Match[str] | None) -> str:
+    """The model token a ``_REVIEWER_MODEL`` match declares, quoted or bare.
+
+    Pre: ``match`` is a ``_REVIEWER_MODEL`` match or ``None``.
+    Post: the token without surrounding whitespace, or ``""`` when the heading declares none, is
+    ambiguous, or ``match`` is ``None``.
+    """
+    if match is None:
+        return ""
+    return (match.group("quoted_model") or match.group("bare_model") or "").strip()
 
 
 def head_sha_matches(recorded: str, head: str, *, known_shas: Sequence[str] = ()) -> bool:
@@ -343,8 +362,7 @@ def parse_independent_review_comment(
     # The last marker block alone declares the reviewer, so a quoted earlier
     # heading cannot lend its model and a later case-variant heading cannot
     # hijack one (match anchors at the block start, unlike search).
-    model_match = _REVIEWER_MODEL.match(segment)
-    reviewer_model = model_match.group("model").strip() if model_match else ""
+    reviewer_model = reviewer_model_from(_REVIEWER_MODEL.match(segment))
     # The structured field-form veto is the block's declared verdict; an inline ``PASS @old``
     # in its prose is narrative and must not outrank it (#4887 exact-head review).
     paired = _paired_field_veto(segment)
@@ -626,8 +644,7 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             head_sha = str(item.get("commit_id") or "").strip()
             if not head_sha:
                 continue
-            model_match = _REVIEWER_MODEL.search(body)
-            reviewer_model = model_match.group("model").strip() if model_match else comment_author_login(item)
+            reviewer_model = reviewer_model_from(_REVIEWER_MODEL.search(body)) or comment_author_login(item)
             source_id = str(item.get("id") or item.get("node_id") or "")
             rows.append(
                 IndependentHeadReview(
