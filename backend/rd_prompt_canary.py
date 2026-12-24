@@ -151,8 +151,9 @@ def validate_rd_prompt_canary_receipt(
     canary prompt, the transcript digest is canonical lowercase hex,
     the verdict is exactly ``pass`` or ``fail``, the run window is
     ordered with both ends inside the canary window and not in the
-    future beyond a small clock skew, and operator / recorded_at /
-    evidence_path provenance is present. A receipt recorded after
+    future beyond a small clock skew, a receipt recorded before
+    its run finished beyond that skew is refused, and operator /
+    recorded_at / evidence_path provenance is present. A receipt recorded after
     ``now`` (default: current UTC time) cannot describe a run that
     has happened, so it is refused.
     """
@@ -192,6 +193,13 @@ def validate_rd_prompt_canary_receipt(
         raise RdPromptCanaryRefusal("canary receipt run window is older than the canary window")
     if started_dt > ceiling or finished_dt > ceiling:
         raise RdPromptCanaryRefusal("canary receipt run window is in the future")
+    # recorded_at is provenance: a receipt cannot have been recorded
+    # before the run it attests finished, beyond the same small clock
+    # skew allowed on the window itself. Compare the difference, not a
+    # shifted timestamp: ``recorded_dt`` keeps its own UTC offset, so
+    # adding to it can leave the datetime range.
+    if finished_dt - recorded_dt > FUTURE_SKEW:
+        raise RdPromptCanaryRefusal("canary receipt recorded_at is before finished_at beyond clock skew")
     return RdPromptCanaryReceipt(
         schema=schema,
         client=client,

@@ -183,12 +183,61 @@ def test_window_must_be_ordered() -> None:
 
 def test_future_window_is_refused_beyond_small_skew() -> None:
     near = (RECEIPT_NOW + timedelta(minutes=4)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    assert validate(started_at="2026-12-10T01:31:00Z", finished_at=near).verdict == "pass"
+    assert (
+        validate(
+            started_at="2026-12-10T01:31:00Z",
+            finished_at=near,
+            recorded_at="2026-12-10T01:35:00Z",
+        ).verdict
+        == "pass"
+    )
     far = (RECEIPT_NOW + timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     with pytest.raises(RdPromptCanaryRefusal):
         validate(started_at="2026-12-10T01:31:00Z", finished_at=far)
     with pytest.raises(RdPromptCanaryRefusal):
         validate(finished_at="2999-01-01T00:00:00Z")
+
+
+@pytest.mark.parametrize(
+    "recorded_at",
+    [
+        "2020-01-01T00:00:00Z",
+        "2026-12-10T00:59:00Z",
+        "2026-12-10T01:10:00Z",
+    ],
+)
+def test_recorded_before_run_finished_beyond_skew_is_refused(recorded_at: str) -> None:
+    # A receipt cannot be recorded before the run it attests has
+    # finished (beyond the small clock skew): recorded_at is
+    # provenance, so a record predating its own run window is
+    # incoherent and must never satisfy, however recent the window is.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(recorded_at=recorded_at)
+    assert not is_rd_prompt_canary_satisfied([receipt(recorded_at=recorded_at)], now=RECEIPT_NOW)
+
+
+def test_recorded_within_skew_before_finished_is_accepted() -> None:
+    # Positive control: the future-skew allowance on the run window
+    # must stay reachable — a recording a few minutes before the
+    # claimed finish (client clock ahead of the operator clock) is
+    # within skew and still validates.
+    assert validate(recorded_at="2026-12-10T01:21:00Z").verdict == "pass"
+
+
+def test_recorded_at_run_finish_is_accepted() -> None:
+    assert validate(recorded_at="2026-12-10T01:25:00Z").verdict == "pass"
+
+
+def test_recorded_at_near_datetime_max_offset_does_not_overflow() -> None:
+    # recorded_at keeps its own UTC offset, so adding the skew to it can
+    # leave the datetime range even though it is before ``now``.
+    near_max = receipt(
+        recorded_at="9999-12-31T23:59:00+14:00",
+        started_at="9999-12-31T09:00:00Z",
+        finished_at="9999-12-31T09:30:00Z",
+    )
+    validated = validate_rd_prompt_canary_receipt(near_max, now=datetime(9999, 12, 31, 23, 0, tzinfo=UTC))
+    assert validated.verdict == "pass"
 
 
 @pytest.mark.parametrize("age_days", [31, 400])
@@ -543,3 +592,11 @@ def test_deeply_nested_field_value_is_refused_without_recursion_error(field: str
     with pytest.raises(RdPromptCanaryRefusal):
         validate_rd_prompt_canary_receipt(forged, now=RECEIPT_NOW)
     assert not is_rd_prompt_canary_satisfied([forged], now=RECEIPT_NOW)
+
+
+def test_recorded_receipt_recorded_before_its_run_does_not_satisfy(tmp_path: Path) -> None:
+    # Gate-level control through the recorded fixture: even with a
+    # digest-bound transcript, a receipt recorded long before its
+    # claimed run finished must not flip the recorded gate.
+    path = write_bound_fixture(tmp_path, [bound_receipt(recorded_at="2020-01-01T00:00:00Z")])
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
