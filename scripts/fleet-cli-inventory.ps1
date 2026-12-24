@@ -335,18 +335,32 @@ function Get-FleetCliObservedRefill {
 
 function Read-FleetCliObservedState {
     <# Observed-state input for -ObservedStateFile (#5302): {"lanes": [...], "vacancies": [...]}.
-       Post: returns @{ lanes = @(...); vacancies = @(...) }; a missing file or an
-       unparsable document throws rather than reading as an empty fleet. #>
+       Post: returns @{ lanes = @(...); vacancies = @(...) }; a missing file, an
+       unparsable document, a non-object document, or a missing/null/non-array
+       lanes or vacancies key throws rather than reading as an empty fleet.
+       An explicit [] for either key stays valid. #>
     param([string]$Path)
     if (-not $Path -or -not $Path.Trim()) { throw "ObservedStateFile is required" }
     if (-not (Test-Path -LiteralPath $Path)) { throw "observed state file not found: $Path" }
     $raw = Get-Content -LiteralPath $Path -Raw
     if (-not $raw -or -not $raw.Trim()) { throw "observed state file is empty: $Path" }
     $state = ConvertFrom-Json -InputObject $raw
-    if ($null -eq $state) { throw "observed state file has no document: $Path" }
+    if ($null -eq $state -or $state -isnot [System.Management.Automation.PSCustomObject]) {
+        throw "observed state document must be a JSON object with 'lanes' and 'vacancies' arrays: $Path"
+    }
+    $props = @{}
+    foreach ($prop in $state.PSObject.Properties) { $props[$prop.Name.ToLowerInvariant()] = $prop }
+    foreach ($name in @('lanes', 'vacancies')) {
+        if (-not $props.ContainsKey($name)) {
+            throw "observed state document must carry both 'lanes' and 'vacancies' arrays; missing '$name': $Path"
+        }
+        if ($null -eq $props[$name].Value -or $props[$name].Value -isnot [array]) {
+            throw "observed state '$name' must be a non-null array: $Path"
+        }
+    }
     return @{
-        lanes = @(if ($null -ne $state.lanes) { $state.lanes })
-        vacancies = @(if ($null -ne $state.vacancies) { $state.vacancies })
+        lanes = @($props['lanes'].Value)
+        vacancies = @($props['vacancies'].Value)
     }
 }
 

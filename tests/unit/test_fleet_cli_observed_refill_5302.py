@@ -227,6 +227,55 @@ def test_report_refills_from_observed_state_when_given(tmp_path: Path) -> None:
 
 
 @needs_pwsh
+def _read_observed_state(tmp_path: Path, content: str | None) -> subprocess.CompletedProcess[str]:
+    state = tmp_path / "observed-state.json"
+    if content is not None:
+        state.write_text(content, encoding="utf-8")
+    return _pwsh(
+        f". '{INVENTORY.as_posix()}'; "
+        f"$s = Read-FleetCliObservedState -Path '{state.as_posix()}'; "
+        f"@{{ lanes = @($s.lanes).Count; vacancies = @($s.vacancies).Count }} | ConvertTo-Json -Compress"
+    )
+
+
+@needs_pwsh
+def test_read_observed_state_accepts_explicit_empty_collections(tmp_path: Path) -> None:
+    done = _read_observed_state(tmp_path, '{"lanes": [], "vacancies": []}')
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {"lanes": 0, "vacancies": 0}
+
+
+@needs_pwsh
+@pytest.mark.parametrize(
+    "content",
+    [
+        None,  # missing file
+        "",  # empty file
+        "   ",  # whitespace-only file
+        "{",  # unparsable JSON
+        "42",  # non-object document
+        '"fleet"',  # string document
+        "[]",  # array document
+        "{}",  # object with neither key
+        '{"vacancies": []}',  # missing lanes
+        '{"lanes": []}',  # missing vacancies
+        '{"lane": [], "vacancies": []}',  # misspelled lanes key
+        '{"lanes": [], "vacancy": []}',  # misspelled vacancies key
+        '{"lanes": null, "vacancies": []}',  # null lanes
+        '{"lanes": [], "vacancies": null}',  # null vacancies
+        '{"lanes": 42, "vacancies": []}',  # lanes is not an array
+        '{"lanes": [], "vacancies": 42}',  # vacancies is not an array
+        '{"lanes": {}, "vacancies": []}',  # lanes is an object, not an array
+        '{"lanes": [], "vacancies": {}}',  # vacancies is an object, not an array
+    ],
+)
+def test_read_observed_state_fails_closed_on_malformed_input(tmp_path: Path, content) -> None:
+    done = _read_observed_state(tmp_path, content)
+    assert done.returncode != 0, f"malformed observed state {content!r} must raise, got {done.stdout!r}"
+    assert "observed state" in done.stderr.lower()
+
+
+@needs_pwsh
 def test_report_keeps_the_counter_decision_without_observed_state(tmp_path: Path) -> None:
     report = _run_inventory(tmp_path, ["-RefillHost", REFILL_HOST])
     assert report["lane_target"]["active"] == 5
