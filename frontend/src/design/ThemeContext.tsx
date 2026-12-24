@@ -1,9 +1,10 @@
 import { createContext, useContext } from "react";
-import type { ThemeMode } from "../hooks/useTheme";
+import type { CustomTheme, ThemeMode } from "../hooks/useTheme";
 
 export interface ThemeContextValue {
   theme: "light" | "dark";
   mode: ThemeMode;
+  customThemes?: readonly CustomTheme[];
   setMode: (mode: ThemeMode) => void;
   accentColor: string | null;
   setAccentColor: (color: string | null) => void;

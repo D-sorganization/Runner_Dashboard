@@ -13,7 +13,7 @@ export interface ThemeProviderProps {
  * every consumer (ThemeSelector, ThemeSettings, legacy App) shares one source of
  * truth.
  *
- * Theme colour tokens for all 13 fleet themes (plus custom themes) are written
+ * Theme colour tokens for all fleet themes (plus custom themes) are written
  * to `document.documentElement` by `useTheme` itself — this provider no longer
  * injects a competing `<style>` block of dark/light tokens, so CSS-variable
  * precedence is well-defined. The only `<style>` left here carries the static
@@ -23,7 +23,7 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({
   children,
   reducedMotion = false,
 }) => {
-  const { theme, mode, setMode, accentColor, setAccentColor } = useTheme();
+  const { theme, mode, setMode, customThemes, accentColor, setAccentColor } = useTheme();
 
   const css = useMemo(() => {
     return `
@@ -41,7 +41,7 @@ export const ThemeProvider: React.FC<ThemeProviderProps> = ({
   }, [reducedMotion]);
 
   return (
-    <ThemeContext.Provider value={{ theme, mode, setMode, accentColor, setAccentColor }}>
+    <ThemeContext.Provider value={{ theme, mode, setMode, customThemes, accentColor, setAccentColor }}>
       <style>{css}</style>
       {children}
     </ThemeContext.Provider>

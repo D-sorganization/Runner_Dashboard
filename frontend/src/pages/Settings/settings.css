@@ -1,0 +1,132 @@
+.settings-page {
+  --text-muted: var(--ink2, var(--text-secondary));
+  color: var(--ink);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.settings-page > section { scroll-margin-top: 68px; min-width: 0; }
+.settings-page > nav {
+  padding-bottom: 8px;
+  gap: 0 16px !important;
+  border-bottom: 1px solid var(--rule);
+}
+.settings-page > nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  color: var(--ink) !important;
+  text-underline-offset: 4px;
+}
+.settings-page .section {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  border-top: 2px solid var(--ink);
+  border-radius: 0;
+  min-width: 0;
+}
+.settings-page :is(input:not([type=checkbox],[type=radio]), select, textarea) {
+  background: var(--sf);
+  border: 1px solid var(--ink3);
+  border-radius: 4px;
+  color: var(--ink);
+  font: inherit;
+  min-height: 44px;
+  padding: 8px 10px;
+  max-width: 100%;
+}
+.settings-page :is(input[type=checkbox],input[type=radio]) {
+  accent-color: var(--ink);
+  width: 18px;
+  height: 18px;
+}
+.settings-page :is(button, label:has(input[type=checkbox])) { min-height: 44px; min-width: 44px; }
+.settings-page :is(a, button, select, textarea, input):focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 2px;
+}
+.settings-page [data-testid=host-settings-panel] label {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-block: 4px;
+}
+.settings-page .theme-settings {
+  padding: 16px 0 0;
+  overflow: visible;
+}
+.settings-page .theme-settings__title { font-size: 26px; font-weight: 500; letter-spacing: -.025em; margin-bottom: 20px; }
+.settings-page .theme-settings__group-title {
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: .08em;
+  color: var(--ink2);
+}
+.settings-modes {
+  display: grid;
+  max-width: 450px;
+  grid-template-columns: 1fr 1.5fr 1.25fr;
+  gap: 4px;
+}
+.settings-modes button, .settings-page .theme-settings__default-accent,
+.settings-page #theme-selector-toggle {
+  background: var(--sf);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  border-radius: 4px;
+}
+.settings-modes button[aria-pressed=true],
+.settings-page .theme-settings__default-accent[aria-pressed=true] {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: var(--bg);
+}
+.settings-page .theme-settings p {
+  font-size: 14px;
+  color: var(--ink2);
+  line-height: 1.45;
+  max-width: 64ch;
+  margin-block: 10px;
+}
+.settings-page #theme-selector-dropdown {
+  left: 0;
+  right: auto !important;
+  background: var(--sf) !important;
+  max-width: calc(100vw - 64px);
+  box-shadow: none !important;
+  border-radius: 4px !important;
+  max-height: min(46dvh, 420px) !important;
+}
+.settings-page #theme-selector-dropdown button:focus-visible { outline-offset: -2px; }
+.settings-page #theme-selector-dropdown button[aria-pressed=true] { box-shadow: inset 3px 0 var(--ink); }
+.settings-page .theme-settings__accent-swatch {
+  min-width: 44px;
+  min-height: 44px;
+  box-shadow: none;
+  border-radius: 4px;
+  border: 4px solid var(--bg);
+}
+.settings-page .theme-settings__accent-swatch[aria-pressed=true] { box-shadow: 0 0 0 2px var(--ink); }
+.settings-limits { margin-top: 24px; border-top: 1px solid var(--rule); }
+.settings-limits h4 { font-size: 18px; margin: 16px 0 0; font-weight: 500; }
+.settings-limits dl { max-width: 660px; margin-bottom: 0; }
+.settings-limits dl > div {
+  display: grid;
+  align-items: baseline;
+  grid-template-columns: 1.25fr 1fr 1fr;
+  font-size: 14px;
+  padding-block: 12px;
+  border-top: 1px solid var(--rule);
+}
+.settings-limits dt { font-weight: 500; }
+.settings-limits dd { margin: 0; }
+.settings-limits dd:only-of-type { grid-column: span 2; }
+@media (max-width: 560px) {
+  .settings-limits dl > div { grid-template-columns: 1fr 1fr; gap: 4px; }
+  .settings-limits dt { grid-column: 1 / -1; }
+  .settings-page .theme-settings__accent-list { gap: 8px; }
+}

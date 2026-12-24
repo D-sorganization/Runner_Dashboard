@@ -72,4 +72,39 @@ describe("HostSettingsPanel (#3101)", () => {
     fireEvent.click(screen.getByTestId("host-settings-confirm"));
     await waitFor(() => expect(put).toHaveBeenCalledWith(expect.objectContaining({ schema_version: 1 }), true));
   });
+
+  it("keeps the loading state when StrictMode aborts the first fetch (#5260)", async () => {
+    const fetch = vi
+      .spyOn(hostSettingsApi, "fetchHostSettings")
+      .mockImplementation(
+        (signal?: AbortSignal) =>
+          new Promise((_resolve, reject) => {
+            signal?.addEventListener("abort", () =>
+              reject(new DOMException("The operation was aborted.", "AbortError")),
+            );
+          }),
+      );
+
+    render(
+      <React.StrictMode>
+        <HostSettingsPanel />
+      </React.StrictMode>,
+    );
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByTestId("host-settings-loading")).toHaveTextContent("Loading…");
+  });
+
+  it("still reports a genuine initial load failure", async () => {
+    vi.spyOn(hostSettingsApi, "fetchHostSettings").mockRejectedValue(
+      new Error("host settings unavailable"),
+    );
+
+    render(<HostSettingsPanel />);
+
+    await waitFor(() =>
+      expect(screen.getByRole("alert")).toHaveTextContent("host settings unavailable"),
+    );
+  });
 });

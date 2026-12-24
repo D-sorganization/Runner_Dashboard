@@ -7,6 +7,7 @@
  * own heading, so the wrapper only names the region and anchors it.
  */
 import React, { Suspense, useEffect } from "react";
+import "./settings.css";
 import { ThemeSettings } from "../../components/ThemeSettings";
 import { VaultPanel } from "../../components/VaultPanel";
 import { useBreakpoint } from "../../hooks/useBreakpoint";
@@ -53,7 +54,8 @@ function scrollToHash(): void {
   if (typeof window === "undefined" || typeof document === "undefined") return;
   const target = window.location.hash.replace(/^#/, "");
   if (!target) return;
-  document.getElementById(target)?.scrollIntoView({ behavior: "smooth" });
+  const reduced = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches;
+  document.getElementById(target)?.scrollIntoView({ behavior: reduced ? "instant" : "smooth" });
 }
 
 export function SettingsPage(): React.ReactElement {
