@@ -31,6 +31,7 @@ own). Neither replaces the other: this one avoids the fight, the guard wins it.
 
 from __future__ import annotations
 
+import importlib
 import json
 import logging
 import os
@@ -1185,7 +1186,7 @@ def disarm_for_shepherd(
     # auto-merge at this exact head, whatever the plan reason was. Requiring
     # ``rejected_at_head`` left every requeue-suppression disarm unexecutable, so armed
     # PRs stayed armed (#4251).
-    why = verdict.describe() if verdict.held else f"merge shepherd ({detail})"
+    why = verdict.describe() if verdict.held else f"merge shepherd ({detail}){_manual_dequeue_releases(detail)}"
     if before.auto_merge_on or before.in_merge_queue:
         # A queued entry merges on its own, so it is part of the state to clear and
         # the route has to prove it left (#4746). The marker records intent only for
@@ -1538,8 +1539,8 @@ _RETRY_PHRASES = (
 )
 
 
-def _merge_shepherd_symbol(name: str) -> Any | None:
-    """Load one evaluator symbol from ``backend/coordination`` when present.
+def _merge_shepherd_symbol(name: str, module: str = "merge_shepherd") -> Any | None:
+    """Load one evaluator symbol from ``backend/coordination/<module>.py`` when present.
 
     Same optional-backend posture as :func:`_import_arm_cap_module`: a vendored
     copy without the backend package returns ``None`` and the gate stands down,
@@ -1552,10 +1553,10 @@ def _merge_shepherd_symbol(name: str) -> Any | None:
     if path not in sys.path:
         sys.path.insert(0, path)
     try:
-        from coordination import merge_shepherd  # noqa: PLC0415
+        loaded = importlib.import_module(f"coordination.{module}")
     except ImportError:
         return None
-    return getattr(merge_shepherd, name, None)
+    return getattr(loaded, name, None)
 
 
 def _requeue_evidence_evaluator() -> Callable[..., tuple[bool, str]] | None:
@@ -1982,6 +1983,69 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
     return True
 
 
+def _manual_dequeue_releases(reason: str) -> str:
+    """`` <accepted releases>`` for a manual-dequeue ``reason``, else ``""`` (#5351)."""
+    if not reason.startswith("manual_dequeue"):
+        return ""
+    text = _merge_shepherd_symbol("MANUAL_DEQUEUE_RELEASES", "merge_shepherd_requeue")
+    return f". {text}" if text else ""
+
+
+def _owner_release_at(run: CommandRunner, repo: str, pr: int, comment_rows: Sequence[Mapping[str, Any]]) -> str:
+    """The shepherd's owner-release stamp from REST reviews and comments, or ``""``.
+
+    Post: ready-for-review events are not read here, so a PR released only by one is
+    refused rather than guessed. Unreadable reviews release nothing (fail closed).
+    """
+    release_at = _merge_shepherd_symbol("owner_release_at_from_node", "merge_shepherd_requeue")
+    if release_at is None:
+        return ""
+    try:
+        reviews = _pr_reviews(run, repo, pr)
+    except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
+        reviews = []
+    review_rows = [
+        {"state": row.get("state"), "submittedAt": row.get("submitted_at"), "author": _obj(row.get("user"))}
+        for row in reviews
+    ]
+    return str(release_at({"reviews": {"nodes": review_rows}, "comments": {"nodes": list(comment_rows)}}))
+
+
+def _shepherd_would_dequeue(
+    run: CommandRunner,
+    repo: str,
+    pr: int,
+    events: Sequence[Mapping[str, str]],
+    comment_rows: Sequence[Mapping[str, Any]],
+    *,
+    head_committed_at: str,
+    pass_at: str,
+) -> bool:
+    """True when the shepherd's own rule still holds a manual dequeue of this head (#5351).
+
+    Pre: ``events`` and ``comment_rows`` are the rows :func:`requeue_suppression_reason`
+    read; ``pass_at`` is the TTL-checked stamp of the independent PASS.
+    Post: False without a backend. The owner's reviews are read only when nothing else
+    released the dequeue, so an ordinary arm costs no extra call.
+    """
+    unreleased = _merge_shepherd_symbol("manual_dequeue_unreleased", "merge_shepherd_requeue")
+    if unreleased is None:
+        return False
+    evidence = {
+        "head_committed_at": head_committed_at,
+        "removals": [
+            (event["createdAt"], event["reason"].casefold())
+            for event in events
+            if event["event"] == "removed_from_merge_queue"
+        ],
+        "comments": [(str(row["createdAt"]), str(row["author"]["login"]), str(row["body"])) for row in comment_rows],
+        "superseding_pass_at": pass_at,
+    }
+    if not unreleased(**evidence):
+        return False
+    return bool(unreleased(**evidence, owner_release_at=_owner_release_at(run, repo, pr, comment_rows)))
+
+
 def requeue_suppression_reason(
     repo: str,
     pr: int,
@@ -2011,7 +2075,9 @@ def requeue_suppression_reason(
     returned: this gate never blocks an arm its callers made before #4784, and
     never invents a hold from a failed read. When both the #4678 evaluator and
     the ejection stop fire, the more specific #4678 reason is reported while
-    the ejection is still recorded.
+    the ejection is still recorded. A manual dequeue the shepherd's own rule still
+    holds is refused as ``manual_dequeue_without_authorization`` even when the #4678
+    evaluator accepts the retry note, so no arm is granted that the shepherd undoes (#5351).
     """
     if not head_sha:
         return ""
@@ -2050,7 +2116,7 @@ def requeue_suppression_reason(
         )
     evaluate = _requeue_evidence_evaluator()
     if evaluate is not None:
-        stamp = _superseding_pass_at(superseding_pass_at)
+        stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at)
         if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
             stamp = ""
         try:
@@ -2065,6 +2131,10 @@ def requeue_suppression_reason(
             return ""
         if suppressed:
             return reason
+        if _shepherd_would_dequeue(
+            run, repo, pr, events, comment_rows, head_committed_at=arrived, pass_at=shepherd_stamp
+        ):
+            return "manual_dequeue_without_authorization"
     if bot_stop:
         return bot_stop
     stop = _ejection_stop_evaluator()
@@ -2091,6 +2161,7 @@ def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: 
     return (
         f"{REQUEUE_SUPPRESSED_PREFIX} (#4678): {reason}; the queue rejected this unchanged head "
         f"{verdict.head_sha[:12]} and no owner retry authorization supersedes it"
+        f"{_manual_dequeue_releases(reason)}"
     )
 
 

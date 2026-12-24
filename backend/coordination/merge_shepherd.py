@@ -28,6 +28,7 @@ from coordination.merge_shepherd_requeue import (
     NOT_A_BOUNCE,
     pass_supersedes_dequeue,
     release_clears_incident,
+    retry_authorized,
     suppression_detail,
 )
 
@@ -577,9 +578,8 @@ def has_deterministic_failure_or_unauthorized_requeue(
     auth_after_incident = False
     if latest:
         for created_at, body_lower, login in comment_rows:
-            if login not in _RETRY_AUTHORIZERS:
-                continue
-            if not any(phrase in body_lower for phrase in _RETRY_PHRASES):
+            fleet_retry = login in _RETRY_AUTHORIZERS and any(phrase in body_lower for phrase in _RETRY_PHRASES)
+            if not fleet_retry and not retry_authorized(author=login, body=body_lower):
                 continue
             if created_at > latest:
                 auth_after_incident = True
