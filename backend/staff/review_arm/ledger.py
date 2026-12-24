@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from coordination.merge_shepherd_exact_head import HeadReviewPass, pass_at_head
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from staff.review_arm.policy import Candidate
 
 
@@ -292,6 +293,6 @@ def _parse_box_lines(text: str, *, fields: int, strip_comment: bool) -> Iterator
             Candidate(parts[0], number, "0" * 40)
         except ValueError:
             continue
-        if fields >= 3 and not re.fullmatch(r"[0-9a-f]{7,40}", parts[2]):
+        if fields >= 3 and not is_canonical_head_sha(parts[2], max_chars=FULL_SHA_CHARS):
             continue
         yield parts[0], number, parts[2:]

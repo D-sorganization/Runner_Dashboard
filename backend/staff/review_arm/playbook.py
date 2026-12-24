@@ -17,6 +17,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from staff.review import PROVIDER_FAMILY
 
 NORMAL = "normal"
@@ -24,7 +25,6 @@ HIGH = "high"
 DEFAULT_PLAYBOOK_PATH = Path(__file__).resolve().parents[3] / "config" / "review_playbook.json"
 REQUIRED_CLASSES = frozenset({"security", "ci", "merge-gate", "scientific-core", "private-plant"})
 _MIN_PILOT_SAMPLES = 25
-_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _ALLOWED_RECORDERS = frozenset({"barb", "bob"})
 _REQUIRED_GATE_ISSUE = "#4897"
 _EVIDENCE_RE = re.compile(r"^(?:https?://\S+|[A-Za-z][\w.-]*(?:[:#/-][\w.-]+)+)$")
@@ -254,7 +254,7 @@ def validate_playbook_activation(playbook: PlaybookConfig) -> None:
         raise PlaybookActivationError(f"precondition_gate for {_REQUIRED_GATE_ISSUE} needs a recorded PASS verdict")
     if gate.recorded_by.strip().casefold() not in _ALLOWED_RECORDERS:
         raise PlaybookActivationError("precondition_gate.recorded_by must be barb or bob")
-    if not _SHA_RE.fullmatch(gate.recorded_head_sha.strip()):
+    if not is_canonical_head_sha(gate.recorded_head_sha.strip(), min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS):
         raise PlaybookActivationError("precondition_gate.recorded_head_sha must be a full lowercase 40-hex sha")
     try:
         recorded_at = datetime.fromisoformat(gate.recorded_at.strip().replace("Z", "+00:00"))

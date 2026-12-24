@@ -16,6 +16,7 @@ from typing import Any
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from key_wrapping import NONCE_LEN, KeyWrappingProvider, KeyWrappingUnavailable, WrappedKey, generate_dek
 from private_mode import DISABLED, ClassificationError, Level, PrivateModeConfig
 from private_mode_emit import emit_shared
@@ -34,7 +35,6 @@ VALID_STATES: frozenset[str] = frozenset({"pending", "running", "success", "fail
 DEFAULT_ARTIFACT_TTL_SECONDS: float = 86400.0
 _MIN_SIGNING_KEY_LEN = 16
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,48}$")
-_SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _FORBIDDEN_PUBLISHER_CRED_KEYS = frozenset(
     {"GITHUB_TOKEN", "GH_TOKEN", "GIT_ASKPASS", "SSH_AUTH_SOCK", "AWS_SECRET_ACCESS_KEY"}
@@ -111,7 +111,7 @@ def create_attestation(
 ) -> PrivateCIAttestation:
     if not (isinstance(run_id, str) and _RUN_ID_RE.match(run_id)):
         raise ClassificationError(f"create_attestation: invalid run_id {run_id!r}")
-    if not (isinstance(repo, str) and _REPO_RE.match(repo) and isinstance(sha, str) and _SHA_RE.match(sha)):
+    if not (isinstance(repo, str) and _REPO_RE.match(repo) and is_canonical_head_sha(sha, max_chars=FULL_SHA_CHARS)):
         raise ClassificationError("create_attestation: invalid repo or sha")
     if target_kind not in TARGET_KINDS or state not in VALID_STATES:
         raise ClassificationError("create_attestation: invalid target_kind or state")

@@ -147,3 +147,10 @@ def test_flag_off_behaviour_unchanged(tmp_path: Path) -> None:
     )
     assert res.enabled is False and res.ran is False and res.exit_code == 0
     assert runner.calls == []
+
+
+@pytest.mark.parametrize("sha", [SHA + "\n", "abc1234\n", SHA.upper(), SHA + " "])
+def test_job_spec_refuses_a_non_canonical_sha(sha: str) -> None:
+    """#5303: the SHA gate is whole-value; a trailing newline must not slip past ``$``."""
+    with pytest.raises(SandboxError, match="invalid commit sha"):
+        pse.validate_job_spec(pse.SandboxJobSpec(job_id="job009", repo="example-corp/widgets", sha=sha))
