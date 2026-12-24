@@ -74,6 +74,7 @@ def rm_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRM:
     fake = FakeRM(tmp_path / "rm")
     monkeypatch.setenv("STAFF_RM_ROOT", str(fake.root))
     monkeypatch.setenv("STAFF_RM_PYTHON", sys.executable)
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
     monkeypatch.setattr(claims_mod, "evidence_fetch", lambda _path: [])  # no live gh in a unit test (#3274)
     claim_guard.reset_applied()
     claims_mod.reset_locks()

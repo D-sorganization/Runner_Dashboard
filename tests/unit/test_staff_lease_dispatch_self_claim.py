@@ -9,18 +9,28 @@ import sys
 from pathlib import Path
 from typing import Any
 
+import coordination.claims as claims_mod
 import pytest
 from activity import ActivityStore
-from staff import claim_guard, dispatch_self_claim
-from staff import lease as lease_mod
 from staff.store import RunRecord, RunStore
 
+from staff import claim_guard, dispatch_self_claim
+from staff import lease as lease_mod
 from tests.api.coordination_fake_rm import FakeRM, claim_status, lease_result
 
 RUN_ID = "run-selfclaim1"
 REPO = "Runner_Dashboard"
 ISSUE = "4063"
 AGENT = "antigravity"
+
+
+@pytest.fixture(autouse=True)
+def _isolated_claim_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admission takes the durable issue lease (#5301); give every test a fresh CAS table."""
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    claims_mod.reset_locks()
+    yield
+    claims_mod.reset_locks()
 
 
 def _seed_run(store: RunStore, run_id: str = RUN_ID) -> None:

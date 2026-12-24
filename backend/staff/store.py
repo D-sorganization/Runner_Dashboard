@@ -64,6 +64,8 @@ class RunRecord:
     branch: str = ""
     transcript_path: str = ""
     lease_id: str = ""
+    # Atomic CAS lease epoch minted by the dispatch lease ritual (#5301); None = unbound (legacy).
+    lease_token: int | None = None
     error: str = ""
     last_line: str = ""
     # How cost_usd was obtained: reported | token_table | wall_time | none | "" (not finalised). Issue #1200.
