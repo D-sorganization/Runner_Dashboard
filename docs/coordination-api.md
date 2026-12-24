@@ -326,12 +326,14 @@ Fleet Job Board S3 (#2784): atomic claim with monotonic **fence**. Body: `{sessi
 Re-runs list eligibility and launch gate; 409 when ineligible or held; 502 when claim check fails open.
 The response also carries `lease_token`, the atomic CAS epoch minted for this claim (#5301);
 internal rollbacks are fenced by it so a stale epoch cannot retire a newer lease. A token
-presented to `POST /api/coordination/claims/release` (`jobs/release` takes `fence` instead) must be a positive `int` — bool/float/str/NaN/inf tokens are a 422-class
+presented to `POST /api/coordination/claims/release` or `POST /api/coordination/jobs/release`
+must be a positive `int` — bool/float/str/NaN/inf tokens are a 422-class
 contract error before any GitHub write, never coerced by equality.
 
 ### `POST /api/coordination/jobs/release`
 
-Fleet Job Board S3 (#2784): release requires current **fence**. Body: `{session, repo, issue, agent?, fence, reason}`.
+Fleet Job Board S3 (#2784): release requires current **fence**. Body: `{session, repo, issue, agent?, fence, lease_token?, reason}`.
+When `lease_token` (from the claim response, #5301) is sent, a stale CAS epoch is a 409 before any GitHub write.
 
 ### `POST /api/coordination/jobs/heartbeat`
 

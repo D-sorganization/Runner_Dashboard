@@ -3808,6 +3808,18 @@
             "title": "Issue",
             "type": "integer"
           },
+          "lease_token": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Token"
+          },
           "reason": {
             "default": "work completed",
             "maxLength": 300,

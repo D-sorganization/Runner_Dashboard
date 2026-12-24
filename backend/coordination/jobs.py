@@ -617,8 +617,15 @@ def release_job(
     fence: int,
     reason: str,
     holder_principal: str | None = None,
+    lease_token: int | None = None,
 ) -> dict[str, Any]:
-    """Release a job-board claim; requires the current fence (#2784)."""
+    """Release a job-board claim; requires the current fence (#2784).
+
+    With ``lease_token`` (returned by :func:`claim_job`), the CAS epoch must
+    still be current (#5301): a forged bool/float/str/NaN/inf token is a
+    contract error before any fence check or GitHub read, never coerced.
+    """
+    expected_token = None if lease_token is None else claim_state_mod.validate_lease_token(lease_token)
     _require_fence(repo, issue, fence)
     with claims_mod.hold_issue(repo, issue):
         status = claims_mod.check(repo, issue)
@@ -634,6 +641,7 @@ def release_job(
             reason=reason,
             holder_principal=holder_principal,
             fencing_token=str(fence),
+            lease_token=expected_token,
         )
         job_board_lease.drop_lease(repo, issue)
         return {

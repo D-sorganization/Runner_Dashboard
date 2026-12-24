@@ -199,6 +199,8 @@ class JobReleaseBody(_SessionRepo):
     issue: int = Field(gt=0, strict=True)
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     fence: int = Field(gt=0, strict=True)
+    # From the jobs/claim response (#5301); when sent, a stale token is a 409.
+    lease_token: int | None = Field(default=None, gt=0, strict=True)
     reason: str = Field(default="work completed", min_length=1, max_length=300)
 
     @field_validator("reason")

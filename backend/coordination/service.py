@@ -420,6 +420,7 @@ def release_job(body: JobReleaseBody, caller: Caller) -> dict[str, Any]:
             fence=body.fence,
             reason=body.reason,
             holder_principal=caller.label.removeprefix("principal:"),
+            lease_token=body.lease_token,
         )
     )
     claims_check_cache.invalidate(body.repo, body.issue)
