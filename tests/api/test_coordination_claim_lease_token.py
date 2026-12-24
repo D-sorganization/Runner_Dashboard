@@ -46,3 +46,17 @@ def test_claim_returns_a_token_and_a_stale_release_is_409(rm: FakeRM, client: Te
 @pytest.mark.parametrize("token", [0, -1, "x"])
 def test_malformed_token_is_422(client: TestClient, token: object) -> None:
     assert client.post(_RELEASE, json={**_KEY, "lease_token": token}, headers=_HEADERS).status_code == 422
+
+
+@pytest.mark.parametrize("token", [True, 1.0, "1"])
+def test_forged_token_type_is_422_and_keeps_the_lease(rm: FakeRM, client: TestClient, token: object) -> None:
+    claimed = client.post("/api/coordination/claims", json=_KEY, headers=_HEADERS)
+    assert claimed.json()["lease_token"] == 1
+
+    forged = client.post(_RELEASE, json={**_KEY, "lease_token": token}, headers=_HEADERS)
+    assert forged.status_code == 422, forged.text
+    assert "release_agent_lease" not in [name for name, _argv in rm.calls()]
+
+    # The lease is still held: its real token releases it.
+    released = client.post(_RELEASE, json={**_KEY, "lease_token": 1}, headers=_HEADERS)
+    assert released.status_code == 200, released.text

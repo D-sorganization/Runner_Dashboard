@@ -168,7 +168,7 @@ class ClaimReleaseBody(_SessionRepo):
     kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     # From the claim response; when sent, a stale token is a 409 (#5301).
-    lease_token: int | None = Field(default=None, gt=0)
+    lease_token: int | None = Field(default=None, gt=0, strict=True)
     reason: str = Field(default="work completed", min_length=1, max_length=300)
 
     @field_validator("reason")
