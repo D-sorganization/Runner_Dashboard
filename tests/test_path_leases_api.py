@@ -88,3 +88,92 @@ def test_renew_unknown_lease_is_409(client: Any) -> None:
         "/api/v1/path-leases/renew", json={"lease_id": "not-a-real-id", "owner": "claude-a", "ttl_seconds": 3600}
     )
     assert resp.status_code == 409
+
+
+# -- #5278 shared-table contract over HTTP (epoch/run CAS + claim log) ----
+
+
+def _acquire_raw(client: Any, **extra: Any) -> Any:
+    body: dict[str, Any] = {"repo": "Runner_Dashboard", "scope": "pr:5278", "owner": "host-a", "ttl_seconds": 600}
+    body.update(extra)
+    return client.post("/api/v1/path-leases/acquire", json=body)
+
+
+def _claim_log(client: Any, limit: int = 200) -> Any:
+    return client.get(
+        "/api/v1/path-leases/claim-log", params={"repo": "Runner_Dashboard", "scope": "pr:5278", "limit": limit}
+    )
+
+
+def test_acquire_over_http_surfaces_epoch_and_run_id(client: Any) -> None:
+    resp = _acquire_raw(client, run_id="lane-a", expect_epoch=0)
+    assert resp.status_code == 200
+    lease = resp.json()
+    assert lease["epoch"] == 1 and lease["run_id"] == "lane-a"
+
+    check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})
+    assert check.json() == {"held": True, "lease": lease}
+
+
+def test_two_hosts_racing_over_http_produce_exactly_one_claim(client: Any) -> None:
+    assert _acquire_raw(client, run_id="lane-a").status_code == 200
+    conflict = _acquire_raw(client, owner="host-b", run_id="lane-b")
+    assert conflict.status_code == 409 and "host-a" in conflict.json()["detail"]
+
+    same_holder_other_lane = _acquire_raw(client, run_id="lane-b")
+    assert same_holder_other_lane.status_code == 409 and "held" in same_holder_other_lane.json()["detail"]
+
+
+def test_stale_read_over_http_cannot_double_claim_and_is_logged(client: Any) -> None:
+    lease = _acquire_raw(client, run_id="lane-a").json()
+    stale = _acquire_raw(client, owner="host-b", run_id="lane-b", expect_epoch=lease["epoch"] - 1)
+    assert stale.status_code == 409 and "stale_read" in stale.json()["detail"]
+
+    live = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"}).json()
+    assert live["lease"]["owner"] == "host-a"
+
+    log = _claim_log(client)
+    assert log.status_code == 200
+    entries = log.json()["entries"]
+    assert [(e["event"], e["outcome"]) for e in entries] == [("minted", "accepted"), ("stale_read", "rejected")]
+
+
+def test_expired_lease_reclaim_over_http_mints_next_epoch(client: Any) -> None:
+    import time
+
+    first = _acquire_raw(client, ttl_seconds=0.05).json()
+    assert first["epoch"] == 1
+    time.sleep(0.1)
+
+    reclaimed = _acquire_raw(client, owner="host-b", expect_epoch=1)
+    assert reclaimed.status_code == 200
+    assert reclaimed.json()["epoch"] == 2 and reclaimed.json()["lease_id"] != first["lease_id"]
+
+    entries = _claim_log(client).json()["entries"]
+    accepted = [(e["event"], e["epoch"]) for e in entries if e["outcome"] == "accepted"]
+    assert accepted == [("minted", 1), ("reclaimed", 2)]
+    assert entries[-1]["abandoned_lease_id"] == first["lease_id"]
+
+
+def test_invalid_cas_inputs_over_http_are_422_and_write_nothing(client: Any) -> None:
+    for extra in (
+        {"expect_epoch": True},
+        {"expect_epoch": 1.5},
+        {"expect_epoch": -1},
+        {"expect_epoch": "2"},
+        {"run_id": ""},
+        {"run_id": "   "},
+        {"run_id": 7},
+    ):
+        assert _acquire_raw(client, **extra).status_code == 422, extra
+    check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})
+    assert check.json() == {"held": False, "lease": None}  # nothing was written
+    assert _claim_log(client).json()["entries"] == []
+
+
+def test_claim_log_limit_is_bounded(client: Any) -> None:
+    _acquire_raw(client)
+    assert _claim_log(client, limit=0).status_code == 422
+    assert _claim_log(client, limit=1001).status_code == 422
+    limited = _claim_log(client, limit=1)
+    assert limited.status_code == 200 and len(limited.json()["entries"]) == 1
