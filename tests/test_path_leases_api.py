@@ -171,6 +171,36 @@ def test_invalid_cas_inputs_over_http_are_422_and_write_nothing(client: Any) -> 
     assert _claim_log(client).json()["entries"] == []
 
 
+def test_blank_identity_and_bad_ttl_over_http_are_422_and_write_nothing(client: Any) -> None:
+    for extra in (
+        {"repo": "   "},
+        {"scope": "   "},
+        {"owner": ""},
+        {"owner": "   "},
+        {"ttl_seconds": True},
+        {"ttl_seconds": "600"},
+        {"ttl_seconds": 10**400},
+    ):
+        assert _acquire_raw(client, **extra).status_code == 422, extra
+    check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})
+    assert check.json() == {"held": False, "lease": None}
+    assert _claim_log(client).json()["entries"] == []
+
+
+def test_blank_identity_on_reads_over_http_is_422_not_500(client: Any) -> None:
+    # Reads share the same claim key as writes, so the store's identity
+    # contract must surface as a typed 422 instead of an unhandled
+    # ValueError escaping the route as a 500.
+    for params in (
+        {"repo": "   ", "scope": "pr:5278"},
+        {"repo": "Runner_Dashboard", "scope": "   "},
+    ):
+        check = client.get("/api/v1/path-leases/check", params=params)
+        assert check.status_code == 422, (params, check.text)
+        log = client.get("/api/v1/path-leases/claim-log", params=params)
+        assert log.status_code == 422, (params, log.text)
+
+
 def test_claim_log_limit_is_bounded(client: Any) -> None:
     _acquire_raw(client)
     assert _claim_log(client, limit=0).status_code == 422
