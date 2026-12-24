@@ -424,6 +424,7 @@ revoked without affecting the other agents.
 | `staff.approve`      | `/api/v1/staff/proposals/{id}/decide`                                                             | `operator`, `admin`                                                                                             |
 | `staff.holds.write`  | `/api/staff/holds`                                                                                | `operator`, `admin`                                                                                             |
 | `staff.admin`        | `/api/staff/usage/export`                                                                         | `admin`                                                                                                         |
+| `library.verify`     | `POST /api/v1/library/verify` only (CI citation gate, `fleetctl library-verify`)                  | none; grant to a dedicated CI principal through `scopes:`                                                       |
 
 ## Troubleshooting Table (SC-F3 Error Codes)
 
