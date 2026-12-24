@@ -155,6 +155,28 @@ describe("Inbox Attention Panel & Drawer (Workstream D)", () => {
     expect(screen.queryByText(/All clear/)).toBeNull();
   });
 
+  it("keeps showing progress when every response takes longer than a poll interval", async () => {
+    vi.useFakeTimers();
+    try {
+      const pending: Array<(data: InboxAggregate) => void> = [];
+      vi.spyOn(staffApi, "fetchStaffInbox").mockImplementation(
+        () => new Promise<InboxAggregate>((resolve) => pending.push(resolve)),
+      );
+      render(<InboxPanel defaultOpen autoRefreshInterval={30_000} />);
+      await act(async () => vi.advanceTimersByTimeAsync(31_000));
+      expect(pending).toHaveLength(2);
+      await act(async () => pending[0](mockDiverseInbox));
+      expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("6");
+      expect(screen.getByTestId("refresh-inbox-btn")).toBeEnabled();
+      await act(async () => vi.advanceTimersByTimeAsync(30_000));
+      expect(pending).toHaveLength(3);
+      await act(async () => pending[1](empty));
+      expect(screen.getByTestId("inbox-total-badge")).toHaveTextContent("0");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([
     ["a newer error", () => Promise.reject(new Error("Disconnected")), "Disconnected"],
     ["a newer partial result", () => Promise.resolve({

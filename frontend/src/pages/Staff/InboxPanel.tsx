@@ -74,27 +74,28 @@ export function InboxPanel({
     }
   }, []);
 
-  // Only the newest request may update state: a slow older one can settle last.
-  const latestRequest = React.useRef(0);
+  // A pending poll must not suppress a slow response. Only a newer result supersedes it.
+  const nextRequest = React.useRef(0);
+  const lastApplied = React.useRef(0);
   const loadInbox = useCallback(async (signal?: AbortSignal) => {
-    const request = ++latestRequest.current;
+    const request = ++nextRequest.current;
+    let result: { data: InboxAggregate } | { error: string };
     try {
-      const res = await fetchStaffInbox(signal);
-      if (signal?.aborted || request !== latestRequest.current) return;
-      setData(res);
-      setError(null);
+      result = { data: await fetchStaffInbox(signal) };
     } catch (err: unknown) {
-      if (signal?.aborted || request !== latestRequest.current) return;
-      setError((err instanceof Error ? err.message : String(err)) || "Request failed");
-    } finally {
-      if (request === latestRequest.current) setLoading(false);
+      result = { error: (err instanceof Error ? err.message : String(err)) || "Request failed" };
     }
+    if (signal?.aborted || request < lastApplied.current) return;
+    lastApplied.current = request;
+    if ("data" in result) setData(result.data);
+    setError("error" in result ? result.error : null);
+    setLoading(false);
   }, []);
 
   useEffect(() => {
     const ac = new AbortController();
     loadInbox(ac.signal);
-    const timer = setInterval(() => loadInbox(), autoRefreshInterval);
+    const timer = setInterval(() => loadInbox(ac.signal), autoRefreshInterval);
     return () => {
       ac.abort();
       clearInterval(timer);
