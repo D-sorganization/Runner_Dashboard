@@ -594,11 +594,35 @@ def _commit_messages(commits: Sequence[dict[str, Any]]) -> list[str]:
 
 
 def _commit_rows(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
-    """``repo#pr``'s commit rows, which carry each commit's SHA, committer date, tree and parents."""
+    """``repo#pr``'s commit rows, which carry each commit's SHA, committer date, tree and parents.
+
+    Raises ``RuntimeError`` on an empty list, a non-mapping row, or a half-formed
+    row (no SHA string, a non-mapping ``commit``, a non-string message, or a
+    non-mapping ``author``): silently dropping such rows let an unreadable
+    contributor set read as independent (#5337 review).
+    """
     payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
-    if not isinstance(payload, list):
+    if not isinstance(payload, list) or not payload:
         raise RuntimeError(f"unreadable commits for {repo}#{pr}")
-    return [item for item in payload if isinstance(item, dict)]
+    rows: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+        sha = item.get("sha")
+        commit = item.get("commit")
+        author = item.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
+        if (
+            not isinstance(sha, str)
+            or not sha.strip()
+            or not isinstance(commit, dict)
+            or not isinstance(commit.get("message"), str)
+            or (author is not None and not isinstance(author, dict))
+            or (login is not None and not isinstance(login, str))
+        ):
+            raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+        rows.append(item)
+    return rows
 
 
 def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
@@ -648,6 +672,9 @@ def _independent_review_state(
         review_rows = _pr_reviews(run, repo, pr)
         commits = _commit_rows(run, repo, pr)
         messages = _commit_messages(commits)
+        # A reviewer that wrote any commit on the branch is not independent (#5336);
+        # an unidentifiable/malformed history or one naming no head fails closed here.
+        contributors = contributors_from_commits(commits, head_sha=pull.head_sha)
     except IncompleteCommentHistory as exc:
         return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -664,9 +691,6 @@ def _independent_review_state(
         commit_messages=messages,
         author_login=pull.author_login,
     )
-    # A reviewer that wrote any commit on the branch is not independent, whatever the
-    # latest commit's trailer declares (#5336). Read in the fail-closed block above.
-    contributors = contributors_from_commits(commits)
     reviews = [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(review_rows)]
     reasons = independent_review_hold_reason(
         reviews,

@@ -157,9 +157,12 @@ class FakeGh:
             authors = list(self.commit_authors)
             head = self.pull.get("head")
             head_sha = head.get("sha") if isinstance(head, dict) else HEAD_SHA
+            pull_user = self.pull.get("user")
+            fallback_login = pull_user.get("login") if isinstance(pull_user, dict) else ""
             prior: list[dict[str, object]] = [
                 {
                     "sha": sha,
+                    "author": {"login": fallback_login or "prior-lane"},
                     "commit": {
                         "message": "",
                         "committer": {"date": "2020-01-01T00:00:00Z"},
@@ -172,7 +175,7 @@ class FakeGh:
             payload: list[dict[str, object]] = prior + [
                 {
                     "sha": head_sha,
-                    "author": {"login": authors[index]} if index < len(authors) else {},
+                    "author": {"login": authors[index] if index < len(authors) else (fallback_login or "prior-lane")},
                     "commit": {
                         "message": message,
                         "committer": {"date": "2020-01-01T00:00:00Z"},
@@ -1336,6 +1339,23 @@ def test_unreadable_commit_contributors_fail_closed() -> None:
         commits_returncode=1,
         issue_comments=[_independent_pass_comment()],
     )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+    assert "unreadable" in verdict.describe()
+
+
+@pytest.mark.parametrize("payload", ["[]", '["bad-row"]', '[{"foo": "bar"}]', '{"message": "Not Found"}'])
+def test_commit_rows_rejects_empty_or_malformed_history(payload: str) -> None:
+    def runner(_cmd: object) -> subprocess.CompletedProcess[str]:
+        return _completed(stdout=payload + "\n")
+
+    with pytest.raises(RuntimeError):
+        automerge_guard._commit_rows(runner, "o/r", 7)  # type: ignore[arg-type]
+
+
+def test_empty_commit_history_holds_the_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = CleanGh(queue=False, author_login=CLAUDE_LANE_BOT, issue_comments=[_independent_pass_comment()])
+    monkeypatch.setattr(automerge_guard, "_commit_rows", lambda *_a, **_k: [])
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
     assert verdict.held is True
     assert "unreadable" in verdict.describe()

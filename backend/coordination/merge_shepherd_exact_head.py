@@ -994,6 +994,8 @@ def collect_review_passes_from_github_reviews(
                 verdict=mapped,
                 recorded_at=str(r.get("submittedAt") or ""),
                 reviewer_model=reviewer_login,
+                reviewer_login=reviewer_login,
+                reviewer_provider=_login_provider(reviewer_login),
             )
         )
     return tuple(rows)

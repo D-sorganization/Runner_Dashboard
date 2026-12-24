@@ -135,13 +135,19 @@ class GitHubArmer:
         return tuple(str(r["filename"]) for r in rows if r.get("filename"))
 
     def _commits(self, repo: str, pr: int) -> list[Mapping[str, Any]] | None:
-        """Every commit row on the PR, or ``None`` when unreadable or truncated (#5336)."""
+        """Every commit row on the PR, or ``None`` when unreadable or truncated (#5336).
+
+        An empty page or a non-mapping row is unreadable, never an empty
+        contributor set: dropping such rows armed over an unknown history (#5337).
+        """
         rows_out: list[Mapping[str, Any]] = []
         for page in range(1, MAX_COMMIT_PAGES + 1):
             rows = self._rest_get(f"/repos/{self._owner}/{repo}/pulls/{pr}/commits?per_page=100&page={page}")
-            if not isinstance(rows, list):
+            if not isinstance(rows, list) or not rows:
                 return None
-            rows_out += [row for row in rows if isinstance(row, Mapping)]
+            if not all(isinstance(row, Mapping) for row in rows):
+                return None
+            rows_out += rows
             if len(rows) < 100:
                 return rows_out
         return None
@@ -182,6 +188,15 @@ class GitHubArmer:
         commits = self._commits(repo, pr)
         if commits is None:
             return "PR contributor history is unreadable; not armed (#5336)"
+        try:
+            contributors = contributors_from_commits(commits, head_sha=head)
+        except ValueError as exc:
+            return f"PR contributor history is unreadable ({exc}); not armed (#5336)"
+        from shared_scripts.approval_head_freshness import commit_facts, pre_head_approval_reason  # noqa: PLC0415
+
+        pre_head = pre_head_approval_reason(commit_facts(commits), head, row.recorded_at)
+        if pre_head:
+            return pre_head
         reviewer = IndependentHeadReview(
             verdict=row.verdict,
             head_sha=row.head_sha,
@@ -193,7 +208,7 @@ class GitHubArmer:
         if provider_known:
             # The shared row has no provider field, so the provider is judged as a second identity.
             identities.append(replace(reviewer, reviewer_model=row.reviewer_provider))
-        for contributor in contributors_from_commits(commits):
+        for contributor in contributors:
             if any(reviewer_matches_contributor(identity, contributor) for identity in identities):
                 lane = contributor.login or contributor.model
                 return (

@@ -300,37 +300,72 @@ def resolve_author_model(
     )
 
 
-def contributors_from_commits(commits: Sequence[Mapping[str, Any]]) -> list[PullContributor]:
+def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha: str = "") -> list[PullContributor]:
     """Every lane that authored a commit on the PR, with the model that commit declares (#5336).
 
     Pre: ``commits`` holds REST rows from ``/pulls/{pr}/commits``.
     Post: one :class:`PullContributor` per distinct ``(author.login, declared model)``
-    pair, in commit order. A merge commit only brings base-branch history onto the
-    branch, so its author is not a contributor to this PR and is skipped; a row that
-    names neither a login nor a model cannot be matched and is dropped.
+    pair, in commit order. A pure merge commit only brings base-branch history onto
+    the branch, so its author is not a contributor and is skipped; a merge that
+    declares a model trailer or a ``Conflicts:`` section is a hand-resolved merge
+    and its author *is* a contributor.
+
+    Raises ``ValueError`` (fail closed, #5337 review): an empty history, a
+    non-mapping or half-formed row (no SHA, a non-mapping ``author``/``commit``, a
+    non-string login or message), a non-merge row naming neither login nor model,
+    or — when ``head_sha`` is named — a history that does not contain that head.
+    Silently dropping such rows let an unreadable contributor set read as an
+    independent one.
 
     Why per commit: :func:`resolve_author_model` reads the trailers of the *latest*
     commit, so a lane that wrote an earlier commit disappears once a later commit
     declares a different model. Judges independence against this set instead.
     """
+    if isinstance(commits, (str, bytes)) or not isinstance(commits, Sequence) or len(commits) == 0:
+        raise ValueError("empty or unreadable commit history")
     contributors: list[PullContributor] = []
     seen: set[tuple[str, str]] = set()
+    shas: list[str] = []
     for item in commits:
         if not isinstance(item, Mapping):
-            continue
-        parents = item.get("parents")
-        if isinstance(parents, Sequence) and not isinstance(parents, (str, bytes)) and len(parents) > 1:
-            continue
+            raise ValueError("commit history holds a non-mapping row")
+        sha = item.get("sha")
+        if not isinstance(sha, str) or not sha.strip():
+            raise ValueError("commit row names no SHA")
+        shas.append(sha.strip())
         author = item.get("author")
-        login = str(author.get("login") or "").strip() if isinstance(author, Mapping) else ""
+        if author is not None and not isinstance(author, Mapping):
+            raise ValueError("commit row author is not a mapping")
+        login_value = author.get("login") if isinstance(author, Mapping) else None
+        if login_value is not None and not isinstance(login_value, str):
+            raise ValueError("commit row author login is not a string")
+        login = (login_value or "").strip()
         commit = item.get("commit")
-        message = str(commit.get("message") or "") if isinstance(commit, Mapping) else ""
+        if not isinstance(commit, Mapping):
+            raise ValueError("commit row carries no commit object")
+        message = commit.get("message")
+        if not isinstance(message, str):
+            raise ValueError("commit row message is not a string")
+        parents = item.get("parents") or []
+        if not isinstance(parents, Sequence) or isinstance(parents, (str, bytes)):
+            raise ValueError("commit row parents is not a list")
         model = author_model_from_commit_messages([message])
+        is_merge = len(parents) > 1
+        hand_resolved = "Conflicts:" in message or bool(model)
+        if is_merge and not hand_resolved:
+            continue
         key = (normalize_model_token(login), normalize_model_token(model))
-        if key == ("", "") or key in seen:
+        if key == ("", ""):
+            raise ValueError("commit row names neither an author login nor a model")
+        if key in seen:
             continue
         seen.add(key)
         contributors.append(PullContributor(login=login, model=model))
+    if head_sha:
+        if not isinstance(head_sha, str) or not head_sha.strip():
+            raise ValueError("commit history check needs a head SHA")
+        if not any(head_sha_matches(sha, head_sha, known_shas=shas) for sha in shas):
+            raise ValueError("commit history does not name the head commit")
     return contributors
 
 
@@ -630,10 +665,15 @@ def _parse_published_verdict(
     html_url = str(item.get("html_url") or "")
     source_id = str(item.get("id") or item.get("node_id") or "")
     parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url, reviewer_login=login)
+    commit_id = str(item.get("commit_id") or "").strip()
+    if parsed is not None and commit_id and not head_sha_matches(parsed.head_sha, commit_id):
+        return None
     if parsed is None and staff_result:
         parsed = parse_staff_result_comment(
             body, pr_number=pr_number, created_at=created_at, html_url=html_url, reviewer_login=login
         )
+    if parsed is not None and commit_id and not head_sha_matches(parsed.head_sha, commit_id):
+        return None
     if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
         return None
     snippet = _line_snippet(body, body.rfind(parsed.head_sha[:7]) if parsed.head_sha else 0)

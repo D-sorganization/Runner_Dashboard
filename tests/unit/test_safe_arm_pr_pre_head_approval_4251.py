@@ -45,7 +45,12 @@ POST_HEAD_AT = _ago(2)
 def _row(sha: str, at: str, tree: str, parents: tuple[str, ...] = ()) -> dict[str, object]:
     return {
         "sha": sha,
-        "commit": {"committer": {"date": at}, "tree": {"sha": tree}, "message": "Merge origin/main into the branch"},
+        "author": {"login": "d-sorgcodexagent[bot]"},
+        "commit": {
+            "committer": {"date": at},
+            "tree": {"sha": tree},
+            "message": "feat: slice\n\nAgent-Id: codex",
+        },
         "parents": [{"sha": parent} for parent in parents],
     }
 
@@ -147,7 +152,10 @@ def test_arm_refuses_when_the_history_rows_carry_no_git_facts() -> None:
     fake = _fake(approved_at=PRE_HEAD_AT, history=False)
     result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
     assert result.armed is False, result.detail
-    assert "REFUSED pre_head_approval:" in result.detail
+    # Empty history now fails closed at the contributor read (#5337) before the
+    # pre-head gate; either refusal surface is fail-closed, never an arm.
+    surface = result.detail + " " + " ".join(result.verdict.reasons)
+    assert "REFUSED pre_head_approval:" in surface or "unreadable" in surface
     assert fake.armed is False
 
 

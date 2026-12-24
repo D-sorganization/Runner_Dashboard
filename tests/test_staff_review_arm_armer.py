@@ -35,7 +35,7 @@ class FakeGitHub:
         arm_error: bool = False,
         ejections: tuple[dict[str, Any], ...] = (),
         head_committed_at: str = "2026-11-14T21:35:50Z",
-        commits: tuple[dict[str, Any], ...] = (),
+        commits: tuple[dict[str, Any], ...] | None = None,
         commits_unreadable: bool = False,
     ) -> None:
         self.pr = {
@@ -52,7 +52,22 @@ class FakeGitHub:
             "timelineItems": {"nodes": [dict(event) for event in ejections]},
         }
         self.removed = removed
-        self.commits = commits
+        self.commits = (
+            commits
+            if commits is not None
+            else (
+                {
+                    "sha": head,
+                    "author": {"login": "d-sorgdeepseekagent[bot]"},
+                    "commit": {
+                        "message": "feat: seeded\n\nModel: deepseek-v4.1-flash",
+                        "committer": {"date": head_committed_at},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [{"sha": "0" * 40}],
+                },
+            )
+        )
         self.commits_unreadable = commits_unreadable
         self.arm_result_head = arm_result_head
         self.arm_error = arm_error
@@ -79,7 +94,7 @@ class FakeGitHub:
         if "/commits" in path:
             if self.commits_unreadable:
                 return {"message": "Not Found"}
-            return [dict(row) for row in self.commits]
+            return [dict(row) if isinstance(row, dict) else row for row in self.commits]
         page = int(path.rsplit("page=", 1)[1])
         files = [{"filename": f, "status": "removed"} for f in self.removed]
         files.append({"filename": "a.py", "status": "modified"})
@@ -279,9 +294,13 @@ CODEX_LANE_BOT = "d-sorgcodexagent[bot]"
 
 def _commit_row(login: str, message: str) -> dict[str, Any]:
     return {
-        "sha": "c" * 40,
+        "sha": HEAD,
         "author": {"login": login},
-        "commit": {"message": message},
+        "commit": {
+            "message": message,
+            "committer": {"date": "2026-11-14T21:35:50Z"},
+            "tree": {"sha": "e" * 40},
+        },
         "parents": [{"sha": "p" * 40}],
     }
 
@@ -379,6 +398,100 @@ def test_a_pass_from_an_unidentifiable_reviewer_is_refused(model: str, login: st
     assert out.armed is False
     assert "reviewer could not be identified" in out.detail
     assert gh.mutations == []
+
+
+@pytest.mark.parametrize(
+    "commits",
+    [
+        (),
+        ("bad-row",),
+        ({"sha": "1" * 40, "author": "not-a-dict", "commit": "not-a-dict"},),
+        ({"foo": "bar"},),
+    ],
+)
+def test_malformed_or_empty_commit_history_refuses_the_hub_arm(commits: tuple) -> None:
+    gh = FakeGitHub(commits=commits)  # type: ignore[arg-type]
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_commit_history_without_the_head_refuses_the_hub_arm() -> None:
+    row = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    row["sha"] = "c" * 40
+    gh = FakeGitHub(commits=(row,))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_pass_predating_the_head_commit_refuses_the_hub_arm() -> None:
+    from datetime import timedelta
+
+    now = datetime.now(tz=UTC)
+    head_at = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    row = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    row["sha"] = HEAD
+    row["commit"]["committer"]["date"] = head_at
+    gh = FakeGitHub(commits=(row,), head_committed_at=head_at)
+    stale = replace(
+        _approve_by("gemini-4-neon-high"),
+        recorded_at=(now - timedelta(hours=2)).isoformat(),
+    )
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(stale,))
+    assert out.armed is False
+    assert "predates" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_real_ledger_pass_keeps_its_provider_and_cannot_arm_as_a_contributor(tmp_path: Path) -> None:
+    from staff.review_arm.ledger import Ledger, Verdict
+
+    ledger = Ledger(tmp_path / "ledger.db")
+    ledger.ingest(
+        Verdict(
+            repo="Tools",
+            pr=7,
+            head_sha=HEAD,
+            verdict="approve",
+            provider="claude",
+            identity="run-1",
+            model="deepseek-v4.1-flash",
+            summary="LGTM",
+        )
+    )
+    passes = ledger.review_passes("Tools", 7, HEAD)
+    assert passes and passes[0].reviewer_provider == "claude"
+    row = _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5")
+    row["sha"] = HEAD
+    codex_row = _commit_row(CODEX_LANE_BOT, "fix: codex\n\nAgent-Id: codex")
+    codex_row["sha"] = "d" * 40
+    gh = FakeGitHub(commits=(row, codex_row))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=passes)
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_github_review_passes_carry_the_reviewer_login() -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+
+    passes = collect_review_passes_from_github_reviews(
+        [
+            {
+                "state": "APPROVED",
+                "commit": {"oid": HEAD},
+                "author": {"login": CLAUDE_LANE_BOT},
+                "submittedAt": "2026-11-15T00:00:00Z",
+                "body": (f"Independent Exact-Head Acceptance Review (`seat` / `claude-opus-5-6`)\nPASS @{HEAD}"),
+            }
+        ],
+        pr=7,
+        author_login=CODEX_LANE_BOT,
+    )
+    assert passes and passes[0].reviewer_login == CLAUDE_LANE_BOT
 
 
 @pytest.mark.parametrize("model", ["gemini-helium", ""])

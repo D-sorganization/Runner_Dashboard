@@ -858,3 +858,75 @@ def test_a_contributors_pass_holds_when_no_author_model_resolves() -> None:
     )
     assert hold([own])
     assert hold([outside]) == []
+
+
+# --- #5337 post-review: malformed/unidentifiable commit history fails closed ---
+
+
+def _valid_row(
+    sha: str = "1" * 40, login: str = _CLAUDE_BOT, message: str = "feat: x\n\nModel: claude-opus-5-5"
+) -> dict:
+    return {
+        "sha": sha,
+        "author": {"login": login},
+        "parents": [{"sha": "0" * 40}],
+        "commit": {"message": message, "committer": {"date": "2020-01-01T00:00:00Z"}, "tree": {"sha": "e" * 40}},
+    }
+
+
+@pytest.mark.parametrize(
+    "commits",
+    [
+        [],
+        ["bad-row"],
+        [{"foo": "bar"}],
+        [{"sha": "1" * 40, "author": "not-a-dict", "commit": "not-a-dict"}],
+        [{"sha": "1" * 40, "author": None, "commit": {"message": "fix: unattributed"}, "parents": [{"sha": "0" * 40}]}],
+        [{"sha": "", "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: x"}}],
+        [{"sha": "1" * 40, "author": {"login": 42}, "commit": {"message": "feat: x"}}],
+        [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": None}}],
+    ],
+)
+def test_contributors_from_commits_rejects_malformed_history(commits: object) -> None:
+    with pytest.raises(ValueError):
+        contributors_from_commits(commits)  # type: ignore[arg-type]
+
+
+def test_contributors_from_commits_requires_the_named_head() -> None:
+    with pytest.raises(ValueError, match="head"):
+        contributors_from_commits([_valid_row()], head_sha="a" * 40)
+    assert contributors_from_commits([_valid_row(sha="a" * 40)], head_sha="a" * 40)
+
+
+def test_a_conflict_resolution_merge_is_a_contributor_but_a_pure_merge_is_not() -> None:
+    pure = {
+        "sha": "2" * 40,
+        "author": {"login": _CLAUDE_BOT},
+        "parents": [{"sha": "1" * 40}, {"sha": "9" * 40}],
+        "commit": {"message": "Merge branch 'main' into feature"},
+    }
+    conflict = {
+        **pure,
+        "sha": "3" * 40,
+        "commit": {
+            "message": "Merge branch 'main' into feature\n\nConflicts:\n\tbackend/x.py\n\nModel: claude-opus-5-6"
+        },
+    }
+    rows = contributors_from_commits([_valid_row(), pure, conflict])
+    assert ("claude-opus-5-6" in [c.model for c in rows]) is True
+    assert [c.model for c in contributors_from_commits([pure, _valid_row(sha="4" * 40)])] == ["claude-opus-5-5"]
+
+
+def test_github_review_marker_on_a_different_commit_yields_no_row() -> None:
+    from shared_scripts.independent_exact_head_review import parse_github_reviews
+
+    reviews = [
+        {
+            "state": "APPROVED",
+            "commit_id": "9" * 40,
+            "submitted_at": "2026-11-10T08:00:00Z",
+            "user": {"login": _CLAUDE_BOT},
+            "body": (f"Independent Exact-Head Acceptance Review (`seat` / `claude-opus-5-6`)\nPASS @{_HEAD}"),
+        }
+    ]
+    assert parse_github_reviews(reviews) == []
