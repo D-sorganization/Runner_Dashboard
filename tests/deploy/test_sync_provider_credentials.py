@@ -420,3 +420,28 @@ def test_claude_audit_reports_source_expired(tmp_path: Path, expires_at: int | N
     assert claude["stale_copies"] == []
     assert claude["ok"] is audit["ok"] is (not expired)
     assert "r-only" not in json.dumps(audit) and "a-only" not in json.dumps(audit)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "expires_at",
+    [float("inf"), float("-inf"), float("nan"), True, "not-a-number"],
+    ids=["inf", "neg-inf", "nan", "bool", "wrong-type"],
+)
+def test_claude_non_finite_or_wrong_type_expiry_is_never_live(tmp_path: Path, expires_at: object) -> None:
+    """#5339 edge cases: a non-finite/wrong-type expiry is no expiry, never a live source."""
+    cred = tmp_path / ".claude" / ".credentials.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text(
+        json.dumps({"claudeAiOauth": {"refreshToken": "r-x", "accessToken": "a-x", "expiresAt": expires_at}}),
+        encoding="utf-8",
+    )
+    before = cred.read_bytes()
+
+    audit = sync_mod.audit_credential_mirrors(wsl_home=tmp_path, win_homes=[])
+    synced = sync_mod.sync_all_credentials(wsl_home=tmp_path, win_homes=[])
+
+    assert audit["providers"]["claude"]["source_expired"] is True
+    assert audit["providers"]["claude"]["ok"] is False
+    assert synced["claude"] == []
+    assert cred.read_bytes() == before
