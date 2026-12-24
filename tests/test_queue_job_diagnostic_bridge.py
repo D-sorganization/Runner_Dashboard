@@ -187,6 +187,47 @@ def test_snapshot_ignores_forged_verdict_fields() -> None:
     assert snap["online_runners_with_label"] == 0
 
 
+@pytest.mark.parametrize("busy", ["false", 1, 0, float("nan"), float("inf"), None, []])
+def test_assess_rejects_non_bool_busy(busy: object) -> None:
+    runners = [{"status": "online", "busy": busy, "labels": ["d-sorg-fleet-public-heavy"]}]
+    with pytest.raises(TypeError, match="runner busy must be a bool"):
+        assess_public_heavy_provisioning(runners, [])  # type: ignore[arg-type]
+
+
+def test_assess_recomputes_busy_ignoring_forged_fields() -> None:
+    runners = [
+        {
+            "status": "online",
+            "busy": False,
+            "labels": ["d-sorg-fleet-public-heavy"],
+            "busy_runners_with_label": 99,
+        }
+    ]
+    verdict = assess_public_heavy_provisioning(runners, [])
+    assert verdict["busy_runners_with_label"] == 0
+
+
+@pytest.mark.parametrize(
+    "labels",
+    [
+        "d-sorg-fleet-public-heavy",
+        [1],
+        [True],
+        [float("nan")],
+        [float("inf")],
+        [None],
+    ],
+)
+def test_jobs_for_classification_rejects_malformed_labels(labels: object) -> None:
+    with pytest.raises(TypeError, match="sampled job label"):
+        jobs_for_classification([{"labels": labels}])  # type: ignore[arg-type]
+
+
+def test_jobs_for_classification_rejects_non_bool_detail_flag() -> None:
+    with pytest.raises(TypeError, match="job_detail_unavailable must be a bool"):
+        jobs_for_classification([{"labels": [], "job_detail_unavailable": "false"}])
+
+
 @pytest.mark.parametrize(
     "runners",
     [
