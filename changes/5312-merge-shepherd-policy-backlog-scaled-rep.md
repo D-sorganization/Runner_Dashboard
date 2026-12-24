@@ -1,4 +1,4 @@
 ---
 issue: 5312
-summary: "Merge Shepherd policy: backlog-scaled repo budget with truncation reporting, fail-closed terminal-PR skip, and (head_sha,suite,cursor) check-page reuse with hash-pinned drift detection (RD#5312 slice; runner re-clone and shepherd-loop wiring remain follow-ups)"
+summary: "Merge Shepherd: skip later check-page walks for terminal PRs (draft, changes-requested, hold-labelled) in the existing pass; BLOCKED still walks (RD#5312 remaining scope-2 slice; budget scaling and page reuse already shipped in #5170/#5313)"
 ---
