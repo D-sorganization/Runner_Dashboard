@@ -120,9 +120,14 @@ _FIELD_VETO = re.compile(
     r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?P<verdict>FIX-NEEDED|BLOCKED)`?[ 	]*$",
     re.IGNORECASE | re.MULTILINE,
 )
+#: The reviewer's model token, from ``(lane / model)``. A bare token may not contain a slash:
+#: the separator before it is the only slash the heading carries. A provider-qualified id
+#: (``agy/gemini-4-neon-high``, the form fleet lanes publish) is read only inside backticks,
+#: so an unquoted ``(a / b/c)`` and a triple ``(a / b / c)`` still resolve to no model (#5332).
 _REVIEWER_MODEL = re.compile(
     rf"{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^()/\r\n]+/[ \t]*"
-    r"(?P<quote>`?)(?P<model>[a-z0-9][a-z0-9._-]*)(?P=quote)[ \t]*\)",
+    r"(?:`(?P<qualified>[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)?)`"
+    r"|(?P<model>[a-z0-9][a-z0-9._-]*))[ \t]*\)",
     re.IGNORECASE,
 )
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
@@ -133,6 +138,13 @@ _FLEET_AGENT_BOT_LOGIN = re.compile(r"^d-sorg-?(?P<agent>[a-z0-9-]+?)-?agent\[bo
 _KNOWN_BOT_AUTHOR_MODELS: dict[str, str] = {
     "codex-scheduled-tasks[bot]": "codex",
 }
+
+
+def _matched_reviewer_model(match: re.Match[str] | None) -> str:
+    """The model token a marker heading matched — qualified form included — or ``""``."""
+    if match is None:
+        return ""
+    return (match.group("qualified") or match.group("model") or "").strip()
 
 
 @dataclass(frozen=True)
@@ -344,7 +356,7 @@ def parse_independent_review_comment(
     # heading cannot lend its model and a later case-variant heading cannot
     # hijack one (match anchors at the block start, unlike search).
     model_match = _REVIEWER_MODEL.match(segment)
-    reviewer_model = model_match.group("model").strip() if model_match else ""
+    reviewer_model = _matched_reviewer_model(model_match)
     # The structured field-form veto is the block's declared verdict; an inline ``PASS @old``
     # in its prose is narrative and must not outrank it (#4887 exact-head review).
     paired = _paired_field_veto(segment)
@@ -627,7 +639,7 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             if not head_sha:
                 continue
             model_match = _REVIEWER_MODEL.search(body)
-            reviewer_model = model_match.group("model").strip() if model_match else comment_author_login(item)
+            reviewer_model = _matched_reviewer_model(model_match) or comment_author_login(item)
             source_id = str(item.get("id") or item.get("node_id") or "")
             rows.append(
                 IndependentHeadReview(

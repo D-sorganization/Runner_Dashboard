@@ -204,6 +204,13 @@ def build_independent_verdict_comment_body(
     reviewer_model: str,
     seat: str = "code-reviewer",
 ) -> str:
+    """The marker heading every verdict reader in this repository parses.
+
+    ``reviewer_model`` is written inside backticks, the only form the shared Signal 5 parser
+    (``shared_scripts.independent_exact_head_review``) reads a provider-qualified id from:
+    ``claude-sonnet-4-6`` and ``agy/gemini-4-neon-high`` both resolve there, while an unquoted
+    or multi-slash token resolves to no reviewer and leaves the PASS inert (#5332).
+    """
     v = verdict.upper()
     sha = head_sha.lower()
     model = reviewer_model.strip() or "unknown"
