@@ -164,12 +164,22 @@ reconfiguration happens here):**
 2. Optionally add required reviewers or a wait timer to the
    `ci-self-hosted-heavy-public` environment (repository settings →
    Environments) if an extra approval gate is wanted before a heavy job runs.
-3. Verify with the offline provisioning audit. Record the group settings and
-   two `GET /api/queue/diagnose` snapshots (before/after a heavy backlog) as
-   JSON files, then run `python scripts/public_heavy_provisioning_audit.py
-   --runner-group <file> --repo-visibility <file> --diagnose-before <file>
-   --diagnose-after <file>`. It recomputes the readiness verdict from the raw
-   fields (exit 0 pass, 1 violations, 2 contract error).
+3. Verify with the offline provisioning audit. Save two unedited
+   `GET /api/queue/diagnose` responses taken during a heavy backlog, one
+   before and one after provisioning (`curl -s <dashboard>/api/queue/diagnose
+   > before.json`). Record the group settings as `{"name", "visibility",
+   "allows_public_repositories", "environment", "selected_repositories"}` and
+   repo visibility as `{"<owner>/<repo>": <true if private>}`. Then run
+   `python scripts/public_heavy_provisioning_audit.py --runner-group <file>
+   --repo-visibility <file> --diagnose-before <file> --diagnose-after <file>
+   --max-snapshot-age-sec <seconds since the before snapshot, rounded up>`
+   (the default age limit is 300). Exit 0 is a pass, 1 violations, 2 a
+   contract error. The audit derives its inputs from the response: online
+   runners from `workflow_label_policy`, label mismatches from the
+   `pick_runner_misconfig` entries requesting this label, and serving pools
+   from the online label plus any `runner_group_name` on sampled heavy jobs.
+   A response with `errors` set is refused; record it again. The endpoint
+   samples at most 20 runs and 50 jobs, so mismatch counts are lower bounds.
 
 Until that owner step runs, `d-sorg-fleet-public-heavy` behaves like any
 other as-yet-unregistered label: matching jobs queue and time out rather

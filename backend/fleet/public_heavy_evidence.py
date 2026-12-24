@@ -1,7 +1,7 @@
 """Recorded-evidence loader for the public-heavy readiness audit (#3995).
 
 Turns operator-recorded JSON files (runner-group policy, repo visibility and two
-``GET /api/queue/diagnose`` snapshots) into the typed inputs of
+unedited ``GET /api/queue/diagnose`` responses) into the typed inputs of
 ``audit_public_heavy_readiness``. Verdict-shaped fields are refused, so the
 report is always recomputed from raw fields. All contracts are explicit raises.
 """
@@ -9,7 +9,6 @@ report is always recomputed from raw fields. All contracts are explicit raises.
 from __future__ import annotations
 
 import json
-import math
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -26,16 +25,30 @@ from .public_heavy_visibility_audit import (
 GROUP_FIELDS: Final[frozenset[str]] = frozenset(
     {"name", "visibility", "allows_public_repositories", "environment", "selected_repositories"}
 )
+# Top-level keys of the ``diagnose_queue()`` response; tests pin this set to the live endpoint.
 DIAGNOSE_FIELDS: Final[frozenset[str]] = frozenset(
     {
-        "online_runners_with_label",
-        "label_mismatch_count",
-        "matched_pool",
-        "serving_pools",
-        "snapshot_age_sec",
+        "runner_pool",
+        "queued_runs_found",
+        "queued_jobs_count",
+        "jobs_sampled",
+        "waiting_for_fleet",
+        "waiting_for_generic_self_hosted",
+        "waiting_for_self_hosted",
+        "waiting_for_github_hosted",
+        "runner_groups",
+        "runner_groups_restricted",
+        "pick_runner_misconfig",
+        "label_breakdown",
+        "bottleneck",
+        "sampled_jobs",
+        "errors",
+        "wait_reason_classification",
+        "workflow_label_policy",
         "generated_at",
     }
 )
+DIAGNOSE_ERROR_FIELDS: Final[tuple[str, ...]] = ("runner_inventory", "job_details", "provisioning")
 
 
 def _reject_constant(constant: str) -> float:
@@ -70,20 +83,30 @@ def _require_known_fields(data: dict[str, Any], allowed: frozenset[str], label: 
         )
 
 
-def _as_tuple(data: dict[str, Any], key: str, label: str) -> tuple[str, ...]:
+def _str_tuple(data: dict[str, Any], key: str, label: str) -> tuple[str, ...]:
     value = data.get(key)
-    if isinstance(value, list):
-        data[key] = tuple(str(item) for item in value)
-        return data[key]  # type: ignore[return-value]
-    if not isinstance(value, tuple):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.{key} must be a JSON array of strings")
+    return tuple(value)
+
+
+def _object(data: dict[str, Any], key: str, label: str) -> dict[str, Any]:
+    value = data.get(key)
+    if not isinstance(value, dict):
+        raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.{key} must be a JSON object")
+    return value
+
+
+def _objects(data: dict[str, Any], key: str, label: str) -> list[dict[str, Any]]:
+    value = data.get(key)
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.{key} must be a JSON array of objects")
     return value
 
 
 def _build_group(data: dict[str, Any]) -> RunnerGroupPolicySnapshot:
     _require_known_fields(data, GROUP_FIELDS, "runner-group")
-    payload = dict(data)
-    _as_tuple(payload, "selected_repositories", "runner-group")
+    payload = {**data, "selected_repositories": _str_tuple(data, "selected_repositories", "runner-group")}
     try:
         return RunnerGroupPolicySnapshot(**payload)
     except (TypeError, PublicHeavyAuditError) as exc:
@@ -104,24 +127,64 @@ def parse_timestamp(value: Any, label: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def _build_diagnose(data: dict[str, Any], label: str, now: datetime) -> DiagnoseSnapshot:
-    _require_known_fields(data, DIAGNOSE_FIELDS, label)
-    payload = dict(data)
-    _as_tuple(payload, "serving_pools", label)
-    generated_at = payload.pop("generated_at", None)
-    if "snapshot_age_sec" not in payload and generated_at is not None:
-        stamp = parse_timestamp(generated_at, f"{label}.generated_at")
-        age = (now - stamp).total_seconds()
-        if not math.isfinite(age) or age < 0.0:
+def _snapshot_age_sec(data: dict[str, Any], label: str, now: datetime) -> float:
+    age = (now - parse_timestamp(data.get("generated_at"), f"{label}.generated_at")).total_seconds()
+    if age < 0.0:
+        raise PublicHeavyAuditError(
+            "INVALID_TIMESTAMP",
+            f"{label}.generated_at is in the future relative to --now: {data['generated_at']!r}",
+        )
+    return age
+
+
+def _require_complete(data: dict[str, Any], label: str) -> None:
+    """Refuse degraded responses: their empty lists do not prove zero mismatches."""
+    errors = _object(data, "errors", label)
+    for field in DIAGNOSE_ERROR_FIELDS:
+        if field not in errors:
+            raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.errors.{field} is missing")
+        if errors[field]:
             raise PublicHeavyAuditError(
-                "INVALID_TIMESTAMP",
-                f"{label}.generated_at is in the future relative to --now: {generated_at!r}",
+                "INCOMPLETE_SNAPSHOT", f"{label}.errors.{field} is set; record a new snapshot: {errors[field]!r}"
             )
-        payload["snapshot_age_sec"] = age
-    try:
-        return DiagnoseSnapshot(**payload)
-    except TypeError as exc:
-        raise PublicHeavyAuditError("INVALID_INPUT", f"{label} record is malformed: {exc}") from exc
+
+
+def _heavy_jobs(data: dict[str, Any], key: str, label: str, pool: str) -> list[dict[str, Any]]:
+    return [job for job in _objects(data, key, label) if pool in _str_tuple(job, "labels", f"{label}.{key}[]")]
+
+
+def _build_diagnose(data: dict[str, Any], label: str, now: datetime) -> DiagnoseSnapshot:
+    """Derive the audit snapshot from one unedited ``GET /api/queue/diagnose`` response.
+
+    ``serving_pools`` is the policy's group label once an online runner carries it,
+    plus any runner group GitHub reports for a sampled public-heavy job. The
+    endpoint has no ``matched_pool``, and its ``provisioning_verdict`` is ignored.
+    """
+    _require_known_fields(data, DIAGNOSE_FIELDS, label)
+    _require_complete(data, label)
+    policy = _object(data, "workflow_label_policy", label)
+    pool = policy.get("group_label")
+    online = policy.get("online_runners_with_label")
+    if not isinstance(pool, str) or not pool.strip():
+        raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.workflow_label_policy.group_label must be a string")
+    if type(online) is not int:
+        raise PublicHeavyAuditError(
+            "INVALID_INPUT", f"{label}.workflow_label_policy.online_runners_with_label must be an int"
+        )
+    serving = {pool} if online > 0 else set()
+    for job in _heavy_jobs(data, "sampled_jobs", label, pool):
+        group = job.get("runner_group_name")
+        if group is not None and not isinstance(group, str):
+            raise PublicHeavyAuditError("INVALID_INPUT", f"{label}.sampled_jobs[].runner_group_name must be a string")
+        if group:
+            serving.add(group)
+    return DiagnoseSnapshot(
+        online_runners_with_label=online,
+        label_mismatch_count=len(_heavy_jobs(data, "pick_runner_misconfig", label, pool)),
+        matched_pool=None,
+        serving_pools=tuple(sorted(serving)),
+        snapshot_age_sec=_snapshot_age_sec(data, label, now),
+    )
 
 
 def audit_recorded_evidence(

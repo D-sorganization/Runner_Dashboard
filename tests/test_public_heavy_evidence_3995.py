@@ -18,14 +18,23 @@ REPO = "D-sorganization/Runner_Dashboard"
 NOW = datetime(2026, 12, 23, 18, 5, tzinfo=UTC)
 
 
-def _evidence() -> dict[str, dict[str, Any]]:
-    snapshot: dict[str, Any] = {
-        "online_runners_with_label": 2,
-        "label_mismatch_count": 0,
-        "matched_pool": None,
-        "serving_pools": [POOL],
-        "generated_at": "2026-12-23T18:04:00Z",
+def _diagnose(*, online: int, starved_jobs: int) -> dict[str, Any]:
+    """The fields of a recorded ``GET /api/queue/diagnose`` response the loader reads."""
+    jobs = [{"repo": "Runner_Dashboard", "run_id": n, "job": "e2e", "labels": [POOL]} for n in range(starved_jobs)]
+    return {
+        "sampled_jobs": [{**job, "runner_group_name": None} for job in jobs],
+        "pick_runner_misconfig": [{**job, "missing_labels": [POOL]} for job in jobs],
+        "errors": {"runner_inventory": None, "job_details": [], "provisioning": None},
+        "workflow_label_policy": {
+            "group_label": POOL,
+            "online_runners_with_label": online,
+            "provisioning_verdict": "provisioned",
+        },
+        "generated_at": "2026-12-23T18:04:00+00:00",
     }
+
+
+def _evidence() -> dict[str, dict[str, Any]]:
     return {
         "group": {
             "name": POOL,
@@ -35,8 +44,8 @@ def _evidence() -> dict[str, dict[str, Any]]:
             "selected_repositories": [REPO],
         },
         "visibility": {REPO: False},
-        "before": {**snapshot, "label_mismatch_count": 12},
-        "after": dict(snapshot),
+        "before": _diagnose(online=0, starved_jobs=12),
+        "after": _diagnose(online=2, starved_jobs=0),
     }
 
 
@@ -66,7 +75,15 @@ def test_recorded_evidence_recomputes_a_passing_report(tmp_path: Path) -> None:
     [
         ("group", "passed", True, "UNEXPECTED_FIELDS"),
         ("after", "provisioning_verdict", "provisioned", "UNEXPECTED_FIELDS"),
+        ("after", "label_mismatch_count", 0, "UNEXPECTED_FIELDS"),
         ("group", "selected_repositories", REPO, "INVALID_INPUT"),
+        ("group", "selected_repositories", [None, 1], "INVALID_INPUT"),
+        ("after", "workflow_label_policy", None, "INVALID_INPUT"),
+        ("after", "pick_runner_misconfig", {}, "INVALID_INPUT"),
+        ("after", "pick_runner_misconfig", [None], "INVALID_INPUT"),
+        ("after", "sampled_jobs", [{"labels": [1]}], "INVALID_INPUT"),
+        ("after", "sampled_jobs", [{"labels": [POOL], "runner_group_name": 7}], "INVALID_INPUT"),
+        ("after", "errors", {}, "INVALID_INPUT"),
         ("after", "generated_at", "2026-12-23T18:04:00", "INVALID_TIMESTAMP"),
         ("after", "generated_at", "2026-12-23T19:00:00Z", "INVALID_TIMESTAMP"),
     ],
@@ -79,10 +96,37 @@ def test_malformed_evidence_fails_closed(tmp_path: Path, record: str, field: str
     assert caught.value.code == code
 
 
-@pytest.mark.parametrize(("record", "field"), [("group", "environment"), ("after", "label_mismatch_count")])
+@pytest.mark.parametrize(("record", "field"), [("group", "environment"), ("after", "pick_runner_misconfig")])
 def test_missing_raw_field_fails_closed(tmp_path: Path, record: str, field: str) -> None:
     evidence = _evidence()
     del evidence[record][field]
     with pytest.raises(PublicHeavyAuditError) as caught:
         _audit(tmp_path, evidence)
     assert caught.value.code == "INVALID_INPUT"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("runner_inventory", "HTTP 502"), ("provisioning", "bad label"), ("job_details", ["repo#1: timeout"])],
+)
+def test_degraded_snapshot_is_refused(tmp_path: Path, field: str, value: Any) -> None:
+    """A degraded response reports an empty misconfig list, which must not read as zero mismatches."""
+    evidence = _evidence()
+    evidence["after"]["errors"][field] = value
+    with pytest.raises(PublicHeavyAuditError) as caught:
+        _audit(tmp_path, evidence)
+    assert caught.value.code == "INCOMPLETE_SNAPSHOT"
+
+
+def test_only_public_heavy_mismatches_are_counted(tmp_path: Path) -> None:
+    evidence = _evidence()
+    evidence["after"]["pick_runner_misconfig"] = [{"labels": ["d-sorg-fleet-gpu"]}]
+    assert _audit(tmp_path, evidence).passed is True
+    evidence["after"]["pick_runner_misconfig"].append({"labels": [POOL, "extra"]})
+    assert _audit(tmp_path, evidence).violations == ("LABEL_MISMATCH_NOT_DROPPED",)
+
+
+def test_heavy_job_in_the_generic_runner_group_is_flagged(tmp_path: Path) -> None:
+    evidence = _evidence()
+    evidence["after"]["sampled_jobs"] = [{"labels": [POOL], "runner_group_name": "d-sorg-fleet"}]
+    assert _audit(tmp_path, evidence).violations == ("FORBIDDEN_RELABEL_WORKAROUND",)
