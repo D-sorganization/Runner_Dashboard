@@ -34,7 +34,7 @@ def _node(number: int, **extra: object) -> dict:
         "mergeable": "MERGEABLE",
         "mergeStateStatus": "CLEAN",
         "reviewDecision": "APPROVED",
-        "headRefOid": f"sha{number}",
+        "headRefOid": f"{number:08x}",
         "additions": 12,
         "deletions": 3,
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
@@ -84,7 +84,7 @@ def _install(
             return ()
         return tuple(
             HeadReviewPass(
-                pr=int(node["number"]), head_sha=f"sha{node['number']}", verdict="approve", recorded_at=_T0.isoformat()
+                pr=int(node["number"]), head_sha=node["headRefOid"], verdict="approve", recorded_at=_T0.isoformat()
             )
             for node in nodes
         )
@@ -133,7 +133,7 @@ def test_main_separates_events_and_marks_incomplete_or_unknown_evidence(monkeypa
     assert {row["pr"] for row in payload["armed"]} == {701, 702}
     assert len(acks) == 2
     ack = next(row for row in acks if row["pr"] == 701)
-    assert ack["event"] == "enqueue_acknowledgement" and ack["repo"] == _REPO and ack["head_sha"] == "sha701"
+    assert ack["event"] == "enqueue_acknowledgement" and ack["repo"] == _REPO and ack["head_sha"] == "000002bd"
     assert ack["acknowledged"] is False and ack["exit_code"] == 1
     assert next(row for row in starts if row["pr"] == 702)["started"] is False
     assert payload["admission_stall"] is None
@@ -173,7 +173,7 @@ def test_stall_stays_closed_when_admission_makes_progress(monkeypatch, tmp_path,
         assert payload["admission_stall"] is None
         assert code == 1
     start = next(row for row in payload["admission"] if row["event"] == "merge_group_start" and row["pr"] == 802)
-    assert start["repo"] == _REPO and start["head_sha"] == "sha802"
+    assert start["repo"] == _REPO and start["head_sha"] == "00000322"
     assert start["started"] is True and start["evidence"] == "complete" and start["state"] == "AWAITING_CHECKS"
 
 

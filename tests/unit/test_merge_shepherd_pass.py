@@ -316,7 +316,7 @@ def _open_pr_node(number: int, *, review: str = "APPROVED", paths: list[str] | N
         "mergeable": "MERGEABLE",
         "mergeStateStatus": "CLEAN",
         "reviewDecision": review,
-        "headRefOid": f"sha{number}",
+        "headRefOid": f"{number:08x}",
         "additions": 12,
         "deletions": 3,
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS"}}}]},
@@ -338,7 +338,7 @@ def test_plan_repo_backoffs_when_queue_deep():
         armed_count=4,
         queue_depth=3,
         live=False,
-        review_passes=[_review_pass(10, "sha10")],
+        review_passes=[_review_pass(10, "0000000a")],
     )
     assert backoff is True
     assert actions == []
@@ -355,9 +355,9 @@ def test_plan_repo_caps_rd_arms_at_two():
         queue_depth=0,
         live=False,
         review_passes=[
-            _review_pass(100, "sha100"),
-            _review_pass(101, "sha101"),
-            _review_pass(103, "sha103"),
+            _review_pass(100, "00000064"),
+            _review_pass(101, "00000065"),
+            _review_pass(103, "00000067"),
         ],
     )
     assert not backoff
@@ -375,7 +375,7 @@ def test_plan_repo_zero_arms_for_needs_owner_label() -> None:
         armed_count=0,
         queue_depth=0,
         live=False,
-        review_passes=[_review_pass(210, "sha210")],
+        review_passes=[_review_pass(210, "000000d2")],
     )
     assert actions == []
     assert any(
@@ -444,7 +444,7 @@ def test_plan_repo_skips_without_approval_even_for_docs_only():
         armed_count=0,
         queue_depth=0,
         live=False,
-        review_passes=[_review_pass(200, "sha200")],
+        review_passes=[_review_pass(200, "000000c8")],
     )
     elig = {a.pr_number: a.eligibility for a in actions}
     assert elig.get(200) == "reviewed"
@@ -513,7 +513,7 @@ def test_plan_repo_honours_merge_hold_callback() -> None:
         armed_count=0,
         queue_depth=0,
         live=False,
-        review_passes=[_review_pass(400, "sha400")],
+        review_passes=[_review_pass(400, "00000190")],
         hold_reason=holds,
     )
     assert any(s.get("pr") == 400 and s.get("reason", "").startswith("merge_hold:") for s in skips)

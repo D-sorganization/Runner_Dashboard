@@ -30,6 +30,7 @@ from coordination.merge_shepherd_requeue import (
     release_clears_incident,
     suppression_detail,
 )
+from head_sha import head_sha_or_empty
 
 
 class _StrEnum(str, enum.Enum):  # noqa: UP042
@@ -459,8 +460,8 @@ def _is_pass_verdict_at_head(body_lower: str, head_sha: str) -> bool:
     manual-dequeue hold fails closed. A pin matches only when it is a prefix
     of the full head.
     """
-    head = head_sha.strip().lower()
-    if len(head) < 7:
+    head = head_sha_or_empty(head_sha)
+    if not head:
         return False
     visible = _body_outside_markdown_fences(body_lower)
     return any(head.startswith(pin) for pin in _PASS_VERDICT_LINE.findall(visible))
@@ -507,7 +508,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
     When it is at least as new as a manual dequeue or unarmed note, that hold lifts (#4906).
     ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
     """
-    head_key = head_sha.lower() if head_sha else ""
+    head_key = head_sha_or_empty(head_sha)
     head_prefix = head_key[:7]
     manual_dequeue = False
     unarmed_direction = False
@@ -716,7 +717,7 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
             ShepherdAction.SKIP, pr_num, repo, reason=IneligibleReason.ALREADY_ARMED, priority=priority
         )
 
-    head_sha = str(candidate.head_sha or "").strip()
+    head_sha = head_sha_or_empty(candidate.head_sha)
     if not head_sha:
         return ShepherdDecision(
             ShepherdAction.SKIP,

@@ -46,7 +46,7 @@ def _attempts(node: dict[str, Any]) -> tuple[tuple[str, str, str, str], ...]:
 def test_a_visible_green_ci_timeout_still_spends_an_attempt() -> None:
     """A timed-out merge-group run can leave only green check runs behind it."""
     node = _node(7, [_removal(LATER, *GREEN, reason="CI_TIMEOUT")])
-    assert _attempts(node) == (("sha7", "unknown", "", LATER),)
+    assert _attempts(node) == (("00000007", "unknown", "", LATER),)
     assert _stop(node) == "unknown_merge_group"
 
 
@@ -73,7 +73,7 @@ def test_a_pass_after_the_removal_qualifies_the_one_retry() -> None:
 def test_a_transient_run_without_a_removal_stamp_cannot_prove_freshness() -> None:
     node = _node(7, [])
     node["mergeGroupRuns"] = [
-        {"headOid": "sha7", "databaseId": 11, "conclusion": "failure", "classification": "transient"}
+        {"headOid": "00000007", "databaseId": 11, "conclusion": "failure", "classification": "transient"}
     ]
     assert _stop(node) == "transient_retry_unqualified"
     # A run's createdAt precedes the removal that ends its queue episode.
@@ -88,14 +88,14 @@ def test_one_attempt_is_attributed_once_across_removal_and_run_row() -> None:
     node = _node(7, [removal])
     node["mergeGroupRuns"] = [
         {
-            "headOid": "sha7",
+            "headOid": "00000007",
             "databaseId": 11,
             "conclusion": "failure",
             "classification": "transient",
             "signature": "tests",
         }
     ]
-    assert _attempts(node) == (("sha7", "transient", "tests", LATER),)
+    assert _attempts(node) == (("00000007", "transient", "tests", LATER),)
     assert _stop(node) == ""
 
 
@@ -114,7 +114,7 @@ def test_concurrent_passes_attribute_the_same_attempt_exactly_once() -> None:
     node = _node(7, [removal])
     node["mergeGroupRuns"] = [
         {
-            "headOid": "sha7",
+            "headOid": "00000007",
             "databaseId": 11,
             "conclusion": "failure",
             "classification": "transient",
@@ -125,4 +125,4 @@ def test_concurrent_passes_attribute_the_same_attempt_exactly_once() -> None:
         observed = list(pool.map(lambda _: _stop(node), range(32)))
         attributed = list(pool.map(lambda _: _attempts(node), range(32)))
     assert set(observed) == {""}
-    assert set(attributed) == {(("sha7", "transient", "tests", LATER),)}
+    assert set(attributed) == {(("00000007", "transient", "tests", LATER),)}

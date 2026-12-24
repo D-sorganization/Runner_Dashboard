@@ -38,6 +38,7 @@ from coordination.merge_shepherd_exact_head import (
 from coordination.merge_shepherd_exact_head import (
     resolve_author_family as resolve_author_family,
 )
+from head_sha import is_head_sha
 
 DEFAULT_FAMILY_QUORUM = 2
 
@@ -108,7 +109,7 @@ def family_quorum_at_head(
 ) -> tuple[bool, str]:
     """Whether ``quorum`` distinct non-author families approved ``head_sha`` and none vetoed it.
 
-    Pre: ``quorum`` is an int >= 2 (never a bool), ``head_sha`` is non-blank, ``ttl_hours``
+    Pre: ``quorum`` is an int >= 2 (never a bool), ``head_sha`` is a valid object ID, ``ttl_hours``
     is an int >= 1 and ``now`` (default: current UTC) is timezone-aware; violations raise
     ``ValueError``.
     Post: ``(True, "family_quorum_met:<families>")`` only when every partition's latest
@@ -119,8 +120,8 @@ def family_quorum_at_head(
     """
     if isinstance(quorum, bool) or not isinstance(quorum, int) or quorum < 2:
         raise ValueError(f"quorum must be an int >= 2, got {quorum!r}")
-    if not head_sha.strip():
-        raise ValueError("head_sha must be non-blank")
+    if not is_head_sha(head_sha):
+        raise ValueError("head_sha must be a valid hexadecimal object ID")
     clock = now if now is not None else datetime.now(tz=UTC)
     _validate_freshness_args(now=clock, ttl_hours=ttl_hours)
     author_family = resolve_author_family(author_provider, author_model, author_login)

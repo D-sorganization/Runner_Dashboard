@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
+from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, head_sha_or_empty
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
@@ -39,28 +40,24 @@ class HeadReviewPass:
 HoldReasonFn = Callable[[str, int], str]
 
 
-def _normalize_sha(sha: str) -> str:
-    return sha.strip().lower()
-
-
 def head_sha_matches(recorded: str, head: str, *, known_shas: Sequence[str] = ()) -> bool:
-    """True when ``recorded`` matches ``head`` by full SHA or a unique short prefix."""
-    rec, act = _normalize_sha(recorded), _normalize_sha(head)
+    """Match validated object IDs or an unambiguous prefix. Invalid evidence cannot bind a review."""
+    rec, act = head_sha_or_empty(recorded), head_sha_or_empty(head)
     if not rec or not act:
         return False
-    if rec == act:
+    full_widths = (FULL_SHA_CHARS, HEAD_MAX_CHARS)
+    if rec == act and len(act) in full_widths:
         return True
-    shorter, longer = (rec, act) if len(rec) <= len(act) else (act, rec)
-    if len(shorter) < 7 or not longer.startswith(shorter):
+    shorter, longer = sorted((rec, act), key=len)
+    if not longer.startswith(shorter):
         return False
-    pool = {_normalize_sha(s) for s in known_shas if _normalize_sha(s)}
-    pool.update({rec, act})
-    full_shas = {s for s in pool if len(s) == 40}
+    pool = {head_sha_or_empty(sha) for sha in known_shas}
+    pool.update((rec, act))
+    full_shas = {sha for sha in pool if len(sha) in full_widths}
     if not full_shas:
         return True
-    prefix = shorter
-    matches = [s for s in full_shas if s.startswith(prefix)]
-    return len(matches) == 1
+    matches = [sha for sha in full_shas if sha.startswith(shorter)]
+    return len(matches) == 1 and matches[0].startswith(longer)
 
 
 def _parse_recorded_at(stamp: str) -> datetime | None:
@@ -971,7 +968,7 @@ def collect_review_passes_from_github_reviews(
         if state not in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
             continue
         commit = r.get("commit") or {}
-        sha = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
+        sha = head_sha_or_empty(commit.get("oid")) if isinstance(commit, Mapping) else ""
         if not sha:
             continue
         reviewer_login = str((r.get("author") or {}).get("login") or "")

@@ -1,0 +1,100 @@
+"""Review binding must validate both heads before granting any kind of PASS (#5303)."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+
+import pytest
+from coordination.merge_shepherd import has_deterministic_failure_or_unauthorized_requeue
+from coordination.merge_shepherd_carry_forward import (
+    HeadCheckFailure,
+    failed_fix_passes_from_cycle,
+    pass_with_carry_forward,
+)
+from coordination.merge_shepherd_exact_head import HeadReviewPass, head_sha_matches, pass_at_head
+
+NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
+STAMP = "2026-12-23T10:00:00Z"
+HEAD = "abcdef0" + "a" * 33
+
+
+@pytest.mark.parametrize("bad", ["abcdef", "not-a-sha", "abcdef0-invalid", "a" * 65, True, 1234567, None])
+def test_equal_malformed_heads_never_bind_a_pass(bad: str) -> None:
+    review = HeadReviewPass(1, bad, "approve", STAMP)
+    assert pass_at_head([review], pr=1, head_sha=bad, now=NOW) == (False, "missing_pass_at_head")
+
+
+def test_nonhex_suffix_cannot_match_a_valid_prefix() -> None:
+    bad = HEAD[:7] + "-invalid"
+    assert not head_sha_matches(HEAD[:7], bad)
+    assert not head_sha_matches(bad, HEAD[:7])
+
+
+def test_invalid_candidate_does_not_excuse_manual_dequeue() -> None:
+    comment = {"body": f"VERDICT: PASS @{HEAD[:7]}\nclearing prior manual dequeue", "createdAt": STAMP}
+    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD[:7] + "-bad") == (
+        True,
+        "manual_dequeue_without_authorization",
+    )
+
+
+def test_bad_evidence_cannot_make_a_valid_prefix_ambiguous() -> None:
+    assert head_sha_matches(f" {HEAD[:7].upper()} ", HEAD, known_shas=(HEAD, HEAD[:-1] + "z"))
+
+
+def test_short_pin_must_be_unique_among_long_object_ids() -> None:
+    assert not head_sha_matches(HEAD[:7], HEAD[:7] + "a" * 57, known_shas=(HEAD[:7] + "b" * 57,))
+
+
+def test_invalid_target_cannot_inherit_a_pass_by_diff_fingerprint() -> None:
+    review = HeadReviewPass(1, HEAD, "approve", STAMP)
+    assert pass_with_carry_forward(
+        [review], pr=1, head_sha="invalid", head_fingerprint="same", pass_fingerprints={HEAD: "same"}, now=NOW
+    ) == (False, "missing_pass_at_head")
+
+
+def test_invalid_approval_cannot_reset_an_open_fix_cycle() -> None:
+    failures = [
+        HeadCheckFailure(1, HEAD, STAMP, "FAILURE"),
+        HeadCheckFailure(1, "b" * 40, "2026-12-23T11:00:00Z", "FAILURE"),
+    ]
+    forged = HeadReviewPass(1, "not-a-sha", "approve", "2026-12-23T10:30:00Z")
+    assert failed_fix_passes_from_cycle([forged], failures, pr=1) == 1
+
+
+def test_equal_short_pins_do_not_resolve_two_distinct_full_heads() -> None:
+    assert not head_sha_matches(HEAD[:7], HEAD[:7], known_shas=(HEAD, HEAD[:7] + "b" * 33))
+
+
+@pytest.mark.parametrize("oid", [HEAD.upper(), HEAD[:7], "garbage", 1234567])
+def test_change_request_needs_proof_of_a_different_head(oid: object) -> None:
+    from coordination.merge_shepherd_pass import _only_older_head_change_requests
+
+    request = {"state": "CHANGES_REQUESTED", "commit": {"oid": oid}}
+    reviews = {"nodes": [request], "totalCount": 1, "pageInfo": {"hasNextPage": False}}
+    assert not _only_older_head_change_requests({"headRefOid": HEAD, "reviews": reviews})
+
+
+def test_numeric_oid_is_not_github_review_evidence() -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+
+    request = {"state": "CHANGES_REQUESTED", "commit": {"oid": 1234567}}
+    assert collect_review_passes_from_github_reviews([request], pr=1) == ()
+
+
+def test_requeue_history_uses_the_same_normalized_head() -> None:
+    from coordination.merge_shepherd_requeue import suppression_detail
+
+    failure = (f" {HEAD.upper()} ", "deterministic", "pytest", STAMP)
+    assert (
+        suppression_detail(head_sha=HEAD, head_committed_at="", removals=(), failures=(failure, failure), comments=())
+        == "deterministic_merge_group"
+    )
+
+
+@pytest.mark.parametrize("bad", [1234567, "not-a-sha"])
+def test_invalid_quorum_head_is_a_contract_error(bad: str) -> None:
+    from coordination.merge_shepherd_family_quorum import family_quorum_at_head
+
+    with pytest.raises(ValueError, match="head_sha"):
+        family_quorum_at_head([], pr=1, head_sha=bad, author_provider="claude")

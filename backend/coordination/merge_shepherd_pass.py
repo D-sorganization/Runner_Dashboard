@@ -75,6 +75,7 @@ from coordination.merge_shepherd_scan_budget import (
     CheckPageBudget,
 )
 from coordination.subq_snap_shadow import observe_pr as observe_subq_snap
+from head_sha import head_sha_or_empty
 from priorities.directives import get_directives
 
 # Production and the tests import this module with only backend/ on sys.path; the
@@ -910,10 +911,10 @@ def _head_commit(node: Mapping[str, Any]) -> Mapping[str, Any]:
     commits = _commit_nodes(node)
     if not commits:
         return {}
-    head = str(node.get("headRefOid") or "").strip().lower()
+    head = head_sha_or_empty(node.get("headRefOid"))
     if head:
         for commit in commits:
-            if str(commit.get("oid") or "").strip().lower() == head:
+            if head_sha_or_empty(commit.get("oid")) == head:
                 return commit
     return commits[-1]
 
@@ -933,7 +934,7 @@ def ci_failures_from_commits(node: Mapping[str, Any], *, pr: int) -> tuple[HeadC
         state = str((commit.get("statusCheckRollup") or {}).get("state") or "").upper()
         if state not in {"FAILURE", "ERROR"}:
             continue
-        sha = str(commit.get("oid") or "").strip()
+        sha = head_sha_or_empty(commit.get("oid"))
         recorded = str(commit.get("committedDate") or "").strip()
         if not sha or not recorded:
             continue
@@ -2197,7 +2198,7 @@ def _only_older_head_change_requests(node: Mapping[str, Any]) -> bool:
     candidate reach the existing independent exact-head PASS and veto gates;
     it neither dismisses GitHub reviews nor supplies an approval.
     """
-    head = str(node.get("headRefOid") or "")
+    head = head_sha_or_empty(node.get("headRefOid"))
     reviews = node.get("reviews") or {}
     rows = reviews.get("nodes") or []
     info = reviews.get("pageInfo")
@@ -2206,9 +2207,13 @@ def _only_older_head_change_requests(node: Mapping[str, Any]) -> bool:
     if info.get("hasPreviousPage") or info.get("hasNextPage") or reviews.get("totalCount") != len(rows):
         return False
     requests = [r for r in rows if isinstance(r, Mapping) and r.get("state") == "CHANGES_REQUESTED"]
-    return bool(requests) and all(
-        isinstance(r.get("commit"), Mapping) and r["commit"].get("oid") and r["commit"]["oid"] != head for r in requests
-    )
+    for request in requests:
+        commit = request.get("commit")
+        oid = head_sha_or_empty(commit.get("oid")) if isinstance(commit, Mapping) else ""
+        # A truncated or malformed pin cannot establish that a veto is obsolete.
+        if not oid or oid.startswith(head) or head.startswith(oid):
+            return False
+    return bool(requests)
 
 
 def pre_filter_skip_reason(
@@ -2382,7 +2387,7 @@ def plan_repo_disarms(
             continue
         paths, additions, deletions, files_complete = _pr_file_metadata(node)
         number = int(node["number"])
-        head = str(node.get("headRefOid") or "")
+        head = head_sha_or_empty(node.get("headRefOid"))
         node_comments = (node.get("comments") or {}).get("nodes") or []
         author_login = str((node.get("author") or {}).get("login") or "")
         comment_passes = collect_review_passes_from_comments(node_comments, pr=number, author_login=author_login)
@@ -2475,7 +2480,7 @@ def plan_repo_pass(
 
     for node in nodes:
         number = int(node["number"])
-        head = str(node.get("headRefOid") or "")
+        head = head_sha_or_empty(node.get("headRefOid"))
         if node.get("isDraft"):
             observe_subq_snap(repo=repo, node=node, authoritative_reason="draft")
             continue
@@ -2570,7 +2575,7 @@ def plan_repo_pass(
         head = ""
         for node in nodes:
             if int(node.get("number") or 0) == decision.pr_number:
-                head = str(node.get("headRefOid") or "")
+                head = head_sha_or_empty(node.get("headRefOid"))
                 break
         if hold_reason is not None:
             hold = hold_reason(repo, decision.pr_number)
