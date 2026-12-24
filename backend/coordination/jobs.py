@@ -21,6 +21,7 @@ from coordination import claims as claims_mod
 from coordination import claims_check_cache, gh_cli, issue_list_cache, job_board_lease
 from coordination.board import RMScriptError
 from coordination.claims_check_cache import ClaimCheckUnavailable
+from coordination.job_board_rows import StaleFenceError as StaleFenceError
 from coordination.job_filters import gate_reason, repo_schedule_holds
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS
 from coordination.pr_age_rule import claim_blocked_by_aging_prs
@@ -363,19 +364,6 @@ class JobIneligibleError(RuntimeError):
         }
 
 
-class StaleFenceError(RuntimeError):
-    """Release/heartbeat fence does not match the current lease epoch."""
-
-    def to_detail(self) -> dict[str, Any]:
-        return {
-            "error": str(self),
-            "held_by": "",
-            "reason": "stale fence",
-            "expires_at": None,
-            "guidance": "Re-read GET /api/coordination/claims for the current fence.",
-        }
-
-
 def reset_job_board_claim_state() -> None:
     """Drop this process's job-board in-process state, as a restart does (tests).
 
@@ -392,8 +380,8 @@ def purge_job_board_claim_state() -> None:
     claim_state_mod.get_store().purge_job_board_rows()
 
 
-def _mint_fence(repo: str, issue: int) -> int:
-    return claim_state_mod.get_store().mint_fence(repo, issue)
+def _mint_fence(repo: str, issue: int, *, lease_token: int | None = None) -> int:
+    return claim_state_mod.get_store().mint_fence(repo, issue, lease_token=lease_token)
 
 
 def _current_fence(repo: str, issue: int) -> int:
@@ -480,7 +468,6 @@ def _undo_unrecorded_claim(
             holder_principal=holder_principal,
             lease_token=lease_token,
         ),
-        lambda: job_board_lease.drop_lease(repo, issue),
         lambda: claim_state_mod.get_store().abandon_acquire(
             repo, issue, agent=agent, session=session, token=lease_token
         ),
@@ -567,11 +554,11 @@ def claim_job(
         receipt = str(lease.get("receipt") or "")
         expires_at = str(lease.get("expires_at") or after.get("expires_at") or "")
         try:
-            fence = _mint_fence(repo, issue)
+            fence = _mint_fence(repo, issue, lease_token=cas.token)
             # fmt: off
             job_board_lease.remember_lease(
                 repo, issue, agent=agent, session=session, fence=fence, ttl_hours=ttl_hours,
-                expires_at=expires_at or None,
+                expires_at=expires_at or None, lease_token=cas.token,
             )
             # fmt: on
         except Exception:
@@ -617,15 +604,13 @@ def release_job(
     fence: int,
     reason: str,
     holder_principal: str | None = None,
+    expected_expiry: float | None = None,
 ) -> dict[str, Any]:
-    """Release a job-board claim; requires the current fence (#2784)."""
-    _require_fence(repo, issue, fence)
+    """Release the current job. The sweeper also supplies the deadline it observed."""
     with claims_mod.hold_issue(repo, issue):
-        status = claims_mod.check(repo, issue)
-        if not status["available"]:
-            raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
-        if not status.get("held") or (status.get("agent"), status.get("session")) != (agent, session):
-            raise StaleFenceError(f"session {session!r} does not hold {repo}#{issue}")
+        row, _ = job_board_lease.verified_job_lease(
+            repo, issue, agent=agent, session=session, fence=fence, expected_expiry=expected_expiry
+        )
         released = claims_mod.release(
             repo,
             issue,
@@ -634,8 +619,9 @@ def release_job(
             reason=reason,
             holder_principal=holder_principal,
             fencing_token=str(fence),
+            lease_token=row.lease_token,
         )
-        job_board_lease.drop_lease(repo, issue)
+        claim_state_mod.get_store().forget_job_lease(row)
         return {
             "released": True,
             "repo": repo,
