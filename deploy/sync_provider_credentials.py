@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import sys
 import tempfile
@@ -148,10 +149,16 @@ def _claude_oauth(path: Path) -> dict[str, Any] | None:
 
 
 def _claude_expiry_ms(oauth: dict[str, Any]) -> float:
+    raw = oauth.get("expiresAt")
+    # bool is an int subclass but never a deadline; NaN/inf compare false against
+    # every reference instant, so a bare float() would call them live forever.
+    if raw is None or isinstance(raw, bool):
+        return 0.0
     try:
-        return float(oauth.get("expiresAt") or 0.0)
+        value = float(raw)
     except (TypeError, ValueError):
         return 0.0
+    return value if math.isfinite(value) else 0.0
 
 
 def _claude_expired(oauth: dict[str, Any], *, now_ms: float | None = None) -> bool:
