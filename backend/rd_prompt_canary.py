@@ -7,8 +7,10 @@ Desktop canary. A satisfying receipt attests the desktop client and
 the desktop surface together, binds a transcript digest, carries an
 explicit verdict and lies inside the live canary window; the schema
 is closed, so extra fields require a schema bump instead of silent
-acceptance. Pure validation performs no I/O; only the recorded-fixture
-gate reads the evidence transcript to recompute its digest binding.
+acceptance, and the bound file must be a canary transcript artifact so
+a digest of an already-committed file cannot impersonate a run. Pure
+validation performs no I/O; only the recorded-fixture gate reads the
+evidence transcript to recompute its digest binding.
 """
 
 from __future__ import annotations
@@ -35,6 +37,12 @@ _TRANSCRIPT_DIGEST = re.compile(r"\A[0-9a-f]{64}\Z")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 RECORDED_CANARY_PATH = _REPO_ROOT / "tests" / "fixtures" / "rd_prompt_canary_4975.json"
 _EVIDENCE_CHUNK_SIZE = 1024 * 1024
+# The transcript must be an artifact of the #4975 desktop run: it lives beside
+# the receipt document and carries the issue ref, so the digest of a file that
+# is already committed cannot stand in for a captured transcript.
+CANARY_EVIDENCE_DIR = PurePosixPath(RECORDED_CANARY_PATH.parent.relative_to(_REPO_ROOT).as_posix())
+CANARY_TRANSCRIPT_PREFIX = f"rd_prompt_canary_{CANARY_ISSUE_REF}"
+_TRANSCRIPT_SUFFIXES = frozenset({".txt", ".md", ".log", ".jsonl"})
 KNOWN_RECEIPT_FIELDS = frozenset(
     {
         "schema",
@@ -155,7 +163,8 @@ def validate_rd_prompt_canary_receipt(
     ordered with both ends inside the canary window and not in the
     future beyond a small clock skew, a receipt recorded before
     its run finished beyond that skew is refused, and operator /
-    recorded_at / evidence_path provenance is present. A receipt recorded after
+    recorded_at / evidence_path provenance is present, with evidence_path
+    naming a #4975 transcript artifact. A receipt recorded after
     ``now`` (default: current UTC time) cannot describe a run that
     has happened, so it is refused.
     """
@@ -231,6 +240,20 @@ def _require_aware_timestamp(value: str, field: str) -> datetime:
     return parsed
 
 
+def _is_canary_transcript_path(value: str) -> bool:
+    """True only for a #4975 desktop transcript artifact path.
+
+    One place states which file may serve as the transcript, so the rule
+    and its refusal message cannot drift apart.
+    """
+    parts = PurePosixPath(value)
+    if parts.parent != CANARY_EVIDENCE_DIR:
+        return False
+    if not parts.name.startswith(CANARY_TRANSCRIPT_PREFIX):
+        return False
+    return parts.suffix.lower() in _TRANSCRIPT_SUFFIXES
+
+
 def _require_repo_relative_evidence_path(receipt: Mapping[str, Any]) -> str:
     value = _require_text(receipt, "evidence_path")
     if "\\" in value:
@@ -241,6 +264,11 @@ def _require_repo_relative_evidence_path(receipt: Mapping[str, Any]) -> str:
     posix = PurePosixPath(value)
     if posix.is_absolute() or ".." in posix.parts:
         raise RdPromptCanaryRefusal(f"canary receipt evidence_path {value!r} is not repo-relative")
+    if not _is_canary_transcript_path(value):
+        raise RdPromptCanaryRefusal(
+            f"canary receipt evidence_path {_brief(value)} must name a {CANARY_TRANSCRIPT_PREFIX}"
+            f"<run>.{'/'.join(sorted(_TRANSCRIPT_SUFFIXES))} transcript inside {CANARY_EVIDENCE_DIR}/"
+        )
     return value
 
 
@@ -321,7 +349,11 @@ def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
 
     The digest alone is a claim; the recorded gate recomputes it from the
     transcript bytes so a forged or relabelled record cannot satisfy on
-    stored fields. Unreadable, escaping, or mismatched evidence is False.
+    stored fields. The transcript must also be non-empty: the sha256 of
+    zero bytes is public, so an empty stand-in file proves nothing. Which
+    file may serve as the transcript is constrained by the closed schema,
+    which every receipt reaching satisfaction has already passed through.
+    Unreadable, escaping, or mismatched evidence is False.
     """
     evidence_path = receipt.get("evidence_path")
     digest = receipt.get("transcript_sha256")
@@ -332,6 +364,7 @@ def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
     relative = PurePosixPath(evidence_path)
     if "\\" in evidence_path or relative.is_absolute() or ".." in relative.parts or not relative.parts:
         return False
+    seen_bytes = False
     try:
         target = (root / Path(*relative.parts)).resolve()
         if not target.is_relative_to(root) or not target.is_file():
@@ -339,10 +372,11 @@ def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
         hasher = hashlib.sha256()
         with target.open("rb") as handle:
             for chunk in iter(lambda: handle.read(_EVIDENCE_CHUNK_SIZE), b""):
+                seen_bytes = True
                 hasher.update(chunk)
     except (OSError, RuntimeError, ValueError):
         return False
-    return hasher.hexdigest() == digest
+    return seen_bytes and hasher.hexdigest() == digest
 
 
 def is_recorded_rd_prompt_canary_satisfied(
