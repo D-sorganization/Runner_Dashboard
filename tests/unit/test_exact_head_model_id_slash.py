@@ -92,7 +92,7 @@ def test_approved_review_reads_the_qualified_model(reader: SimpleNamespace) -> N
 
 
 def test_qualified_model_is_only_normalised_not_rewritten(reader: SimpleNamespace) -> None:
-    """The token keeps its provider prefix: independence compares the whole id (#4249)."""
+    """The token keeps its provider prefix; independence compares the bare id (#4249)."""
     row = reader.parse_independent_review_comment(
         _body(f"(`agy-lane-3833` / `{QUALIFIED_MODEL.upper()}`)"), reviewer_login=GEMINI_BOT
     )
@@ -168,3 +168,50 @@ def test_ambiguous_qualified_headings_yield_no_model(reader: SimpleNamespace, he
     assert row is not None
     assert row.reviewer_model == ""
     assert reader.independent_review_hold_reason([row], head_sha=RM_HEAD, author_model=LANE_AUTHOR_MODEL)
+
+
+# --------------------------- PR 5334 review: bare-id equivalence (#5332 follow-up)
+#
+# A provider prefix must not disguise the author's own model. The hub relay has no
+# provider family, so only the model-string axis can refuse these PASSes.
+
+
+@pytest.mark.parametrize(
+    ("author_model", "reviewer_model"),
+    [
+        ("gemini-4-neon-high", "agy/gemini-4-neon-high"),
+        ("agy/gemini-4-neon-high", "gemini-4-neon-high"),
+        ("claude-opus-5-5", "anthropic/claude-opus-5-5"),
+        ("anthropic/claude-opus-5-5", "claude-opus-5-5"),
+        ("qwen3.8-flash", "qwen/qwen3.8-flash"),
+        ("AGY/Gemini-4-Neon-High", "gemini-4-neon-high"),
+    ],
+)
+def test_same_bare_model_with_provider_prefix_is_not_independent(
+    reader: SimpleNamespace, author_model: str, reviewer_model: str
+) -> None:
+    assert reader.models_are_independent(author_model, reviewer_model) is False
+    rows = reader.parse_issue_comments([_comment(HUB_BOT, _body(f"(seat-1 / `{reviewer_model}`)"))])
+    assert reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=author_model)
+
+
+@pytest.mark.parametrize(
+    ("author_model", "reviewer_model"),
+    [
+        ("qwen3.8-flash", "agy/gemini-4-neon-high"),
+        ("agy/gemini-4-neon-high", "qwen3.8-flash"),
+        ("claude-opus-5-5", "gemini-4-neon-high"),
+    ],
+)
+def test_different_bare_models_with_prefix_stay_independent(
+    reader: SimpleNamespace, author_model: str, reviewer_model: str
+) -> None:
+    assert reader.models_are_independent(author_model, reviewer_model) is True
+    rows = reader.parse_issue_comments([_comment(HUB_BOT, _body(f"(seat-1 / `{reviewer_model}`)"))])
+    assert reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=author_model) == []
+
+
+@pytest.mark.parametrize("reviewer_model", ["", "agy/", "/"])
+def test_empty_bare_model_is_not_independent(reader: SimpleNamespace, reviewer_model: str) -> None:
+    assert reader.models_are_independent("gemini-4-neon-high", reviewer_model) is False
+    assert reader.models_are_independent(reviewer_model, "gemini-4-neon-high") is False

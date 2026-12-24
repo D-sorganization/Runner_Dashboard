@@ -210,6 +210,8 @@ def build_independent_verdict_comment_body(
     (``shared_scripts.independent_exact_head_review``) reads a provider-qualified id from:
     ``claude-sonnet-4-6`` and ``agy/gemini-4-neon-high`` both resolve there, while an unquoted
     or multi-slash token resolves to no reviewer and leaves the PASS inert (#5332).
+    Independence compares the bare model id, so a provider prefix never disguises the
+    author's own model as an independent reviewer (PR 5334 review).
     """
     v = verdict.upper()
     sha = head_sha.lower()

@@ -99,10 +99,19 @@ def head_sha_matches(recorded: str, head: str) -> bool:
     return len(shorter) >= 7 and longer.startswith(shorter)
 
 
+def _bare_model_id(value: str) -> str:
+    """Model id without any provider prefix: ``agy/gemini-4-neon-high`` -> ``gemini-4-neon-high``."""
+    return normalize_model_token(value).rsplit("/", 1)[-1]
+
+
 def models_are_independent(author_model: str, reviewer_model: str) -> bool:
-    """Independence is by model string (#4249); same model is never accepted."""
-    author = normalize_model_token(author_model)
-    reviewer = normalize_model_token(reviewer_model)
+    """Independence is by bare model id (#4249); same model is never accepted.
+
+    A provider prefix (``anthropic/``, ``agy/``) on either side does not make the
+    same model a different one (PR 5334 review).
+    """
+    author = _bare_model_id(author_model)
+    reviewer = _bare_model_id(reviewer_model)
     if not author or not reviewer:
         return False
     return author != reviewer
