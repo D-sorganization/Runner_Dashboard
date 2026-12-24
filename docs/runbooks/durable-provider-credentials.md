@@ -73,6 +73,7 @@ If used as a provider, follow that CLI's **subscription / Google account** sign-
 - Per-node: `GET /api/staff/board?local=1` → `provider_auth`.
 - Fleet: `GET /api/staff/summary` → `provider_auth`.
 - **Mirror drift:** same payloads include `provider_auth.credential_mirrors` (and summary `attention` with `credential_mirror_stale` when a WSL/Windows copy is older than the sync source). Run `python3 deploy/sync_provider_credentials.py` or wait for `runner-dashboard-self-heal.timer`.
+- **Expired source:** `source_expired: true` (attention `credential_source_expired`) means no Claude copy on the node has a future expiry. The sync writes nothing in that state; run `claude auth login` on the node.
 - Dispatch skips `auth_expired` providers in the failover chain; `409 provider_auth_expired` only when no chain member is authenticated.
 
 ## Runbooks
