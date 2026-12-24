@@ -60,3 +60,16 @@ def test_forged_token_type_is_422_and_keeps_the_lease(rm: FakeRM, client: TestCl
     # The lease is still held: its real token releases it.
     released = client.post(_RELEASE, json={**_KEY, "lease_token": 1}, headers=_HEADERS)
     assert released.status_code == 200, released.text
+
+
+@pytest.mark.parametrize("issue", ["12", 12.0])
+def test_forged_issue_type_is_422_and_keeps_the_lease(rm: FakeRM, client: TestClient, issue: object) -> None:
+    claimed = client.post("/api/coordination/claims", json=_KEY, headers=_HEADERS)
+    assert claimed.status_code == 200, claimed.text
+
+    forged = client.post(_RELEASE, json={**_KEY, "issue": issue, "lease_token": 1}, headers=_HEADERS)
+    assert forged.status_code == 422, forged.text
+    assert "release_agent_lease" not in [name for name, _argv in rm.calls()]
+
+    released = client.post(_RELEASE, json={**_KEY, "lease_token": 1}, headers=_HEADERS)
+    assert released.status_code == 200, released.text

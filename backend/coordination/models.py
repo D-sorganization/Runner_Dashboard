@@ -93,7 +93,7 @@ class PresenceBody(_SessionRepo):
     """``register``: advertise what this session is working on (advisory, not a lock)."""
 
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
-    issue: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
     branch: str = Field(pattern=BRANCH_PATTERN)
     paths: list[str] = Field(default_factory=list, max_length=50)
     goals: dict[str, str] = Field(default_factory=dict, max_length=MAX_GOALS)
@@ -140,7 +140,7 @@ class AckBody(_SessionRepo):
 class ClaimBody(_SessionRepo):
     """Lease ``repo#kind#issue`` for ``agent``; 409 when another agent holds it."""
 
-    issue: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
     # Lease key space (#5301): an issue claim and a PR claim on one number are independent.
     kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
@@ -164,7 +164,7 @@ class ClaimBody(_SessionRepo):
 class ClaimReleaseBody(_SessionRepo):
     """Release this agent's lease on ``repo#kind#issue``."""
 
-    issue: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
     kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     # From the claim response; when sent, a stale token is a 409 (#5301).
@@ -180,7 +180,7 @@ class ClaimReleaseBody(_SessionRepo):
 class JobClaimBody(_SessionRepo):
     """Take a listed job atomically (Fleet Job Board S3, #2784)."""
 
-    issue: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     intent: str = Field(default="implement", min_length=1, max_length=200)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=8.0)
@@ -196,9 +196,9 @@ class JobClaimBody(_SessionRepo):
 class JobReleaseBody(_SessionRepo):
     """Release a job-board claim; requires the fence returned by claim (#2784)."""
 
-    issue: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
-    fence: int = Field(gt=0)
+    fence: int = Field(gt=0, strict=True)
     reason: str = Field(default="work completed", min_length=1, max_length=300)
 
     @field_validator("reason")
@@ -210,8 +210,8 @@ class JobReleaseBody(_SessionRepo):
 class JobHeartbeatBody(_SessionRepo):
     """Renew a job-board claim TTL (#2785)."""
 
-    issue: int = Field(gt=0)
-    fence: int = Field(gt=0)
+    issue: int = Field(gt=0, strict=True)
+    fence: int = Field(gt=0, strict=True)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=8.0)
 
 
