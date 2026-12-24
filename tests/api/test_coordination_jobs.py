@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from coordination import claim_state
 from coordination import claims as claims_mod
 from coordination import jobs as jobs_mod
 from coordination_fake_rm import FakeRM, bot, claim_status, install, lease_result, patch_gh_list_fetch, release_result
@@ -463,3 +464,57 @@ def test_closing_pr_fetches_open_pulls_once_per_repo(monkeypatch: pytest.MonkeyP
     assert jobs_mod._closing_pr(TOOLS, 12, cache) == pulls[0]
     assert jobs_mod._closing_pr(TOOLS, 13, cache) is None
     assert calls == [jobs_mod.bounded_open_pulls_path(TOOLS)]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("action", ["release", "heartbeat", "sweep"])
+def test_replaced_issue_token_fences_old_job_after_restart(
+    rm: FakeRM, client: TestClient, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    """A direct issue reacquisition can change the lease epoch without changing the job fence."""
+    claimed = _post_claim(client, rm, monkeypatch, 5301)
+    jobs_mod.reset_job_board_claim_state()
+    store = claim_state.get_store()
+    session = claimed["session"]
+    assert store.release("Tools", 5301, agent="codex", session=session, token=claimed["lease_token"])
+    newer = store.try_acquire("Tools", 5301, agent="codex", session=session)
+    assert newer.token > claimed["lease_token"]
+    rm.respond("check_agent_claim", {**claim_status(True, "codex", "active lease"), "session": session})
+    rm.respond("release_agent_lease", release_result())
+    before = rm.calls()
+    if action == "sweep":
+        result = jobs_mod.sweep_expired_job_claims(now=datetime.now(UTC) + timedelta(hours=1))
+        assert result["forgotten"] == 1 and result["released"] == 0
+    else:
+        body = {"session": session, "repo": "Tools", "issue": 5301, "fence": claimed["fence"]}
+        if action == "release":
+            body["reason"] = "done"
+        response = client.post(f"/api/coordination/jobs/{action}", json=body, headers=_BOT)
+        assert response.status_code == 409, response.text
+    assert rm.calls() == before
+    current = store.read("Tools", 5301)
+    assert current is not None and current.token == newer.token
+
+
+@pytest.mark.unit
+def test_refill_reservation_tracks_job_deadline_in_issue_space(
+    rm: FakeRM, client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = claim_state.get_store()
+    pr = store.try_acquire("Tools", 5301, agent="review", session="review-one", kind="pr")
+    claim = _post_claim(client, rm, monkeypatch, 5301)
+    session = claim["session"]
+    rm.respond("check_agent_claim", {**claim_status(True, "codex", "active lease"), "session": session})
+    renewed = (datetime.now(UTC) + timedelta(hours=2)).isoformat()
+    rm.respond("post_agent_lease", {**lease_result(), "expires_at": renewed})
+    for deadline in (claim["expires_at"], renewed):
+        if deadline == renewed:
+            body = {"session": session, "repo": "Tools", "issue": 5301, "fence": claim["fence"]}
+            response = client.post("/api/coordination/jobs/heartbeat", json=body, headers=_BOT)
+            assert response.status_code == 200, response.text
+        row = store.read("Tools", 5301)
+        assert row is not None and row.token == claim["lease_token"]
+        assert row.expires_at == datetime.fromisoformat(deadline).timestamp()
+        assert not store.try_acquire("Tools", 5301, agent="other", session="other-two").acquired
+    pr_row = store.read("Tools", 5301, kind="pr")
+    assert pr_row is not None and pr_row.token == pr.token and pr_row.agent == "review"

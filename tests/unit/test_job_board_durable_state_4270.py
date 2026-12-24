@@ -263,3 +263,56 @@ def test_a_store_error_on_one_swept_row_does_not_stop_the_others(
     assert result["released"] == 1 and leases.released == [43]
     assert len(result["errors"]) == 1 and "Tools#42" in result["errors"][0]
     assert _tracked() == {42}, "the row stays for the next sweep"
+
+
+@pytest.mark.unit
+def test_delayed_job_write_cannot_replace_newer_issue_lease(tmp_path: Path) -> None:
+    """Two workers finish their RM calls out of order, with the same agent and session."""
+    path = tmp_path / "leases.sqlite3"
+    first, second = ClaimStateStore(path), ClaimStateStore(path)
+    try:
+        old = first.try_acquire(REPO, 5301, agent=AGENT, session=SESSION)
+        fence = first.mint_fence(REPO, 5301)
+        assert second.release(REPO, 5301, agent=AGENT, session=SESSION, token=old.token)
+        new = second.try_acquire(REPO, 5301, agent=AGENT, session=SESSION)
+        assert new.token > old.token
+        before = second.read(REPO, 5301)
+        with pytest.raises(jobs_mod.StaleFenceError):
+            first.mint_fence(REPO, 5301, lease_token=old.token)
+        with pytest.raises(jobs_mod.StaleFenceError):
+            first.put_job_lease(JobLeaseRow(REPO, 5301, AGENT, SESSION, fence, 1.0, 2, lease_token=old.token))
+        assert second.current_fence(REPO, 5301) == fence
+        assert second.get_job_lease(REPO, 5301) is None
+        assert second.read(REPO, 5301) == before
+    finally:
+        first.close()
+        second.close()
+
+
+@pytest.mark.unit
+def test_old_sweep_snapshot_cannot_release_renewed_job(leases: FakeLeases) -> None:
+    """A heartbeat may renew the same fence between the sweep scan and settlement."""
+    fence = _held_job(leases, 53, expires_in_minutes=-1)
+    store = claim_state_mod.get_store()
+    expired = store.get_job_lease(REPO, 53)
+    assert expired is not None
+    job_board_lease.remember_lease(REPO, 53, agent=AGENT, session=SESSION, fence=fence, ttl_hours=2, expires_at=None)
+    renewed = store.get_job_lease(REPO, 53)
+    assert job_board_lease._settle_expired(store, expired) == ("forgotten", "")
+    assert leases.released == []
+    assert store.get_job_lease(REPO, 53) == renewed
+
+
+@pytest.mark.unit
+def test_pre_token_job_migration_never_guesses_ownership(leases: FakeLeases) -> None:
+    fence = _held_job(leases, 54, expires_in_minutes=5)
+    store = claim_state_mod.get_store()
+    store._execute("ALTER TABLE job_leases DROP COLUMN lease_token")
+    restart()
+    store = claim_state_mod.get_store()
+    row = store.get_job_lease(REPO, 54)
+    assert row is not None and row.lease_token is None and row.fence == fence
+    assert store.try_acquire(REPO, 54, agent=AGENT, session=SESSION).acquired
+    with pytest.raises(jobs_mod.StaleFenceError):
+        jobs_mod.release_job(REPO, 54, agent=AGENT, session=SESSION, fence=fence, reason="late")
+    assert leases.released == []

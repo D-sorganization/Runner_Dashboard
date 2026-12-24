@@ -325,7 +325,11 @@ renew TTL with `POST /api/coordination/jobs/heartbeat`.
 Fleet Job Board S3 (#2784): atomic claim with monotonic **fence**. Body: `{session, repo, issue, agent?, intent, ttl_hours?}`.
 Re-runs list eligibility and launch gate; 409 when ineligible or held; 502 when claim check fails open.
 The response also carries `lease_token`, the atomic CAS epoch minted for this claim (#5301);
-internal rollbacks are fenced by it so a stale epoch cannot retire a newer lease. A token
+the hub persists it with the job fence. Heartbeat, release, expiry cleanup and rollback
+use that issue token, even after restart. A replacement issue lease makes the old job stale
+(409), even when the agent and session match. A same-number PR has its own key space.
+Jobs created before token storage cannot mutate an existing issue lease without proof
+of ownership. Let those jobs expire and claim again. A token
 presented to `POST /api/coordination/claims/release` (`jobs/release` takes `fence` instead) must be a positive `int` — bool/float/str/NaN/inf tokens are a 422-class
 contract error before any GitHub write, never coerced by equality.
 
@@ -335,7 +339,7 @@ Fleet Job Board S3 (#2784): release requires current **fence**. Body: `{session,
 
 ### `POST /api/coordination/jobs/heartbeat`
 
-Fleet Job Board S4 (#2785): renew in-process TTL. Body: `{session, repo, issue, fence, ttl_hours?}`.
+Fleet Job Board S4 (#2785): renew the durable job and issue deadlines in one transaction. Body: `{session, repo, issue, fence, ttl_hours?}`.
 
 ### `GET /api/coordination/jobs/releases?since=&limit=`
 
