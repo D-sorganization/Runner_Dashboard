@@ -81,20 +81,39 @@ export function RemediationPage(): React.ReactElement {
   const [model, setModel] = useState("");
   const [plan, setPlan] = useState<any>(null);
   const [previewing, setPreviewing] = useState(false);
+  // Kept apart from `error` so a background reload cannot erase the reason a
+  // requested preview did not render (#5319).
+  const [previewError, setPreviewError] = useState<string | null>(null);
+  // The agent the user picked, or null while the policy default applies.
+  const pickedProvider = React.useRef<string | null>(null);
   const previewVersion = React.useRef(0);
-  const invalidatePlan = useCallback(() => {
+  // Invariant: only a user action or a changed agent voids a preview. A reload
+  // that leaves run, agent and model alone must not call this (#5319).
+  const invalidatePlan = useCallback((reason: string | null = null) => {
     // A delayed response may outlive a refresh or an edit, even if the user
     // switches back to the original run and agent before it resolves.
     previewVersion.current += 1;
     setPreviewing(false);
     setPlan(null);
+    setPreviewError(reason);
   }, []);
   const [dispatchState, setDispatchState] = useState<any>(null);
 
+  // An agent changed by a load, not by the user, voids the preview out loud.
+  // User edits invalidate in their own handler, so nothing is pending here.
+  const previewPending = previewing || plan !== null;
+  const settledProvider = React.useRef(provider);
+  useEffect(() => {
+    const previous = settledProvider.current;
+    settledProvider.current = provider;
+    if (previous === provider || !previewPending) return;
+    invalidatePlan(
+      `Preview discarded: the agent changed from ${previous} to ${provider}. Preview again to use it.`,
+    );
+  }, [provider, previewPending, invalidatePlan]);
 
-  const refresh = useCallback(
+  const load = useCallback(
     (signal?: AbortSignal) => {
-      invalidatePlan();
       setLoading(true);
       setError(null);
       Promise.all([
@@ -119,9 +138,10 @@ export function RemediationPage(): React.ReactElement {
           setProvider(
             coerceRemediationProvider(
               registry,
-              nextConfig.policy && nextConfig.policy.default_provider
-                ? String(nextConfig.policy.default_provider)
-                : null,
+              pickedProvider.current ??
+                (nextConfig.policy && nextConfig.policy.default_provider
+                  ? String(nextConfig.policy.default_provider)
+                  : null),
             ),
           );
         })
@@ -137,14 +157,20 @@ export function RemediationPage(): React.ReactElement {
           if (!signal?.aborted) setLoading(false);
         });
     },
-    [registry, invalidatePlan],
+    [registry],
   );
 
   useEffect(() => {
     const controller = new AbortController();
-    refresh(controller.signal);
+    load(controller.signal);
     return () => controller.abort();
-  }, [refresh]);
+  }, [load]);
+
+  const refresh = useCallback(() => {
+    invalidatePlan();
+    pickedProvider.current = null;
+    load();
+  }, [invalidatePlan, load]);
 
   const saveConfig = useCallback((policy: any) => {
     invalidatePlan();
@@ -158,6 +184,7 @@ export function RemediationPage(): React.ReactElement {
       .then((payload) => {
         const nextConfig = normalizeObject(payload);
         setConfig(nextConfig);
+        pickedProvider.current = null;
         setProvider(
           coerceRemediationProvider(
             registry,
@@ -186,6 +213,7 @@ export function RemediationPage(): React.ReactElement {
       const version = ++previewVersion.current;
       setPreviewing(true);
       setPlan(null);
+      setPreviewError(null);
       setDispatchState(null);
       legacyFetch("/api/agent-remediation/plan", {
         method: "POST",
@@ -205,7 +233,7 @@ export function RemediationPage(): React.ReactElement {
         .catch((err: unknown) => {
           if (previewVersion.current !== version) return;
           setPlan(null);
-          setError(err instanceof Error ? err.message : "Preview failed");
+          setPreviewError(err instanceof Error ? err.message : "Preview failed");
         })
         .finally(() => {
           if (previewVersion.current === version) setPreviewing(false);
@@ -230,7 +258,7 @@ export function RemediationPage(): React.ReactElement {
       workflows={workflows}
       runs={runs}
       loading={loading || previewing}
-      error={error}
+      error={previewError ?? error}
       selectedRunId={selectedRunId}
       setSelectedRunId={id => {
         if (id !== selectedRunId) invalidatePlan();
@@ -242,6 +270,7 @@ export function RemediationPage(): React.ReactElement {
           invalidatePlan();
           setModel("");
         }
+        pickedProvider.current = id;
         setProvider(id);
       }}
       model={model}
@@ -251,7 +280,7 @@ export function RemediationPage(): React.ReactElement {
       }}
       plan={plan}
       dispatchState={dispatchState}
-      onRefresh={() => refresh()}
+      onRefresh={refresh}
       onSaveConfig={saveConfig}
       onPreview={preview}
       onDispatch={dispatch}
