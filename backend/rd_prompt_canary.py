@@ -79,7 +79,9 @@ def _require_text(receipt: Mapping[str, Any], field: str) -> str:
     value = receipt.get(field)
     if not isinstance(value, str) or not value.strip():
         raise RdPromptCanaryRefusal(f"canary receipt missing or blank: {field}")
-    return value.strip()
+    if value != value.strip():
+        raise RdPromptCanaryRefusal(f"canary receipt field has surrounding whitespace: {field}")
+    return value
 
 
 def _require_exact(receipt: Mapping[str, Any], field: str, expected: str) -> str:
@@ -323,11 +325,11 @@ def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
     """
     evidence_path = receipt.get("evidence_path")
     digest = receipt.get("transcript_sha256")
-    if not isinstance(evidence_path, str) or not evidence_path.strip():
+    if not isinstance(evidence_path, str) or not evidence_path.strip() or evidence_path != evidence_path.strip():
         return False
-    if not isinstance(digest, str) or not _TRANSCRIPT_DIGEST.fullmatch(digest.strip()):
+    if not isinstance(digest, str) or not _TRANSCRIPT_DIGEST.fullmatch(digest):
         return False
-    relative = PurePosixPath(evidence_path.strip())
+    relative = PurePosixPath(evidence_path)
     if "\\" in evidence_path or relative.is_absolute() or ".." in relative.parts or not relative.parts:
         return False
     try:
@@ -340,7 +342,7 @@ def _evidence_digest_matches(receipt: Mapping[str, Any], root: Path) -> bool:
                 hasher.update(chunk)
     except (OSError, RuntimeError, ValueError):
         return False
-    return hasher.hexdigest() == digest.strip()
+    return hasher.hexdigest() == digest
 
 
 def is_recorded_rd_prompt_canary_satisfied(

@@ -107,6 +107,31 @@ def test_receipt_without_provenance_is_refused(field: str) -> None:
         validate_rd_prompt_canary_receipt(incomplete, now=RECEIPT_NOW)
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "client_version",
+        "transcript_sha256",
+        "evidence_path",
+        "started_at",
+        "finished_at",
+        "recorded_at",
+        "operator",
+    ],
+)
+@pytest.mark.parametrize("wrapper", [lambda v: f" {v}", lambda v: f"{v} ", lambda v: f"\t{v}\n"])
+def test_whitespace_padded_text_field_is_refused(field: str, wrapper: Any) -> None:
+    # The closed schema is canonical: exact-addressed fields (schema,
+    # verdict, client, surface, prompt_id) already refuse surrounding
+    # whitespace instead of normalizing it away, so the free-text and
+    # digest/timestamp fields must refuse it too rather than silently
+    # strip-and-accept a non-canonical record.
+    padded = receipt(**{field: wrapper(str(DESKTOP_RECEIPT[field]))})
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate_rd_prompt_canary_receipt(padded, now=RECEIPT_NOW)
+    assert not is_rd_prompt_canary_satisfied([padded], now=RECEIPT_NOW)
+
+
 def test_receipt_for_wrong_issue_is_refused() -> None:
     with pytest.raises(RdPromptCanaryRefusal):
         validate(issue_ref=4969)
@@ -370,6 +395,17 @@ def test_forged_recorded_digest_is_recomputed_and_refused(tmp_path: Path) -> Non
     # Forged-record control: a stored "pass" plus a plausible digest cannot
     # satisfy when the evidence bytes hash to something else.
     forged = bound_receipt(transcript_sha256="a" * 64)
+    path = write_bound_fixture(tmp_path, [forged])
+    assert forged["verdict"] == "pass"
+    assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
+
+
+def test_forged_padded_recorded_digest_never_satisfies(tmp_path: Path) -> None:
+    # Forged-record control: padding the real transcript digest with
+    # whitespace must not be strip-normalized into a satisfying record;
+    # the recompute gate binds only the exact canonical digest string.
+    real_digest = hashlib.sha256(TRANSCRIPT_BYTES).hexdigest()
+    forged = bound_receipt(transcript_sha256=f" {real_digest} ")
     path = write_bound_fixture(tmp_path, [forged])
     assert forged["verdict"] == "pass"
     assert not is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path)
