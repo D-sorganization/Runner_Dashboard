@@ -509,7 +509,9 @@ def has_deterministic_failure_or_unauthorized_requeue(
     ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
     """
     head_key = head_sha_or_empty(head_sha)
-    head_prefix = head_key[:7]
+    # Validation bounds what a head may grant (a PASS lift), not what it keeps held: an
+    # unparseable head still anchors a hold, so it cannot silently open an arm (#4784).
+    head_prefix = head_key[:7] or str(head_sha or "").strip().lower()
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False
