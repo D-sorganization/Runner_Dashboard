@@ -224,9 +224,6 @@
 
 .staff-inbox-drawer__title {
   color: var(--text-primary);
-  font-size: 20px;
-  font-weight: 500;
-  letter-spacing: -0.01em;
   margin: 0;
 }
 
@@ -241,10 +238,10 @@
   border-radius: var(--radius-sm);
   color: var(--ink2);
   display: inline-flex;
-  height: 44px;
+  height: var(--mobile-hit-target);
   justify-content: center;
   padding: 0;
-  width: 44px;
+  width: var(--mobile-hit-target);
 }
 
 .staff-inbox-drawer__close:hover {
@@ -605,8 +602,8 @@
 
 /* The drawer is narrow even on desktop. Keep all filters within reach. */
 .staff-inbox-drawer :is(button, a) {
-  min-height: 44px;
-  min-width: 44px;
+  min-height: var(--mobile-hit-target);
+  min-width: var(--mobile-hit-target);
 }
 
 @media (max-width: 720px) {
@@ -641,11 +638,11 @@
   .staff-inbox-bar__open-btn { margin-left: auto; }
   .staff-inbox-bar .button,
   .staff-inbox-panel summary {
-    min-width: 44px;
-    min-height: 44px;
+    min-width: var(--mobile-hit-target);
+    min-height: var(--mobile-hit-target);
   }
 
-  .staff-inbox-panel summary { line-height: 44px; }
+  .staff-inbox-panel summary { line-height: var(--mobile-hit-target); }
   .staff-inbox-bar :focus-visible { outline: 2px solid var(--ink); }
 }
 

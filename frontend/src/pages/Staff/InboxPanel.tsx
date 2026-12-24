@@ -1,6 +1,7 @@
 /** Staff inbox "Waiting on you" panel and drawer (SC-C5). */
 
 import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { editorialType } from "../../design/type";
 import { Badge } from "../../primitives/Badge";
 import { useDrawerFocus } from "../../hooks/useDrawerFocus";
 import { TimeAgo } from "../../primitives/TimeAgo";
@@ -314,7 +315,7 @@ export function InboxPanel({
           >
             <div className="staff-inbox-drawer__header">
               <div className="staff-inbox-drawer__title-group">
-                <h3 className="staff-inbox-drawer__title">Waiting on you</h3>
+                <h3 className="staff-inbox-drawer__title" style={editorialType.drawerTitle}>Waiting on you</h3>
                 {data ? <span className="staff-inbox-drawer__count">{data.count}</span> : null}
               </div>
               <button

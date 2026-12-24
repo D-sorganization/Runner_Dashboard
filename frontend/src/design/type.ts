@@ -33,6 +33,7 @@ export const fontStacks = {
 const hero = { fontSize: typeScale.display, fontWeight: 300, color: 'var(--ink)' } as const
 export const editorialType = {
   h1: { fontSize: '40px', lineHeight: lineHeights.tight, fontWeight: 500 },
+  drawerTitle: { fontSize: typeScale.title, fontWeight: 500, letterSpacing: '-0.01em' },
   eyebrow: { fontSize: typeScale.micro, letterSpacing: '0.085em', textTransform: 'uppercase' },
   hero,
   alert: { ...hero, fontWeight: 400 },
