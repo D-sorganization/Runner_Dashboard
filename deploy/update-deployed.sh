@@ -257,6 +257,8 @@ ensure_runner_hardening() {
         [[ -n "$unit" ]] || continue
         dropin="/etc/systemd/system/${unit}.d/10-runner-dashboard-busy-lock.conf"
         grep -qs 'KillMode=mixed' "$dropin" || missing=1
+        # Drop-ins written before #5314 do not load the CI fleet credential.
+        grep -qs '^EnvironmentFile=-.*runner-fleet.env' "$dropin" || missing=1
     done < <(systemctl list-unit-files --type=service --no-legend 2>/dev/null \
         | awk '$1 ~ /^actions\.runner\..*\.service$/ {print $1}')
 

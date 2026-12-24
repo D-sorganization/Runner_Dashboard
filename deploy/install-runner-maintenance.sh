@@ -230,3 +230,9 @@ systemctl list-timers runner-cleanup.timer runner-disk-guard.timer runner-schedu
 echo ""
 echo "Binaries:"
 ls -l /usr/local/bin/runner-cleanup /usr/local/bin/heal-host /usr/local/bin/runner-corruption-scan /usr/local/bin/runner-hooks-restore /usr/local/bin/clean-stale-shell-profiles /usr/local/bin/clean-gitconfig-token-rewrites "${HOOK_INSTALL_DIR}"/ 2>/dev/null | grep -v '^total' || true
+
+# Last, so a missing or rejected credential fails the deploy without leaving the
+# rest of runner maintenance half-installed (#5314).
+echo "Provisioning the runner fleet API credential..."
+sudo env FLEET_SECRETS_FILE="${HOME}/.config/runner-dashboard/env" \
+    bash "${SCRIPT_DIR}/provision-runner-fleet-env.sh"

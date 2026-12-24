@@ -52,6 +52,8 @@ KNOWN_VARS=(
     "OLLAMA_API_KEY:Ollama API key (optional)"
     "OLLAMA_BASE_URL:Ollama base URL (default: http://localhost:11434)"
     "GITHUB_TOKEN:GitHub API token (optional, for higher rate limits)"
+    "RUNNER_FLEET_API_TOKEN:Dedicated CI fleet token, exposed to every runner job on this host"
+    "RUNNER_FLEET_API_URL:Fleet API URL for runner jobs (default: HUB_URL)"
     "CODEX_API_KEY:Codex API key (if using Codex provider)"
 )
 

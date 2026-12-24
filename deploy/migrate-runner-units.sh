@@ -25,6 +25,9 @@
 #      force-clean, exit-127 "python: command not found", and
 #      "ModuleNotFoundError: No module named 'http'"). Default cache dir is
 #      <WorkingDirectory>/_work/_tool; override via RUNNER_TOOL_CACHE_ROOT.
+#   5. EnvironmentFile=-/etc/runner-dashboard/runner-fleet.env — FLEET_API_TOKEN
+#      and FLEET_API_URL for the CI consistency gate, written by
+#      deploy/provision-runner-fleet-env.sh (#5314).
 #
 # Usage:
 #   sudo deploy/migrate-runner-units.sh                 # apply
@@ -44,6 +47,7 @@ set -Eeuo pipefail
 HOOK_DIR="${HOOK_DIR:-/usr/local/bin/runner-hooks}"
 LOCK_DIR="${LOCK_DIR:-/var/run/runner-busy}"
 TIMEOUT_STOP_SEC="${TIMEOUT_STOP_SEC:-120}"
+RUNNER_FLEET_ENV_FILE="${RUNNER_FLEET_ENV_FILE:-/etc/runner-dashboard/runner-fleet.env}"
 DRY_RUN="${DRY_RUN:-0}"
 RESTART_UNITS="${RESTART_UNITS:-0}"
 # Per-runner private tool cache. Each runner gets its OWN RUNNER_TOOL_CACHE so
@@ -180,6 +184,10 @@ Environment=ACTIONS_RUNNER_HOOK_JOB_STARTED=${HOOK_DIR}/job-started.sh
 Environment=ACTIONS_RUNNER_HOOK_JOB_COMPLETED=${HOOK_DIR}/job-completed.sh
 Environment=RUNNER_BUSY_LOCK_DIR=${LOCK_DIR}
 Environment=RUNNER_NAME=${runner_name}
+
+# Fleet API credential for CI jobs (#5314). Optional ("-") so a missing file
+# never stops a runner; deploy/provision-runner-fleet-env.sh fails the deploy.
+EnvironmentFile=-${RUNNER_FLEET_ENV_FILE}
 
 # Cap pytest-xdist \`-n auto\` workers (see PYTEST_XDIST_WORKERS in
 # deploy/migrate-runner-units.sh) so concurrent jobs on this shared-core

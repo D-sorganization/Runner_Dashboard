@@ -74,3 +74,22 @@ configured to accept both tokens during the transition window if needed.
 - If not set, no `Authorization` header is injected for intra-fleet calls and
   non-coordination fleet-read routes remain tailnet-public. Coordination reads
   still fail closed.
+
+## CI runner fleet credential (issue #5314)
+
+The CI Standard `consistency` gate runs `fleetctl`, which reads its bearer only
+from `FLEET_API_TOKEN` in the job environment. On each runner host:
+
+1. Mint a token for a **dedicated CI principal** (see
+   [connect.md](../agents/connect.md)). Every job on the host can read it, so
+   never reuse an agent's personal token. It must be able to read
+   `/api/coordination/briefing` and `/api/v1/memory/context-pack`.
+2. Store it: `bash deploy/configure-env-vars.sh set RUNNER_FLEET_API_TOKEN`.
+   `RUNNER_FLEET_API_URL` is optional and defaults to `HUB_URL`.
+3. Run `deploy/setup.sh` or `deploy/deploy-host.sh`. Provisioning verifies both
+   endpoints, writes `/etc/runner-dashboard/runner-fleet.env` (root, mode 600)
+   and **fails the deploy** if the token is missing or rejected.
+4. Restart the runner units in a quiet window (`deploy/heal-host.sh`); systemd
+   reads the file only when a unit starts.
+
+To rotate, repeat steps 1–4. A rejected token never replaces a working file.
