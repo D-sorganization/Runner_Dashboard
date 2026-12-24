@@ -27,18 +27,28 @@ def diagnostic_module() -> Any:
 
 
 def jobs_for_classification(sampled_jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Normalize /api/queue/diagnose job samples for ``classify_job``."""
+    """Normalize /api/queue/diagnose job samples for ``classify_job``.
+
+    Labels go through the same strict shape check as the provisioning
+    verdict (a bare string or non-string entry is a contract violation,
+    never stringified or exploded into characters), and
+    ``job_detail_unavailable`` must be a strict bool when present.
+    """
     out: list[dict[str, Any]] = []
     for job in sampled_jobs:
-        labels = [str(label) for label in job.get("labels", []) or [] if label]
+        if not isinstance(job, dict):
+            raise TypeError("sampled job must be a dict")
+        detail_unavailable = job.get("job_detail_unavailable", False)
+        if not isinstance(detail_unavailable, bool):
+            raise TypeError("job_detail_unavailable must be a bool")
         out.append(
             {
                 "repo": str(job.get("repo") or "unknown"),
                 "run_id": job.get("run_id", 0),
                 "workflow": str(job.get("workflow") or ""),
                 "job": str(job.get("job") or "unknown"),
-                "labels": labels,
-                "job_detail_unavailable": bool(job.get("job_detail_unavailable")),
+                "labels": _validated_label_names(job, kind="sampled job"),
+                "job_detail_unavailable": detail_unavailable,
             }
         )
     return out
@@ -87,8 +97,9 @@ def assess_public_heavy_provisioning(
 
     Any precomputed verdict/count fields on the records are ignored: the
     online-with-label count and queued demand are derived solely from each
-    record's ``status``/``labels``. Raises ``TypeError``/``ValueError`` on
-    malformed inventory (wrong types, bools, non-finite/non-string labels).
+    record's ``status``/``labels``/``busy``. Raises ``TypeError``/``ValueError`` on
+    malformed inventory (wrong types, bools in int/string fields, non-bool
+    ``busy``, non-finite/non-string labels).
     """
     if isinstance(runners, (str, bytes)) or not isinstance(runners, list):
         raise TypeError(f"runners must be a list, got {type(runners).__name__}")
@@ -109,13 +120,16 @@ def assess_public_heavy_provisioning(
         status = runner.get("status")
         if status is not None and not isinstance(status, str):
             raise TypeError("runner status must be a string")
+        busy = runner.get("busy", False)
+        if not isinstance(busy, bool):
+            raise TypeError("runner busy must be a bool")
         names = _validated_label_names(runner, kind="runner")
         if group_label not in names:
             continue
         registered_with_label += 1
         if status == "online":
             online_with_label += 1
-            if bool(runner.get("busy")):
+            if busy:
                 busy_with_label += 1
         elif status == "offline":
             offline_with_label += 1
