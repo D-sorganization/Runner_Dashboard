@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 from coordination.merge_shepherd import HOLD_LABELS, PRCandidate, ShepherdAction, evaluate_pr_shepherd_eligibility
 from coordination.merge_shepherd_exact_head import HeadReviewPass, _login_provider, head_sha_matches
 from coordination.merge_shepherd_family_quorum import family_quorum_at_head
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from staff.review import PROVIDER_FAMILY
 
 if TYPE_CHECKING:
@@ -101,7 +102,11 @@ class Candidate:
     def __post_init__(self) -> None:
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,99}", self.repo) or ".." in self.repo:
             raise ValueError("repo must be a repository name")
-        if type(self.pr) is not int or self.pr < 1 or not re.fullmatch(r"[0-9a-f]{40}", self.head_sha):
+        if (
+            type(self.pr) is not int
+            or self.pr < 1
+            or not is_canonical_head_sha(self.head_sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS)
+        ):
             raise ValueError("a candidate needs a positive PR and full lowercase SHA")
         if type(self.prior_runs) is not int or self.prior_runs < 0:
             raise ValueError("prior_runs must be a nonnegative integer")

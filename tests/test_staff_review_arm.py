@@ -508,16 +508,12 @@ def test_armed_head_holds_and_queue_state_precede_the_owner_escalation():
         candidate(armed=True, in_merge_queue=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
     )
     assert (queued.action, queued.reason) == ("skip", "already_queued")
-    vetoed = decide(
-        candidate(armed=True, blocked=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
-    )
+    vetoed = decide(candidate(armed=True, blocked=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED"))
     assert (vetoed.action, vetoed.reason) == ("skip", "blocked_head")
 
 
 def test_armed_head_checks_precede_the_owner_escalation():
-    red = decide(
-        candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_green=False)
-    )
+    red = decide(candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_green=False))
     assert (red.action, red.reason) == ("skip", "required_checks_not_green")
     moved = decide(
         candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED", checks_head="b" * 40)
@@ -547,12 +543,17 @@ def test_intake_probes_an_armed_head_behind_a_stale_verdict():
 
 def test_live_cycle_escalates_an_armed_stale_verdict_head_without_arm_or_dispatch():
     port = Mock()
-    port.candidates.return_value = [
-        candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")
-    ]
+    port.candidates.return_value = [candidate(armed=True, merge_state="BLOCKED", review_decision="CHANGES_REQUESTED")]
     service = ReviewArmService(port, enabled=True, dry_run=False)
     service.cycle()
     port.dispatch.assert_not_called()
     port.arm.assert_not_called()
     port.escalate.assert_called_once()
     assert port.escalate.call_args.args[1] == "stale_changes_requested"
+
+
+@pytest.mark.parametrize("head_sha", [HEAD.upper(), HEAD[:39], HEAD + "a", HEAD + "\n", " " + HEAD[1:], "g" * 40])
+def test_candidate_requires_a_full_lowercase_head(head_sha):
+    """#5303 pin: the shared validator keeps Candidate's exact-40 lowercase gate unchanged."""
+    with pytest.raises(ValueError, match="full lowercase SHA"):
+        Candidate("Runner_Dashboard", 42, head_sha)

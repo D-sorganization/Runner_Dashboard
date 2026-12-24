@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
+from head_sha import is_canonical_head_sha
 from staff.verification import GhCliPrProbe
 
 log = logging.getLogger("dashboard.staff.review")
@@ -85,9 +86,6 @@ class ReviewPrompt:
         return f"{self.system}\n\n{self.user}"
 
 
-_HEAD_SHA_RE = re.compile(r"[0-9a-f]{7,64}")
-
-
 def _bind_head_sha(head_sha: str) -> str:
     """Canonical exact-head binding for a review prompt (#4888, #4251).
 
@@ -97,7 +95,7 @@ def _bind_head_sha(head_sha: str) -> str:
     never be rendered against an unbound or moved revision.
     """
     normalized = (head_sha or "").strip().lower()
-    if not _HEAD_SHA_RE.fullmatch(normalized):
+    if not is_canonical_head_sha(normalized):
         raise ValueError("head_sha must be a 7-64 character hex SHA bound at dispatch time")
     return normalized
 
