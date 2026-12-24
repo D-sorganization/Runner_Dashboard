@@ -126,3 +126,31 @@ def test_installer_provisions_after_the_dropins_and_propagates_failure() -> None
 def test_routine_update_reapplies_dropins_that_lack_the_env_file() -> None:
     update = (DEPLOY / "update-deployed.sh").read_text(encoding="utf-8")
     assert "grep -qs '^EnvironmentFile=-.*runner-fleet.env' \"$dropin\" || missing=1" in update
+
+
+class _NoContextPackHub(_Hub):
+    """A hub whose credential opens the briefing but not the memory context pack."""
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        self.send_response(403 if self.path == "/api/v1/memory/context-pack" else 200)
+        self.end_headers()
+
+
+@posix_only
+def test_context_pack_rejection_alone_fails_and_keeps_the_working_file(tmp_path: Path, hub_url: str) -> None:
+    _provision(tmp_path, f"RUNNER_FLEET_API_TOKEN={GOOD}\nHUB_URL={hub_url}\n")
+    server = HTTPServer(("127.0.0.1", 0), _NoContextPackHub)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        result, target = _provision(tmp_path, f"RUNNER_FLEET_API_TOKEN=svc_ci-narrow\nHUB_URL={url}\n")
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+    assert result.returncode != 0
+    assert "/api/v1/memory/context-pack" in result.stderr
+    assert "svc_ci-narrow" not in result.stdout + result.stderr
+    assert f"FLEET_API_TOKEN={GOOD}\n" in target.read_text(encoding="utf-8")
