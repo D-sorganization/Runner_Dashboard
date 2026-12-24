@@ -92,7 +92,12 @@ status and detail through. Unknown names are a 422 listing the known machines.
 ## Run lifecycle
 
 `queued → preparing → running → succeeded | failed | cancelled`, or
-`blocked` when `check_agent_claim` reports the issue is held by another agent.
+`blocked` when `check_agent_claim` reports the issue is held by another agent,
+or when the atomic tokened issue lease is already held by another lane (#5301):
+admission mints a CAS epoch in the typed `issue` key space before posting the
+lease comment, the minted epoch is stored on the run (`lease_token`), and the
+exit release is fenced by it so a stale run can never retire a replacement
+lease.
 `preparing` creates a git worktree under `STAFF_WORKTREES_ROOT`
 (default `<repos root>/_staff_worktrees`) from `origin/main` on a
 `staff/<role>-<target>-<id>` branch, cloning the repository bloblessly when no

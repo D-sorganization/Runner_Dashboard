@@ -94,4 +94,6 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("dispatched_by", "TEXT NOT NULL DEFAULT ''"),
     ("dispatch_origin", "TEXT NOT NULL DEFAULT 'other'"),
     ("head_sha", "TEXT NOT NULL DEFAULT ''"),
+    # Atomic CAS lease epoch from the dispatch ritual; NULL for runs predating the binding (#5301).
+    ("lease_token", "INTEGER"),
 )

@@ -1,9 +1,12 @@
 """Repository_Management lease ritual, invoked as subprocesses (never imported).
 
-check_agent_claim → post_agent_lease → agent_communicate register, and the
-matching release on exit. Every step is best-effort and recorded as a run
-event; only a claim held by someone else stops a run (``blocked``). The
-subprocess helper is shared with the coordination API (``coordination.rm_scripts``).
+check_agent_claim → atomic tokened issue lease (#5301) → post_agent_lease →
+agent_communicate register, and the matching token-fenced release on exit.
+Every step is best-effort and recorded as a run event; only a claim held by
+someone else stops a run (``blocked``). The subprocess helper is shared with
+the coordination API (``coordination.rm_scripts``); the durable lease reuses
+the coordination CAS store, so a dispatch and a job-board claim on the same
+issue contend for exactly one epoch in the typed ``issue`` key space.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from activity_producers import record_job_claim_activity
+from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
 from coordination.rm_scripts import run_module
 from staff.run_status import RunStatus, transition_to
@@ -42,6 +46,17 @@ def _sanitize_reason(reason: object) -> str:
 def _claim_held(output: str) -> bool:
     compact = output.replace(" ", "").lower()
     return '"held":true' in compact or "held=true" in compact
+
+
+def _issue_number(issue: object) -> int | None:
+    """The positive int a lease key needs, or None (bools and non-numeric refs never key the CAS table, #5301)."""
+    if isinstance(issue, bool):
+        return None
+    try:
+        number = int(str(issue).lstrip("#"))
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
 
 def _blocks_on_claim_check(
@@ -78,6 +93,36 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         _record_block_diagnostics(store, run_id, repo=repo, issue=issue, agent=agent, session=session, check=check)
         store.append_event(run_id, "blocked", "issue claim held by another agent; not starting")
         return None
+    # Atomic tokened issue lease (#5301): the live read above is racy; the CAS epoch is what
+    # makes "claimed by exactly one lane" hold when two dispatches pass the check together.
+    issue_num = _issue_number(issue)
+    if issue_num is None:
+        store.append_event(run_id, "lease", f"atomic lease fencing skipped: non-numeric issue {issue!r}")
+        cas_token: int | None = None
+    else:
+        cas = claim_state_mod.acquire_compare_and_set(repo, issue_num, agent=agent, session=session, kind="issue")
+        if not cas.acquired:
+            transition_to(
+                store,
+                run_id,
+                RunStatus.BLOCKED,
+                failure_class="lease_blocked",
+                ended_at=_now(),
+                error="atomic issue lease held by another lane",
+            )
+            _record_block_diagnostics(
+                store,
+                run_id,
+                repo=repo,
+                issue=str(issue_num),
+                agent=agent,
+                session=session,
+                check=claim_state_mod.holder_status_from_row(repo, issue_num, cas),
+                storage_backend="claim_state.sqlite",
+            )
+            store.append_event(run_id, "blocked", "atomic issue lease held by another lane; not starting")
+            return None
+        cas_token = cas.token
     res = run_module(
         "post_agent_lease", "--repo", repo, "--issue", issue, "--agent", agent, "--session", session, root=root
     )
@@ -89,10 +134,6 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
             bool(lease_payload.get("label_updated")) and not lease_payload.get("comment_posted")
         )
         if label_orphaned:
-            try:
-                issue_num = int(str(issue).lstrip("#"))
-            except ValueError:
-                issue_num = None
             if issue_num is not None:
                 rollback_failure = claims_mod._rollback_failed_lease_write(repo, issue_num, agent, session)
                 if rollback_failure is not None:
@@ -101,6 +142,13 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
                         "lease",
                         f"orphan claim label rollback failed: {rollback_failure[:200]}",
                     )
+        if issue_num is not None:
+            # The run never started: drop only the epoch this acquire minted (#5301). A newer
+            # lease that replaced it in the meantime stays held; the live mirror read above
+            # remains the freshness authority for whatever comment may have landed anyway.
+            claim_state_mod.get_store().abandon_acquire(
+                repo, issue_num, agent=agent, session=session, kind="issue", token=cas_token
+            )
         transition_to(
             store,
             run_id,
@@ -118,7 +166,7 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         root=root,
     )
     store.append_event(run_id, "presence", f"register rc={res.rc}: {res.output[:300]}")
-    store.update_run(run_id, lease_id=session)
+    store.update_run(run_id, lease_id=session, lease_token=cas_token)
     return (
         f"The issue lease and presence registration were posted for you (agent={agent}, session={session}); "
         "do not post them again."
@@ -134,6 +182,7 @@ def _record_block_diagnostics(
     agent: str,
     session: str,
     check: dict[str, Any] | None,
+    storage_backend: str = "rm.check_agent_claim",
 ) -> None:
     """Emit a ``job_board`` activity envelope so a later claim lookup has fenced evidence (#4156).
 
@@ -145,6 +194,8 @@ def _record_block_diagnostics(
     contradiction instead of two honest reads of a mutable source taken at different
     times. This reuses the same ``job_board`` activity stream ``coordination.claims``
     already writes "conflict" events to (DRY), rather than adding a second log.
+    ``storage_backend`` names which store produced the blocking answer (#5301:
+    ``claim_state.sqlite`` for a durable-lease conflict).
     """
     try:
         issue_num = int(issue)
@@ -168,7 +219,7 @@ def _record_block_diagnostics(
                 "held_reason": _sanitize_reason(data.get("reason")),
                 "held_expires_at": data.get("expires_at") or "unknown",
                 "observed_at": datetime.now(UTC).isoformat(),
-                "storage_backend": "rm.check_agent_claim",
+                "storage_backend": storage_backend,
             },
         )
     except Exception as exc:  # noqa: BLE001 - diagnostics must never block the real block decision
@@ -205,13 +256,21 @@ def release_reason(rec: RunRecord | None, *, crashed: bool = False) -> str:
 
 
 def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, reason: str) -> None:
-    """Release with an explicit, single-line reason before invoking RM."""
+    """Release with an explicit, single-line reason before invoking RM.
+
+    Post: the durable ``issue``-key lease row this run minted is released by its token
+    (#5301) — never a replacement's — and an unbound legacy row falls back to identity.
+    """
     if not isinstance(reason, str) or not reason.strip() or "\r" in reason or "\n" in reason:
         raise ValueError("reason must be a non-empty single-line string")
     root = rm_root()
     current = store.get_run(run_id)
     if root is None or current is None or not current.lease_id:
         return
+    token = current.lease_token
+    if token is not None:
+        # Refuse early: a forged epoch must not degrade into an unfenced release (#5301).
+        claim_state_mod.validate_lease_token(token)
     session = current.lease_id
     run_module("agent_communicate", "--repo", repo, "--session", session, "release", root=root)
     run_module(
@@ -228,6 +287,16 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         reason,
         root=root,
     )
+    issue_num = _issue_number(issue)
+    if issue_num is not None:
+        released = claim_state_mod.get_store().release(
+            repo, issue_num, agent=agent, session=session, kind="issue", token=token
+        )
+        store.append_event(
+            run_id,
+            "lease",
+            f"atomic lease row released={released}" + ("" if token is not None else " (unbound legacy run)"),
+        )
     store.append_event(run_id, "lease", "lease and presence released")
 
 

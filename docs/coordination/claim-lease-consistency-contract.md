@@ -20,6 +20,11 @@ cites), #4170 (lifecycle-fence re-assertion at prompt-execute time).
   (`coordination.rm_scripts.run_module("check_agent_claim", ...)`), and
   `_blocks_on_claim_check()` decides from that single response whether to set
   `failure_class="lease_blocked"` and return `None` (the run never starts).
+  Since #5301, once that live read passes, admission additionally mints an
+  atomic CAS lease token in the typed `issue` key space before posting the
+  lease comment (`staff.lease.acquire` → `claim_state.acquire_compare_and_set`),
+  so two dispatches that both pass the live read cannot both claim; the exit
+  release is fenced by that token.
 - **Operator/public claim lookup**: `backend/coordination/claims.py::check()`
   (and `claim()`, which calls `check()` first). It calls the _same_ RM
   `check_agent_claim` subprocess, independently, plus (only on an un-held
@@ -28,8 +33,9 @@ cites), #4170 (lifecycle-fence re-assertion at prompt-execute time).
   "free" `check_agent_claim` answer to "held" from stale board presence.
 
 Both call sites shell out to the same external, mutable source — RM's GitHub
-issue comments/labels — as independent, uncached, live reads. Neither call is
-memoized, neither carries an epoch/version number, and there is no shared
+issue comments/labels — as independent, uncached, live reads. Neither read is
+memoized (admission's subsequent CAS mint, #5301, is a reservation on the
+serving hub's store, not a snapshot of this read), and there is no shared
 snapshot between them: `lease.acquire()`'s read and a later
 `coordination.claims.check()` read are two separate point-in-time photographs
 of the same live system, taken seconds or minutes apart, with no mechanism to

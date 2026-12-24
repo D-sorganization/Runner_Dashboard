@@ -29,14 +29,14 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from staff import lease as lease_mod
-from staff import workspace
 from staff.lifecycle_fence import FENCED_LIFECYCLE, assert_fence_consumed, resolve_pr_lifecycle
 from staff.plan import RunPlan
-from staff.roles import RoleSpec
 from staff.runner import RunRecord, StaffRunner
 from staff.store import RunStore
 
+from staff import lease as lease_mod
+from staff import workspace
+from staff.roles import RoleSpec
 from tests.api.coordination_fake_rm import FakeRM, claim_status, lease_result
 
 pytestmark = pytest.mark.unit
@@ -129,7 +129,13 @@ def rm_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRM:
     fake = FakeRM(tmp_path / "rm")
     monkeypatch.setenv("STAFF_RM_ROOT", str(fake.root))
     monkeypatch.setenv("STAFF_RM_PYTHON", sys.executable)
-    return fake
+    # Admission now takes the durable issue lease (#5301); keep it out of the real config dir.
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    import coordination.claims as claims_mod  # noqa: PLC0415
+
+    claims_mod.reset_locks()
+    yield fake
+    claims_mod.reset_locks()
 
 
 def _admit(rm_root: FakeRM, store: RunStore, rec: RunRecord) -> str:

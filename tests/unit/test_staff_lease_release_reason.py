@@ -3,10 +3,21 @@
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import coordination.claims as claims_mod
 import pytest
-from staff import lease, reconcile, runner
 from staff.plan import RunPlan
 from staff.store import RUN_STATUSES, RunRecord, RunStore
+
+from staff import lease, reconcile, runner
+
+
+@pytest.fixture(autouse=True)
+def _isolated_claim_state(tmp_path, monkeypatch):
+    """Token-fenced releases (#5301) must not touch the real claim-state DB."""
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    claims_mod.reset_locks()
+    yield
+    claims_mod.reset_locks()
 
 
 def record(**fields):

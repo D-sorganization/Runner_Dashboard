@@ -10,6 +10,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import coordination.claims as claims_mod
 import pytest
 from staff.store import RunRecord, RunStore
 
@@ -23,6 +24,15 @@ AGENT = "cursor"
 RUN_ID = "run-4270-staff-b08"
 _SESSION = f"staff-{RUN_ID}"
 _COMMENT_FAILED = ["comment: CalledProcessError: HTTP 502"]
+
+
+@pytest.fixture(autouse=True)
+def _isolated_claim_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Admission takes the durable issue lease (#5301); give every test a fresh CAS table."""
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    claims_mod.reset_locks()
+    yield
+    claims_mod.reset_locks()
 
 
 def _releases(rm: FakeRM) -> list[list[str]]:
