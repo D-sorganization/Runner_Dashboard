@@ -71,6 +71,15 @@ _AUTHORIZED_RETRY_LOGINS = frozenset(
     }
 )
 _RETRY_AUTHORIZED = re.compile(r"\b(?:retry|requeue) authorized\b", re.IGNORECASE)
+#: What :func:`manual_dequeue_unreleased` accepts, for the removal note and the arm
+#: refusal (#5351). The guard posts it as the shared App bot, so it must not contain a
+#: ``merge_shepherd._RETRY_PHRASES`` entry: that would authorize its own removal.
+MANUAL_DEQUEUE_RELEASES = (
+    "The merge shepherd accepts these releases, posted after the removal: a `retry authorized` comment from "
+    f"{' or '.join(sorted(_AUTHORIZED_RETRY_LOGINS))}; an approving review or an `Owner unblock approved` comment "
+    "from dieterolson; a ready-for-review event; an independent exact-head approval, only when the removal records "
+    "its reason; or a new head commit. A retry comment from any other login does not count."
+)
 # An owner or Barb instruction to leave the PR unarmed. A new head does not lift it.
 # A status sentence that merely mentions "unarmed" is not that instruction.
 # A first-person handoff disclaimer ("I do not arm this PR myself") is not that
@@ -878,6 +887,16 @@ def _authorized_retry_author(login: str) -> bool:
     return normalized in _AUTHORIZED_RETRY_LOGINS
 
 
+def retry_authorized(*, author: str, body: str) -> bool:
+    """True when one comment is a retry authorization the shepherd accepts.
+
+    Pre: either argument may be empty.
+    Post: needs both an exact owner or Barb login and the ``retry authorized`` or
+    ``requeue authorized`` wording. Stamps are the caller's to compare.
+    """
+    return _authorized_retry_author(author) and bool(_RETRY_AUTHORIZED.search(body))
+
+
 def _owner_unarmed_active(
     comments: Sequence[tuple[str, str, str]],
     *,
@@ -937,9 +956,7 @@ def _truncated_comments_may_hide_hold(
     """
     if not comments_truncated or _owner_unarmed_active(comments):
         return False
-    return not any(
-        _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body) for _created_at, author, body in comments
-    )
+    return not any(retry_authorized(author=author, body=body) for _created_at, author, body in comments)
 
 
 def pass_supersedes_dequeue(*, dequeue_at: str, pass_at: str) -> bool:
@@ -952,7 +969,7 @@ def pass_supersedes_dequeue(*, dequeue_at: str, pass_at: str) -> bool:
     return bool(pass_at) and bool(dequeue_at) and pass_at > dequeue_at
 
 
-def _manual_dequeue_without_authorization(
+def manual_dequeue_unreleased(
     *,
     head_committed_at: str,
     removals: Sequence[tuple[str, str]],
@@ -1000,8 +1017,7 @@ def _manual_dequeue_without_authorization(
     if release_clears_incident(incident_at=latest, release_at=owner_release_at):
         return False
     return not any(
-        created_at > latest and _authorized_retry_author(author) and _RETRY_AUTHORIZED.search(body)
-        for created_at, author, body in comments
+        created_at > latest and retry_authorized(author=author, body=body) for created_at, author, body in comments
     )
 
 
@@ -1058,7 +1074,7 @@ def suppression_detail(
         return "unknown_merge_group"
     if len(attempts) >= 2:
         return "same_head_retry_cap"
-    if _manual_dequeue_without_authorization(
+    if manual_dequeue_unreleased(
         head_committed_at=head_committed_at,
         removals=removals,
         comments=comments,
