@@ -6478,6 +6478,93 @@
         "title": "ReconcileIn",
         "type": "object"
       },
+      "RefillCensus": {
+        "additionalProperties": false,
+        "description": "One fleet-wide observation with Unix seconds and driver-confirmed eligibility.",
+        "properties": {
+          "complete": {
+            "title": "Complete",
+            "type": "boolean"
+          },
+          "e2e_eligible": {
+            "title": "E2E Eligible",
+            "type": "boolean"
+          },
+          "observed_at": {
+            "minimum": 0.0,
+            "title": "Observed At",
+            "type": "number"
+          },
+          "slots": {
+            "items": {
+              "$ref": "#/components/schemas/RefillSlot"
+            },
+            "maxItems": 512,
+            "title": "Slots",
+            "type": "array"
+          }
+        },
+        "required": ["observed_at", "complete", "e2e_eligible", "slots"],
+        "title": "RefillCensus",
+        "type": "object"
+      },
+      "RefillSlot": {
+        "additionalProperties": false,
+        "description": "One physical slot. Omit run_id for a vacancy and starting_at once running.",
+        "properties": {
+          "accepts_e2e": {
+            "default": false,
+            "title": "Accepts E2E",
+            "type": "boolean"
+          },
+          "host": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Host",
+            "type": "string"
+          },
+          "kind": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Kind",
+            "type": "string"
+          },
+          "lane_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lane Id",
+            "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
+          },
+          "starting_at": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Starting At"
+          }
+        },
+        "required": ["host", "lane_id", "kind"],
+        "title": "RefillSlot",
+        "type": "object"
+      },
       "RegisterBeginRequest": {
         "properties": {
           "label": {
@@ -16102,6 +16189,23 @@
     "/api/coordination/lane-exit/sweep": {
       "post": {
         "operationId": "post_lane_exit_sweep_api_coordination_lane_exit_sweep_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RefillCensus"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Census"
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "content": {
@@ -16114,6 +16218,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Post Lane Exit Sweep",

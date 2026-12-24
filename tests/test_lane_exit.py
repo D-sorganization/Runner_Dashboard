@@ -449,16 +449,13 @@ def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
         "complete": True,
         "e2e_eligible": eligible,
         "slots": [
-            {"host": REFILL_HOST, "lane_id": f"slot-{i}", "kind": "implementer", **row}
-            for i, row in enumerate(slots)
+            {"host": REFILL_HOST, "lane_id": f"slot-{i}", "kind": "implementer", **row} for i, row in enumerate(slots)
         ],
     }
 
 
 def _sweep(client: TestClient, snapshot=None):
-    return client.post(
-        "/api/coordination/lane-exit/sweep", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
-    )
+    return client.post("/api/coordination/lane-exit/sweep", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"})
 
 
 def test_sweep_and_signed_exit_reconcile_the_same_observed_slots(tmp_path: Path) -> None:
