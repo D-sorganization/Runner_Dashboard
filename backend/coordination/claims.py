@@ -143,8 +143,10 @@ class StaleLeaseTokenError(RuntimeError):
 
 
 def _require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue") -> None:
+    # Contract first: a bool/float/str token must never ``==`` the epoch (#5301).
+    expected = claim_state_mod.validate_lease_token(token)
     row = claim_state_mod.get_store().read(repo, issue, kind=kind)
-    if row is None or (row.agent, row.session, row.token) != (agent, session, token):
+    if row is None or (row.agent, row.session, row.token) != (agent, session, expected):
         raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{kind}#{issue}")
 
 
