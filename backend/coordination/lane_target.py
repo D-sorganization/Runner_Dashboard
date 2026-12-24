@@ -321,3 +321,56 @@ def observed_refill_payload(
             "vacancies": plan.vacancies_observed,
         },
     }
+
+
+@dataclass(frozen=True)
+class ObservedState:
+    """Lane/vacancy rows derived from authoritative session and capacity rows (#5302)."""
+
+    lanes: tuple[dict[str, object], ...]
+    vacancies: tuple[dict[str, object], ...]
+
+
+def derive_observed_state(
+    sessions: Iterable[Mapping[str, object]],
+    capacities: Iterable[Mapping[str, object]],
+) -> ObservedState:
+    """Produce observed lanes/vacancies from session rows and capacity rows.
+
+    Pre: ``sessions`` carry ``node``/``status`` non-empty strings (the
+    ``activity_sessions.SessionSummary`` vocabulary); ``capacities`` carry
+    ``host``/``kind`` non-empty strings and real-int ``total_slots`` /
+    ``occupied_slots >= 0``. Malformed, bool/NaN/inf and out-of-range values
+    raise :class:`ValueError`, per ``_require_int_slot``. Post: lane rows are
+    ``{"status", "host"}`` copies; vacancy ``free_slots`` is recomputed as
+    ``total_slots - occupied_slots`` (any caller-supplied ``free_slots`` is
+    ignored), ``occupied > total`` and duplicate normalized ``(host, kind)``
+    capacity rows raise, so a forged record cannot inflate the launch queue.
+    """
+    lanes: list[dict[str, object]] = []
+    for row in sessions:
+        record = _require_row("session row", row)
+        node = _require_observed_str("session node", record.get("node"))
+        status = _require_observed_str("session status", record.get("status"))
+        lanes.append({"status": status, "host": node})
+    vacancies: list[dict[str, object]] = []
+    seen: set[tuple[str, str]] = set()
+    for row in capacities:
+        record = _require_row("capacity row", row)
+        host = _require_observed_str("capacity host", record.get("host"))
+        kind = _require_observed_str("capacity kind", record.get("kind"))
+        total = _require_int_slot("total_slots", record.get("total_slots"))
+        occupied = _require_int_slot("occupied_slots", record.get("occupied_slots"))
+        if occupied > total:
+            raise ValueError(f"occupied_slots exceeds total_slots: {occupied} > {total}")
+        key = (host, kind)
+        if key in seen:
+            raise ValueError(f"duplicate capacity row for host={host!r} kind={kind!r}")
+        seen.add(key)
+        vacancies.append({"host": host, "kind": kind, "free_slots": total - occupied})
+    return ObservedState(lanes=tuple(lanes), vacancies=tuple(vacancies))
+
+
+def planned_observed_state_payload(state: ObservedState, *, host: str = REFILL_HOST) -> dict[str, object]:
+    """JSON-ready refill payload recomputed from a derived :class:`ObservedState`."""
+    return observed_refill_payload(state.lanes, state.vacancies, host=host)
