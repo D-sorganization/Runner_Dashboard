@@ -15,7 +15,7 @@ is still on the PR (#4906).
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
@@ -269,6 +269,12 @@ def _check_runs_truncated(suite: Mapping[str, Any]) -> bool:
 # pages is 100 further suites; anything still unread fails closed.
 MAX_CHECK_SUITE_PAGES = 5
 
+#: Check pages one scan has already read, keyed by the connection they page —
+#: ``(oid, cursor)`` for suites, ``(suite_id, cursor)`` for runs. A page is
+#: addressed by its connection alone, so two PRs carrying the same merge-group
+#: commit ask for the same page and the second read is pure waste (#5312).
+CheckPageCache = MutableMapping[tuple[str, str], Mapping[str, Any]]
+
 
 def _removal_checks_truncated(event: Mapping[str, Any]) -> bool:
     """True when this removal's merge-group checks are not fully visible.
@@ -319,15 +325,19 @@ def complete_check_suites(
     event: Mapping[str, Any],
     fetch_page: Callable[[str, str], Mapping[str, Any]],
     admit_page: Callable[[], bool] | None = None,
+    page_cache: CheckPageCache | None = None,
 ) -> dict[str, Any]:
     """Follow ``checkSuites`` pages until the connection ends or the page cap.
 
     Pre: ``fetch_page(oid, end_cursor)`` returns one check-suite connection.
     ``admit_page``, when given, charges one page against the caller's
-    budget and must return True for the fetch to be issued.
+    budget and must return True for the fetch to be issued. ``page_cache``,
+    when given, holds the pages this scan already read for a connection.
     Post: a missing cursor, a missing oid, a page with no ``pageInfo``,
     ``MAX_CHECK_SUITE_PAGES`` extra pages, or a refused budget charge
-    leaves ``hasNextPage`` set so the removal fails closed.
+    leaves ``hasNextPage`` set so the removal fails closed. A page already
+    in ``page_cache`` is appended without a fetch and without a charge, so
+    a second PR reading the same commit spends nothing.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -347,11 +357,19 @@ def complete_check_suites(
         cursor = _text(info.get("endCursor"))
         if not oid or not cursor:
             break
-        if admit_page is not None and not admit_page():
-            break
-        page = fetch_page(oid, cursor)
-        if not isinstance(page, Mapping) or not isinstance(page.get("pageInfo"), Mapping):
-            break
+        key = (oid, cursor)
+        page = page_cache.get(key) if page_cache is not None else None
+        if page is None:
+            if admit_page is not None and not admit_page():
+                break
+            fetched = fetch_page(oid, cursor)
+            if not isinstance(fetched, Mapping) or not isinstance(fetched.get("pageInfo"), Mapping):
+                break
+            # Only a page with a pageInfo is a read page: caching the others
+            # would let a later PR stitch an unread connection.
+            if page_cache is not None:
+                page_cache[key] = fetched
+            page = fetched
         current = append_check_suite_page(current, page)
     before["checkSuites"] = current
     copied["beforeCommit"] = before
@@ -400,17 +418,22 @@ def complete_check_runs(
     event: Mapping[str, Any],
     fetch_page: Callable[[str, str], Mapping[str, Any]],
     admit_page: Callable[[], bool] | None = None,
+    page_cache: CheckPageCache | None = None,
 ) -> dict[str, Any]:
     """Follow ``checkRuns`` pages for every explicit merge-group suite.
 
     Pre: ``fetch_page(suite_id, end_cursor)`` returns one check-run connection
     for the global CheckSuite id. ``admit_page``, when given, charges one
     page against the caller's budget and must return True for the fetch
-    to be issued.
+    to be issued. ``page_cache``, when given, holds the run pages this scan
+    already read for a suite connection.
     Post: a suite with no truncation is returned untouched, so a non-merge-group
     or already-complete suite costs no request. Missing or repeated cursors,
     unreadable pages, and a refused budget charge leave the connection
-    incomplete. At most ``MAX_CHECK_RUN_PAGES`` extra fetches per suite.
+    incomplete. At most ``MAX_CHECK_RUN_PAGES`` extra fetches per suite, and a
+    page already in ``page_cache`` costs neither a fetch nor a charge. Only a
+    page carrying a ``pageInfo`` is stored, so a failed read is retried for the
+    next PR sharing the suite.
     """
     copied = dict(event)
     before = copied.get("beforeCommit")
@@ -443,11 +466,20 @@ def complete_check_runs(
             if not suite_id or not cursor or cursor in seen_cursors:
                 break
             seen_cursors.add(cursor)
-            if admit_page is not None and not admit_page():
-                break
-            page = fetch_page(suite_id, cursor)
-            if not isinstance(page, Mapping):
-                break
+            key = (suite_id, cursor)
+            page = page_cache.get(key) if page_cache is not None else None
+            if page is None:
+                if admit_page is not None and not admit_page():
+                    break
+                fetched = fetch_page(suite_id, cursor)
+                if not isinstance(fetched, Mapping):
+                    break
+                # Only a page with a pageInfo is a read page: the production
+                # fetcher returns {} on a failed read, and caching that would
+                # poison the shared suite for the rest of the scan.
+                if page_cache is not None and isinstance(fetched.get("pageInfo"), Mapping):
+                    page_cache[key] = fetched
+                page = fetched
             updated_runs = append_check_run_page(current, page)
             if updated_runs == current:
                 break
