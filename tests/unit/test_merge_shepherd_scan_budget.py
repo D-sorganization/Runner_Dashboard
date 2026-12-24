@@ -538,10 +538,21 @@ def _shared_commit_removal(
     }
 
 
-def _removal_pr(number: int, event: dict[str, Any], *, draft: bool = False) -> dict[str, Any]:
+def _removal_pr(
+    number: int,
+    event: dict[str, Any],
+    *,
+    draft: bool = False,
+    review_decision: str = "",
+    merge_state_status: str = "",
+    labels: tuple[str, ...] = (),
+) -> dict[str, Any]:
     return {
         "number": number,
         "isDraft": draft,
+        "reviewDecision": review_decision,
+        "mergeStateStatus": merge_state_status,
+        "labels": {"nodes": [{"name": label} for label in labels]},
         "createdAt": f"2026-12-01T00:00:{number:02d}Z",
         "timelineItems": {"nodes": [event]},
     }
@@ -631,6 +642,85 @@ def test_a_draft_pr_keeps_its_first_page_without_walking_later_pages() -> None:
     assert calls == ["r" * 40]
     assert _stitched_suites(enriched[0])["pageInfo"]["hasNextPage"] is True  # still fails closed
     assert [suite["id"] for suite in _stitched_suites(enriched[1])["nodes"]] == ["suite-9", "suite-later"]
+
+
+@pytest.mark.parametrize(
+    "terminal_kwargs",
+    [
+        {"review_decision": "CHANGES_REQUESTED"},
+        {"labels": ("do-not-merge",)},
+    ],
+)
+def test_a_terminal_pr_keeps_its_first_page_without_walking_later_pages(terminal_kwargs: dict[str, Any]) -> None:
+    """#5312 scope 2: hold / changes-requested PRs buy no verdict from later check pages."""
+    calls: list[str] = []
+
+    def fetch_suite(oid: str, cursor: str) -> dict[str, Any]:
+        calls.append(oid)
+        return {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [_merge_group_suite("suite-later")]}
+
+    terminal_event = _shared_commit_removal("t" * 40)
+    ready_event = _shared_commit_removal("r" * 40)
+    enriched = enrich_open_pr_nodes(
+        [_removal_pr(1, terminal_event, **terminal_kwargs), _removal_pr(2, ready_event)],
+        fetch_checks=lambda pr: [terminal_event if pr == 1 else ready_event],
+        fetch_suite_page=fetch_suite,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == ["r" * 40]
+    assert _stitched_suites(enriched[0])["pageInfo"]["hasNextPage"] is True  # still fails closed
+    assert [suite["id"] for suite in _stitched_suites(enriched[1])["nodes"]] == ["suite-9", "suite-later"]
+
+
+def test_superseded_change_requests_still_walk_later_check_pages() -> None:
+    """#4852: change requests only on older heads stay armable, so the removal verdict needs the walk."""
+    calls: list[str] = []
+
+    def fetch_suite(oid: str, cursor: str) -> dict[str, Any]:
+        calls.append(oid)
+        return {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [_merge_group_suite("suite-later")]}
+
+    event = _shared_commit_removal("s" * 40)
+    node = _removal_pr(1, event, review_decision="CHANGES_REQUESTED")
+    node["headRefOid"] = "h" * 40
+    node["reviews"] = {
+        "totalCount": 1,
+        "pageInfo": {"hasPreviousPage": False, "hasNextPage": False},
+        "nodes": [{"state": "CHANGES_REQUESTED", "commit": {"oid": "o" * 40}}],
+    }
+    enriched = enrich_open_pr_nodes(
+        [node],
+        fetch_checks=lambda pr: [event],
+        fetch_suite_page=fetch_suite,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == ["s" * 40]
+    assert [suite["id"] for suite in _stitched_suites(enriched[0])["nodes"]] == ["suite-9", "suite-later"]
+
+
+def test_a_blocked_pr_still_walks_later_check_pages() -> None:
+    """BLOCKED (failing/pending checks) is not terminal: its removal verdict needs the walk."""
+    calls: list[str] = []
+
+    def fetch_suite(oid: str, cursor: str) -> dict[str, Any]:
+        calls.append(oid)
+        return {"pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": [_merge_group_suite("suite-later")]}
+
+    blocked_event = _shared_commit_removal("b" * 40)
+    enriched = enrich_open_pr_nodes(
+        [_removal_pr(1, blocked_event, merge_state_status="BLOCKED")],
+        fetch_checks=lambda pr: [blocked_event],
+        fetch_suite_page=fetch_suite,
+        check_page_budget=CheckPageBudget(),
+        max_suite_pages_per_pr=10,
+        max_run_pages_per_pr=10,
+    )
+    assert calls == ["b" * 40]
+    assert [suite["id"] for suite in _stitched_suites(enriched[0])["nodes"]] == ["suite-9", "suite-later"]
 
 
 def test_a_failed_run_page_is_not_cached_for_the_rest_of_the_scan() -> None:
