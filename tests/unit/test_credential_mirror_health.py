@@ -72,6 +72,8 @@ def test_probe_includes_mirror_audit_in_provider_auth(tmp_path: Path, monkeypatc
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(wsl_home))
+    # Path.home() reads USERPROFILE on Windows, so HOME alone does not isolate the audit there.
+    monkeypatch.setenv("USERPROFILE", str(wsl_home))
     monkeypatch.setattr(
         "staff.credential_mirror_health._SYNC_SCRIPT",
         Path(__file__).resolve().parents[2] / "deploy" / "sync_provider_credentials.py",
