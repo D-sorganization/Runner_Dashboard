@@ -187,12 +187,13 @@ def _heavy_jobs(data: dict[str, Any], key: str, label: str, pool: str) -> list[d
     return [job for job in _objects(data, key, label) if pool in _str_tuple(job, "labels", f"{label}.{key}[]")]
 
 
-def _require_heavy_backlog(before: dict[str, Any]) -> None:
-    """Refuse a "before" with no heavy job: there is no mismatch whose drop could be shown."""
-    pool = before["workflow_label_policy"]["group_label"]
-    if not _heavy_jobs(before, "sampled_jobs", "diagnose-before", pool):
+def _require_heavy_backlog(data: dict[str, Any], label: str) -> None:
+    """Refuse a snapshot with no heavy job: a backlog that vanished was not shown to be served."""
+    pool = data["workflow_label_policy"]["group_label"]
+    if not _heavy_jobs(data, "sampled_jobs", label, pool):
         raise PublicHeavyAuditError(
-            "NO_HEAVY_JOBS_OBSERVED", f"diagnose-before sampled no queued job requesting {pool!r}"
+            "NO_HEAVY_JOBS_OBSERVED",
+            f"{label} sampled no queued job requesting {pool!r}; record a new snapshot while heavy jobs are queued",
         )
 
 
@@ -252,7 +253,8 @@ def audit_recorded_evidence(
     before = _build_diagnose(before_data, "diagnose-before", now)
     after = _build_diagnose(after_data, "diagnose-after", now)
     _require_ordered(before_data, after_data)
-    _require_heavy_backlog(before_data)
+    _require_heavy_backlog(before_data, "diagnose-before")
+    _require_heavy_backlog(after_data, "diagnose-after")
     return audit_public_heavy_readiness(
         manifest=manifest,
         runner_group=group,

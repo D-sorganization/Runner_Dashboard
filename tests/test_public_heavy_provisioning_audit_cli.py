@@ -65,7 +65,9 @@ def _group_payload(**overrides: Any) -> dict[str, Any]:
 def _diagnose_payload(
     *,
     online: Any = 2,
-    starved_jobs: int = 0,
+    heavy_jobs: int = 1,
+    job_label: str = POOL,
+    listed_repos: tuple[str, ...] = ("Runner_Dashboard", "Tools"),
     queued_runs: int = 1,
     jobs_total_count: int | None = None,
     listing_fails: bool = False,
@@ -82,7 +84,7 @@ def _diagnose_payload(
     fleet_runner = {"id": 1, "name": "fleet", "status": "online", "busy": False, "labels": [{"name": "d-sorg-fleet"}]}
     heavy_runner = {**fleet_runner, "name": "heavy", "labels": [{"name": POOL}]}
     runners = [fleet_runner, *[{**heavy_runner, "id": 2 + n} for n in range(online)]]
-    job = {"name": "Playwright e2e", "status": "queued", "labels": [POOL], "runner_group_name": None}
+    job = {"name": "Playwright e2e", "status": "queued", "labels": [job_label], "runner_group_name": None}
     clock = SimpleNamespace(now=lambda _tz: at or datetime.now(UTC))
     cache = queue_cache if queue_cache is not None else {}
 
@@ -90,9 +92,9 @@ def _diagnose_payload(
         if path.startswith("/orgs/") and "/repos?" in path:
             if listing_fails:
                 raise RuntimeError("GitHub 502")
-            return [{"name": "Runner_Dashboard"}, {"name": "Tools"}]
+            return [{"name": name} for name in listed_repos]
         if "/jobs?" in path:
-            jobs = [job] * starved_jobs if "/runs/0/" in path else []
+            jobs = [job] * heavy_jobs if "/runs/0/" in path else []
             return {"jobs": jobs, "total_count": len(jobs) if jobs_total_count is None else jobs_total_count}
         if "/actions/runs?" in path:
             if failing_repo is not None and f"/{failing_repo}/" in path:
@@ -119,7 +121,7 @@ def _diagnose_payload(
 def _starved_before(**kwargs: Any) -> dict[str, Any]:
     """The pre-provisioning snapshot: 12 starved heavy jobs, recorded a minute ago."""
     kwargs.setdefault("at", datetime.now(UTC) - timedelta(minutes=1))
-    return _diagnose_payload(online=0, starved_jobs=12, **kwargs)
+    return _diagnose_payload(online=0, heavy_jobs=12, **kwargs)
 
 
 def _inputs(
@@ -180,7 +182,7 @@ def test_default_manifest_is_the_repo_public_heavy_config(tmp_path: Path) -> Non
 
 
 def test_starved_inventory_fails_closed(tmp_path: Path) -> None:
-    after = _diagnose_payload(online=0, starved_jobs=1)
+    after = _diagnose_payload(online=0, heavy_jobs=1)
     result = _run(*_inputs(tmp_path, after=after), "--format", "json")
     assert result.returncode == 1
     report = json.loads(result.stdout)
@@ -313,7 +315,7 @@ def test_complete_queue_served_from_cache_still_passes(tmp_path: Path) -> None:
 
 
 def test_same_snapshot_as_before_and_after_is_refused(tmp_path: Path) -> None:
-    snapshot = _diagnose_payload(starved_jobs=1)
+    snapshot = _diagnose_payload(heavy_jobs=1)
     _assert_refused(_run(*_inputs(tmp_path, before=snapshot, after=snapshot)), "SNAPSHOT_ORDER")
 
 
@@ -324,7 +326,7 @@ def test_after_snapshot_recorded_first_is_refused(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "sample",
-    [{"queued_runs": 45}, {"online": 1, "starved_jobs": 60}, {"jobs_total_count": 130}],
+    [{"queued_runs": 45}, {"online": 1, "heavy_jobs": 60}, {"jobs_total_count": 130}],
     ids=["runs", "jobs", "job-page"],
 )
 def test_truncated_sample_is_refused(tmp_path: Path, sample: dict[str, int]) -> None:
@@ -336,8 +338,22 @@ def test_truncated_sample_is_refused(tmp_path: Path, sample: dict[str, int]) -> 
 
 def test_before_without_a_heavy_job_is_refused(tmp_path: Path) -> None:
     """With no heavy job observed there is no mismatch whose drop could be shown."""
-    before = _diagnose_payload(online=0, at=datetime.now(UTC) - timedelta(minutes=1))
+    before = _diagnose_payload(online=0, heavy_jobs=0, at=datetime.now(UTC) - timedelta(minutes=1))
     _assert_refused(_run(*_inputs(tmp_path, before=before)), "NO_HEAVY_JOBS_OBSERVED")
+
+
+@pytest.mark.parametrize(
+    "observed",
+    [{"queued_runs": 0}, {"job_label": "d-sorg-fleet"}, {"listed_repos": ("Tools",)}],
+    ids=["empty-queue", "only-other-jobs", "heavy-repo-not-listed"],
+)
+def test_after_without_a_heavy_job_is_refused(tmp_path: Path, observed: dict[str, Any]) -> None:
+    """A backlog that timed out, was cancelled or was never queried is not a backlog that was served."""
+    after = _diagnose_payload(**observed)
+    assert after["queue_snapshot"]["complete"] is True
+    result = _run(*_inputs(tmp_path, after=after))
+    _assert_refused(result, "NO_HEAVY_JOBS_OBSERVED")
+    assert "diagnose-after" in result.stderr
 
 
 def test_runner_labels_doc_documents_the_cli() -> None:

@@ -182,8 +182,9 @@ reconfiguration happens here):**
    `queue_snapshot` shows that the queue data was unavailable, stale, partial
    or only partly sampled. Record both responses while the queue holds
    at most 20 active runs and fewer than 50 queued jobs, because the endpoint
-   samples no further. The before response must contain at least one queued job
-   requesting this label, and the after response must be recorded later.
+   samples no further. Each response must contain at least one queued job
+   requesting this label, because an empty backlog does not show that the
+   pool served it. The after response must be recorded later.
    There is no override.
 
 Until that owner step runs, `d-sorg-fleet-public-heavy` behaves like any

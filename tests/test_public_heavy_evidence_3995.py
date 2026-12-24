@@ -18,12 +18,12 @@ REPO = "D-sorganization/Runner_Dashboard"
 NOW = datetime(2026, 12, 23, 18, 5, tzinfo=UTC)
 
 
-def _diagnose(*, online: int, starved_jobs: int, generated_at: str) -> dict[str, Any]:
+def _diagnose(*, online: int, heavy_jobs: int, generated_at: str) -> dict[str, Any]:
     """The fields of a recorded ``GET /api/queue/diagnose`` response the loader reads."""
-    jobs = [{"repo": "Runner_Dashboard", "run_id": n, "job": "e2e", "labels": [POOL]} for n in range(starved_jobs)]
+    jobs = [{"repo": "Runner_Dashboard", "run_id": n, "job": "e2e", "labels": [POOL]} for n in range(heavy_jobs)]
     return {
         "sampled_jobs": [{**job, "runner_group_name": None} for job in jobs],
-        "pick_runner_misconfig": [{**job, "missing_labels": [POOL]} for job in jobs],
+        "pick_runner_misconfig": [] if online else [{**job, "missing_labels": [POOL]} for job in jobs],
         "errors": {"runner_inventory": None, "job_details": [], "provisioning": None},
         "workflow_label_policy": {
             "group_label": POOL,
@@ -50,8 +50,8 @@ def _evidence() -> dict[str, dict[str, Any]]:
             "selected_repositories": [REPO],
         },
         "visibility": {REPO: False},
-        "before": _diagnose(online=0, starved_jobs=12, generated_at="2026-12-23T18:03:00+00:00"),
-        "after": _diagnose(online=2, starved_jobs=0, generated_at="2026-12-23T18:04:00+00:00"),
+        "before": _diagnose(online=0, heavy_jobs=12, generated_at="2026-12-23T18:03:00+00:00"),
+        "after": _diagnose(online=2, heavy_jobs=1, generated_at="2026-12-23T18:04:00+00:00"),
     }
 
 
