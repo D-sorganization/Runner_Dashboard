@@ -221,7 +221,7 @@ def test_production_query_shape_suppresses_repeated_deterministic_checks() -> No
     assert decision.reason == IneligibleReason.DETERMINISTIC_REQUEUE
     assert decision.detail == "deterministic_merge_group"
     assert ("deterministic", "hash-seed determinism+stale generated typescript") in {
-        (kind, signature) for _, kind, signature in candidate.merge_group_failures
+        (kind, signature) for _, kind, signature, *_ in candidate.merge_group_failures
     }
 
 
@@ -683,7 +683,9 @@ def test_unclassified_failures_fail_closed_as_unknown() -> None:
         ]
     }
     candidate = node_to_candidate(REPO, node, is_drained=False, head_sha=HEAD)
-    assert ("unknown", "queue entry") in {(kind, signature) for _, kind, signature in candidate.merge_group_failures}
+    assert ("unknown", "queue entry") in {
+        (kind, signature) for _, kind, signature, *_ in candidate.merge_group_failures
+    }
     decision = evaluate_pr_shepherd_eligibility(candidate)
     assert decision.detail == "unknown_merge_group"
     _, disarms = _plan([node])

@@ -148,7 +148,8 @@ class PRCandidate:
     family_quorum: int = 1
     head_committed_at: str = ""
     queue_removals: tuple[tuple[str, str], ...] = ()
-    merge_group_failures: tuple[tuple[str, str, str], ...] = ()
+    #: ``(head_sha, classification, signature, removed_at)`` per spent retry attempt (#5316).
+    merge_group_failures: tuple[tuple[str, str, str, str], ...] = ()
     comment_bodies: tuple[tuple[str, str, str], ...] = ()
     queue_history_truncated: bool = False
     comments_truncated: bool = False

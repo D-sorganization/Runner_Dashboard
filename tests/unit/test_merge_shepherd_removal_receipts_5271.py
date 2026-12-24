@@ -169,7 +169,9 @@ def test_workflow_caches_the_receipt_store_between_sweeps() -> None:
 
 # --- The same-head retry rule, decided by the fault the receipt records ------
 
-PASSED: dict[str, Any] = {"required_checks_passing": True, "superseding_pass_at": HEAD_AT}
+#: A PASS later than every removal below, because a snapshot verdict recorded before
+#: the bounce cannot qualify the retry it never saw (#5316).
+PASSED: dict[str, Any] = {"required_checks_passing": True, "superseding_pass_at": "2026-11-15T03:00:00Z"}
 AGAIN = "2026-11-15T02:00:00Z"
 
 
@@ -232,7 +234,8 @@ def test_a_head_gets_one_retry_and_a_replayed_event_spends_none() -> None:
 def test_queue_episode_and_operator_removals_keep_their_own_gates() -> None:
     cleared = {"createdAt": AGAIN, "reason": "queue_cleared"}
     assert _stop(_removal(LATER, OFFLINE), cleared) == ""
-    assert _stop({"createdAt": LATER, "reason": "manual"}) == "manual_dequeue"
+    # A PASS older than the dequeue answers nothing, so the operator hold stands (#4831).
+    assert _stop({"createdAt": LATER, "reason": "manual"}, superseding_pass_at=EARLIER) == "manual_dequeue"
 
 
 def test_an_unclassified_merge_group_run_is_unknown() -> None:

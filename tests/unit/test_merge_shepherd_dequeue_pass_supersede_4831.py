@@ -59,9 +59,12 @@ def _head_pass(recorded_at: str, *, verdict: str = "approve", head: str = HEAD) 
     return HeadReviewPass(pr=PR, head_sha=head, verdict=verdict, recorded_at=recorded_at)
 
 
-def _deterministic_failures() -> list[tuple[str, str, str]]:
+def _deterministic_failures() -> list[tuple[str, str, str, str]]:
     signature = "hash-seed determinism+stale generated typescript"
-    return [(HEAD, "deterministic", signature), (HEAD, "deterministic", signature)]
+    return [
+        (HEAD, "deterministic", signature, "2026-11-24T22:05:00Z"),
+        (HEAD, "deterministic", signature, "2026-11-24T22:40:00Z"),
+    ]
 
 
 def _manual_dequeue(**kwargs: object) -> str:

@@ -29,6 +29,10 @@ MANUAL_REASONS = frozenset({"dequeued", "manual", "manual_dequeue", "manually_re
 # Removal reasons that end the queue episode instead of bouncing the PR back.
 NOT_A_BOUNCE = frozenset({"merged", "already_merged", "queue_cleared", "roll_back"})
 _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
+# Removal reasons that name a queue timeout. The merge-group run itself can time out
+# after every one of its visible check runs passed, so "proven green" is no proof that
+# the episode spent no attempt (#5316).
+_TIMEOUT_REASONS = frozenset({"ci_timeout"})
 _MERGE_GROUP_EVENT = "merge_group"
 _FAILED_CONCLUSIONS = frozenset({"failure", "failed", "timed_out", "cancelled", "canceled", "startup_failure", "stale"})
 _TRANSIENT_CONCLUSIONS = frozenset({"cancelled", "canceled", "startup_failure", "stale"})
@@ -525,6 +529,33 @@ def _checks_proven_green(suites: Sequence[Mapping[str, Any]]) -> bool:
     return "success" in conclusions and _PASSING_CONCLUSIONS.issuperset(conclusions)
 
 
+def _run_token(run: Mapping[str, Any]) -> str:
+    """``run:<databaseId>`` for a merge-group run that names a numeric id, else ``""``.
+
+    Pre: ``run`` is one ``mergeGroupRuns`` row.
+    Post: a row without a numeric id has no token, so it can never be joined to a
+    different attempt and is always counted on its own.
+    """
+    database_id = run.get("databaseId")
+    return f"run:{database_id}" if isinstance(database_id, int) and not isinstance(database_id, bool) else ""
+
+
+def _merge_group_run_tokens(event: Mapping[str, Any]) -> tuple[str, ...]:
+    """Workflow-run identities of one removal's explicit merge-group suites.
+
+    Pre: ``event`` is a ``RemovedFromMergeQueueEvent`` node.
+    Post: one token per suite that names a numeric run, oldest suite first and
+    without repeats. A suite without a numeric id contributes nothing.
+    """
+    tokens: list[str] = []
+    for suite in _merge_group_suites(event):
+        workflow = suite.get("workflowRun")
+        token = _run_token(workflow) if isinstance(workflow, Mapping) else ""
+        if token and token not in tokens:
+            tokens.append(token)
+    return tuple(tokens)
+
+
 def _retry_attempt(event: Mapping[str, Any]) -> tuple[str, str] | None:
     """The attempt one after-head removal spends from the same-head retry budget.
 
@@ -532,7 +563,10 @@ def _retry_attempt(event: Mapping[str, Any]) -> tuple[str, str] | None:
     Post: :func:`_removal_fault` decides, so only ``confirmed_transient`` is
     ``transient`` and a bare cancel, timeout, stale or startup failure is
     ``unknown``. Operator, blank and queue-episode reasons stay on their own
-    gates. Fully read, all-passing merge-group checks are no attempt (#16080).
+    gates. Fully read, all-passing merge-group checks are no attempt (#16080)
+    unless the removal reason names a queue timeout: a timed-out merge-group run
+    can leave only green check runs on ``beforeCommit``, so proven-green checks
+    are no proof that the episode spent no attempt (#5316).
     """
     reason = _text(event.get("reason")).casefold()
     attempt = _attempt_from_removal(event)
@@ -543,7 +577,7 @@ def _retry_attempt(event: Mapping[str, Any]) -> tuple[str, str] | None:
     suites = _merge_group_suites(event)
     failed = [check for suite in suites for check in _check_nodes(suite) if _classify_check(check) is not None]
     complete = bool(suites) and not _removal_checks_truncated(event)
-    if complete and _checks_proven_green(suites):
+    if complete and _checks_proven_green(suites) and reason not in _TIMEOUT_REASONS:
         return None
     fault = _removal_fault(reason, failed, complete=complete)
     return ("transient" if fault == "confirmed_transient" else "unknown", attempt[1] if attempt else "")
@@ -555,8 +589,13 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     Pre: ``node`` is a mapping. Queue removals are ``timelineItems.nodes`` with
     ``createdAt`` and ``reason``. Merge-group checks, when GitHub has them, are
     ``beforeCommit.checkSuites`` on those events (the ``OPEN_PRS_QUERY`` shape).
-    Post: ``merge_group_failures`` holds ``(head_sha, classification, signature)``
-    for the attempts :func:`_retry_attempt` finds after the head commit.
+    Post: ``merge_group_failures`` holds
+    ``(head_sha, classification, signature, removed_at)`` for the attempts
+    :func:`_retry_attempt` finds after the head commit. Each queue attempt is
+    attributed exactly once: a removal and any ``mergeGroupRuns`` row naming the
+    same workflow run are one attempt, so a replayed event spends no budget
+    (#5316). ``removed_at`` is the removal stamp, or ``""`` when the row names no
+    removal of its own.
     The head is the pull request ``headRefOid``, not the merge-group commit.
     Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
@@ -568,9 +607,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     head_at = _text((last.get("commit") or {}).get("committedDate"))
     head_sha = _text(node.get("headRefOid"))
     removals: list[tuple[str, str]] = []
-    failures: list[tuple[str, str, str]] = []
+    failures: list[tuple[str, str, str, str]] = []
     checks_truncated = False
-    attempted: set[str] = set()
+    attributed: set[str] = set()
     for event in (node.get("timelineItems") or {}).get("nodes") or []:
         if not isinstance(event, Mapping):
             continue
@@ -584,19 +623,28 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
             continue
         checks_truncated = checks_truncated or _removal_checks_truncated(event)
         attempt = _retry_attempt(event)
-        if attempt is not None and created_at not in attempted:
-            attempted.add(created_at)
-            failures.append((head_sha, attempt[0], attempt[1]))
+        attempt_id = f"removal:{created_at}"
+        if attempt is None or attempt_id in attributed:
+            continue
+        attributed.add(attempt_id)
+        attributed.update(_merge_group_run_tokens(event))
+        failures.append((head_sha, attempt[0], attempt[1], created_at))
     for run in node.get("mergeGroupRuns") or []:
         if not isinstance(run, Mapping):
             continue
         if _text(run.get("conclusion")).casefold() not in {"failure", "failed"}:
             continue
+        token = _run_token(run)
+        if token:
+            if token in attributed:
+                continue
+            attributed.add(token)
         failures.append(
             (
                 _text(run.get("headOid") or run.get("head_sha")),
                 _text(run.get("classification")).casefold(),
                 _text(run.get("signature")),
+                _text(run.get("removed_at") or run.get("createdAt")),
             )
         )
     comment_block = node.get("comments") or {}
@@ -627,17 +675,17 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
 def _deterministic_signatures(
     *,
     head_sha: str,
-    failures: Sequence[tuple[str, str, str]],
+    failures: Sequence[tuple[str, str, str, str]],
 ) -> bool:
     """True when one head has the same deterministic signature at least twice.
 
-    Pre: each failure is ``(head_sha, classification, signature)`` already limited
-    to removals after the head commit.
+    Pre: each failure is ``(head_sha, classification, signature, removed_at)``
+    already limited to attempts on this head.
     Post: transient signatures and a single deterministic signature do not match.
     """
     head = head_sha.casefold()
     counts: dict[str, int] = {}
-    for run_head, classification, signature in failures:
+    for run_head, classification, signature, _removed_at in failures:
         if run_head.casefold() != head or classification != "deterministic" or not signature:
             continue
         counts[signature] = counts.get(signature, 0) + 1
@@ -930,7 +978,7 @@ def suppression_detail(
     head_sha: str,
     head_committed_at: str,
     removals: Sequence[tuple[str, str]],
-    failures: Sequence[tuple[str, str, str]],
+    failures: Sequence[tuple[str, str, str, str]],
     comments: Sequence[tuple[str, str, str]],
     queue_history_truncated: bool = False,
     comments_truncated: bool = False,
@@ -942,7 +990,9 @@ def suppression_detail(
 ) -> str:
     """Return why automatic requeue must stop, or ``""`` when it may proceed.
 
-    Pre: ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
+    Pre: ``failures`` are ``(head_sha, classification, signature, removed_at)``
+    attempts, ``removed_at`` empty when the row names no removal of its own.
+    ``queue_history_truncated`` comes from :func:`_queue_history_hides_events_after_head`.
     ``comments_truncated`` and ``checks_truncated`` come from connection ``pageInfo``.
     ``superseding_pass_at`` is the UTC stamp of the fresh independent PASS at ``head_sha``,
     empty when the head has none. ``owner_release_at`` is the latest owner approval,
@@ -957,7 +1007,10 @@ def suppression_detail(
     instruction, including one in the pull-request description, holds across a
     new head until a later authorized retry or an owner release that is at least
     as new. Those same labels keep the instruction in force. The one transient
-    retry also needs green required checks, the exact-head PASS and no hold label.
+    retry also needs green required checks, no hold label, and a PASS recorded
+    after the newest transient removal, so a pre-removal snapshot verdict cannot
+    qualify the requeue it never saw (#5316). An attempt whose removal stamp is
+    missing or unreadable cannot prove that freshness and refuses.
     A truncated comment page fails closed when that instruction could be off-page.
     """
     force_hold = stale_hold_label_present(labels)
@@ -968,7 +1021,7 @@ def suppression_detail(
     if queue_history_truncated:
         return "incomplete_queue_history"
     head = head_sha.casefold()
-    attempts = [kind for run_head, kind, _ in failures if head and run_head.casefold() == head]
+    attempts = [kind for run_head, kind, _signature, _removed_at in failures if head and run_head.casefold() == head]
     if any(kind not in {"deterministic", "transient"} for kind in attempts):
         return "unknown_merge_group"
     if len(attempts) >= 2:
@@ -984,8 +1037,13 @@ def suppression_detail(
         return "manual_dequeue"
     if _owner_unarmed_active(comments, owner_release_at=owner_release_at, force_hold=force_hold):
         return "owner_unarmed"
-    if "transient" in attempts and (force_hold or not (required_checks_passing and superseding_pass_at)):
-        return "transient_retry_unqualified"
+    if "transient" in attempts:
+        removed_at = [row[3] for row in failures if head and row[0].casefold() == head and row[1] == "transient"]
+        provable = bool(removed_at) and all(_stamp(stamp) is not None for stamp in removed_at)
+        newest = max(removed_at) if provable else ""
+        fresh_pass = provable and pass_supersedes_dequeue(dequeue_at=newest, pass_at=superseding_pass_at)
+        if force_hold or not (required_checks_passing and fresh_pass):
+            return "transient_retry_unqualified"
     if _truncated_comments_may_hide_hold(comments, comments_truncated=comments_truncated):
         return "incomplete_comment_history"
     return ""
