@@ -67,6 +67,8 @@ class FakeGh:
         review_pages: Sequence[Sequence[dict[str, object]]] | None = None,
         reviews_returncode: int = 0,
         commit_messages: Sequence[str] = (),
+        commit_authors: Sequence[str] = (),
+        commits_returncode: int = 0,
         commit_shas: Sequence[str] = (),
         disarm_on_delete: bool = True,
         in_queue: bool = False,
@@ -100,6 +102,8 @@ class FakeGh:
         self.review_pages = [list(page) for page in review_pages] if review_pages is not None else None
         self.reviews_returncode = reviews_returncode
         self.commit_messages = list(commit_messages)
+        self.commit_authors = list(commit_authors)
+        self.commits_returncode = commits_returncode
         self.commit_shas = list(commit_shas)
         self.disarm_on_delete = disarm_on_delete
         self.in_queue = in_queue
@@ -145,12 +149,20 @@ class FakeGh:
             # an early date means any recorded approval postdates the commit.
             # The head entry names the same head the pull route serves, so a test
             # that moves ``pull["head"]["sha"]`` does not leave history behind.
+            # ``commit_authors`` names each message's ``author.login``, which the
+            # contributor-set independence check reads (#5336).
+            if self.commits_returncode:
+                return _completed(returncode=self.commits_returncode, stderr="commits boom")
             messages = list(self.commit_messages) or [""]
+            authors = list(self.commit_authors)
             head = self.pull.get("head")
             head_sha = head.get("sha") if isinstance(head, dict) else HEAD_SHA
+            pull_user = self.pull.get("user")
+            fallback_login = pull_user.get("login") if isinstance(pull_user, dict) else ""
             prior: list[dict[str, object]] = [
                 {
                     "sha": sha,
+                    "author": {"login": fallback_login or "prior-lane"},
                     "commit": {
                         "message": "",
                         "committer": {"date": "2020-01-01T00:00:00Z"},
@@ -163,6 +175,7 @@ class FakeGh:
             payload: list[dict[str, object]] = prior + [
                 {
                     "sha": head_sha,
+                    "author": {"login": authors[index] if index < len(authors) else (fallback_login or "prior-lane")},
                     "commit": {
                         "message": message,
                         "committer": {"date": "2020-01-01T00:00:00Z"},
@@ -170,7 +183,7 @@ class FakeGh:
                     },
                     "parents": [],
                 }
-                for message in messages
+                for index, message in enumerate(messages)
             ]
             return _completed(json.dumps(payload))
         if "/pulls/" in joined and "/reviews" in joined:
@@ -1273,6 +1286,79 @@ def test_bot_author_login_activates_independent_gate_without_labels_or_trailers(
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
     assert verdict.held is True
     assert "no independent exact-head verdict" in verdict.describe()
+
+
+CLAUDE_LANE_BOT = "d-sorgclaudeagent[bot]"
+CODEX_LANE_BOT = "d-sorgcodexagent[bot]"
+GEMINI_LANE_BOT = "d-sorggeminiagent[bot]"
+
+
+def _lane_pass_comment(model: str, login: str) -> dict[str, str | dict[str, str]]:
+    return {
+        "body": (f"### Independent Exact-Head Acceptance Review (`seat` / `{model}`) — Verdict: `PASS @{HEAD_SHA}`"),
+        "created_at": "2026-11-10T08:00:00Z",
+        "user": {"login": login},
+    }
+
+
+def test_a_pass_by_an_earlier_contributor_holds_every_arm_route() -> None:
+    """#5336: contribution is per commit; a later commit's trailer cannot launder a PASS."""
+    fake = CleanGh(
+        queue=False,
+        author_login=CODEX_LANE_BOT,
+        commit_messages=[
+            "feat: claude slice\n\nModel: claude-opus-5-5",
+            "fix: codex follow-up\n\nAgent-Id: codex",
+        ],
+        commit_authors=[CLAUDE_LANE_BOT, CODEX_LANE_BOT],
+        issue_comments=[_lane_pass_comment("claude-opus-5-5", CLAUDE_LANE_BOT)],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+    assert "no independent exact-head verdict" in verdict.describe()
+    result = automerge_guard.arm_auto_merge("o/r", 7, runner=fake)
+    assert result.armed is False and result.merged is False
+
+
+def test_a_pass_from_a_non_contributor_still_clears_the_gate() -> None:
+    """The contributor set must not over-hold a genuine independent reviewer."""
+    fake = CleanGh(
+        queue=False,
+        author_login=CLAUDE_LANE_BOT,
+        commit_messages=["feat: claude slice\n\nModel: claude-opus-5-5"],
+        commit_authors=[CLAUDE_LANE_BOT],
+        issue_comments=[_lane_pass_comment("gemini-4-neon-high", GEMINI_LANE_BOT)],
+    )
+    assert automerge_guard.evaluate_hold("o/r", 7, runner=fake).held is False
+
+
+def test_unreadable_commit_contributors_fail_closed() -> None:
+    fake = CleanGh(
+        queue=False,
+        author_login=CLAUDE_LANE_BOT,
+        commits_returncode=1,
+        issue_comments=[_independent_pass_comment()],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+    assert "unreadable" in verdict.describe()
+
+
+@pytest.mark.parametrize("payload", ["[]", '["bad-row"]', '[{"foo": "bar"}]', '{"message": "Not Found"}'])
+def test_commit_rows_rejects_empty_or_malformed_history(payload: str) -> None:
+    def runner(_cmd: object) -> subprocess.CompletedProcess[str]:
+        return _completed(stdout=payload + "\n")
+
+    with pytest.raises(RuntimeError):
+        automerge_guard._commit_rows(runner, "o/r", 7)  # type: ignore[arg-type]
+
+
+def test_empty_commit_history_holds_the_head(monkeypatch: pytest.MonkeyPatch) -> None:
+    fake = CleanGh(queue=False, author_login=CLAUDE_LANE_BOT, issue_comments=[_independent_pass_comment()])
+    monkeypatch.setattr(automerge_guard, "_commit_rows", lambda *_a, **_k: [])
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
+    assert verdict.held is True
+    assert "unreadable" in verdict.describe()
 
 
 def test_bot_author_login_accepts_independent_pass_and_rejects_same_model() -> None:

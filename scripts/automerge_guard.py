@@ -583,26 +583,46 @@ def _pr_reviews(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
     raise IncompleteCommentHistory(f"incomplete_review_history:{len(rows)}_on_{repo}#{pr}")
 
 
-def _commit_messages(run: CommandRunner, repo: str, pr: int) -> list[str]:
-    payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
-    if not isinstance(payload, list):
-        raise RuntimeError(f"unreadable commits for {repo}#{pr}")
-    rows: list[str] = []
-    for item in payload:
-        if not isinstance(item, dict):
-            continue
+def _commit_messages(commits: Sequence[dict[str, Any]]) -> list[str]:
+    """The messages of ``repo#pr``'s commit rows, whose trailers name the author lane."""
+    messages: list[str] = []
+    for item in commits:
         commit = item.get("commit")
         if isinstance(commit, dict):
-            rows.append(str(commit.get("message") or ""))
-    return rows
+            messages.append(str(commit.get("message") or ""))
+    return messages
 
 
 def _commit_rows(run: CommandRunner, repo: str, pr: int) -> list[dict[str, Any]]:
-    """``repo#pr``'s commit rows, which carry each commit's SHA, committer date, tree and parents."""
+    """``repo#pr``'s commit rows, which carry each commit's SHA, committer date, tree and parents.
+
+    Raises ``RuntimeError`` on an empty list, a non-mapping row, or a half-formed
+    row (no SHA string, a non-mapping ``commit``, a non-string message, or a
+    non-mapping ``author``): silently dropping such rows let an unreadable
+    contributor set read as independent (#5337 review).
+    """
     payload = _gh_json(run, ["api", f"repos/{repo}/pulls/{pr}/commits?per_page=100", "--paginate"])
-    if not isinstance(payload, list):
+    if not isinstance(payload, list) or not payload:
         raise RuntimeError(f"unreadable commits for {repo}#{pr}")
-    return [item for item in payload if isinstance(item, dict)]
+    rows: list[dict[str, Any]] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+        sha = item.get("sha")
+        commit = item.get("commit")
+        author = item.get("author")
+        login = author.get("login") if isinstance(author, dict) else None
+        if (
+            not isinstance(sha, str)
+            or not sha.strip()
+            or not isinstance(commit, dict)
+            or not isinstance(commit.get("message"), str)
+            or (author is not None and not isinstance(author, dict))
+            or (login is not None and not isinstance(login, str))
+        ):
+            raise RuntimeError(f"unreadable commits for {repo}#{pr}")
+        rows.append(item)
+    return rows
 
 
 def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
@@ -639,6 +659,7 @@ def _independent_review_state(
     """
     _repo_root_on_path()
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        contributors_from_commits,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
         parse_github_reviews,
@@ -649,7 +670,11 @@ def _independent_review_state(
     try:
         comments = _issue_comments(run, repo, pr, pull.comment_count)
         review_rows = _pr_reviews(run, repo, pr)
-        messages = _commit_messages(run, repo, pr)
+        commits = _commit_rows(run, repo, pr)
+        messages = _commit_messages(commits)
+        # A reviewer that wrote any commit on the branch is not independent (#5336);
+        # an unidentifiable/malformed history or one naming no head fails closed here.
+        contributors = contributors_from_commits(commits, head_sha=pull.head_sha)
     except IncompleteCommentHistory as exc:
         return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", ""
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -674,10 +699,15 @@ def _independent_review_state(
         labels=pull.labels,
         known_shas=known_shas,
         author_login=pull.author_login,
+        contributors=contributors,
     )
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
     winner, approval_link = latest_independent_verdict_record_at_head(
-        reviews, head_sha=pull.head_sha, author_model=author_model, author_login=pull.author_login
+        reviews,
+        head_sha=pull.head_sha,
+        author_model=author_model,
+        author_login=pull.author_login,
+        contributors=contributors,
     )
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
     stale_pass = (
@@ -689,6 +719,7 @@ def _independent_review_state(
             author_model=author_model,
             author_login=pull.author_login,
             known_shas=known_shas,
+            contributors=contributors,
         )
     )
     return (
@@ -708,6 +739,7 @@ def _stale_pass_head_sha(
     author_model: str,
     author_login: str,
     known_shas: Sequence[str],
+    contributors: Sequence[Any] = (),
 ) -> str:
     """Latest independent PASS pinned to a previous head, or ``""`` (#5126).
 
@@ -740,11 +772,11 @@ def _stale_pass_head_sha(
         if not any(head_sha_matches(row.head_sha, prior, known_shas=known_shas) for prior in previous):
             continue
         if author_model:
-            eligible = verdict_is_independent(row, author_model) and not reviewer_is_same_provider_lane(
-                row.reviewer_login, author_model
-            )
+            eligible = verdict_is_independent(
+                row, author_model, contributors=contributors
+            ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
         else:
-            eligible = non_author_pass_for_unknown_author(row, author_login)
+            eligible = non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
         if eligible:
             candidates.append(row)
     if not candidates:

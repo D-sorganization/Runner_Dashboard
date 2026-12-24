@@ -159,6 +159,14 @@ class IndependentHeadReview:
     source_snippet: str = ""
 
 
+@dataclass(frozen=True)
+class PullContributor:
+    """One lane that authored a non-merge commit on a pull request (#5336)."""
+
+    login: str = ""
+    model: str = ""
+
+
 def normalize_model_token(value: str) -> str:
     return value.strip().lower()
 
@@ -289,6 +297,99 @@ def resolve_author_model(
         author_model_from_labels(labels)
         or author_model_from_commit_messages(commit_messages)
         or author_model_from_login(author_login)
+    )
+
+
+#: GitHub lists at most this many commits for a PR, so a list this long may be partial.
+PR_COMMITS_ENDPOINT_CAP = 250
+
+
+def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha: str = "") -> list[PullContributor]:
+    """Every lane that authored a commit on the PR, with the model that commit declares (#5336).
+
+    Pre: ``commits`` holds REST rows from ``/pulls/{pr}/commits``.
+    Post: one :class:`PullContributor` per distinct ``(author.login, declared model)``
+    pair, in commit order. Every multi-parent commit counts: its author is a
+    contributor unless the merge is proven pure by merge-tree equality against its
+    actual parents, and REST commit rows carry no such proof (#5337). A message
+    lacking ``Conflicts:`` or a trailer therefore never drops a hand-resolved merge.
+
+    Raises ``ValueError`` (fail closed, #5337 review): an empty history, a
+    non-mapping or half-formed row (no SHA, a non-mapping ``author``/``commit``, a
+    non-string login or message), a non-merge row naming neither login nor model,
+    or — when ``head_sha`` is named — a history that does not contain that head.
+    Silently dropping such rows let an unreadable contributor set read as an
+    independent one.
+
+    Why per commit: :func:`resolve_author_model` reads the trailers of the *latest*
+    commit, so a lane that wrote an earlier commit disappears once a later commit
+    declares a different model. Judges independence against this set instead.
+    """
+    if isinstance(commits, (str, bytes)) or not isinstance(commits, Sequence) or len(commits) == 0:
+        raise ValueError("empty or unreadable commit history")
+    if len(commits) >= PR_COMMITS_ENDPOINT_CAP:
+        raise ValueError("commit history reaches the endpoint cap and may be partial")
+    contributors: list[PullContributor] = []
+    seen: set[tuple[str, str]] = set()
+    shas: list[str] = []
+    for item in commits:
+        if not isinstance(item, Mapping):
+            raise ValueError("commit history holds a non-mapping row")
+        sha = item.get("sha")
+        if not isinstance(sha, str) or not sha.strip():
+            raise ValueError("commit row names no SHA")
+        shas.append(sha.strip())
+        author = item.get("author")
+        if author is not None and not isinstance(author, Mapping):
+            raise ValueError("commit row author is not a mapping")
+        login_value = author.get("login") if isinstance(author, Mapping) else None
+        if login_value is not None and not isinstance(login_value, str):
+            raise ValueError("commit row author login is not a string")
+        login = (login_value or "").strip()
+        commit = item.get("commit")
+        if not isinstance(commit, Mapping):
+            raise ValueError("commit row carries no commit object")
+        message = commit.get("message")
+        if not isinstance(message, str):
+            raise ValueError("commit row message is not a string")
+        parents = item.get("parents") or []
+        if not isinstance(parents, Sequence) or isinstance(parents, (str, bytes)):
+            raise ValueError("commit row parents is not a list")
+        model = author_model_from_commit_messages([message])
+        key = (normalize_model_token(login), normalize_model_token(model))
+        if key == ("", ""):
+            raise ValueError("commit row names neither an author login nor a model")
+        if key in seen:
+            continue
+        seen.add(key)
+        contributors.append(PullContributor(login=login, model=model))
+    if head_sha:
+        if not isinstance(head_sha, str) or not head_sha.strip():
+            raise ValueError("commit history check needs a head SHA")
+        if not any(head_sha_matches(sha, head_sha, known_shas=shas) for sha in shas):
+            raise ValueError("commit history does not name the head commit")
+    return contributors
+
+
+def _identity_families(login: str, model: str) -> frozenset[str]:
+    """Provider families this identity names, by App login or by declared model token."""
+    families = {reviewer_login_family(login), author_provider_family(model)}
+    return frozenset(family for family in families if family)
+
+
+def reviewer_matches_contributor(row: IndependentHeadReview, contributor: PullContributor) -> bool:
+    """Whether ``row``'s reviewer is ``contributor`` by login, model id or provider family.
+
+    Post: True for any shared axis; an identity naming no family matches only on
+    login or on an identical model token.
+    """
+    if contributor.login and normalize_model_token(row.reviewer_login) == normalize_model_token(contributor.login):
+        return True
+    if contributor.model and row.reviewer_model and not models_are_independent(contributor.model, row.reviewer_model):
+        return True
+    return bool(
+        _identity_families(row.reviewer_login, row.reviewer_model)
+        & _identity_families(contributor.login, contributor.model)
     )
 
 
@@ -566,10 +667,15 @@ def _parse_published_verdict(
     html_url = str(item.get("html_url") or "")
     source_id = str(item.get("id") or item.get("node_id") or "")
     parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url, reviewer_login=login)
+    commit_id = str(item.get("commit_id") or "").strip()
+    if parsed is not None and commit_id and not head_sha_matches(parsed.head_sha, commit_id):
+        return None
     if parsed is None and staff_result:
         parsed = parse_staff_result_comment(
             body, pr_number=pr_number, created_at=created_at, html_url=html_url, reviewer_login=login
         )
+    if parsed is not None and commit_id and not head_sha_matches(parsed.head_sha, commit_id):
+        return None
     if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
         return None
     snippet = _line_snippet(body, body.rfind(parsed.head_sha[:7]) if parsed.head_sha else 0)
@@ -589,23 +695,38 @@ def parse_issue_comments(
     return rows
 
 
-def verdict_is_independent(row: IndependentHeadReview, author_model: str) -> bool:
-    """Whether a verdict row stands independent of the PR's declared author lane.
+def verdict_is_independent(
+    row: IndependentHeadReview,
+    author_model: str,
+    *,
+    contributors: Sequence[PullContributor] = (),
+) -> bool:
+    """Whether a verdict row stands independent of every lane that wrote the PR.
 
-    The model string first (#4249). When the marker carries no parseable model token
-    (for example a spaced display name such as ``Gemini 4 Neon High``), the reviewer's
-    authenticated App login family decides, which is the same unforgeable axis the
-    merge shepherd gates on; a hub relay names no provider, so its unparseable-model
-    rows stay inert (AD#5933 replay, #4884).
+    Three axes decide, in order. A reviewer matching any commit's author login,
+    declared model or provider family is a contributor and never independent (#5336):
+    independence is a property of the whole branch, not of the latest commit trailer.
+    Then the model string (#4249): only a row carrying no parseable model token falls
+    back to the authenticated App login family, which is the same unforgeable axis the
+    merge shepherd gates on, so an identical model id is never laundered by a reviewer
+    App that authenticates for another provider. A hub relay names no provider, so its
+    unparseable-model rows stay inert (AD#5933 replay, #4884).
     """
-    if models_are_independent(author_model, row.reviewer_model):
-        return True
+    if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
+        return False
+    if normalize_model_token(row.reviewer_model):
+        return models_are_independent(author_model, row.reviewer_model)
     reviewer_family = reviewer_login_family(row.reviewer_login)
     author_family = author_provider_family(author_model)
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
-def non_author_pass_for_unknown_author(row: IndependentHeadReview, author_login: str) -> bool:
+def non_author_pass_for_unknown_author(
+    row: IndependentHeadReview,
+    author_login: str,
+    *,
+    contributors: Sequence[PullContributor] = (),
+) -> bool:
     """Whether ``row`` is a PASS provably filed by someone other than a modelless author (#4954).
 
     Pre: no author *model* resolved (no ``agent-model`` label, no ``Model:``/``Agent-Id:``
@@ -616,7 +737,10 @@ def non_author_pass_for_unknown_author(row: IndependentHeadReview, author_login:
     commenter cannot forge; the hub relay stays excluded because it republishes other
     reviewers' verdicts, which could be the author's own (#4746). An empty author login
     compares against nothing, so callers without one keep the fail-closed hold.
+    A commit contributor is never a non-author (#5336).
     """
+    if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
+        return False
     if row.verdict != ACCEPT_VERDICT:
         return False
     reviewer = normalize_model_token(row.reviewer_login)
@@ -859,6 +983,20 @@ def withdrawn_reviewer_models(
     return frozenset(retired - standing)
 
 
+def _objection_binds(row: IndependentHeadReview, author_model: str) -> bool:
+    """Whether an objection counts against a head written by ``author_model``.
+
+    Post: independent by model id, or by authenticated provider family. Deliberately
+    wider than :func:`verdict_is_independent`: the contributor rule (#5336) narrows who
+    may approve, and must never silence who may object.
+    """
+    if models_are_independent(author_model, row.reviewer_model):
+        return True
+    reviewer_family = reviewer_login_family(row.reviewer_login)
+    author_family = author_provider_family(author_model)
+    return bool(reviewer_family and author_family and reviewer_family != author_family)
+
+
 def unresolved_veto_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -882,7 +1020,7 @@ def unresolved_veto_at_head(
         if row.verdict in VETO_VERDICTS
         and not _veto_is_retired(row, withdrawals, approvals)
         and head_sha_matches(row.head_sha, head_sha)
-        and (not author_model or verdict_is_independent(row, author_model))
+        and (not author_model or _objection_binds(row, author_model))
     ]
     if not vetoes:
         return None
@@ -895,6 +1033,7 @@ def latest_independent_verdict_record_at_head(
     head_sha: str,
     author_model: str,
     author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
 ) -> tuple[IndependentHeadReview | None, str]:
     """The verdict row governing ``head_sha``, or ``None`` with the reason.
 
@@ -911,7 +1050,7 @@ def latest_independent_verdict_record_at_head(
             row
             for row in reviews
             if row.verdict == ACCEPT_VERDICT
-            and verdict_is_independent(row, author_model)
+            and verdict_is_independent(row, author_model, contributors=contributors)
             and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
             and head_sha_matches(row.head_sha, head_sha)
         ]
@@ -919,7 +1058,8 @@ def latest_independent_verdict_record_at_head(
         eligible = [
             row
             for row in reviews
-            if head_sha_matches(row.head_sha, head_sha) and non_author_pass_for_unknown_author(row, author_login)
+            if head_sha_matches(row.head_sha, head_sha)
+            and non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
         ]
     if not eligible:
         return None, "no_independent_verdict_at_head"
@@ -933,10 +1073,15 @@ def latest_independent_verdict_at_head(
     head_sha: str,
     author_model: str,
     author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
 ) -> tuple[str | None, str]:
     """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
     row, detail = latest_independent_verdict_record_at_head(
-        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
     )
     return (row.verdict if row is not None else None), detail
 
@@ -982,6 +1127,7 @@ def _pass_clears_review_abort_barrier(
     *,
     author_model: str,
     author_login: str,
+    contributors: Sequence[PullContributor] = (),
 ) -> bool:
     """Whether ``row`` is an independent re-review able to clear an abort barrier (#4992).
 
@@ -989,10 +1135,10 @@ def _pass_clears_review_abort_barrier(
     fleet App PASS other than the author's own binds (#4954).
     """
     if author_model:
-        return verdict_is_independent(row, author_model) and not reviewer_is_same_provider_lane(
-            row.reviewer_login, author_model
-        )
-    return non_author_pass_for_unknown_author(row, author_login)
+        return verdict_is_independent(
+            row, author_model, contributors=contributors
+        ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+    return non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
 
 
 def _format_review_abort_reason(head_sha: str, row: IndependentHeadReview) -> str:
@@ -1010,6 +1156,7 @@ def _review_abort_barrier_reason(
     head_sha: str,
     author_model: str,
     author_login: str,
+    contributors: Sequence[PullContributor] = (),
 ) -> str | None:
     """Hold reason for an abort at ``head_sha``, or ``None`` once re-reviewed.
 
@@ -1018,9 +1165,7 @@ def _review_abort_barrier_reason(
     failed re-review) never releases the head.
     """
     aborts = [
-        row
-        for row in reviews
-        if row.verdict == REVIEW_ABORTED_VERDICT and head_sha_matches(row.head_sha, head_sha)
+        row for row in reviews if row.verdict == REVIEW_ABORTED_VERDICT and head_sha_matches(row.head_sha, head_sha)
     ]
     if not aborts:
         return None
@@ -1034,7 +1179,10 @@ def _review_abort_barrier_reason(
         if row.verdict == ACCEPT_VERDICT
         and head_sha_matches(row.head_sha, head_sha)
         and _pass_clears_review_abort_barrier(
-            row, author_model=author_model, author_login=author_login
+            row,
+            author_model=author_model,
+            author_login=author_login,
+            contributors=contributors,
         )
         and (stamp := parse_utc_stamp(row.created_at)) is not None
         and stamp > abort_stamp
@@ -1053,6 +1201,7 @@ def independent_review_hold_reason(
     unreadable: bool = False,
     known_shas: Sequence[str] = (),
     author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
 ) -> list[str]:
     """Signal 5: independent exact-head verdicts at the current head gate arm and merge.
 
@@ -1062,6 +1211,8 @@ def independent_review_hold_reason(
     were a stale verdict retired by a push. With no declared author model the gate
     used to hold any head unreadably; now a PASS published by a fleet App login
     other than the author's own binds it, and only that fallback clears it (#4954).
+    ``contributors`` names every lane that wrote a commit on the branch, so a verdict
+    filed by any of them is never independent (#5336).
     """
     if unreadable:
         return ["independent exact-head review state is unreadable"]
@@ -1072,7 +1223,11 @@ def independent_review_hold_reason(
     unbound = _unbound_fix_needed_reasons(reviews, head_sha=head_sha, author_model=author_model, known_shas=known_shas)
     # An abort at this head outranks any earlier PASS (#4992): the head was never re-reviewed.
     barrier = _review_abort_barrier_reason(
-        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
     )
     if barrier:
         return [barrier] + unbound
@@ -1081,13 +1236,21 @@ def independent_review_hold_reason(
         if veto is not None:
             return [_format_veto_reason(head_sha, veto)]
         row, _detail = latest_independent_verdict_record_at_head(
-            reviews, head_sha=head_sha, author_model="", author_login=author_login
+            reviews,
+            head_sha=head_sha,
+            author_model="",
+            author_login=author_login,
+            contributors=contributors,
         )
         if row is not None:
             return unbound
         return unbound + ["independent exact-head verdict at current head cannot be verified (author model unknown)"]
     row, detail = latest_independent_verdict_record_at_head(
-        reviews, head_sha=head_sha, author_model=author_model, author_login=author_login
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
     )
     if row is not None and row.verdict in VETO_VERDICTS:
         return [_format_veto_reason(head_sha, row)] + unbound

@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,7 @@ log = logging.getLogger(__name__)
 
 ORG = "D-sorganization"
 MAX_FILE_PAGES = 30  # 3000 files; a larger diff is refused rather than partly checked
+MAX_COMMIT_PAGES = 3  # GitHub lists at most 250 PR commits; a list that long is refused as partial
 MAX_COMMENT_PAGES = 10  # 1000 comments; a PR with more has no trustworthy veto history
 MAX_REVIEW_PAGES = 10  # 1000 formal reviews; same refusal polarity as the comment history
 
@@ -60,6 +61,9 @@ ARM_MUTATION = """mutation($id: ID!, $oid: GitObjectID!) {
     pullRequest { headRefOid autoMergeRequest { enabledAt mergeMethod } }
   }
 }"""
+
+#: Model tokens the run ledger writes when it does not know who reviewed (#5336).
+UNNAMED_MODELS = frozenset({"", "unknown", "none", "null", "n/a"})
 
 GraphQL = Callable[[str, dict[str, Any]], Mapping[str, Any]]
 RestGet = Callable[[str], Any]
@@ -129,6 +133,89 @@ class GitHubArmer:
         if rows is None:
             return None
         return tuple(str(r["filename"]) for r in rows if r.get("filename"))
+
+    def _commits(self, repo: str, pr: int) -> list[Mapping[str, Any]] | None:
+        """Every commit row on the PR, or ``None`` when unreadable or truncated (#5336).
+
+        An empty first page or a non-mapping row is unreadable, never an empty
+        contributor set: dropping such rows armed over an unknown history (#5337).
+        """
+        rows_out: list[Mapping[str, Any]] = []
+        for page in range(1, MAX_COMMIT_PAGES + 1):
+            rows = self._rest_get(f"/repos/{self._owner}/{repo}/pulls/{pr}/commits?per_page=100&page={page}")
+            if not isinstance(rows, list) or not (rows or rows_out):
+                return None
+            if not all(isinstance(row, Mapping) for row in rows):
+                return None
+            rows_out += rows
+            if len(rows) < 100:
+                return rows_out
+        return None
+
+    def _contributor_refusal(self, repo: str, pr: int, head: str, review_passes: Sequence[HeadReviewPass]) -> str:
+        """Why the governing exact-head PASS came from a PR contributor, or ``""`` (#5336).
+
+        Pre: ``review_passes`` already satisfied :func:`pass_at_head` at ``head``.
+        The hub ledger records a PASS without re-reading who wrote the PR, and the
+        guard's ``author_model`` resolves one lane per PR, so an earlier lane
+        disappears once a later commit declares another model. Judging the governing
+        pass against every non-merge commit's own author and declared model closes
+        that route. The pass is judged by its App login, its model and its executing
+        provider. Post: an unreadable or truncated commit history, or a pass naming no
+        model, fleet reviewer App or known provider, is a refusal, never a silent pass.
+        """
+        from coordination.merge_shepherd_exact_head import governing_pass_at_head  # noqa: PLC0415
+
+        from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+            IndependentHeadReview,
+            author_provider_family,
+            contributors_from_commits,
+            normalize_model_token,
+            reviewer_login_family,
+            reviewer_matches_contributor,
+        )
+
+        row, _detail = governing_pass_at_head(review_passes, pr=pr, head_sha=head)
+        if row is None:
+            return ""
+        provider_known = bool(author_provider_family(row.reviewer_provider))
+        if (
+            normalize_model_token(row.reviewer_model) in UNNAMED_MODELS
+            and not reviewer_login_family(row.reviewer_login)
+            and not provider_known
+        ):
+            return f"exact-head PASS@{head[:8]}: the reviewer could not be identified; not armed (#5336)"
+        commits = self._commits(repo, pr)
+        if commits is None:
+            return "PR contributor history is unreadable; not armed (#5336)"
+        try:
+            contributors = contributors_from_commits(commits, head_sha=head)
+        except ValueError as exc:
+            return f"PR contributor history is unreadable ({exc}); not armed (#5336)"
+        from shared_scripts.approval_head_freshness import commit_facts, pre_head_approval_reason  # noqa: PLC0415
+
+        pre_head = pre_head_approval_reason(commit_facts(commits), head, row.recorded_at)
+        if pre_head:
+            return pre_head
+        reviewer = IndependentHeadReview(
+            verdict=row.verdict,
+            head_sha=row.head_sha,
+            reviewer_model=row.reviewer_model,
+            created_at=row.recorded_at,
+            reviewer_login=row.reviewer_login,
+        )
+        identities = [reviewer]
+        if provider_known:
+            # The shared row has no provider field, so the provider is judged as a second identity.
+            identities.append(replace(reviewer, reviewer_model=row.reviewer_provider))
+        for contributor in contributors:
+            if any(reviewer_matches_contributor(identity, contributor) for identity in identities):
+                lane = contributor.login or contributor.model
+                return (
+                    f"exact-head PASS@{head[:8]} came from a contributor lane ({lane}); "
+                    "a contributor's PASS is not independent (#5336)"
+                )
+        return ""
 
     def _removed_files(self, repo: str, pr: int) -> list[str] | None:
         rows = self._files(repo, pr)
@@ -254,6 +341,9 @@ class GitHubArmer:
         veto = self._standing_veto(repo, pr, head)
         if veto:
             return ArmOutcome(False, veto)
+        contributor_stop = self._contributor_refusal(repo, pr, head, review_passes)
+        if contributor_stop:
+            return ArmOutcome(False, contributor_stop)
         ejection_stop = self._queue_ejection_refusal(repo, pr, head, node)
         if ejection_stop:
             return ArmOutcome(False, ejection_stop)

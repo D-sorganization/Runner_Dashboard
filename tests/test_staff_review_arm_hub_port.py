@@ -131,6 +131,20 @@ class FakeGitHub:
 
     def rest_get(self, path: str) -> Any:
         self.calls.append(f"GET {path}")
+        if "/commits" in path:
+            sha = APPROVED if "/pulls/2/" in path else HEAD
+            return [
+                {
+                    "sha": sha,
+                    "author": {"login": "d-sorgdeepseekagent[bot]"},
+                    "commit": {
+                        "message": "feat: seeded\n\nModel: deepseek-v4.1-flash",
+                        "committer": {"date": "2020-01-01T00:00:00Z"},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [{"sha": "0" * 40}],
+                }
+            ]
         return []
 
 

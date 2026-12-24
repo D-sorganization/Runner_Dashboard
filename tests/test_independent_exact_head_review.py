@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
+from functools import partial
 from itertools import permutations
 
 import pytest
@@ -14,6 +16,7 @@ from shared_scripts.independent_exact_head_review import (
     RUNNER_DASHBOARD_BOT_LOGIN,
     IndependentHeadReview,
     author_model_from_login,
+    contributors_from_commits,
     head_sha_matches,
     independent_review_gate_active,
     independent_review_hold_reason,
@@ -24,6 +27,7 @@ from shared_scripts.independent_exact_head_review import (
     parse_issue_comments,
     resolve_author_model,
     unresolved_veto_at_head,
+    verdict_is_independent,
     withdrawn_reviewer_models,
 )
 
@@ -539,9 +543,7 @@ def test_a_strictly_later_independent_pass_clears_the_barrier(
     reviews = parse_issue_comments(
         [
             _abort_comment(_HEAD, created_at="2026-11-10T07:45:00Z"),
-            _independent_comment(
-                "PASS", _HEAD, created_at="2026-11-10T08:30:00Z", login=login, reviewer=reviewer
-            ),
+            _independent_comment("PASS", _HEAD, created_at="2026-11-10T08:30:00Z", login=login, reviewer=reviewer),
         ]
     )
     assert _barrier_hold(reviews, author_model=author_model, author_login=author_login) == []
@@ -709,3 +711,247 @@ def test_head_declaration_patterns_still_match_existing_phrasings(pattern, text)
     match = pattern.search(text.format(sha=_HEAD))
     assert match is not None
     assert match.group("sha").lower() == _HEAD
+
+
+# --------------------------------------------------------------------------
+# #5336: independence is judged against every contributor, not one author model
+# --------------------------------------------------------------------------
+
+_CLAUDE_BOT = "d-sorgclaudeagent[bot]"
+_CODEX_BOT = "d-sorgcodexagent[bot]"
+_GEMINI_BOT = "d-sorggeminiagent[bot]"
+
+
+def _contributor_pass(*, model: str, login: str) -> IndependentHeadReview:
+    return IndependentHeadReview(
+        verdict="PASS",
+        head_sha=_HEAD,
+        reviewer_model=model,
+        created_at="2026-11-10T08:00:00Z",
+        reviewer_login=login,
+    )
+
+
+def test_identical_bare_model_ids_are_never_independent() -> None:
+    """#5336: the App-login family fallback is for a *missing* model, not an identical one."""
+    row = _contributor_pass(model="gemini-4-neon-high", login=_CLAUDE_BOT)
+    assert verdict_is_independent(row, "gemini-4-neon-high") is False
+
+
+def test_contributors_from_commits_keeps_an_earlier_lane_and_skips_base_merges() -> None:
+    commits = [
+        {
+            "sha": "1" * 40,
+            "author": {"login": _CLAUDE_BOT},
+            "parents": [{"sha": "0" * 40}],
+            "commit": {"message": "feat: claude slice\n\nModel: claude-opus-5-5"},
+        },
+        {
+            "sha": "2" * 40,
+            "author": {"login": _CODEX_BOT},
+            "parents": [{"sha": "1" * 40}, {"sha": "0" * 40}],
+            "commit": {"message": "Merge branch 'main'\n\nAgent-Id: codex"},
+        },
+        {
+            "sha": _HEAD,
+            "author": {"login": _CODEX_BOT},
+            "parents": [{"sha": "2" * 40}],
+            "commit": {"message": "fix: codex follow-up\n\nAgent-Id: codex"},
+        },
+    ]
+    assert [(c.login, c.model) for c in contributors_from_commits(commits)] == [
+        (_CLAUDE_BOT, "claude-opus-5-5"),
+        (_CODEX_BOT, "codex"),
+    ]
+
+
+def test_an_earlier_contributors_pass_is_not_independent_whatever_the_latest_trailer_says() -> None:
+    contributors = contributors_from_commits(
+        [
+            {
+                "sha": "1" * 40,
+                "author": {"login": _CLAUDE_BOT},
+                "commit": {"message": "feat: claude slice\n\nModel: claude-opus-5-5"},
+            },
+            {
+                "sha": _HEAD,
+                "author": {"login": _CODEX_BOT},
+                "commit": {"message": "fix: codex follow-up\n\nAgent-Id: codex"},
+            },
+        ]
+    )
+    row = _contributor_pass(model="claude-opus-5-5", login=_CLAUDE_BOT)
+    assert verdict_is_independent(row, "codex", contributors=contributors) is False
+    reasons = independent_review_hold_reason([row], head_sha=_HEAD, author_model="codex", contributors=contributors)
+    assert reasons and "no independent exact-head verdict" in reasons[0]
+    verdict, _detail = latest_independent_verdict_at_head(
+        [row], head_sha=_HEAD, author_model="codex", contributors=contributors
+    )
+    assert verdict is None
+
+
+def test_a_contributor_is_matched_by_login_model_or_provider_family() -> None:
+    by_login = contributors_from_commits(
+        [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: no trailer"}}]
+    )
+    assert (
+        verdict_is_independent(
+            _contributor_pass(model="gpt-6.1-sol", login=_CLAUDE_BOT), "codex", contributors=by_login
+        )
+        is False
+    )
+    by_model = contributors_from_commits(
+        [{"sha": "1" * 40, "author": {"login": _CODEX_BOT}, "commit": {"message": "feat: x\n\nModel: gpt-6.1-sol"}}]
+    )
+    assert (
+        verdict_is_independent(
+            _contributor_pass(model="gpt-6.1-sol", login=_GEMINI_BOT), "claude", contributors=by_model
+        )
+        is False
+    )
+    by_family = contributors_from_commits(
+        [{"sha": "1" * 40, "author": {"login": _CODEX_BOT}, "commit": {"message": "feat: x\n\nAgent-Id: codex"}}]
+    )
+    assert (
+        verdict_is_independent(
+            _contributor_pass(model="gpt-6.1-sol", login=_GEMINI_BOT), "claude", contributors=by_family
+        )
+        is False
+    )
+
+
+def _claude_slice_contributors() -> list:
+    return contributors_from_commits(
+        [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: no trailer"}}]
+    )
+
+
+def test_a_contributors_objection_still_holds_over_an_outside_pass() -> None:
+    """#5336 narrows who may approve; it must never narrow who may object."""
+    veto = IndependentHeadReview(
+        verdict="FIX-NEEDED",
+        head_sha=_HEAD,
+        reviewer_model="claude-opus-5-5",
+        created_at="2026-11-10T07:00:00Z",
+        reviewer_login=_CLAUDE_BOT,
+    )
+    identical_id = replace(veto, reviewer_model="codex")
+    assert unresolved_veto_at_head([identical_id], head_sha=_HEAD, author_model="codex") == identical_id
+    rows = [veto, _contributor_pass(model="gemini-4-neon-high", login=_GEMINI_BOT)]
+    verdict, _detail = latest_independent_verdict_at_head(
+        rows, head_sha=_HEAD, author_model="codex", contributors=_claude_slice_contributors()
+    )
+    assert verdict == "FIX-NEEDED"
+
+
+def test_a_contributors_pass_holds_when_no_author_model_resolves() -> None:
+    """#5336: the unknown-author fallback (#4954) must also refuse a contributor."""
+    contributors = _claude_slice_contributors()
+    own = _contributor_pass(model="claude-opus-5-5", login=_CLAUDE_BOT)
+    outside = _contributor_pass(model="gemini-4-neon-high", login=_GEMINI_BOT)
+    hold = partial(
+        independent_review_hold_reason,
+        head_sha=_HEAD,
+        author_model="",
+        author_login="a-human",
+        contributors=contributors,
+    )
+    assert hold([own])
+    assert hold([outside]) == []
+
+
+# --- #5337 post-review: malformed/unidentifiable commit history fails closed ---
+
+
+def _valid_row(
+    sha: str = "1" * 40, login: str = _CLAUDE_BOT, message: str = "feat: x\n\nModel: claude-opus-5-5"
+) -> dict:
+    return {
+        "sha": sha,
+        "author": {"login": login},
+        "parents": [{"sha": "0" * 40}],
+        "commit": {"message": message, "committer": {"date": "2020-01-01T00:00:00Z"}, "tree": {"sha": "e" * 40}},
+    }
+
+
+@pytest.mark.parametrize(
+    "commits",
+    [
+        [],
+        ["bad-row"],
+        [{"foo": "bar"}],
+        [{"sha": "1" * 40, "author": "not-a-dict", "commit": "not-a-dict"}],
+        [{"sha": "1" * 40, "author": None, "commit": {"message": "fix: unattributed"}, "parents": [{"sha": "0" * 40}]}],
+        [{"sha": "", "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: x"}}],
+        [{"sha": "1" * 40, "author": {"login": 42}, "commit": {"message": "feat: x"}}],
+        [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": None}}],
+    ],
+)
+def test_contributors_from_commits_rejects_malformed_history(commits: object) -> None:
+    with pytest.raises(ValueError):
+        contributors_from_commits(commits)  # type: ignore[arg-type]
+
+
+def test_contributors_from_commits_requires_the_named_head() -> None:
+    with pytest.raises(ValueError, match="head"):
+        contributors_from_commits([_valid_row()], head_sha="a" * 40)
+    assert contributors_from_commits([_valid_row(sha="a" * 40)], head_sha="a" * 40)
+
+
+def test_a_conflict_resolution_merge_is_a_contributor() -> None:
+    merge = {
+        "sha": "2" * 40,
+        "author": {"login": _CLAUDE_BOT},
+        "parents": [{"sha": "1" * 40}, {"sha": "9" * 40}],
+        "commit": {"message": "Merge branch 'main' into feature"},
+    }
+    conflict = {
+        **merge,
+        "sha": "3" * 40,
+        "commit": {
+            "message": "Merge branch 'main' into feature\n\nConflicts:\n\tbackend/x.py\n\nModel: claude-opus-5-6"
+        },
+    }
+    rows = contributors_from_commits([_valid_row(), conflict])
+    assert "claude-opus-5-6" in [c.model for c in rows]
+
+
+def test_a_hand_resolved_merge_with_an_ordinary_message_keeps_its_author() -> None:
+    """#5337: without a merge-tree proof a multi-parent commit is never a pure base merge."""
+    merge = {
+        "sha": "2" * 40,
+        "author": {"login": _GEMINI_BOT},
+        "parents": [{"sha": "1" * 40}, {"sha": "9" * 40}],
+        "commit": {"message": "Merge branch 'main' into feature"},
+    }
+    rows = contributors_from_commits([_valid_row(), merge])
+    assert (_GEMINI_BOT, "") in [(c.login, c.model) for c in rows]
+
+
+def test_github_review_marker_on_a_different_commit_yields_no_row() -> None:
+    from shared_scripts.independent_exact_head_review import parse_github_reviews
+
+    reviews = [
+        {
+            "state": "APPROVED",
+            "commit_id": "9" * 40,
+            "submitted_at": "2026-11-10T08:00:00Z",
+            "user": {"login": _CLAUDE_BOT},
+            "body": (f"Independent Exact-Head Acceptance Review (`seat` / `claude-opus-5-6`)\nPASS @{_HEAD}"),
+        }
+    ]
+    assert parse_github_reviews(reviews) == []
+
+
+@pytest.mark.parametrize(("count", "readable"), [(249, True), (250, False)])
+def test_commit_history_at_the_endpoint_cap_is_refused(count: int, readable: bool) -> None:
+    """GitHub lists at most 250 PR commits, so a list that long may be partial (#5336)."""
+    rows = [
+        {"sha": f"{i:040x}", "author": {"login": "d-sorgcodexagent[bot]"}, "commit": {"message": "fix"}, "parents": []}
+        for i in range(count)
+    ]
+    if readable:
+        assert contributors_from_commits(rows)
+    else:
+        with pytest.raises(ValueError, match="endpoint cap"):
+            contributors_from_commits(rows)

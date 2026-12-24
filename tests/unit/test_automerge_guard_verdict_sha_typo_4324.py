@@ -56,7 +56,23 @@ def _patch_reads(monkeypatch, comments: list[dict]) -> None:
     monkeypatch.setattr(ag, "_closing_board_reasons", lambda *a, **k: [])
     monkeypatch.setattr(ag, "_issue_comments", lambda *a, **k: comments)
     monkeypatch.setattr(ag, "_pr_reviews", lambda *a, **k: [])
-    monkeypatch.setattr(ag, "_commit_messages", lambda *a, **k: [])
+    monkeypatch.setattr(
+        ag,
+        "_commit_rows",
+        lambda *a, **k: [
+            {
+                "sha": sha,
+                "author": {"login": "d-sorgcodexagent[bot]"},
+                "commit": {
+                    "message": f"feat: {sha[:4]}\n\nModel: {_AUTHOR_MODEL}",
+                    "committer": {"date": "2020-01-01T00:00:00Z"},
+                    "tree": {"sha": "e" * 40},
+                },
+                "parents": [],
+            }
+            for sha in (_CHAIN_1, _CHAIN_2, _SHA)
+        ],
+    )
     monkeypatch.setattr(ag, "_commit_shas", lambda *a, **k: [_CHAIN_1, _CHAIN_2])
 
 

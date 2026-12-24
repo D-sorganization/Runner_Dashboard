@@ -151,7 +151,22 @@ class MergeQueueGh:
         if "/pulls/" in joined and "/files" in joined:
             return _completed(stdout="\n".join(self.removed_files))
         if "/pulls/" in joined and "/commits" in joined:
-            return _completed(stdout=json.dumps([{"commit": {"message": "feat: x"}}]))
+            return _completed(
+                stdout=json.dumps(
+                    [
+                        {
+                            "sha": HEAD,
+                            "author": {"login": "d-sorgclaudeagent[bot]"},
+                            "commit": {
+                                "message": "feat: x",
+                                "committer": {"date": "2020-01-01T00:00:00Z"},
+                                "tree": {"sha": "e" * 40},
+                            },
+                            "parents": [],
+                        }
+                    ]
+                )
+            )
         if "/pulls/" in joined and "/reviews" in joined:
             return _completed(stdout=json.dumps(self.reviews))
         if "--jq" in argv and ".auto_merge != null" in joined:

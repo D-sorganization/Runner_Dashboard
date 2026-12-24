@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -136,7 +136,22 @@ def test_evaluate_hold_approval_link_populated_on_pass(monkeypatch) -> None:
     comment = _make_comment(verdict="PASS", sha=_SHA[:12], url=_COMMENT_URL)
     monkeypatch.setattr(ag, "_issue_comments", lambda *a, **k: [comment])
     monkeypatch.setattr(ag, "_pr_reviews", lambda *a, **k: [])
-    monkeypatch.setattr(ag, "_commit_messages", lambda *a, **k: [])
+    monkeypatch.setattr(
+        ag,
+        "_commit_rows",
+        lambda *a, **k: [
+            {
+                "sha": _SHA,
+                "author": {"login": "d-sorgclaudeagent[bot]"},
+                "commit": {
+                    "message": "feat: x\n\nModel: claude-sonnet-4-6",
+                    "committer": {"date": "2020-01-01T00:00:00Z"},
+                    "tree": {"sha": "e" * 40},
+                },
+                "parents": [],
+            }
+        ],
+    )
 
     verdict = ag.evaluate_hold("D-sorg/RD", 9, runner=MagicMock(return_value=MagicMock(returncode=0)))
     assert not verdict.held
@@ -163,14 +178,15 @@ def test_arm_auto_merge_logs_approval_link(monkeypatch, caplog) -> None:
     comment = _make_comment(verdict="PASS", sha=_SHA[:12], url=_COMMENT_URL)
     monkeypatch.setattr(ag, "_issue_comments", lambda *a, **k: [comment])
     monkeypatch.setattr(ag, "_pr_reviews", lambda *a, **k: [])
-    monkeypatch.setattr(ag, "_commit_messages", lambda *a, **k: [])
     monkeypatch.setattr(
         ag,
         "_commit_rows",
         lambda *a, **k: [
             {
                 "sha": _SHA,
+                "author": {"login": "d-sorgclaudeagent[bot]"},
                 "commit": {
+                    "message": "feat: x\n\nModel: claude-sonnet-4-6",
                     "committer": {"date": "2020-01-01T00:00:00Z"},
                     "tree": {"sha": "e" * 40},
                 },

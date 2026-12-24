@@ -114,7 +114,22 @@ class FakeQueueGh:
         if "/issues/" in joined and "/comments" in joined:
             return _completed(json.dumps(self.comments))
         if "/pulls/" in joined and "/commits" in joined:
-            return _completed(json.dumps([{"sha": self.head_sha, "commit": {"message": "feat: x"}}]))
+            return _completed(
+                json.dumps(
+                    [
+                        {
+                            "sha": self.head_sha,
+                            "author": {"login": "d-sorgclaudeagent[bot]"},
+                            "commit": {
+                                "message": "feat: x",
+                                "committer": {"date": "2020-01-01T00:00:00Z"},
+                                "tree": {"sha": "e" * 40},
+                            },
+                            "parents": [],
+                        }
+                    ]
+                )
+            )
         if "/pulls/" in joined and "/reviews" in joined:
             return _completed("[]")
         if "/pulls/" in joined and ".mergeable_state, .head.sha" in joined:

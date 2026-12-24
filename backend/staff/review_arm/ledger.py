@@ -141,7 +141,17 @@ class Ledger:
         if data.get("effective") != "approve":
             return ()
         model = str(data.get("model") or "")
-        return (HeadReviewPass(pr=pr, head_sha=head, verdict="approve", recorded_at=row[1], reviewer_model=model),)
+        provider = str(data.get("provider") or "")
+        return (
+            HeadReviewPass(
+                pr=pr,
+                head_sha=head,
+                verdict="approve",
+                recorded_at=row[1],
+                reviewer_model=model,
+                reviewer_provider=provider,
+            ),
+        )
 
     def approved_providers(self, repo: str, pr: int, head: str) -> tuple[str, ...]:
         """Distinct providers with a standing approve at exactly ``head``.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,8 @@ class FakeGitHub:
         arm_error: bool = False,
         ejections: tuple[dict[str, Any], ...] = (),
         head_committed_at: str = "2026-11-14T21:35:50Z",
+        commits: tuple[dict[str, Any], ...] | None = None,
+        commits_unreadable: bool = False,
     ) -> None:
         self.pr = {
             "id": "PR_node",
@@ -49,6 +52,23 @@ class FakeGitHub:
             "timelineItems": {"nodes": [dict(event) for event in ejections]},
         }
         self.removed = removed
+        self.commits = (
+            commits
+            if commits is not None
+            else (
+                {
+                    "sha": head,
+                    "author": {"login": "d-sorgdeepseekagent[bot]"},
+                    "commit": {
+                        "message": "feat: seeded\n\nModel: deepseek-v4.1-flash",
+                        "committer": {"date": head_committed_at},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [{"sha": "0" * 40}],
+                },
+            )
+        )
+        self.commits_unreadable = commits_unreadable
         self.arm_result_head = arm_result_head
         self.arm_error = arm_error
         self.graphql_calls: list[tuple[str, dict[str, Any]]] = []
@@ -71,6 +91,12 @@ class FakeGitHub:
 
     def rest_get(self, path: str) -> Any:
         self.rest_calls.append(path)
+        if "/commits" in path:
+            if self.commits_unreadable:
+                return {"message": "Not Found"}
+            number = int(path.rsplit("page=", 1)[1])
+            rows = self.commits[(number - 1) * 100 : number * 100]
+            return [dict(row) if isinstance(row, dict) else row for row in rows]
         page = int(path.rsplit("page=", 1)[1])
         files = [{"filename": f, "status": "removed"} for f in self.removed]
         files.append({"filename": "a.py", "status": "modified"})
@@ -259,6 +285,250 @@ def test_arm_succeeds_with_exact_head_review_pass() -> None:
     gh = FakeGitHub()
     out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_review_pass(HEAD),))
     assert out.armed is True
+    assert len(gh.mutations) == 1
+
+
+# --- #5336: the hub arm route judges independence against every PR contributor ---
+
+CLAUDE_LANE_BOT = "d-sorgclaudeagent[bot]"
+CODEX_LANE_BOT = "d-sorgcodexagent[bot]"
+
+
+def _commit_row(login: str, message: str) -> dict[str, Any]:
+    return {
+        "sha": HEAD,
+        "author": {"login": login},
+        "commit": {
+            "message": message,
+            "committer": {"date": "2026-11-14T21:35:50Z"},
+            "tree": {"sha": "e" * 40},
+        },
+        "parents": [{"sha": "p" * 40}],
+    }
+
+
+def _approve_by(model: str) -> HeadReviewPass:
+    return HeadReviewPass(
+        pr=7,
+        head_sha=HEAD,
+        verdict="approve",
+        recorded_at=datetime.now(tz=UTC).isoformat(),
+        reviewer_model=model,
+    )
+
+
+def test_an_earlier_contributors_pass_cannot_arm_through_the_hub_route() -> None:
+    """#5336: a later commit's trailer cannot launder an earlier contributor's PASS on this route."""
+    gh = FakeGitHub(
+        commits=(
+            _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5"),
+            _commit_row(CODEX_LANE_BOT, "fix: codex follow-up\n\nAgent-Id: codex"),
+        )
+    )
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("claude-opus-5-5"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_hand_resolved_merge_with_an_ordinary_message_cannot_arm() -> None:
+    """#5337: a conflict-resolved merge lacking 'Conflicts:' and a trailer is not a pure merge."""
+    earlier = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    earlier["sha"] = "d" * 40
+    merge = {
+        "sha": HEAD,
+        "author": {"login": CLAUDE_LANE_BOT},
+        "commit": {
+            "message": "Merge branch 'main' into feature",
+            "committer": {"date": "2026-11-14T21:35:50Z"},
+            "tree": {"sha": "e" * 40},
+        },
+        "parents": [{"sha": "d" * 40}, {"sha": "c" * 40}],
+    }
+    gh = FakeGitHub(commits=(earlier, merge))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("claude-opus-5-5"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_non_contributors_pass_still_arms_through_the_hub_route() -> None:
+    """The contributor set must not over-hold a genuine independent reviewer."""
+    gh = FakeGitHub(commits=(_commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex"),))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is True
+    assert len(gh.mutations) == 1
+
+
+def test_unreadable_commit_history_refuses_the_hub_arm() -> None:
+    gh = FakeGitHub(commits_unreadable=True)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_commit_history_at_the_endpoint_cap_refuses_the_hub_arm() -> None:
+    """GitHub lists at most 250 PR commits; a list that long may be partial and never arms."""
+    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(250))
+    gh = FakeGitHub(commits=rows)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "unreadable" in out.detail
+
+
+@pytest.mark.parametrize("count", [100, 101, 249])
+def test_a_multi_page_commit_history_is_read_whole_and_arms(count: int) -> None:
+    rows = tuple(_commit_row(CODEX_LANE_BOT, f"fix: {i}\n\nAgent-Id: codex") for i in range(count))
+    gh = FakeGitHub(commits=rows)
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is True, out.detail
+
+
+GEMINI_LANE_BOT = "d-sorggeminiagent[bot]"
+HUB_RELAY_BOT = "d-sorg-runner-dashboard[bot]"
+
+
+def _arm_claude_then_codex_branch(review: HeadReviewPass) -> tuple[Any, FakeGitHub]:
+    """Arm a branch whose first commit is Claude's and whose latest commit is Codex's."""
+    gh = FakeGitHub(
+        commits=(
+            _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5"),
+            _commit_row(CODEX_LANE_BOT, "fix: codex follow-up\n\nAgent-Id: codex"),
+        )
+    )
+    return _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(review,)), gh
+
+
+@pytest.mark.parametrize("model", ["", "deepseek-v4.1-flash"])
+def test_a_contributors_login_cannot_arm_whatever_model_the_pass_names(model: str) -> None:
+    """#5336: the App login is authenticated; an empty or foreign model id must not hide it."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=CLAUDE_LANE_BOT))
+    assert out.armed is False
+    assert CLAUDE_LANE_BOT in out.detail
+    assert "contributor lane" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_contributors_provider_cannot_arm_behind_a_foreign_model() -> None:
+    """#5336: the run store's executing provider is provenance too, so it is judged as well."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by("deepseek-v4.1-flash"), reviewer_provider="claude"))
+    assert out.armed is False
+    assert "contributor lane" in out.detail
+    assert gh.mutations == []
+
+
+@pytest.mark.parametrize(
+    ("model", "login"),
+    [("", ""), ("unknown", ""), (" Unknown ", ""), ("unknown", HUB_RELAY_BOT)],
+)
+def test_a_pass_from_an_unidentifiable_reviewer_is_refused(model: str, login: str) -> None:
+    """#5336: independence cannot be shown for a reviewer nobody can name, so the arm fails closed."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=login))
+    assert out.armed is False
+    assert "reviewer could not be identified" in out.detail
+    assert gh.mutations == []
+
+
+@pytest.mark.parametrize(
+    "commits",
+    [
+        (),
+        ("bad-row",),
+        ({"sha": "1" * 40, "author": "not-a-dict", "commit": "not-a-dict"},),
+        ({"foo": "bar"},),
+    ],
+)
+def test_malformed_or_empty_commit_history_refuses_the_hub_arm(commits: tuple) -> None:
+    gh = FakeGitHub(commits=commits)  # type: ignore[arg-type]
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_commit_history_without_the_head_refuses_the_hub_arm() -> None:
+    row = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    row["sha"] = "c" * 40
+    gh = FakeGitHub(commits=(row,))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(_approve_by("gemini-4-neon-high"),))
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_pass_predating_the_head_commit_refuses_the_hub_arm() -> None:
+    from datetime import timedelta
+
+    now = datetime.now(tz=UTC)
+    head_at = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    row = _commit_row(CODEX_LANE_BOT, "feat: codex\n\nAgent-Id: codex")
+    row["sha"] = HEAD
+    row["commit"]["committer"]["date"] = head_at
+    gh = FakeGitHub(commits=(row,), head_committed_at=head_at)
+    stale = replace(
+        _approve_by("gemini-4-neon-high"),
+        recorded_at=(now - timedelta(hours=2)).isoformat(),
+    )
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=(stale,))
+    assert out.armed is False
+    assert "predates" in out.detail
+    assert gh.mutations == []
+
+
+def test_a_real_ledger_pass_keeps_its_provider_and_cannot_arm_as_a_contributor(tmp_path: Path) -> None:
+    from staff.review_arm.ledger import Ledger, Verdict
+
+    ledger = Ledger(tmp_path / "ledger.db")
+    ledger.ingest(
+        Verdict(
+            repo="Tools",
+            pr=7,
+            head_sha=HEAD,
+            verdict="approve",
+            provider="claude",
+            identity="run-1",
+            model="deepseek-v4.1-flash",
+            summary="LGTM",
+        )
+    )
+    passes = ledger.review_passes("Tools", 7, HEAD)
+    assert passes and passes[0].reviewer_provider == "claude"
+    row = _commit_row(CLAUDE_LANE_BOT, "feat: claude slice\n\nModel: claude-opus-5-5")
+    row["sha"] = HEAD
+    codex_row = _commit_row(CODEX_LANE_BOT, "fix: codex\n\nAgent-Id: codex")
+    codex_row["sha"] = "d" * 40
+    gh = FakeGitHub(commits=(row, codex_row))
+    out = _armer(gh).arm("Tools", 7, HEAD, holds=frozenset(), review_passes=passes)
+    assert out.armed is False
+    assert "contributor" in out.detail
+    assert gh.mutations == []
+
+
+def test_github_review_passes_carry_the_reviewer_login() -> None:
+    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
+
+    passes = collect_review_passes_from_github_reviews(
+        [
+            {
+                "state": "APPROVED",
+                "commit": {"oid": HEAD},
+                "author": {"login": CLAUDE_LANE_BOT},
+                "submittedAt": "2026-11-15T00:00:00Z",
+                "body": (f"Independent Exact-Head Acceptance Review (`seat` / `claude-opus-5-6`)\nPASS @{HEAD}"),
+            }
+        ],
+        pr=7,
+        author_login=CODEX_LANE_BOT,
+    )
+    assert passes and passes[0].reviewer_login == CLAUDE_LANE_BOT
+
+
+@pytest.mark.parametrize("model", ["gemini-helium", ""])
+def test_an_unrelated_reviewer_login_still_arms(model: str) -> None:
+    """Control: an identified non-contributor arms, by model or by its App login alone."""
+    out, gh = _arm_claude_then_codex_branch(replace(_approve_by(model), reviewer_login=GEMINI_LANE_BOT))
+    assert (out.armed, out.detail) == (True, "armed")
     assert len(gh.mutations) == 1
 
 

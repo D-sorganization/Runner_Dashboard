@@ -59,6 +59,22 @@ class ReplayGitHub:
         return {"repository": {"pullRequest": node}}
 
     def rest_get(self, path: str) -> Any:
+        if "/commits" in path:
+            # The fixture records box arm decisions, not branch authors; a head commit by a
+            # lane outside the replayed reviewer's claude family keeps the #5336 contributor
+            # gate satisfied so the replay still compares arm decisions only.
+            return [
+                {
+                    "sha": self.event["head"],
+                    "author": {"login": "d-sorggeminiagent[bot]"},
+                    "commit": {
+                        "message": "feat: replayed PR\n\nModel: gemini-helium",
+                        "committer": {"date": "2026-11-15T00:00:00Z"},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [{"sha": "0" * 40}],
+                }
+            ]
         if "page=1" in path and self.event["box_guard"] == "refused_deletions":
             return [{"filename": "changes/deleted-fragment.md", "status": "removed"}]
         return []
