@@ -142,10 +142,10 @@ class StaleLeaseTokenError(RuntimeError):
         }
 
 
-def _require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int) -> None:
-    row = claim_state_mod.get_store().read(repo, issue)
+def _require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue") -> None:
+    row = claim_state_mod.get_store().read(repo, issue, kind=kind)
     if row is None or (row.agent, row.session, row.token) != (agent, session, token):
-        raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{issue}")
+        raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{kind}#{issue}")
 
 
 def reset_locks() -> None:
@@ -156,9 +156,9 @@ def reset_locks() -> None:
 
 
 @contextmanager
-def hold_issue(repo: str, issue: int) -> Iterator[None]:
-    """Serialize job-board and claim writes for one ``repo#issue`` (same lock as :func:`claim`)."""
-    lock = _issue_lock(repo, issue)
+def hold_issue(repo: str, issue: int, kind: str = "issue") -> Iterator[None]:
+    """Serialize job-board and claim writes for one ``repo#kind#issue`` (same lock as :func:`claim`)."""
+    lock = _issue_lock(repo, issue, kind)
     lock.acquire()
     try:
         yield
@@ -166,8 +166,8 @@ def hold_issue(repo: str, issue: int) -> Iterator[None]:
         lock.release()
 
 
-def _issue_lock(repo: str, issue: int) -> threading.RLock:
-    key = f"{repo.casefold()}#{issue}"
+def _issue_lock(repo: str, issue: int, kind: str = "issue") -> threading.RLock:
+    key = f"{repo.casefold()}#{kind}#{issue}"
     with _locks_guard:
         return _issue_locks.setdefault(key, threading.RLock())
 
@@ -456,16 +456,21 @@ def claim(
     holder_principal: str | None = None,
     fencing_token: str | None = None,
     paths: Sequence[str] = (),
+    kind: str = "issue",
 ) -> dict[str, Any]:
-    """Check, then lease, serialized per ``repo#issue`` in this process.
+    """Check, then lease, serialized per ``repo#kind#issue`` in this process.
 
-    ``paths`` (optional) are the files/dirs the claimant intends to touch; an aging PR
-    blocks only when it is in ``repo`` and, if ``paths`` are given, overlaps them (#3892).
+    ``kind`` (``issue`` or ``pr``) selects the lease key space (#5301): an issue
+    lease and a PR lease on the same number are independent holdings and fence
+    independently. ``paths`` (optional) are the files/dirs the claimant intends to
+    touch; an aging PR blocks only when it is in ``repo`` and, if ``paths`` are
+    given, overlaps them (#3892).
 
     Raises ``ClaimHeldError`` (held by anyone but this agent+session), ``AgingPrBlockedError``,
-    or ``RMScriptError``.
+    or ``RMScriptError``. A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
-    with _issue_lock(repo, issue):
+    kind = claim_state_mod.normalize_kind(kind)
+    with _issue_lock(repo, issue, kind):
         status = check(repo, issue)
         if not status["available"]:
             raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
@@ -490,7 +495,7 @@ def claim(
             aging_block = claim_blocked_by_aging_prs(agent, claim_repo=repo, claim_paths=paths, fetch=evidence_fetch)
             if aging_block is not None:
                 raise AgingPrBlockedError(aging_block)
-        cas = claim_state_mod.acquire_compare_and_set(repo, issue, agent=agent, session=session)
+        cas = claim_state_mod.acquire_compare_and_set(repo, issue, agent=agent, session=session, kind=kind)
         if not cas.acquired:
             held_status = claim_state_mod.holder_status_from_row(repo, issue, cas)
             record_job_claim_activity(
@@ -526,6 +531,7 @@ def claim(
         "previous": status,
         "lease": posted["result"],
         "lease_token": cas.token,
+        "kind": kind,
         "warnings": posted["warnings"],
     }
 
@@ -540,14 +546,18 @@ def release(
     holder_principal: str | None = None,
     fencing_token: str | None = None,
     lease_token: int | None = None,
+    kind: str = "issue",
 ) -> dict[str, Any]:
-    """Release the GitHub mirror, then the SQLite row.
+    """Release the GitHub mirror, then the SQLite row in the ``kind`` key space (#5301).
 
-    With ``lease_token`` (returned by :func:`claim`), a token that is not current raises
-    ``StaleLeaseTokenError`` before any GitHub write. Without it, agent+session alone decide.
+    With ``lease_token`` (returned by :func:`claim`), a token that is not current in that
+    key space raises ``StaleLeaseTokenError`` before any GitHub write. Without it,
+    agent+session alone decide. A ``kind`` outside ``{issue, pr}`` raises ``ValueError``
+    before any I/O.
     """
+    kind = claim_state_mod.normalize_kind(kind)
     if lease_token is not None:  # refuse early: classifying the outcome below reads GitHub
-        _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token)
+        _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
     outcome_reason = classify_release_reason(repo, issue, agent_reason=reason)
     args = (
         "--repo",
@@ -561,15 +571,15 @@ def release(
         "--reason",
         outcome_reason,
     )
-    with _issue_lock(repo, issue):
+    with _issue_lock(repo, issue, kind):
         if lease_token is not None:
-            _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token)
+            _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
-        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, token=lease_token)
+        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
-        kind: str = "expiry" if "expired" in reason.lower() else "release"
+        activity_kind: str = "expiry" if "expired" in reason.lower() else "release"
         record_job_claim_activity(
-            kind=kind,  # type: ignore[arg-type]
+            kind=activity_kind,  # type: ignore[arg-type]
             repo=repo,
             issue=issue,
             agent=agent,
@@ -579,4 +589,4 @@ def release(
             fencing_token=fencing_token,
             extra={"reason": outcome_reason},
         )
-    return {"released": True, "result": done["result"], "warnings": done["warnings"]}
+    return {"released": True, "kind": kind, "result": done["result"], "warnings": done["warnings"]}

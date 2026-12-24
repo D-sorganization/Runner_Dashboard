@@ -138,9 +138,11 @@ class AckBody(_SessionRepo):
 
 
 class ClaimBody(_SessionRepo):
-    """Lease ``repo#issue`` for ``agent``; 409 when another agent holds it."""
+    """Lease ``repo#kind#issue`` for ``agent``; 409 when another agent holds it."""
 
     issue: int = Field(gt=0)
+    # Lease key space (#5301): an issue claim and a PR claim on one number are independent.
+    kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     intent: str = Field(default="implement", min_length=1, max_length=200)
     # Files/dirs the claimant will touch; scopes the aging-PR check to overlapping PRs (#3892).
@@ -160,9 +162,10 @@ class ClaimBody(_SessionRepo):
 
 
 class ClaimReleaseBody(_SessionRepo):
-    """Release this agent's lease on ``repo#issue``."""
+    """Release this agent's lease on ``repo#kind#issue``."""
 
     issue: int = Field(gt=0)
+    kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     # From the claim response; when sent, a stale token is a 409 (#5301).
     lease_token: int | None = Field(default=None, gt=0)
