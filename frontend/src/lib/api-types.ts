@@ -4426,6 +4426,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/remediation/ci-fix/shadow-buckets": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Ci Fix Shadow Buckets Endpoint
+         * @description Shadow-bucket sample evidence for the #5305 canary gate. Read-only: no dispatch reads it.
+         */
+        get: operations["ci_fix_shadow_buckets_endpoint_api_remediation_ci_fix_shadow_buckets_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/remediation/ci-fix/sweep": {
         parameters: {
             query?: never;
@@ -22037,6 +22057,28 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    ci_fix_shadow_buckets_endpoint_api_remediation_ci_fix_shadow_buckets_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
                 };
             };
         };
