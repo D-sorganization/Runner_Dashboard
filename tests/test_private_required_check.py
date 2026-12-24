@@ -164,3 +164,30 @@ def test_flag_off_behaviour_unchanged_and_publish_guard(tmp_path: Path) -> None:
 
     paths = ["backend/ci/private_required_check.py", "tests/test_private_required_check.py"]
     assert pg.check(_ROOT, paths, pg.load_rules()) == []
+
+
+@pytest.mark.parametrize("sha", [MQ_SHA + "\n", "abc1234\n", MQ_SHA.upper()])
+def test_manual_fallback_and_check_refuse_a_non_canonical_sha(tmp_path: Path, sha: str) -> None:
+    """#5303: both SHA gates are whole-value; a trailing newline must not slip past ``$``."""
+    with pytest.raises(ClassificationError, match="invalid repo or sha"):
+        prc.ManualFallbackApproval(
+            requester="alice",
+            approver="bob",
+            repo="example-corp/widgets-private",
+            sha=sha,
+            target_kind="merge_queue",
+            expires_at="2026-10-29T00:00:00Z",
+            policy_version="v1",
+        )
+    wiring = prc.PrivateRequiredCheckWiring(overlay_policy=_write_overlay_policy(tmp_path), private_mode=PM_ON)
+    with pytest.raises(ClassificationError, match="invalid repo, sha"):
+        wiring.evaluate_check(
+            run_id="run009",
+            repo="example-corp/widgets-private",
+            sha=sha,
+            target_kind="pr_head",
+            pool_healthy=True,
+            workflows=[],
+            enabled=True,
+            now="2026-10-28T22:00:00Z",
+        )
