@@ -14,9 +14,11 @@ and CSRF check for that reason. Every other route requires ``remediation.dispatc
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -42,6 +44,7 @@ from ci_fix_service import (
     handle_ci_fix_event,
     run_ci_fix_sweep,
 )
+from ci_fix_shadow_buckets import shadow_summary
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from identity import Principal, require_scope
 from pydantic import BaseModel, ConfigDict, Field
@@ -194,6 +197,18 @@ async def list_ci_fix_locks_endpoint(
 ) -> dict[str, Any]:
     """List all active CI-fix PR concurrency locks."""
     return {"locks": GLOBAL_CI_FIX_LOCK_MGR.list_locks()}
+
+
+@router.get("/api/remediation/ci-fix/shadow-buckets")
+async def ci_fix_shadow_buckets_endpoint(
+    principal: Principal = Depends(require_scope("remediation.dispatch")),  # noqa: B008
+) -> dict[str, Any]:
+    """Shadow-bucket sample evidence for the #5305 canary gate. Read-only: no dispatch reads it."""
+    try:
+        return await asyncio.to_thread(shadow_summary)
+    except sqlite3.Error as exc:
+        logger.warning("ci-fix shadow sample store unreadable: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="ci-fix shadow sample store is unavailable") from exc
 
 
 @router.delete("/api/remediation/ci-fix/locks/{repo}/{pr_number}")
