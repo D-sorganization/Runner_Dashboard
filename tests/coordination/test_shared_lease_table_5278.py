@@ -159,6 +159,13 @@ def test_invalid_expect_epoch_is_refused_before_any_write(store: PathLeaseStore,
     assert store.claim_log(_REPO, _SCOPE) == []
 
 
+@pytest.mark.parametrize("bad_limit", [True, False, 0, -1, 1.5, float("nan"), float("inf"), "2", 1001])
+def test_invalid_claim_log_limit_is_refused(store: PathLeaseStore, bad_limit: object) -> None:
+    store.acquire(_REPO, _SCOPE, "host-a", ttl_seconds=600)
+    with pytest.raises(ValueError):
+        store.claim_log(_REPO, _SCOPE, limit=bad_limit)  # type: ignore[arg-type]
+
+
 @pytest.mark.parametrize("bad_run", _BAD_RUN_IDS)
 def test_invalid_run_id_is_refused_before_any_write(store: PathLeaseStore, bad_run: object) -> None:
     with pytest.raises(ValueError):

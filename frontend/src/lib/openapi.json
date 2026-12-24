@@ -37,6 +37,18 @@
       },
       "AcquireBody": {
         "properties": {
+          "expect_epoch": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expect Epoch"
+          },
           "owner": {
             "maxLength": 128,
             "minLength": 1,
@@ -48,6 +60,18 @@
             "minLength": 1,
             "title": "Repo",
             "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
           },
           "scope": {
             "maxLength": 500,
@@ -1691,6 +1715,102 @@
           "ttl_sec"
         ],
         "title": "ClaimIn",
+        "type": "object"
+      },
+      "ClaimLogEntryOut": {
+        "properties": {
+          "abandoned_lease_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Abandoned Lease Id"
+          },
+          "at": {
+            "title": "At",
+            "type": "number"
+          },
+          "epoch": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Epoch"
+          },
+          "event": {
+            "title": "Event",
+            "type": "string"
+          },
+          "lease_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Id"
+          },
+          "outcome": {
+            "title": "Outcome",
+            "type": "string"
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": ["event", "outcome", "at"],
+        "title": "ClaimLogEntryOut",
+        "type": "object"
+      },
+      "ClaimLogOut": {
+        "properties": {
+          "entries": {
+            "items": {
+              "$ref": "#/components/schemas/ClaimLogEntryOut"
+            },
+            "title": "Entries",
+            "type": "array"
+          },
+          "repo": {
+            "title": "Repo",
+            "type": "string"
+          },
+          "scope": {
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": ["repo", "scope", "entries"],
+        "title": "ClaimLogOut",
         "type": "object"
       },
       "ClaimReleaseBody": {
@@ -4063,6 +4183,11 @@
             "title": "Acquired At",
             "type": "number"
           },
+          "epoch": {
+            "default": 1,
+            "title": "Epoch",
+            "type": "integer"
+          },
           "expires_at": {
             "title": "Expires At",
             "type": "number"
@@ -4078,6 +4203,17 @@
           "repo": {
             "title": "Repo",
             "type": "string"
+          },
+          "run_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Id"
           },
           "scope": {
             "title": "Scope",
@@ -28880,6 +29016,79 @@
           }
         ],
         "summary": "Check Lease",
+        "tags": ["path-leases"]
+      }
+    },
+    "/api/v1/path-leases/claim-log": {
+      "get": {
+        "operationId": "claim_log_api_v1_path_leases_claim_log_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "repo",
+            "required": true,
+            "schema": {
+              "maxLength": 200,
+              "minLength": 1,
+              "title": "Repo",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": true,
+            "schema": {
+              "maxLength": 500,
+              "minLength": 1,
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 200,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ClaimLogOut"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Claim Log",
         "tags": ["path-leases"]
       }
     },

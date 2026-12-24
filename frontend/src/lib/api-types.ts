@@ -7299,6 +7299,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/path-leases/claim-log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Claim Log */
+        get: operations["claim_log_api_v1_path_leases_claim_log_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/path-leases/release": {
         parameters: {
             query?: never;
@@ -10170,10 +10187,14 @@ export interface components {
         };
         /** AcquireBody */
         AcquireBody: {
+            /** Expect Epoch */
+            expect_epoch?: number | null;
             /** Owner */
             owner: string;
             /** Repo */
             repo: string;
+            /** Run Id */
+            run_id?: string | null;
             /** Scope */
             scope: string;
             /** Ttl Seconds */
@@ -10932,6 +10953,34 @@ export interface components {
             run_id: string;
             /** Ttl Sec */
             ttl_sec: number;
+        };
+        /** ClaimLogEntryOut */
+        ClaimLogEntryOut: {
+            /** Abandoned Lease Id */
+            abandoned_lease_id?: string | null;
+            /** At */
+            at: number;
+            /** Epoch */
+            epoch?: number | null;
+            /** Event */
+            event: string;
+            /** Lease Id */
+            lease_id?: string | null;
+            /** Outcome */
+            outcome: string;
+            /** Owner */
+            owner?: string | null;
+            /** Reason */
+            reason?: string | null;
+        };
+        /** ClaimLogOut */
+        ClaimLogOut: {
+            /** Entries */
+            entries: components["schemas"]["ClaimLogEntryOut"][];
+            /** Repo */
+            repo: string;
+            /** Scope */
+            scope: string;
         };
         /**
          * ClaimReleaseBody
@@ -11975,6 +12024,11 @@ export interface components {
         LeaseOut: {
             /** Acquired At */
             acquired_at: number;
+            /**
+             * Epoch
+             * @default 1
+             */
+            epoch: number;
             /** Expires At */
             expires_at: number;
             /** Lease Id */
@@ -11983,6 +12037,8 @@ export interface components {
             owner: string;
             /** Repo */
             repo: string;
+            /** Run Id */
+            run_id?: string | null;
             /** Scope */
             scope: string;
         };
@@ -26646,6 +26702,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["CheckOut"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    claim_log_api_v1_path_leases_claim_log_get: {
+        parameters: {
+            query: {
+                repo: string;
+                scope: string;
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ClaimLogOut"];
                 };
             };
             /** @description Validation Error */
