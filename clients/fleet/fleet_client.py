@@ -695,17 +695,25 @@ class FleetClient(
         raise AssertionError("unreachable")
 
     def claim(
-        self, repo: str, issue: int, intent: str | None = None, agent: str | None = None, session: str | None = None
+        self,
+        repo: str,
+        issue: int,
+        intent: str | None = None,
+        agent: str | None = None,
+        session: str | None = None,
+        kind: str | None = None,
     ) -> Any:
-        """Lease an issue. Raises FleetAPIError(409) when another agent holds it. No intent = server default."""
+        """Lease an issue (or, with kind='pr', a PR) — 409 when another agent holds it."""
         intent_text = _opt_text(intent, "intent", LIMITS.max_intent)
         _check(intent_text is None or not intent_text.startswith("-"), "intent must not start with '-'")
+        _check(kind is None or kind in ("issue", "pr"), "kind must be issue or pr")
         body = {
             "repo": _match(PATTERNS.repo, repo, "repo"),
             "issue": _positive_int(issue, "issue"),
             "agent": self._agent(agent),
             "session": self._session(session, agent),
             "intent": intent_text,
+            "kind": kind,
         }
         return self.request("POST", "/api/coordination/claims", body=_compact(body))
 
@@ -717,8 +725,10 @@ class FleetClient(
         agent: str | None = None,
         session: str | None = None,
         lease_token: int | None = None,
+        kind: str | None = None,
     ) -> Any:
         """Release this agent's lease. No reason = server default; a stale ``lease_token`` is a 409."""
+        _check(kind is None or kind in ("issue", "pr"), "kind must be issue or pr")
         body = {
             "repo": _match(PATTERNS.repo, repo, "repo"),
             "issue": _positive_int(issue, "issue"),
@@ -726,6 +736,7 @@ class FleetClient(
             "session": self._session(session, agent),
             "reason": _opt_text(reason, "reason", LIMITS.max_reason),
             "lease_token": None if lease_token is None else _positive_int(lease_token, "lease_token"),
+            "kind": kind,
         }
         return self.request("POST", "/api/coordination/claims/release", body=_compact(body))
 

@@ -355,6 +355,11 @@ COMMANDS: tuple[Command, ...] = (
                 "maxLength": LIMITS.max_intent,
                 "description": "One line: what you intend to do (server default 'implement').",
             },
+            "kind": {
+                "type": "string",
+                "enum": ["issue", "pr"],
+                "description": "Lease key space (server default 'issue'); PR claims fence separately (#5301).",
+            },
             "agent": AGENT,
             "session": SESSION,
         },
@@ -379,6 +384,11 @@ COMMANDS: tuple[Command, ...] = (
                 "type": "integer",
                 "minimum": 1,
                 "description": "lease_token from the claim response; a stale one is refused (409).",
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["issue", "pr"],
+                "description": "Key space the lease was taken in (server default 'issue') (#5301).",
             },
         },
         required=("repo", "issue"),
