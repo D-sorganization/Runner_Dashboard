@@ -19,12 +19,13 @@ describe("desktop console responsive layout", () => {
     expect(css).toMatch(/\.staff-console\s*\{[^}]*position:\s*relative/);
   });
 
-  it("shows the overlay's own close button only on medium widths (#1718)", () => {
-    // The overlay covers the header toggle. The base rule sits after the media block,
-    // so the medium-width rule needs the higher specificity to win.
-    expect(css).toMatch(/\n\.staff-console__context-close\s*\{[^}]*display:\s*none/);
-    const block = css.split("@media (max-width: 1280px)")[1]?.split("@media")[0] ?? "";
-    expect(block).toMatch(/\.staff-console__context \.staff-console__context-close\s*\{[^}]*display:\s*inline-flex/);
+  it("gives the docked and overlay panes a shared 44px close control", () => {
+    const context = readFileSync(path.join(__dirname, "../context.css"), "utf8");
+    const rules = (css + context).match(/\.staff-console__context-close\s*\{[^}]*\}/g);
+    expect(rules).toHaveLength(1);
+    expect(rules?.[0]).toContain("display: inline-flex");
+    expect(rules?.[0]).toContain("width: 44px");
+    expect(rules?.[0]).toContain("height: 44px");
   });
 
   it("stacks every pane in one column on narrow widths", () => {

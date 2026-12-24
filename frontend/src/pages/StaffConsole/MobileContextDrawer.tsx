@@ -4,6 +4,7 @@
  * provider readiness, schedule, runs and work items from `useRoleContext`.
  */
 import React from "react";
+import { useDrawerFocus } from "../../hooks/useDrawerFocus";
 import { ContextPane } from "./ContextPane";
 import type { StaffRoleItem } from "./types";
 import { useRoleContext } from "./useRoleContext";
@@ -12,12 +13,16 @@ export interface MobileContextDrawerProps {
   role: StaffRoleItem;
   threadId?: string | null;
   onClose: () => void;
+  trigger?: React.RefObject<HTMLButtonElement | null>;
 }
 
-export const MobileContextDrawer: React.FC<MobileContextDrawerProps> = ({ role, threadId, onClose }) => {
+export const MobileContextDrawer: React.FC<MobileContextDrawerProps> = ({ role, threadId, onClose, trigger }) => {
+  const drawer = useDrawerFocus<HTMLDivElement>(true, onClose, true, trigger);
   const context = useRoleContext(role, threadId);
   return (
     <div
+      ref={drawer}
+      tabIndex={-1}
       className="staff-mobile__drawer-overlay"
       data-testid="staff-mobile-context-drawer"
       role="dialog"

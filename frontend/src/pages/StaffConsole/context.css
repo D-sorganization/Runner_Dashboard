@@ -437,3 +437,73 @@
     transition: none !important;
   }
 }
+
+/* Shared by the docked pane, the medium overlay and mobile role details. */
+.staff-console__context, .staff-mobile__drawer, .staff-context-pane {
+  --text-muted: var(--ink2, var(--text-secondary));
+  color: var(--ink, var(--text-primary));
+  font-variant-numeric: tabular-nums;
+}
+.staff-console .staff-console__context {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--rule);
+  background: var(--sf);
+  box-shadow: none;
+  overscroll-behavior: contain;
+}
+.staff-console__context .staff-context-pane,
+.staff-mobile__drawer .staff-context-pane {
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+  min-height: 0;
+  border: none;
+  background: transparent;
+}
+.staff-context-pane .context-tablist {
+  border-radius: 0;
+  border: none;
+  border-bottom: 1px solid var(--rule);
+  background: transparent;
+  padding: 0;
+  gap: 0;
+}
+.staff-context-pane .context-tab {
+  min-width: 44px;
+  min-height: 44px;
+  flex: 1 1 auto;
+  letter-spacing: normal;
+  padding: 0 4px;
+  font-size: 13px;
+  background: transparent;
+  color: var(--ink2);
+  border-radius: 0;
+  box-shadow: none;
+}
+.staff-context-pane .context-tab--active {
+  color: var(--ink);
+  box-shadow: inset 0 -2px var(--ink);
+}
+.staff-context-pane .context-tab:hover { background: var(--plate); }
+.staff-context-pane .context-section-label {
+  font-size: 11px;
+  letter-spacing: .075em;
+  font-weight: 500;
+  border-top: 1px solid var(--rule);
+  padding-top: 12px;
+  color: var(--ink2);
+}
+.staff-context-pane .context-role-title { font-size: 22px; font-weight: 500; color: var(--ink); }
+:is(.staff-console__context, .staff-mobile__drawer) :is(button,a,.context-content):focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: -2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .staff-context-pane * { transition: none; animation: none; }
+}
+
+/* Keep sticky conversation notices behind the compact context overlay. */
+@media (max-width: 1280px) {
+  .staff-console:not(.staff-console--no-context) .staff-console__main { isolation: isolate; }
+}

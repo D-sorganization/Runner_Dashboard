@@ -93,6 +93,7 @@ export const StaffConsoleMobile: React.FC<StaffConsoleMobileProps> = ({
     else if (previous === "thread") searchInputRef.current?.focus();
   }, [view]);
   const [searchQuery, setSearchQuery] = useState("");
+  const detailsButton = useRef<HTMLButtonElement>(null);
   const [showContext, setShowContext] = useState(false);
   const [composerPrefill, setComposerPrefill] = useState("");
   const [prefillSeq, setPrefillSeq] = useState(0);
@@ -223,6 +224,8 @@ export const StaffConsoleMobile: React.FC<StaffConsoleMobileProps> = ({
               <button
                 type="button"
                 className="staff-mobile__details-btn"
+                ref={detailsButton}
+                aria-expanded={showContext}
                 data-testid="staff-mobile-details-btn"
                 aria-label="Role Details"
                 onClick={() => setShowContext(true)}
@@ -277,6 +280,7 @@ export const StaffConsoleMobile: React.FC<StaffConsoleMobileProps> = ({
 
           {showContext && (
             <MobileContextDrawer
+              trigger={detailsButton}
               role={currentRoleObj}
               threadId={activeThread?.id}
               onClose={() => setShowContext(false)}
