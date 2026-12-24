@@ -35,8 +35,26 @@ class StaleGh(FakeGh):
         if "/pulls/" in joined and "/commits" in joined and "/reviews" not in joined:
             self.calls.append(argv)
             payload = [
-                {"sha": OLD_HEAD, "commit": {"message": "feat: v1"}},
-                {"sha": NEW_HEAD, "commit": {"message": "feat: v2"}},
+                {
+                    "sha": OLD_HEAD,
+                    "author": {"login": "d-sorgclaudeagent[bot]"},
+                    "commit": {
+                        "message": "feat: v1\n\nModel: claude-sonnet-4-6",
+                        "committer": {"date": "2020-01-01T00:00:00Z"},
+                        "tree": {"sha": "e" * 40},
+                    },
+                    "parents": [],
+                },
+                {
+                    "sha": NEW_HEAD,
+                    "author": {"login": "d-sorgclaudeagent[bot]"},
+                    "commit": {
+                        "message": "feat: v2\n\nModel: claude-sonnet-4-6",
+                        "committer": {"date": "2020-01-01T00:00:00Z"},
+                        "tree": {"sha": "f" * 40},
+                    },
+                    "parents": [{"sha": OLD_HEAD}],
+                },
             ]
             return _completed(json.dumps(payload))
         return super().__call__(cmd)

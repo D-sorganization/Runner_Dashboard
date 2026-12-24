@@ -129,6 +129,7 @@ class FakeGh4976:
         if "/pulls/" in joined and "/commits" in joined:
             row = {
                 "sha": HEAD_SHA,
+                "author": {"login": "d-sorgclaudeagent[bot]"},
                 "commit": {
                     "message": "feat: gate",
                     "committer": {"date": "2020-01-01T00:00:00Z"},
