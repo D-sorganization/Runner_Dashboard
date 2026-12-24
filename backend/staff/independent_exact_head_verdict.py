@@ -23,6 +23,7 @@ import httpx
 from coordination.merge_shepherd_exact_head import head_sha_matches
 from dashboard_config import ORG
 from github_app_auth import github_app_auth_configured, mint_installation_access_token
+from head_sha import head_sha_or_empty
 from security import validate_repo_slug
 from staff.github_run_env import StaffGithubToken
 
@@ -92,7 +93,7 @@ def validate_independent_verdict_against_run(
         raise VerdictContextMismatch(
             f"STAFF_RESULT targets PR #{parsed.pr_number}, but this review run is for PR #{expected_pr_number}"
         )
-    head = str(expected_head_sha or "").strip().lower()
+    head = head_sha_or_empty(expected_head_sha)
     if not head:
         raise VerdictContextMismatch("PR head SHA is unknown; cannot bind independent verdict")
     if not head_sha_matches(parsed.head_sha, head):
@@ -132,9 +133,9 @@ def fetch_pull_head_sha(repo: str, pr_number: int) -> str:
     head = payload.get("head")
     if not isinstance(head, dict):
         raise VerdictPostError("GitHub PR lookup missing head")
-    sha = str(head.get("sha") or "").strip().lower()
+    sha = head_sha_or_empty(head.get("sha"))
     if not sha:
-        raise VerdictPostError("GitHub PR lookup returned empty head.sha")
+        raise VerdictPostError("GitHub PR lookup returned empty or invalid head.sha")
     return sha
 
 

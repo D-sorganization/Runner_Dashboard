@@ -511,7 +511,7 @@ def has_deterministic_failure_or_unauthorized_requeue(
     head_key = head_sha_or_empty(head_sha)
     # Validation bounds what a head may grant (a PASS lift), not what it keeps held: an
     # unparseable head still anchors a hold, so it cannot silently open an arm (#4784).
-    head_prefix = head_key[:7] or str(head_sha or "").strip().lower()
+    head_prefix = (head_key or str(head_sha or "").strip().lower())[:7]
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False

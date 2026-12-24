@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 from coordination.merge_shepherd_exact_head import head_sha_matches
 from dashboard_config import ORG
+from head_sha import head_sha_or_empty
 from staff.independent_exact_head_verdict import (
     READ_BACK_ATTEMPTS,
     READ_BACK_DELAY_SECONDS,
@@ -99,10 +100,10 @@ def _approve_binding(outcome: RunOutcome, head: str, reviewer_model: str) -> tup
     """The triple an approve relay must store, or None when this run earns no marker."""
     if outcome.kind != "verdict" or outcome.verdict != "approve":
         return None
-    full = (head or "").strip().lower()
-    pin = (outcome.verdict_head or "").strip().lower()
+    full = head_sha_or_empty(head)
+    pin = head_sha_or_empty(outcome.verdict_head)
     model = (reviewer_model or "").strip()
-    if len(full) < 7 or len(pin) < 7 or not full.startswith(pin) or not model:
+    if not pin or not full.startswith(pin) or not model:
         return None
     return (model, "PASS", full)
 

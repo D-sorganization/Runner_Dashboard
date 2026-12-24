@@ -108,3 +108,50 @@ def test_invalid_quorum_head_is_a_contract_error(bad: str) -> None:
 
     with pytest.raises(ValueError, match="head_sha"):
         family_quorum_at_head([], pr=1, head_sha=bad, author_provider="claude")
+
+
+def test_malformed_head_suffix_preserves_failure_hold_on_short_prefix() -> None:
+    comment = {"body": f"deterministic failure on head {HEAD[:7]} in merge_group", "createdAt": STAMP}
+    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD + "-bad") == (
+        True,
+        "deterministic_failure_unchanged_head",
+    )
+
+
+@pytest.mark.parametrize("head", [HEAD + "-bad", HEAD.ljust(65, "a")])
+def test_relay_cannot_expand_a_review_pin_into_a_malformed_head(head: str) -> None:
+    from staff.review_arm.relay_publish import compose_relay_body
+    from staff.review_arm.verdicts import RunOutcome
+
+    outcome = RunOutcome("verdict", "approve", 0, False, HEAD[:7], "review")
+    body, binding = compose_relay_body(run_id="run", head=head, text="review", outcome=outcome, reviewer_model="model")
+    assert binding is None
+    assert "PASS @" not in body
+
+
+def test_verdict_cannot_bind_a_numeric_run_head() -> None:
+    from staff.independent_exact_head_verdict import (
+        IndependentExactHeadStaffResult,
+        VerdictContextMismatch,
+        validate_independent_verdict_against_run,
+    )
+
+    parsed = IndependentExactHeadStaffResult(verdict="PASS", pr_number=1, head_sha="1234567")
+    with pytest.raises(VerdictContextMismatch):
+        validate_independent_verdict_against_run(parsed, expected_pr_number=1, expected_head_sha=1234567)
+
+
+@pytest.mark.parametrize("sha", [1234567, HEAD + "-bad"])
+def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
+    from unittest.mock import Mock, patch
+
+    from staff import independent_exact_head_verdict as verdict
+
+    response = Mock(status_code=200)
+    response.json.return_value = {"head": {"sha": sha}}
+    with (
+        patch.object(verdict, "mint_runner_dashboard_verdict_token"),
+        patch.object(verdict.httpx, "get", return_value=response),
+        pytest.raises(verdict.VerdictPostError),
+    ):
+        verdict.fetch_pull_head_sha("Runner_Dashboard", 1)
