@@ -644,7 +644,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
                 _text(run.get("headOid") or run.get("head_sha")),
                 _text(run.get("classification")).casefold(),
                 _text(run.get("signature")),
-                _text(run.get("removed_at") or run.get("createdAt")),
+                _text(run.get("removed_at")),
             )
         )
     comment_block = node.get("comments") or {}

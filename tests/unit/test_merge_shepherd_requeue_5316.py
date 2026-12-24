@@ -76,6 +76,9 @@ def test_a_transient_run_without_a_removal_stamp_cannot_prove_freshness() -> Non
         {"headOid": "sha7", "databaseId": 11, "conclusion": "failure", "classification": "transient"}
     ]
     assert _stop(node) == "transient_retry_unqualified"
+    # A run's createdAt precedes the removal that ends its queue episode.
+    node["mergeGroupRuns"][0]["createdAt"] = PASS_BEFORE
+    assert _stop(node) == "transient_retry_unqualified"
 
 
 def test_one_attempt_is_attributed_once_across_removal_and_run_row() -> None:
