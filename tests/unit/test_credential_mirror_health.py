@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from unittest.mock import patch
 
@@ -38,6 +39,20 @@ def test_attention_item_for_stale_mirror() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("stale", [[], [{"path": "/tmp/.claude/.credentials.json", "reason": "older_than_source"}]])
+def test_attention_item_for_expired_source_asks_for_sign_in(stale: list[dict[str, str]]) -> None:
+    """#5339: sync refuses an expired source, so the operator must not be told to re-run it."""
+    report = {
+        "ok": False,
+        "providers": {"claude": {"ok": False, "source_expired": True, "stale_copies": stale}},
+    }
+    items = attention_items_from_mirror_health(report, machine="Desk")
+    assert [i["failure_class"] for i in items] == ["credential_source_expired"]
+    assert "sign in" in items[0]["remediation"].lower()
+    assert "self-heal" not in items[0]["remediation"]
+
+
+@pytest.mark.unit
 def test_probe_includes_mirror_audit_in_provider_auth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import staff.provider_auth_preflight as preflight
 
@@ -46,7 +61,15 @@ def test_probe_includes_mirror_audit_in_provider_auth(tmp_path: Path, monkeypatc
     cred = wsl_home / ".claude" / ".credentials.json"
     cred.parent.mkdir(parents=True)
     cred.write_text(
-        json.dumps({"claudeAiOauth": {"refreshToken": "r-x", "accessToken": "a-x", "expiresAt": 4000}}),
+        json.dumps(
+            {
+                "claudeAiOauth": {
+                    "refreshToken": "r-x",
+                    "accessToken": "a-x",
+                    "expiresAt": int(time.time() * 1000) + 86_400_000,
+                }
+            }
+        ),
         encoding="utf-8",
     )
     monkeypatch.setenv("HOME", str(wsl_home))
