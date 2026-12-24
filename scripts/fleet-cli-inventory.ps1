@@ -25,6 +25,14 @@ shell's character budget keep the 148-char stdin bootstrap. Windows PowerShell
 Hosts are NOT baked in (private-topology gate): pass -Hosts or -HostsFile
 (JSON array, {"hosts": [...]}, or one host per line).
 
+Observed-state refill (#5302): the lane_target section counts installed CLIs by
+default. Pass -ObservedStateFile ({"lanes": [...], "vacancies": [...]}) to derive
+the refill decision from the live lane rows (each with a status, unknown statuses
+fail closed to occupying) and from the refill host's own vacancy records instead,
+with e2e/end-to-end vacancies first in refill.launch_kinds. The file carries the
+observations; this script never invents them, and the counter path is unchanged
+when the parameter is absent.
+
 .EXAMPLE
 pwsh -File scripts/fleet-cli-inventory.ps1 -Hosts node-a,node-b -RemoteTimeoutSec 30
 (pwsh -File binds array parameters one token per element, hence the comma form)
@@ -51,7 +59,8 @@ param(
     [int]$LaneTargetMax = 24,
     [int]$ReviewerReserve = 4,
     [string]$RefillHost = '',
-    [int]$RefillFreeSlots = 0
+    [int]$RefillFreeSlots = 0,
+    [string]$ObservedStateFile = ''
 )
 
 function Get-FleetCliBootstrap {
@@ -241,11 +250,111 @@ function Get-FleetCliLaneTarget {
     }
 }
 
+function Resolve-FleetCliObservedKey {
+    <# A lane status or vacancy host/kind: a non-empty string, trimmed and lowercased.
+       bool, numeric and missing values are contract errors, never silent defaults. #>
+    param($Value, [string]$Name)
+    if ($null -eq $Value -or $Value -isnot [string] -or -not $Value.Trim()) {
+        throw "$Name must be a non-empty string, got '$Value'"
+    }
+    return $Value.Trim().ToLowerInvariant()
+}
+
+function Resolve-FleetCliObservedSlots {
+    <# A slot count must be a real integer: bool, float (incl. NaN/inf), string and
+       negative values fail, mirroring coordination/lane_target.py:_require_int_slot. #>
+    param($Value, [string]$Name)
+    if ($Value -is [bool] -or $null -eq $Value -or -not ($Value -is [int] -or $Value -is [long])) {
+        throw "$Name must be an int, got '$Value'"
+    }
+    if ($Value -lt 0) { throw "$Name must be >= 0, got $Value" }
+    return [int]$Value
+}
+
+function Get-FleetCliObservedRefill {
+    <# Observed-state refill (#5302): mirrors coordination/lane_target.plan_observed_refill.
+       Pre: Lanes are live-inventory rows carrying a Status string, Vacancies are
+       observation records (Host, Kind, integer FreeSlots >= 0), RefillHost names the
+       host whose vacancies are the refill capacity. Malformed rows throw.
+       Post: active lanes and free slots are derived from those rows, the refill host
+       is online only when it emitted a vacancy record, and refill.launch_kinds has
+       exactly refill.to_start entries with every e2e vacancy scheduled first. #>
+    param([object[]]$Lanes = @(), [object[]]$Vacancies = @(), [string]$RefillHost = '',
+          [int]$LaneTargetMin = 18, [int]$LaneTargetMax = 24, [int]$ReviewerReserve = 4)
+    if (-not $RefillHost -or -not $RefillHost.Trim()) {
+        throw "RefillHost is required for observed-state refill: vacancies carry no owner otherwise"
+    }
+    $hostKey = $RefillHost.Trim().ToLowerInvariant()
+    $rowsSeen = 0
+    $occupying = 0
+    foreach ($row in @($Lanes)) {
+        if ($row -is [bool] -or $null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "lane inventory row must be a mapping, got '$row'"
+        }
+        $rowsSeen++
+        $status = Resolve-FleetCliObservedKey -Value $row.status -Name 'lane status'
+        # Fail closed: only stale/ended free a lane slot, so vocabulary drift never over-refills.
+        if ($status -ne 'stale' -and $status -ne 'ended') { $occupying++ }
+    }
+    $records = 0
+    $freeSlots = 0
+    $e2eFreeSlots = 0
+    $e2eRuns = @()
+    $otherRuns = @()
+    foreach ($row in @($Vacancies)) {
+        if ($row -is [bool] -or $null -eq $row -or $row -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "vacancy row must be a mapping, got '$row'"
+        }
+        $recordHost = Resolve-FleetCliObservedKey -Value $row.host -Name 'vacancy host'
+        $kind = Resolve-FleetCliObservedKey -Value $row.kind -Name 'vacancy kind'
+        $slots = Resolve-FleetCliObservedSlots -Value $row.free_slots -Name 'free_slots'
+        if ($recordHost -ne $hostKey) { continue }
+        $records++
+        $freeSlots += $slots
+        if ($kind -eq 'e2e' -or $kind -eq 'end-to-end') {
+            $e2eFreeSlots += $slots
+            $e2eRuns += , @($kind, $slots)
+        } else {
+            $otherRuns += , @($kind, $slots)
+        }
+    }
+    $section = Get-FleetCliLaneTarget -Active $occupying -LaneTargetMin $LaneTargetMin `
+        -LaneTargetMax $LaneTargetMax -ReviewerReserve $ReviewerReserve `
+        -RefillHostOnline ($records -gt 0) -RefillFreeSlots $freeSlots
+    $queue = [System.Collections.Generic.List[string]]::new()
+    $toStart = [int]$section.refill.to_start
+    foreach ($run in @(@($e2eRuns) + @($otherRuns))) {
+        for ($i = 0; $i -lt $run[1] -and $queue.Count -lt $toStart; $i++) { $queue.Add($run[0]) }
+    }
+    $section.refill.host = $hostKey
+    $section.refill.e2e_free_slots = $e2eFreeSlots
+    $section.refill.launch_kinds = @($queue)
+    $section.observed = [ordered]@{ lanes = $rowsSeen; active_lanes = $occupying; vacancies = $records }
+    return $section
+}
+
+function Read-FleetCliObservedState {
+    <# Observed-state input for -ObservedStateFile (#5302): {"lanes": [...], "vacancies": [...]}.
+       Post: returns @{ lanes = @(...); vacancies = @(...) }; a missing file or an
+       unparsable document throws rather than reading as an empty fleet. #>
+    param([string]$Path)
+    if (-not $Path -or -not $Path.Trim()) { throw "ObservedStateFile is required" }
+    if (-not (Test-Path -LiteralPath $Path)) { throw "observed state file not found: $Path" }
+    $raw = Get-Content -LiteralPath $Path -Raw
+    if (-not $raw -or -not $raw.Trim()) { throw "observed state file is empty: $Path" }
+    $state = ConvertFrom-Json -InputObject $raw
+    if ($null -eq $state) { throw "observed state file has no document: $Path" }
+    return @{
+        lanes = @(if ($null -ne $state.lanes) { $state.lanes })
+        vacancies = @(if ($null -ne $state.vacancies) { $state.vacancies })
+    }
+}
+
 function Invoke-FleetCliInventory {
     param([string[]]$Hosts, [string[]]$Clis, [int]$RemoteTimeoutSec, [int]$ConnectTimeoutSec,
           [string]$RemoteShell, [string[]]$SshCommand, [int]$RemoteArgvCharBudget,
           [int]$LaneTargetMin = 18, [int]$LaneTargetMax = 24, [int]$ReviewerReserve = 4,
-          [string]$RefillHost = '', [int]$RefillFreeSlots = 0)
+          [string]$RefillHost = '', [int]$RefillFreeSlots = 0, [string]$ObservedStateFile = '')
     $payload = New-FleetCliProbePayload -Clis $Clis
     $deadline = (Get-Date).AddSeconds($RemoteTimeoutSec)
     $hostsMap = [ordered]@{}
@@ -280,13 +389,22 @@ function Invoke-FleetCliInventory {
     }
     $refillOnline = $false
     if ($RefillHost -and $hostsMap.Contains($RefillHost)) { $refillOnline = [bool]$hostsMap[$RefillHost].online }
+    # Observed state, when supplied, replaces the installed-CLI counter as the refill
+    # input (#5302); the section keeps its shape, so existing readers are unaffected.
+    $laneTarget = if ($ObservedStateFile) {
+        $observed = Read-FleetCliObservedState -Path $ObservedStateFile
+        Get-FleetCliObservedRefill -Lanes $observed.lanes -Vacancies $observed.vacancies -RefillHost $RefillHost `
+            -LaneTargetMin $LaneTargetMin -LaneTargetMax $LaneTargetMax -ReviewerReserve $ReviewerReserve
+    } else {
+        Get-FleetCliLaneTarget -Active $activeTotal -LaneTargetMin $LaneTargetMin `
+            -LaneTargetMax $LaneTargetMax -ReviewerReserve $ReviewerReserve `
+            -RefillHostOnline $refillOnline -RefillFreeSlots $RefillFreeSlots
+    }
     return [ordered]@{
         generated_at   = (Get-Date).ToUniversalTime().ToString('o')
         complete       = ($warnings.Count -eq 0)
         summary        = "ACTIVE: $activeTotal | $($parts -join ' ')"
-        lane_target    = (Get-FleetCliLaneTarget -Active $activeTotal -LaneTargetMin $LaneTargetMin `
-            -LaneTargetMax $LaneTargetMax -ReviewerReserve $ReviewerReserve `
-            -RefillHostOnline $refillOnline -RefillFreeSlots $RefillFreeSlots)
+        lane_target    = $laneTarget
         probe_warnings = @($warnings)
         hosts          = $hostsMap
     }
@@ -325,7 +443,8 @@ if (-not $hostList) {
 $report = Invoke-FleetCliInventory -Hosts $hostList -Clis $Clis -RemoteTimeoutSec $RemoteTimeoutSec `
     -ConnectTimeoutSec $ConnectTimeoutSec -RemoteShell $RemoteShell -SshCommand $SshCommand `
     -RemoteArgvCharBudget $RemoteArgvCharBudget -LaneTargetMin $LaneTargetMin -LaneTargetMax $LaneTargetMax `
-    -ReviewerReserve $ReviewerReserve -RefillHost $RefillHost -RefillFreeSlots $RefillFreeSlots
+    -ReviewerReserve $ReviewerReserve -RefillHost $RefillHost -RefillFreeSlots $RefillFreeSlots `
+    -ObservedStateFile $ObservedStateFile
 
 $reportJson = ConvertTo-Json -InputObject $report -Compress -Depth 6
 Write-Output $reportJson
