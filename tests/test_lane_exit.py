@@ -439,3 +439,84 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
     for thread in threads:
         thread.join(2)
     assert sorted(results) == [200, 409]
+
+
+def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
+    from coordination.lane_target import REFILL_HOST
+
+    return {
+        "observed_at": clock.t,
+        "complete": True,
+        "e2e_eligible": eligible,
+        "slots": [
+            {"host": REFILL_HOST, "lane_id": f"slot-{i}", "kind": "implementer", **row}
+            for i, row in enumerate(slots)
+        ],
+    }
+
+
+def _sweep(client: TestClient, snapshot=None):
+    return client.post(
+        "/api/coordination/lane-exit/sweep", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"}
+    )
+
+
+def test_sweep_and_signed_exit_reconcile_the_same_observed_slots(tmp_path: Path) -> None:
+    from coordination.lane_target import REFILL_HOST
+
+    client, _, clock, sent = _world(tmp_path)
+    snapshot = _snapshot(clock, {}, {"accepts_e2e": True}, {"kind": "e2e", "run_id": "a", "accepts_e2e": True})
+    first = _sweep(client, snapshot).json()["inventory"]
+    assert first["observed"]["active_lanes"] == 1
+    assert first["refill"]["launch_kinds"] == ["implementer", "implementer"]
+    _post(client, _exit("a", host=REFILL_HOST, lane_id="slot-2"))
+    plan = json.loads(sent[0][2])["data"]["inventory"]
+    assert plan["observed"]["active_lanes"] == 0
+    assert plan["refill"]["launch_kinds"] == ["e2e", "implementer", "implementer"]
+    assert _sweep(client).json()["inventory"] == plan
+
+
+def test_failed_start_releases_only_its_own_run_without_waking(tmp_path: Path) -> None:
+    from coordination.lane_target import REFILL_HOST
+
+    client, _, clock, sent = _world(tmp_path)
+    slot = {"run_id": "new", "starting_at": clock.t}
+    assert _sweep(client, _snapshot(clock, slot)).json()["inventory"]["refill"]["to_start"] == 0
+    for run, expected in (("old", 0), ("new", 1)):
+        _post(client, _exit(run, host=REFILL_HOST, lane_id="slot-0", exit_code=1))
+        assert _sweep(client).json()["inventory"]["refill"]["to_start"] == expected
+    assert not sent
+
+
+def test_startup_grace_expires_and_stale_inventory_is_not_reused(tmp_path: Path) -> None:
+    client, _, clock, _ = _world(tmp_path)
+    slot = {"run_id": "pending", "starting_at": clock.t - 299, "accepts_e2e": True}
+    assert _sweep(client, _snapshot(clock, slot)).json()["inventory"]["refill"]["to_start"] == 0
+    clock.t += 1
+    assert _sweep(client).json()["inventory"]["refill"]["launch_kinds"] == ["e2e"]
+    clock.t += 91
+    assert "inventory" not in _sweep(client).json()
+
+
+def test_no_e2e_reservation_without_eligible_work_or_compatible_capacity(tmp_path: Path) -> None:
+    client, _, clock, _ = _world(tmp_path)
+    for eligible, compatible in ((True, False), (False, True)):
+        clock.t += 1
+        snapshot = _snapshot(clock, {"accepts_e2e": compatible}, eligible=eligible)
+        assert _sweep(client, snapshot).json()["inventory"]["refill"]["launch_kinds"] == ["implementer"]
+
+
+def test_bad_or_regressing_sweeps_cannot_replace_a_fresh_snapshot(tmp_path: Path) -> None:
+    client, _, clock, _ = _world(tmp_path)
+    snapshot = _snapshot(clock, {"run_id": "a"})
+    assert _sweep(client, snapshot).status_code == 200
+    for change in (
+        {"complete": False},
+        {"slots": snapshot["slots"] * 2},
+        {"observed_at": clock.t + 1},
+        {"observed_at": clock.t - 91},
+        {"slots": [{"host": "other", "lane_id": "a", "kind": "reviewer", "starting_at": clock.t}]},
+    ):
+        assert _sweep(client, {**snapshot, **change}).status_code == 422
+    assert _sweep(client, {**snapshot, "observed_at": clock.t - 1}).status_code == 409
+    assert _sweep(client).json()["inventory"]["observed"]["active_lanes"] == 1
