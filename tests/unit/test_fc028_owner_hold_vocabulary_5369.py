@@ -139,11 +139,24 @@ REVIEW_12645069_HOLDS = (
     "hold was lifted by mistake",
 )
 
+#: Third-person and passive un-negated holds. ``holds``/``held`` are the same
+#: owner directive in another grammatical person, so they fail closed too.
+THIRD_PERSON_HOLDS = (
+    "Barb holds this PR",
+    "Dieter holds this one",
+    "The owner holds the merge",
+    "This PR is held",
+    "This is held until the audit lands",
+    "held off for a bit",
+)
+
 #: Owner text that mentions a hold or a merge without holding (review 6510229308).
 NEGATED_OR_FORECAST_NOT_HOLDS = (
     "Nothing is on hold anymore",
     "The hold this PR had is lifted",
     "This might merge today",
+    "This PR is not held",
+    "Barb does not hold this PR",
 )
 
 #: Declarative holds split by irregular whitespace (review 6510229308, non-blocking).
@@ -274,6 +287,13 @@ def test_review_12645069_unnegated_owner_holds_fail_closed(author: str, body: st
     assert _suppression(body, author=author) == "owner_unarmed"
 
 
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", THIRD_PERSON_HOLDS)
+def test_third_person_or_passive_owner_holds_fail_closed(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
 @pytest.mark.parametrize("body", NEGATED_OR_FORECAST_NOT_HOLDS)
 def test_negated_or_forecast_owner_text_does_not_hold(body: str) -> None:
     assert _owner_unarmed_active([(AT, OWNER, body)]) is False
@@ -287,7 +307,16 @@ def test_declarative_hold_split_by_irregular_whitespace_holds(body: str) -> None
     assert body_hold_phrase(body) == "do not merge"
 
 
-@pytest.mark.parametrize("body", ("Hold timeouts are documented in the playbook.", "hold", "Holding pattern notes."))
+@pytest.mark.parametrize(
+    "body",
+    (
+        "Hold timeouts are documented in the playbook.",
+        "hold",
+        "Holding pattern notes.",
+        "Barb holds this PR",
+        "This PR is held",
+    ),
+)
 def test_bare_hold_rule_is_comment_only_and_descriptions_stay_strict(body: str) -> None:
     assert body_hold_phrase(body) is None
     assert _description_hold({"body": body, "createdAt": AT}) is None
