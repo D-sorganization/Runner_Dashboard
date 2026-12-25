@@ -113,6 +113,79 @@ def test_force_release_contract_errors_leave_the_table_untouched(tmp_path: Path)
 
 
 @pytest.mark.unit
+def test_force_release_never_retires_a_foreign_epoch_named_for_another_holder(tmp_path: Path) -> None:
+    """A force close naming holder A must not retire holder B's live epoch (reviewer finding, #5278).
+
+    Rejected attempts are logged, never silently applied; only the named
+    holder's epoch can be force-closed.
+    """
+    store = claim_state_mod.ClaimStateStore(tmp_path / "claims.sqlite3")
+    acquired = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION)
+    refused = store.force_release(REPO, ISSUE, actor="hub:reaper", expected_agent="agy", expected_session="agy-lane")
+    assert refused is None
+    row = store.read(REPO, ISSUE)
+    assert row is not None and (row.agent, row.session, row.token) == (AGENT, SESSION, acquired.token)
+    for bad_agent, bad_session in (
+        (True, SESSION),
+        (5, SESSION),
+        ("", SESSION),
+        ("   ", SESSION),
+        (AGENT, True),
+        (AGENT, 5.0),
+        (AGENT, ""),
+        (None, SESSION),
+        (AGENT, None),
+    ):
+        with pytest.raises(ValueError):
+            store.force_release(
+                REPO,
+                ISSUE,
+                actor="hub:reaper",
+                expected_agent=bad_agent,
+                expected_session=bad_session,  # type: ignore[arg-type]
+            )
+    assert store.read(REPO, ISSUE) is not None
+    closed = store.force_release(REPO, ISSUE, actor="hub:reaper", expected_agent=AGENT, expected_session=SESSION)
+    assert closed == acquired.token
+    assert store.read(REPO, ISSUE) is None
+    events = [(e["event"], e["outcome"]) for e in store.claim_log(REPO, ISSUE)]
+    store.close()
+    assert events == [
+        ("minted", "accepted"),
+        ("force_released", "rejected"),
+        ("force_released", "accepted"),
+    ]
+
+
+@pytest.mark.unit
+def test_stale_force_release_cannot_retire_the_successor_epoch(rm: FakeRM) -> None:
+    """Reviewer repro: A expires, B acquires, then A's force release must leave B held (#5278)."""
+    _claim()
+    store = claim_state_mod.get_store()
+    store._execute(
+        "UPDATE issue_claims SET expires_at = 0 WHERE repo = ? AND kind = 'issue' AND issue = ?",
+        (REPO.casefold(), ISSUE),
+    )
+    successor = store.try_acquire(REPO, ISSUE, agent="agy", session="agy-lane")
+    assert successor.acquired and successor.token == 2
+    with pytest.raises(claims_mod.StaleLeaseTokenError):
+        claims_mod.release(
+            REPO,
+            ISSUE,
+            agent=AGENT,
+            session=SESSION,
+            reason="agent_bus lease expired",
+            force=True,
+            holder_principal="hub:reaper",
+        )
+    assert _release_calls(rm) == 0
+    row = store.read(REPO, ISSUE)
+    assert row is not None and (row.agent, row.session, row.token) == ("agy", "agy-lane", 2)
+    forced = [e for e in store.claim_log(REPO, ISSUE) if e["event"] == "force_released"]
+    assert [(e["outcome"], e["abandoned_agent"]) for e in forced] == [("rejected", "agy")]
+
+
+@pytest.mark.unit
 def test_forged_force_event_is_reported_not_trusted(tmp_path: Path) -> None:
     """The lineage audit recomputes from the log: an accepted force entry on an unminted epoch fails it."""
     store = claim_state_mod.ClaimStateStore(tmp_path / "claims.sqlite3")

@@ -250,8 +250,10 @@ was released or replaced in its key space, the answer is **409** `{error, reason
 guidance}` and nothing is written to GitHub; a bot-principal release that omits it is **422**
 `{error, reason: "lease token required", guidance}` with nothing written — there is no agent+session fallback.
 Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
-closes whatever epoch is current in the key space as a hub-side force release, recorded in the claim log as one
-`force_released` decision naming the acting principal and the abandoned holder.
+closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as
+one `force_released` decision naming the acting principal and the abandoned holder. Naming a holder who no longer
+holds the lease is refused — **409** with one rejected `force_released` entry — and never retires a successor's
+epoch (#5278).
 
 ### `GET /api/coordination/pr-duplicates?repo=&issue=&branch=`
 

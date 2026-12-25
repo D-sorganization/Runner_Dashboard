@@ -571,7 +571,10 @@ def release(
     write, and omitting it raises ``MissingLeaseTokenError`` — there is no
     agent+session fallback (#5278). The only token-less close is the hub-side
     ``force=True`` path: it mirrors the release for ``agent``/``session`` and
-    closes whatever epoch is current as one logged ``force_released`` decision.
+    closes that holder's current epoch as one logged ``force_released``
+    decision. A force release naming a holder who no longer holds the lease
+    is refused (``StaleLeaseTokenError``, one rejected force entry) before any
+    GitHub write, so it can never retire a successor's epoch.
     A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
@@ -595,9 +598,35 @@ def release(
     with _issue_lock(repo, issue, kind):
         if lease_token is not None:
             require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
+        elif force:
+            # A hub force close may only retire the named holder's epoch: if a
+            # successor now holds the lease, log the refusal and stop before
+            # any GitHub write (#5278 reviewer finding).
+            store = claim_state_mod.get_store()
+            current = store.read(repo, issue, kind=kind)
+            if current is not None and (current.agent, current.session) != (agent, session):
+                store.force_release(
+                    repo,
+                    issue,
+                    actor=holder_principal or "hub",
+                    kind=kind,
+                    expected_agent=agent,
+                    expected_session=session,
+                )
+                raise StaleLeaseTokenError(
+                    f"force release for {agent}/{session} cannot close {repo}#{kind}#{issue} "
+                    f"now held by {current.agent}/{current.session} (#5278)"
+                )
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         if lease_token is None:
-            claim_state_mod.get_store().force_release(repo, issue, actor=holder_principal or "hub", kind=kind)
+            claim_state_mod.get_store().force_release(
+                repo,
+                issue,
+                actor=holder_principal or "hub",
+                kind=kind,
+                expected_agent=agent,
+                expected_session=session,
+            )
         else:
             claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
