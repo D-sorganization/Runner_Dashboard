@@ -142,7 +142,8 @@ class StaleLeaseTokenError(RuntimeError):
         }
 
 
-def _require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue") -> None:
+def require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue") -> None:
+    """Reject a malformed token or a lease that no longer belongs to this caller before remote writes."""
     # Contract first: a bool/float/str token must never ``==`` the epoch (#5301).
     expected = claim_state_mod.validate_lease_token(token)
     row = claim_state_mod.get_store().read(repo, issue, kind=kind)
@@ -559,7 +560,7 @@ def release(
     """
     kind = claim_state_mod.normalize_kind(kind)
     if lease_token is not None:  # refuse early: classifying the outcome below reads GitHub
-        _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
+        require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
     outcome_reason = classify_release_reason(repo, issue, agent_reason=reason)
     args = (
         "--repo",
@@ -575,7 +576,7 @@ def release(
     )
     with _issue_lock(repo, issue, kind):
         if lease_token is not None:
-            _require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
+            require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")

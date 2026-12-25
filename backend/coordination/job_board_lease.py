@@ -66,7 +66,7 @@ def _require_job_lease(
     if row is None or (row.agent, row.session, row.fence) != (agent, session, fence):
         raise jobs_mod.StaleFenceError(f"session {session!r} has no matching durable lease for {repo}#{issue}")
     if row.lease_token is not None:
-        claims_mod._require_lease_token(repo, issue, agent=agent, session=session, token=row.lease_token)
+        claims_mod.require_lease_token(repo, issue, agent=agent, session=session, token=row.lease_token)
     elif claim_state_mod.get_store().read(repo, issue) is not None:
         # Pre-migration rows cannot prove ownership of an existing issue epoch.
         raise jobs_mod.StaleFenceError(f"unbound job lease for {repo}#{issue}")

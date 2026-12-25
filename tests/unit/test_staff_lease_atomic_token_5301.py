@@ -17,6 +17,7 @@ from pathlib import Path
 import coordination.claims as claims_mod
 import pytest
 from coordination import claim_state as claim_state_mod
+from coordination.rm_scripts import ScriptResult
 from staff.store import RunRecord, RunStore
 
 from staff import claim_guard
@@ -194,8 +195,8 @@ def test_stale_release_stops_before_next_mirror_write(
     if replacement == "during":
         invoke = lease_mod.run_module
 
-        def replace_after_presence(name, *args, **kwargs):
-            result = invoke(name, *args, **kwargs)
+        def replace_after_presence(name: str, *args: str, root: Path) -> ScriptResult:
+            result = invoke(name, *args, root=root)
             if name == "agent_communicate":
                 retire_epoch()
             return result
