@@ -12,307 +12,137 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from lane_exit import ContractError, LaneExitConfig, LaneExitService, LeaseConflictError, get_service
 
-TOKEN = "test-bearer-token"  # pragma: allowlist secret
-SECRET = "test-webhook-secret"  # pragma: allowlist secret
-HEADERS = {"Authorization": f"Bearer {TOKEN}"}
-SHA_A = "a" * 40
-SHA_B = "b" * 40
+TOK, SEC = "test-bearer-token", "test-webhook-secret"  # pragma: allowlist secret
+HDR, SHA_A, SHA_B = {"Authorization": f"Bearer {TOK}"}, "a" * 40, "b" * 40
+K: dict[str, object] = {"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 5278}
 
 
-class Clock:
-    def __init__(self, start: float = 1_700_000_000.0) -> None:
-        self.t = start
-
-    def __call__(self) -> float:
-        return self.t
+def _cfg() -> LaneExitConfig:
+    return LaneExitConfig(TOK, "http://127.0.0.1:9/openbot", SEC, True, False, 0.0)
 
 
-def _config() -> LaneExitConfig:
-    return LaneExitConfig(
-        bearer_token=TOKEN,
-        webhook_url="http://127.0.0.1:9/openbot",
-        webhook_secret=SECRET,
-        enabled=True,
-        shadow_mode=False,
-        debounce_s=0.0,
-    )
-
-
-def _world(tmp_path: Path, db_name: str = "lane_exit.sqlite3") -> tuple[TestClient, LaneExitService, Clock]:
-    clock = Clock()
-    service = LaneExitService(tmp_path / db_name, config=_config(), clock=clock, sender=lambda *_a: 202)
+def _world(tmp_path: Path) -> tuple[TestClient, LaneExitService, list[float]]:
+    t = [1_700_000_000.0]
+    svc = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: t[0], sender=lambda *_a: 202)
     app = FastAPI()
-    app.dependency_overrides[get_service] = lambda: service
+    app.dependency_overrides[get_service] = lambda: svc
     app.include_router(lane_exit.router)
-    return TestClient(app), service, clock
+    return TestClient(app), svc, t
 
 
-def _claim_body(**overrides: object) -> dict[str, object]:
-    body: dict[str, object] = {
-        "repo": "Runner_Dashboard",
-        "item_type": "issue",
-        "item_number": 5278,
-        "holder": "cursor",
-        "lane_id": "lane-a",
-        "run_id": "run-1",
-        "ttl_sec": 30,
-    }
-    body.update(overrides)
-    return body
+def _b(**kw: object) -> dict[str, object]:
+    return {**K, "holder": "cursor", "lane_id": "lane-a", "run_id": "run-1", "ttl_sec": 30, **kw}
 
 
-def test_late_release_after_expiry_cannot_free_a_newer_lease(tmp_path: Path) -> None:
-    """Panel th_9ebcc1173f3a red test 1: stale release cannot free a reclaimed epoch."""
-    client, _service, clock = _world(tmp_path)
-    first = client.post("/api/coordination/leases/claim", json=_claim_body(), headers=HEADERS)
-    assert first.status_code == 200
-    body1 = first.json()
-    assert body1["epoch"] == 1
-    assert isinstance(body1["lease_token"], str) and body1["lease_token"]
-
-    clock.t += 31
-    second = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(lane_id="lane-b", run_id="run-2"),
-        headers=HEADERS,
-    )
-    assert second.status_code == 200
-    body2 = second.json()
-    assert body2["epoch"] == 2
-    assert body2["lease_token"] != body1["lease_token"]
-
-    no_tok = client.post(
-        "/api/coordination/leases/release",
-        json={"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 5278, "holder": "cursor"},
-        headers=HEADERS,
-    )
-    assert no_tok.status_code == 422
-
-    stale = client.post(
-        "/api/coordination/leases/release",
-        json={
-            "repo": "Runner_Dashboard",
-            "item_type": "issue",
-            "item_number": 5278,
-            "holder": "cursor",
-            "lease_token": body1["lease_token"],
-        },
-        headers=HEADERS,
-    )
-    assert stale.status_code == 409
-    assert "stale_token" in stale.json()["detail"]
-
-    third = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(holder="claude", lane_id="lane-c", run_id="run-3"),
-        headers=HEADERS,
-    )
-    assert third.status_code == 409
-    assert "cursor" in third.json()["detail"] and "epoch=2" in third.json()["detail"]
+def _c(c: TestClient, **kw: object):
+    return c.post("/api/coordination/leases/claim", json=_b(**kw), headers=HDR)
 
 
-def test_two_lanes_of_one_holder_cannot_both_claim_a_live_lease(tmp_path: Path) -> None:
-    """Panel th_9ebcc1173f3a red test 2: second lane of same holder gets 409."""
-    client, _service, _clock = _world(tmp_path)
-    first = client.post("/api/coordination/leases/claim", json=_claim_body(), headers=HEADERS)
-    assert first.status_code == 200
-    second = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(lane_id="lane-b", run_id="run-2"),
-        headers=HEADERS,
-    )
-    assert second.status_code == 409
-    assert "held" in second.json()["detail"]
-    metrics = client.get("/api/coordination/lane-exit/metrics", headers=HEADERS).json()
-    assert metrics["claim_collisions"] == 1
+def _r(c: TestClient, tok: str | None = None, **kw: object):
+    b = {**K, "holder": "cursor", **({} if tok is None else {"lease_token": tok}), **kw}
+    return c.post("/api/coordination/leases/release", json=b, headers=HDR)
+
+
+def test_late_release_and_two_lanes_same_holder(tmp_path: Path) -> None:
+    """Panel th_9ebcc1173f3a red tests 1 & 2: stale release and same-holder second lane refused."""
+    c, _svc, t = _world(tmp_path)
+    b1 = _c(c).json()
+    assert b1["epoch"] == 1 and b1["lease_token"]
+    assert "held" in _c(c, lane_id="lane-b", run_id="run-dup").json()["detail"]
+    assert c.get("/api/coordination/lane-exit/metrics", headers=HDR).json()["claim_collisions"] == 1
+    t[0] += 31
+    b2 = _c(c, lane_id="lane-b", run_id="run-2").json()
+    assert b2["epoch"] == 2 and b2["lease_token"] != b1["lease_token"]
+    assert _r(c, None).status_code == 422
+    stale = _r(c, b1["lease_token"])
+    assert stale.status_code == 409 and "stale_token" in stale.json()["detail"]
+    r3 = _c(c, holder="claude", lane_id="lane-c", run_id="run-3")
+    assert r3.status_code == 409 and "cursor" in r3.json()["detail"] and "epoch=2" in r3.json()["detail"]
 
 
 def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) -> None:
     """Two independent host instances on one shared DB produce exactly one winner."""
-    db_path = tmp_path / "shared.sqlite3"
-    clock = Clock()
-    host_a = LaneExitService(db_path, config=_config(), clock=clock, sender=lambda *_a: 202)
-    host_b = LaneExitService(db_path, config=_config(), clock=clock, sender=lambda *_a: 202)
-    barrier = threading.Barrier(2)
-    outcomes: list[tuple[str, int | str]] = []
+    db, t = tmp_path / "shared.sqlite3", [1_700_000_000.0]
+    hosts = [LaneExitService(db, config=_cfg(), clock=lambda: t[0], sender=lambda *_a: 202) for _ in range(2)]
+    barrier, out = threading.Barrier(2), []
 
-    def compete(svc: LaneExitService, holder: str, run_id: str) -> None:
+    def compete(svc: LaneExitService, tag: str) -> None:
         barrier.wait(2)
         try:
-            res = svc.claim(
-                _claim_body(
-                    item_type="pr",
-                    item_number=99,
-                    holder=holder,
-                    lane_id=f"lane-{holder}",
-                    run_id=run_id,
-                    head_sha=SHA_A,
-                    expect_epoch=0,
-                )
-            )
-            outcomes.append(("win", int(res["epoch"])))
+            q = _b(item_type="pr", item_number=99, holder=tag, lane_id=tag, run_id=tag, head_sha=SHA_A, expect_epoch=0)
+            out.append(("win", int(svc.claim(q)["epoch"])))
         except LeaseConflictError:
-            outcomes.append(("conflict", 409))
+            out.append(("conflict", 409))
 
-    threads = [
-        threading.Thread(target=compete, args=(host_a, "host-a", "run-a")),
-        threading.Thread(target=compete, args=(host_b, "host-b", "run-b")),
-    ]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(5)
-
-    assert sorted(outcomes) == [("conflict", 409), ("win", 1)]
-    log = host_a.work_lease_log("Runner_Dashboard", "pr", 99)
+    ts = [threading.Thread(target=compete, args=(hosts[i], tag)) for i, tag in enumerate(("a", "b"))]
+    for th in ts:
+        th.start()
+    for th in ts:
+        th.join(5)
+    assert sorted(out) == [("conflict", 409), ("win", 1)]
+    log = hosts[0].work_lease_log("Runner_Dashboard", "pr", 99)
     assert sum(1 for row in log if row["event"] == "minted" and row["outcome"] == "accepted") == 1
-    assert host_a.verify_work_lease_lineage("Runner_Dashboard", "pr", 99) == []
+    assert hosts[0].verify_work_lease_lineage("Runner_Dashboard", "pr", 99) == []
 
 
 def test_stale_read_expect_epoch_and_release_epoch_monotonicity(tmp_path: Path) -> None:
     """Release never deletes rows; stale expect_epoch and reused run_id cannot claim."""
-    client, service, clock = _world(tmp_path)
-    first = client.post("/api/coordination/leases/claim", json=_claim_body(expect_epoch=0), headers=HEADERS).json()
-    assert first["epoch"] == 1
-    listed = client.get("/api/coordination/leases", params={"repo": "Runner_Dashboard"}, headers=HEADERS).json()
-    assert listed["leases"][0]["epoch"] == 1
-    assert listed["leases"][0]["state"] == "active"
-    assert listed["leases"][0]["started_at"] == first["started_at"]
-    assert "lease_token" not in listed["leases"][0]
-
-    stale_cas = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(holder="claude", lane_id="lane-b", run_id="run-2", expect_epoch=0),
-        headers=HEADERS,
-    )
-    assert stale_cas.status_code == 409
-    assert "stale_read" in stale_cas.json()["detail"]
-
-    rel = client.post(
-        "/api/coordination/leases/release",
-        json={
-            "repo": "Runner_Dashboard",
-            "item_type": "issue",
-            "item_number": 5278,
-            "holder": "cursor",
-            "lease_token": first["lease_token"],
-        },
-        headers=HEADERS,
-    )
-    assert rel.status_code == 204
-    reclaimed = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(holder="claude", lane_id="lane-b", run_id="run-2", expect_epoch=1),
-        headers=HEADERS,
-    )
-    assert reclaimed.status_code == 200
-    assert reclaimed.json()["epoch"] == 2
-
-    # Expired old holder cannot renew with its old run_id or stale token.
-    clock.t += 31
-    late_renew = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(
-            holder="claude", lane_id="lane-b", run_id="run-2", lease_token=reclaimed.json()["lease_token"]
-        ),
-        headers=HEADERS,
-    )
-    assert late_renew.status_code == 409
-    assert service.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+    c, svc, t = _world(tmp_path)
+    b1 = _c(c, expect_epoch=0).json()
+    row = c.get("/api/coordination/leases", params={"repo": "Runner_Dashboard"}, headers=HDR).json()["leases"][0]
+    assert row["epoch"] == 1 and row["state"] == "active" and row["started_at"] == b1["started_at"]
+    assert "lease_token" not in row
+    assert "stale_read" in _c(c, holder="claude", lane_id="b", run_id="r2", expect_epoch=0).json()["detail"]
+    assert _r(c, b1["lease_token"]).status_code == 204
+    b2 = _c(c, holder="claude", lane_id="b", run_id="r2", expect_epoch=1)
+    assert b2.status_code == 200 and b2.json()["epoch"] == 2
+    t[0] += 31
+    assert _c(c, holder="claude", lane_id="b", run_id="r2", lease_token=b2.json()["lease_token"]).status_code == 409
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
 
 
-def test_issue_and_pr_key_spaces_head_sha_dbc_and_forgery(tmp_path: Path) -> None:
-    """Issue/PR keys are independent, PR head_sha is exact 40-hex, forged log is detected."""
-    client, service, clock = _world(tmp_path)
-    issue_res = client.post("/api/coordination/leases/claim", json=_claim_body(item_number=42), headers=HEADERS)
-    pr_res = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(item_type="pr", item_number=42, run_id="run-pr-1", head_sha=SHA_A),
-        headers=HEADERS,
-    )
-    assert issue_res.status_code == 200 and pr_res.status_code == 200
-    assert issue_res.json()["epoch"] == 1 and pr_res.json()["epoch"] == 1
-
-    # Short/malformed head_sha and non-int expect_epoch fail DbC (422) without writing.
-    assert (
-        client.post(
-            "/api/coordination/leases/claim",
-            json=_claim_body(item_type="pr", item_number=43, run_id="run-bad", head_sha="deadbeef"),
-            headers=HEADERS,
-        ).status_code
-        == 422
-    )
-    assert (
-        client.post(
-            "/api/coordination/leases/claim",
-            json=_claim_body(item_number=43, run_id="run-bool", expect_epoch=True),
-            headers=HEADERS,
-        ).status_code
-        == 422
-    )
+def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
+    """Issue/PR key spaces, exact 40-hex head_sha, DbC, forged log, and legacy DB migration."""
+    c, svc, t = _world(tmp_path)
+    assert _c(c, item_number=42).json()["epoch"] == 1
+    assert _c(c, item_type="pr", item_number=42, run_id="r-pr", head_sha=SHA_A).json()["epoch"] == 1
+    assert _c(c, item_type="pr", item_number=43, run_id="r-bad", head_sha="deadbeef").status_code == 422
+    assert _c(c, item_number=43, run_id="r-bool", expect_epoch=True).status_code == 422
     with pytest.raises(ContractError):
-        service.work_lease_log("Runner_Dashboard", "pr", 42, limit=True)
-
-    # Renewing PR lease with different head_sha is refused 409.
-    mismatch = client.post(
-        "/api/coordination/leases/claim",
-        json=_claim_body(item_type="pr", item_number=42, run_id="run-pr-1", head_sha=SHA_B),
-        headers=HEADERS,
-    )
-    assert mismatch.status_code == 409
-    assert "head_mismatch" in mismatch.json()["detail"]
-
-    # Three-actor interleaving preserves invariant, and raw-SQL forgery is caught.
-    clock.t += 31
+        svc.work_lease_log("Runner_Dashboard", "pr", 42, limit=True)
+    assert "head_mismatch" in _c(c, item_type="pr", item_number=42, run_id="r-pr", head_sha=SHA_B).json()["detail"]
+    t[0] += 31
     for step, actor in enumerate(("cursor", "claude", "codex"), start=2):
-        rec = service.claim(
-            _claim_body(
-                item_type="pr", item_number=42, holder=actor, lane_id=f"l-{step}", run_id=f"r-{step}", head_sha=SHA_A
-            )
+        rec = svc.claim(
+            _b(item_type="pr", item_number=42, holder=actor, lane_id=f"l{step}", run_id=f"r{step}", head_sha=SHA_A)
         )
         assert rec["epoch"] == step
-        service.release(
-            {
-                "repo": "Runner_Dashboard",
-                "item_type": "pr",
-                "item_number": 42,
-                "holder": actor,
-                "lease_token": rec["lease_token"],
-            }
-        )
-    assert service.verify_work_lease_lineage("Runner_Dashboard", "pr", 42) == []
-
-    # Forged duplicate mint for predecessor epoch 1 must be caught by recomputed verifier.
-    service._db.execute(
+        svc.release({**K, "item_type": "pr", "item_number": 42, "holder": actor, "lease_token": rec["lease_token"]})
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "pr", 42) == []
+    svc._db.execute(
         "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, at) "
         "VALUES ('Runner_Dashboard', 'pr', 42, 'minted', 'accepted', 2, 1, 1700000100.0)"
     )
-    violations = service.verify_work_lease_lineage("Runner_Dashboard", "pr", 42)
-    assert violations
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "pr", 42)
 
-
-def test_pre_upgrade_work_leases_table_migrates_in_place(tmp_path: Path) -> None:
-    """Existing pre-#5278 work_leases rows migrate cleanly without losing liveness or lineage."""
-    db_path = tmp_path / "legacy.sqlite3"
-    conn = sqlite3.connect(str(db_path))
+    db = tmp_path / "legacy.sqlite3"
+    conn = sqlite3.connect(str(db))
     conn.execute(
         "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
         " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
         " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
     )
     conn.execute(
-        "INSERT INTO work_leases VALUES "
-        "('Runner_Dashboard', 'issue', 77, 'cursor', 'lane-a', 'run-old', 30, 1700000030.0, 1700000000.0)"
+        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("Runner_Dashboard", "issue", 77, "cursor", "lane-a", "r0", 30, 1700000030.0, 1700000000.0),
     )
     conn.commit()
     conn.close()
-
-    clock = Clock(1_700_000_010.0)
-    service = LaneExitService(db_path, config=_config(), clock=clock, sender=lambda *_a: 202)
-    assert service.list_leases("Runner_Dashboard")[0]["epoch"] == 1
+    lt = [1_700_000_010.0]
+    lsvc = LaneExitService(db, config=_cfg(), clock=lambda: lt[0], sender=lambda *_a: 202)
+    assert lsvc.list_leases("Runner_Dashboard")[0]["epoch"] == 1
     with pytest.raises(LeaseConflictError):
-        service.claim(_claim_body(item_number=77, lane_id="lane-b", run_id="run-new"))
-    clock.t += 30
-    reclaimed = service.claim(_claim_body(item_number=77, lane_id="lane-b", run_id="run-new", expect_epoch=1))
-    assert reclaimed["epoch"] == 2
-    assert service.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []
+        lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1"))
+    lt[0] += 30
+    assert lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1", expect_epoch=1))["epoch"] == 2
+    assert lsvc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []

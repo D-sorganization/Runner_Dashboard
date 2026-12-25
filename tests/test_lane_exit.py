@@ -392,16 +392,18 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
     listed = client.get("/api/coordination/leases", params={"repo": "Runner_Dashboard"}, headers=headers)
     assert listed.status_code == 200
     assert len(listed.json()["leases"]) == 1
+    rel_base = {"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 4917, "holder": "cursor"}
     released = client.post(
         "/api/coordination/leases/release",
-        json={"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 4917, "holder": "cursor"},
+        json={**rel_base, "lease_token": first.json()["lease_token"]},
         headers=headers,
     )
     assert released.status_code == 204
-    assert client.post("/api/coordination/leases/claim", json=other, headers=headers).status_code == 200
+    second = client.post("/api/coordination/leases/claim", json=other, headers=headers)
+    assert second.status_code == 200
     wrong = client.post(
         "/api/coordination/leases/release",
-        json={"repo": "Runner_Dashboard", "item_type": "issue", "item_number": 4917, "holder": "cursor"},
+        json={**rel_base, "lease_token": second.json()["lease_token"]},
         headers=headers,
     )
     assert wrong.status_code == 409
