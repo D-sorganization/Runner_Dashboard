@@ -146,20 +146,28 @@ _LAST_GOOD_PEER_METRICS: dict[str, dict[str, Any]] = {}
 
 
 def _record_peer_success(peer_pool_name: str, updates: dict[str, Any]) -> None:
-    """Remember each host row a peer pool just reported.
+    """Remember each healthy host row a peer pool just reported.
 
     Preconditions: ``updates`` maps host name to that host's metrics payload.
-    Postconditions: every dict-valued row is stored with the sample time and the
-    pool it came from, so a later timeout for that pool can replay it.
+    Postconditions: offline or stale rows are ignored so they never overwrite
+    cached healthy metrics; stored rows preserve the host's own sample time
+    when present so replayed offline rows never falsify freshness.
     """
-    sampled_at = utc_now_iso()
+    from fleet_status_cache import format_sampled_at, host_sampled_at
+
+    fallback_sampled_at = utc_now_iso()
     for name, metrics in updates.items():
-        if isinstance(metrics, dict):
-            _LAST_GOOD_PEER_METRICS[str(name)] = {
-                "metrics": copy.deepcopy(metrics),
-                "sampled_at": sampled_at,
-                "pool": peer_pool_name,
-            }
+        if not isinstance(metrics, dict):
+            continue
+        if metrics.get("status") == "offline" or metrics.get("offline_reason") or metrics.get("metrics_stale") is True:
+            continue
+        host_ts = host_sampled_at(metrics)
+        sampled_at = format_sampled_at(host_ts) if host_ts is not None else fallback_sampled_at
+        _LAST_GOOD_PEER_METRICS[str(name)] = {
+            "metrics": copy.deepcopy(metrics),
+            "sampled_at": sampled_at,
+            "pool": peer_pool_name,
+        }
 
 
 def _last_known_peer_rows(peer_pool_name: str) -> dict[str, dict[str, Any]]:

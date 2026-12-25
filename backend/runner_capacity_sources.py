@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import os
 from datetime import UTC, datetime
 from pathlib import Path
@@ -50,7 +51,16 @@ def extra_snapshot_paths(raw: str | None = None) -> tuple[Path, ...]:
 
 
 def _max_age_s() -> float:
-    return float(os.environ.get(EXTRA_SNAPSHOT_MAX_AGE_ENV, str(DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S)))
+    raw = os.environ.get(EXTRA_SNAPSHOT_MAX_AGE_ENV, "").strip()
+    if not raw:
+        return DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S
+    if not math.isfinite(value) or value < 0:
+        return DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S
+    return value
 
 
 def _parse_instant(raw: object) -> datetime | None:
@@ -135,8 +145,8 @@ def read_extra_runner_source(
     """
     snapshot_path = Path(path)
     label = snapshot_path.stem or str(snapshot_path)
-    if max_age_s is not None and max_age_s < 0:
-        raise ValueError("max_age_s must be >= 0")
+    if max_age_s is not None and (not math.isfinite(max_age_s) or max_age_s < 0):
+        raise ValueError("max_age_s must be finite and >= 0")
     try:
         payload = json.loads(snapshot_path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -163,7 +173,10 @@ def read_extra_runner_source(
         record = _unknown(source, snapshot_path, "stale", written_at=_format_instant(written))
         record["age_s"] = age_s
         return record
-    runners = _normalise_runners(payload.get("runners"))
+    raw_runners = payload.get("runners")
+    if not isinstance(raw_runners, list):
+        return _unknown(source, snapshot_path, "invalid", written_at=_format_instant(written))
+    runners = _normalise_runners(raw_runners)
     return {
         "source": source,
         "path": str(snapshot_path),

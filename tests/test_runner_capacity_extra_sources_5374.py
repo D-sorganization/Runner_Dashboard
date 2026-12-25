@@ -164,9 +164,7 @@ def test_extra_snapshot_paths_split_configured_list(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.parametrize("bad_runners", ["corrupt", None, {}])
-def test_read_extra_runner_source_rejects_non_list_runners(
-    tmp_path: Path, bad_runners: object
-) -> None:
+def test_read_extra_runner_source_rejects_non_list_runners(tmp_path: Path, bad_runners: object) -> None:
     snap = tmp_path / "bad.json"
     written = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     payload: dict[str, object] = {"source": "S", "written_at": written}

@@ -147,6 +147,6 @@ def test_offline_replay_preserves_sample_time_stays_stale_and_never_pollutes_his
     assert finalized["HostA"]["status"] == "offline"
     assert finalized["HostA"]["metrics_stale"] is True
     assert finalized["HostA"]["stale"] is True
-    hist = HostMetricHistory(tmp_path / "hist.json")
+    hist = HostMetricHistory(tmp_path / "hist.json", window_s=3600, interval_s=60)
     hist.observe(finalized, now=now)
     assert hist.snapshot(now=now) == {}
