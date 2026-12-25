@@ -211,3 +211,25 @@ def test_long_review_pin_is_preserved_and_never_approves_a_different_full_id() -
             [{**review, "commit": {"oid": oid}}], pr=1, author_login="d-sorgcodexagent[bot]"
         )
         assert bool(rows) == (oid == long_id)
+
+
+@pytest.mark.parametrize("suffix", "—(|<…-/_")
+@pytest.mark.parametrize("veto", ["FIX-NEEDED", "BLOCKED"])
+def test_punctuation_cannot_hide_a_later_veto(suffix: str, veto: str) -> None:
+    from coordination import merge_shepherd_exact_head as shepherd
+
+    from shared_scripts import independent_exact_head_review as guard
+
+    marker = "Independent Exact-Head Acceptance Review\nVerdict: "
+    author = {"login": "d-sorggeminiagent[bot]"}
+    body = f"{marker}{veto} @{HEAD[:8]}{suffix}tests red"
+    comments = [
+        {"author": author, "createdAt": STAMP, "body": f"{marker}PASS @{HEAD}"},
+        {"author": author, "createdAt": "2026-12-23T11:00:00Z", "body": body},
+    ]
+    rows = shepherd.collect_review_passes_from_comments(comments, pr=1, author_login="d-sorgcodexagent[bot]")
+    assert pass_at_head(rows, pr=1, head_sha=HEAD, now=NOW) == (False, "rejected_at_head")
+    review = {"state": "COMMENTED", "author": author, "commit": {"oid": HEAD}, "body": body}
+    assert shepherd.collect_review_passes_from_github_reviews([review], pr=1)[0].verdict == "reject"
+    parsed = guard.parse_independent_review_comment(body)
+    assert parsed and (parsed.verdict, parsed.head_sha) == (veto, HEAD[:8])
