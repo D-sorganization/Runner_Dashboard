@@ -7,6 +7,13 @@ mirror. A failed mirror must not release a row this store already set to held.
 This CAS guard is deliberately not the GitHub claims mirror: the freshness-
 bearing read model (webhook ingest, reconcile cursor, per-row
 source/version/as_of) lives in ``coordination.claims_mirror`` (#4596).
+
+#5278 makes this table self-auditing: every accepted or rejected acquire and
+release decision appends one entry to the append-only ``claim_decisions`` log, and
+``ClaimStateStore.verify_claim_lineage`` recomputes the epoch invariant from those
+entries instead of trusting a flag. A refusal changes no lease state. Creating the
+log seeds one ``baseline`` entry per claim row that already exists, so a database
+from before this change is audited from the epoch it actually held.
 """
 
 from __future__ import annotations
@@ -31,6 +38,54 @@ log = logging.getLogger("dashboard.coordination.claim_state")
 _SQLITE_BUSY_RETRIES = 8
 _SQLITE_BUSY_SLEEP_S = 0.05
 _FALLBACK_CAS_RESERVE_TTL_S = 300.0
+
+# #5278: one append-only row per accepted or rejected claim decision, so the
+# durable claim table is auditable for its epoch lineage. A rejection is logged
+# inside the transaction that refuses it and never changes the claim row.
+_CLAIM_DECISIONS_SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS claim_decisions ("
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+    "  repo TEXT NOT NULL, kind TEXT NOT NULL, issue INTEGER NOT NULL,"
+    "  event TEXT NOT NULL, outcome TEXT NOT NULL,"
+    "  agent TEXT NOT NULL, session TEXT NOT NULL,"
+    "  token INTEGER NOT NULL, predecessor_token INTEGER NOT NULL,"
+    "  abandoned_agent TEXT, abandoned_session TEXT, reason TEXT, at REAL NOT NULL"
+    ")",
+    "CREATE INDEX IF NOT EXISTS claim_decisions_key ON claim_decisions (repo, kind, issue)",
+)
+_DECISION_INSERT = (
+    "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+    " predecessor_token, abandoned_agent, abandoned_session, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+_DECISION_COLUMN_NAMES = (
+    "event",
+    "outcome",
+    "agent",
+    "session",
+    "token",
+    "predecessor_token",
+    "abandoned_agent",
+    "abandoned_session",
+    "reason",
+    "at",
+)
+_DECISION_COLUMNS = ", ".join(_DECISION_COLUMN_NAMES)
+# A database that predates this log already holds live claim rows whose epochs
+# were never logged. On upgrade one ``baseline`` entry per such row records the
+# epoch it was holding, so the lineage starts there instead of reporting healthy
+# pre-upgrade history as unminted. Seeded once, when the table is created: a log
+# deleted afterwards leaves no baseline behind and stays visibly broken.
+_BASELINE_INSERT = (
+    "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+    " predecessor_token, abandoned_agent, abandoned_session, reason, at)"
+    " SELECT repo, kind, issue, 'baseline', 'accepted', agent, session, token, 0, NULL, NULL,"
+    " 'pre-upgrade claim row at log creation', ? FROM issue_claims"
+)
+_BASELINE_EVENT = "baseline"
+_MINT_EVENTS = frozenset({"minted", "reclaimed"})
+_LINEAGE_SCAN_LIMIT = 1000
+#: Hard bound on one lineage scan, so a corrupted or hostile log cannot pin memory.
+_LINEAGE_MAX_ENTRIES = 100_000
 
 
 def _parse_ttl(raw: str | None) -> float | None:
@@ -86,6 +141,13 @@ def validate_lease_token(token: object) -> int:
     return _require_positive_int(token, "lease_token")
 
 
+def _require_claim_log_limit(limit: object) -> int:
+    """Contract: a claim-log page size is a plain ``int`` in ``1..1000`` (#5278), never coerced."""
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _LINEAGE_SCAN_LIMIT:
+        raise ValueError(f"limit must be an int in 1..{_LINEAGE_SCAN_LIMIT}, got {limit!r}")
+    return limit
+
+
 class ClaimState(StrEnum):
     UNHELD = "unheld"
     HELD = "held"
@@ -137,6 +199,24 @@ class AcquireResult:
     token: int = 0
 
 
+@dataclass(frozen=True)
+class LineageAudit:
+    """Verdict recomputed from the claim log alone (#5278); never a stored flag.
+
+    ``violations`` is empty exactly when the log satisfies the invariant: one
+    accepted mint per predecessor epoch, minted epochs rising by one from the
+    lineage's first epoch (1, or one past the baseline a pre-upgrade row was
+    seeded with), and no accepted write naming an epoch the log never minted. A
+    scan stopped by the hard entry cap is a violation, so a partial read never
+    reads as clean.
+    """
+
+    consistent: bool
+    violations: tuple[str, ...]
+    minted_tokens: tuple[int, ...]
+    entry_count: int
+
+
 def _default_db_path() -> Path:
     base = Path(os.environ.get("RUNNER_DASHBOARD_CONFIG_DIR", str(Path("~/.config/runner-dashboard").expanduser())))
     return base / "claim_state.sqlite3"
@@ -175,6 +255,34 @@ class ClaimStateStore(JobBoardRows):
         if "kind" not in columns:
             self._migrate_issue_claims_key_space()
         self._create_job_board_tables()
+        self._ensure_claim_decisions()
+
+    def _ensure_claim_decisions(self) -> None:
+        """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278).
+
+        The existence check runs inside the ``BEGIN IMMEDIATE`` transaction
+        (and the whole creation retries on a locked database): two processes
+        upgrading one pre-#5278 database cannot both observe a missing table
+        and seed a second baseline for the same row.
+        """
+
+        def create_log() -> None:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
+                ).fetchone()
+                for statement in _CLAIM_DECISIONS_SCHEMA:
+                    self._db.execute(statement)
+                if existing is None:
+                    self._db.execute(_BASELINE_INSERT, (time.time(),))
+                self._db.execute("COMMIT")
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        self._retry(create_log)
 
     def _migrate_issue_claims_key_space(self) -> None:
         """Re-key a pre-#5301 table onto ``(repo, kind, issue)``; every legacy row was an issue lease."""
@@ -245,6 +353,21 @@ class ClaimStateStore(JobBoardRows):
             return float(raw)
         return float(row["updated_at"]) + cas_reserve_ttl_seconds()
 
+    def _log(
+        self,
+        key: tuple[str, str, int],
+        event: str,
+        outcome: str,
+        caller: tuple[str, str],
+        token: int,
+        prev: tuple[str, str] = ("", ""),
+        reason: str = "",
+        predecessor: int = 0,
+    ) -> None:
+        """Append one claim decision inside the caller's open transaction (#5278)."""
+        args = (*key, event, outcome, *caller, token, predecessor, *prev, reason, time.time())
+        self._db.execute(_DECISION_INSERT, args)
+
     def try_acquire(
         self,
         repo: str,
@@ -255,7 +378,17 @@ class ClaimStateStore(JobBoardRows):
         kind: str = "issue",
         reserve_ttl_s: float | None = None,
     ) -> AcquireResult:
+        """Atomically mint or renew the lease on ``(repo, kind, issue)`` for one agent+session.
+
+        A fresh key mints epoch 1; a live lease renews idempotently for its own
+        agent+session; a released or expired generation is reclaimed only by
+        minting ``token + 1``; a live lease of anyone else is refused unchanged.
+        Every outcome appends one claim-log entry (#5278). Raises ``ValueError``
+        before any write unless *issue* is a positive ``int`` and *kind* is valid.
+        """
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = (repo_key, kind_key, issue_num)
+        caller = (agent, session)
         now = time.time()
         ttl = cas_reserve_ttl_seconds() if reserve_ttl_s is None else float(reserve_ttl_s)
         if not math.isfinite(ttl) or ttl <= 0:
@@ -281,11 +414,13 @@ class ClaimStateStore(JobBoardRows):
                             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)",
                             (repo_key, kind_key, issue_num, agent, session, ClaimState.HELD, now, expires),
                         )
+                        self._log(key, "minted", "accepted", caller, 1, reason="unclaimed")
                         self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
                     token = int(row["token"])
                     holder_agent, holder_session = str(row["agent"]), str(row["session"])
+                    prev = (holder_agent, holder_session)
                     if state == ClaimState.UNHELD:
                         self._db.execute(
                             "UPDATE issue_claims SET agent = ?, session = ?, state = ?, updated_at = ?, "
@@ -293,6 +428,7 @@ class ClaimStateStore(JobBoardRows):
                             "WHERE repo = ? AND kind = ? AND issue = ?",
                             (agent, session, ClaimState.HELD, now, expires, repo_key, kind_key, issue_num),
                         )
+                        self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "released", token)
                         self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=token + 1)
                     holder_expires = self._row_expires_at(row, now=now)
@@ -305,10 +441,12 @@ class ClaimStateStore(JobBoardRows):
                             "WHERE repo = ? AND kind = ? AND issue = ?",
                             (now, expires, repo_key, kind_key, issue_num),
                         )
+                        self._log(key, "renewed", "accepted", caller, token, predecessor=token)
                         self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, renewed=True, token=token)
                     if not is_expired(holder_expires, now=now):
-                        self._db.execute("ROLLBACK")
+                        self._log(key, "held", "rejected", caller, token, prev, "live lease")
+                        self._db.execute("COMMIT")
                         return AcquireResult(
                             acquired=False,
                             holder_agent=holder_agent,
@@ -334,7 +472,8 @@ class ClaimStateStore(JobBoardRows):
                         ),
                     )
                     if cur.rowcount != 1:
-                        self._db.execute("ROLLBACK")
+                        self._log(key, "stale_read", "rejected", caller, token, prev, "replaced by a committed write")
+                        self._db.execute("COMMIT")
                         fresh = self._db.execute(
                             "SELECT agent, session, expires_at, updated_at FROM issue_claims "
                             "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -348,6 +487,7 @@ class ClaimStateStore(JobBoardRows):
                             holder_session=str(fresh["session"]),
                             holder_expires_at=self._row_expires_at(fresh, now=now),
                         )
+                    self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "expired", token)
                     self._db.execute("COMMIT")
                     return AcquireResult(acquired=True, token=token + 1)
                 except Exception:
@@ -359,9 +499,17 @@ class ClaimStateStore(JobBoardRows):
     def release(
         self, repo: str, issue: int, *, agent: str, session: str, kind: str = "issue", token: int | None = None
     ) -> bool:
-        """Mark the row unheld for its holder; with ``token``, only while that lease is still current."""
+        """Mark the row unheld for its holder; with ``token``, only while that lease is still current.
+
+        ``False`` when the key has no row, the row belongs to another
+        agent+session, or ``token`` is a superseded epoch. Each of those
+        refusals is logged as a rejected decision and changes no lease state
+        (#5278).
+        """
         expected_token = None if token is None else validate_lease_token(token)
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = (repo_key, kind_key, issue_num)
+        caller = (agent, session)
         now = time.time()
 
         with self._lock:
@@ -375,18 +523,24 @@ class ClaimStateStore(JobBoardRows):
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
                     if row is None:
-                        self._db.execute("ROLLBACK")
+                        self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
+                        self._db.execute("COMMIT")
                         return False
-                    if str(row["agent"]) != agent or str(row["session"]) != session:
-                        self._db.execute("ROLLBACK")
+                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    prev = (row_agent, row_session)
+                    if row_agent != agent or row_session != session:
+                        self._log(key, "foreign_holder", "rejected", caller, row_token, prev, "not the holder")
+                        self._db.execute("COMMIT")
                         return False
-                    if expected_token is not None and int(row["token"]) != expected_token:
-                        self._db.execute("ROLLBACK")
+                    if expected_token is not None and row_token != expected_token:
+                        self._log(key, "stale_token", "rejected", caller, row_token, prev, f"sent {expected_token}")
+                        self._db.execute("COMMIT")
                         return False
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
                         (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),
                     )
+                    self._log(key, "released", "accepted", caller, row_token, prev, predecessor=row_token)
                     self._db.execute("COMMIT")
                     return True
                 except Exception:
@@ -405,6 +559,104 @@ class ClaimStateStore(JobBoardRows):
         minted is dropped — a newer epoch that replaced it is left held (#5301).
         """
         self.release(repo, issue, agent=agent, session=session, kind=kind, token=token)
+
+    def claim_log(self, repo: str, issue: int, *, kind: str = "issue", limit: int = 200) -> list[dict[str, Any]]:
+        """Append-only claim decisions for one key, oldest first (#5278).
+
+        One entry per accepted or rejected acquire/release decision on
+        ``(repo, kind, issue)``, recording the epoch as read, the epoch the
+        decision produced, and the holder a reclaim abandoned.
+        """
+        key = self._key(repo, issue, kind)
+        page = _require_claim_log_limit(limit)
+        with self._lock:
+            rows = self._execute(
+                f"SELECT {_DECISION_COLUMNS} FROM claim_decisions WHERE repo = ? AND kind = ? AND issue = ?"
+                " ORDER BY id DESC LIMIT ?",
+                (*key, page),
+            ).fetchall()
+        return [dict(row) for row in reversed(rows)]
+
+    def _claim_log_scan(self, key: tuple[str, str, int], *, page: int) -> tuple[list[dict[str, Any]], bool]:
+        """Every decision for one key, oldest first, paged by id (#5278).
+
+        Returns the entries and whether the hard cap cut the scan short. ``page``
+        bounds one read, not the history, so a long log is still read whole.
+        """
+        entries: list[dict[str, Any]] = []
+        cursor = 0
+        with self._lock:
+            while True:
+                rows = self._execute(
+                    f"SELECT id, {_DECISION_COLUMNS} FROM claim_decisions"
+                    " WHERE repo = ? AND kind = ? AND issue = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (*key, cursor, page),
+                ).fetchall()
+                if not rows:
+                    return entries, False
+                cursor = int(rows[-1]["id"])
+                entries.extend({name: row[name] for name in _DECISION_COLUMN_NAMES} for row in rows)
+                if len(entries) > _LINEAGE_MAX_ENTRIES:
+                    return entries, True
+
+    def verify_claim_lineage(
+        self, repo: str, issue: int, *, kind: str = "issue", limit: int = _LINEAGE_SCAN_LIMIT
+    ) -> LineageAudit:
+        """Recompute the epoch invariant for one key from its claim log (#5278).
+
+        The verdict is derived here from the stored entries and the live row, so a
+        forged or rewritten entry is reported rather than trusted. ``limit`` bounds
+        one page of the scan, never the history: the whole log is read, and a scan
+        stopped by the hard cap is reported instead of read as clean. The log scan
+        and the live-row read run in one read transaction, so a mint by another
+        process landing in between cannot fabricate a violation. The audit catches
+        mistakes and simple edits; a writer with direct database access can forge
+        a consistent log (for example a hand-inserted ``baseline`` row on a wiped
+        log), so it is not a tamper-proof record against that writer.
+        """
+        key = self._key(repo, issue, kind)
+        page = _require_claim_log_limit(limit)
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                entries, capped = self._claim_log_scan(key, page=page)
+                row = self.read(repo, issue, kind=kind)
+            finally:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+        anchors = {int(entry["token"]) for entry in entries if entry["event"] == _BASELINE_EVENT}
+        mints = [entry for entry in entries if entry["outcome"] == "accepted" and entry["event"] in _MINT_EVENTS]
+        minted = tuple(int(entry["token"]) for entry in mints)
+        violations: list[str] = []
+        epochs_by_predecessor: dict[int, list[int]] = {}
+        known: set[int] = set(anchors)
+        first_epoch = max(anchors) + 1 if anchors else 1
+        for entry in mints:
+            epoch, predecessor = int(entry["token"]), int(entry["predecessor_token"])
+            epochs_by_predecessor.setdefault(predecessor, []).append(epoch)
+            if predecessor and predecessor not in known:
+                violations.append(f"mint of epoch {epoch} names predecessor {predecessor}, never minted before it")
+            known.add(epoch)
+        for predecessor, epochs in sorted(epochs_by_predecessor.items()):
+            if len(epochs) > 1:
+                violations.append(f"predecessor {predecessor} has {len(epochs)} accepted mints: epochs {epochs}")
+        if minted != tuple(range(first_epoch, first_epoch + len(minted))):
+            violations.append(f"minted epochs must rise by one from {first_epoch}, got {minted}")
+        for entry in entries:
+            if entry["outcome"] != "accepted" or entry["event"] in _MINT_EVENTS | {_BASELINE_EVENT}:
+                continue
+            if int(entry["token"]) not in known:
+                violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
+        if row is not None and row.token not in known:
+            violations.append(f"live row token {row.token} was never minted")
+        if capped:
+            violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
+        return LineageAudit(
+            consistent=not violations,
+            violations=tuple(violations),
+            minted_tokens=minted,
+            entry_count=len(entries),
+        )
 
     def close(self) -> None:
         self._db.close()
