@@ -33,9 +33,13 @@ position — line start (including markdown list bullets, checkboxes, emphasis,
 and `@mention` prefixes), after sentence punctuation, after `please`/`kindly`,
 or after a short `Label:` prefix — so prose that quotes the vocabulary is not a
 hold. In owner and Barb comments, any un-negated imperative match holds (failing
-closed), while explicit negations such as `no longer on hold` or
-`not a directive to hold this PR` stay non-holding. Inline markdown emphasis
-(such as `do **not** merge` or `**On hold**`) is stripped before matching:
+closed), while explicit negations such as `no longer on hold`,
+`Nothing is on hold anymore` or `not a directive to hold this PR` stay
+non-holding, and a noun use after a determiner (`The hold this PR had is lifted`)
+is not a hold. Inline markdown emphasis (such as `do **not** merge` or
+`**On hold**`) is stripped before matching, and each space in a phrase also
+matches a run of spaces or a single line break (`do  not merge`, `Do not` then
+`merge` on the next line):
 
 - `hold this`
 - `hold it`
@@ -50,11 +54,16 @@ closed), while explicit negations such as `no longer on hold` or
 - `stop the merge`
 - `wait for me`
 
-In owner and Barb comments a bare un-negated `hold` or `holding` in directive
-position holds too, so plain owner language such as `hold`, `Hold.`,
-`Please hold until Monday` or `Holding this for now` fails closed. Pull-request
-descriptions keep the named phrases only, so author prose such as
-`Hold on while the CI run finishes` is not a hold (#5108).
+In owner and Barb comments a bare un-negated `hold` or `holding` holds wherever
+it sits, so plain owner language such as `hold`, `Hold.`,
+`Please hold until Monday`, `Holding this for now`, `Let's hold`, `OK, hold`,
+`I'm holding this PR`, `LGTM but hold` or `Owner hold` fails closed (#5369
+reviews 6510229308 and 6510308574). It does not hold when its clause negates it
+(`Nothing is on hold anymore`) or when a determiner makes it a noun
+(`The hold this PR had is lifted`); a spaced dash ends a clause, so
+`Not yet - hold` still holds. Pull-request descriptions keep the named phrases
+only, so author prose such as `Hold on while the CI run finishes` is not a hold
+(#5108).
 
 The requeue gate additionally reads the arming verbs `do not arm`,
 `don't arm`, `do not requeue`, `don't requeue` and their curly-apostrophe
@@ -77,10 +86,10 @@ written: words there are the owner's own instruction even inside a code span.
 An owner or Barb comment that hedges the merge decision holds the PR until it is
 released: `maybe hold`, `not sure we should merge yet`, `might hold off until the
 audit lands`, `perhaps pause the merge`. The hedge must be about the merge
-decision, so `hmm, let me look` and `This PR might affect merge throughput.` are
-not holds. Ambiguity is read only in comments from the owner or Barb login, and
-only in comments — a hedged pull-request description is author text and is not a
-hold.
+decision, so `hmm, let me look`, `This PR might affect merge throughput.` and a
+third-person forecast such as `This might merge today` are not holds. Ambiguity
+is read only in comments from the owner or Barb login, and only in comments — a
+hedged pull-request description is author text and is not a hold.
 
 ## Release phrases
 

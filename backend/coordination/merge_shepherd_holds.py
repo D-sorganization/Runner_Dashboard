@@ -101,8 +101,9 @@ OWNER_HOLD_IMPERATIVE_PHRASES: tuple[str, ...] = (
 )
 
 #: Bare un-negated hold verbs. In owner and Barb comments a plain ``hold`` or
-#: ``holding`` in directive position holds, so ordinary owner language fails
-#: closed (#5369). Pull-request descriptions keep the named phrases only, so
+#: ``holding`` anywhere holds unless it is negated in its clause or used as a
+#: noun after a determiner, so ordinary owner language fails closed (#5369,
+#: review 6510308574). Pull-request descriptions keep the named phrases only, so
 #: author prose such as "Hold on while the CI run finishes" stays non-holding
 #: (#5108).
 OWNER_HOLD_BARE_VERBS: tuple[str, ...] = ("hold", "holding")
@@ -150,14 +151,32 @@ _DIRECTIVE_AFTER_PUNCTUATION_RE = re.compile(
 )
 _DIRECTIVE_AFTER_POLITE_RE = re.compile(r"(?:^|[\s*_>#-])(?:please|kindly)\s+$", re.IGNORECASE)
 _DIRECTIVE_LABEL_PREFIX_RE = re.compile(r"[ \t]*[*_#>\-]*[A-Za-z][A-Za-z \-]{0,30}[ \t]*:[ \t]*\**[ \t]*")
-#: Clause boundaries that isolate a negation from a following hold instruction.
-_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n,]|--+|—|\b(?:so|but|therefore|hence)\b", re.IGNORECASE)
+#: Clause boundaries that isolate a negation from a following hold instruction
+#: (a spaced hyphen or en dash counts too: ``Not yet - hold``).
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n,]|--+|—|\s[-–]\s|\b(?:so|but|therefore|hence)\b", re.IGNORECASE)
 #: Negations that invert an imperative hold phrase in the same clause
-#: (``not a directive to hold this PR``, ``no longer on hold``, ``don't hold this``).
+#: (``not a directive to hold this PR``, ``no longer on hold``, ``don't hold this``,
+#: ``Nothing is on hold anymore``).
 _IMPERATIVE_NEGATION_RE = re.compile(
-    r"\b(?:not|never|without|no\s+(?:longer|need|reason)"
+    r"\b(?:not|never|without|nothing|nobody|no\s+(?:longer|need|reason)"
     r"|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|won['’]t|needn['’]t"
     r"|(?:can['’]t|cannot|couldn['’]t|shouldn['’]t|wouldn['’]t)(?!\s+(?:we|you|i)\b))\b",
+    re.IGNORECASE,
+)
+#: A bare ``hold``/``holding`` verb; hyphenated tokens (``hold-label``) are not one.
+_BARE_HOLD_RE = re.compile(
+    rf"(?<![\w-])(?:{'|'.join(re.escape(verb) for verb in OWNER_HOLD_BARE_VERBS)})(?![\w-])",
+    re.IGNORECASE,
+)
+#: A determiner right before ``hold`` makes it a noun (``The hold this PR had``).
+_HOLD_NOUN_DETERMINER_RE = re.compile(
+    r"\b(?:the|a|an|this|that|its|his|her|their|our|your|my|any|no|every)\s+$",
+    re.IGNORECASE,
+)
+#: A third-person forecast about the PR merging (``This might merge today``) is
+#: not a hedged merge decision by the owner.
+_MERGE_FORECAST_RE = re.compile(
+    r"\b(?:this(?:\s+pr)?|it|the\s+pr)\s+(?:might|may|could)(?:\s+\w+)?\s+merge\b",
     re.IGNORECASE,
 )
 
@@ -172,6 +191,19 @@ def _phrase_regex(phrases: tuple[str, ...]) -> re.Pattern[str]:
 def phrase_regex(phrases: Sequence[str]) -> re.Pattern[str]:
     """Return the word-bounded matcher for ``phrases`` (cached per tuple)."""
     return _phrase_regex(tuple(phrases))
+
+
+@lru_cache(maxsize=128)
+def _hold_phrase_regex(phrase: str) -> re.Pattern[str]:
+    """Word-bounded matcher for one hold phrase that tolerates irregular whitespace.
+
+    Post: each space in ``phrase`` matches a run of spaces/tabs or at most one line
+    break (``do  not merge``, ``Do not\\nmerge``); a blank line still separates words.
+    Release phrases keep the exact :func:`phrase_regex` matcher.
+    """
+    words = (re.escape(word) for word in phrase.split(" "))
+    body = r"(?:[ \t]+|[ \t]*\n[ \t]*)".join(words)
+    return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
 
 
 def strip_markdown_code(text: str) -> str:
@@ -231,6 +263,30 @@ def _is_negated_in_clause(text: str, start: int) -> bool:
     return bool(_IMPERATIVE_NEGATION_RE.search(clause_prefix))
 
 
+def _is_hold_noun(text: str, start: int, phrase: str) -> bool:
+    """True when a ``hold ...`` phrase at ``start`` follows a determiner (a noun, not a verb)."""
+    return phrase.casefold().startswith("hold") and bool(_HOLD_NOUN_DETERMINER_RE.search(text[:start]))
+
+
+def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
+    """``(offset, verb)`` for every un-negated bare ``hold``/``holding`` verb in ``clean``.
+
+    Pre: ``clean`` is an owner/Barb comment with emphasis stripped.
+    Post: the verb holds wherever it sits (``hold``, ``Let's hold``, ``OK, hold``,
+    ``I'm holding this PR``, ``LGTM but hold``, ``Owner hold``) unless its clause
+    negates it (``Nothing is on hold anymore``) or a determiner makes it a noun
+    (``The hold this PR had is lifted``). Hyphenated tokens such as ``hold-label``
+    are not verbs (#5369 review 6510308574).
+    """
+    rows: list[tuple[int, str]] = []
+    for match in _BARE_HOLD_RE.finditer(clean):
+        start = match.start()
+        if _is_negated_in_clause(clean, start) or _HOLD_NOUN_DETERMINER_RE.search(clean[:start]):
+            continue
+        rows.append((start, match.group(0).casefold()))
+    return rows
+
+
 def owner_hold_matches(
     text: str,
     phrases: Sequence[str] = OWNER_HOLD_PHRASES,
@@ -243,29 +299,29 @@ def owner_hold_matches(
     :func:`strip_markdown_code` first when the text is a pull-request body.
     Post: earliest match first, longest phrase at the same offset (with offsets
     mapped back to ``text``); declarative phrases match anywhere (even across
-    inline emphasis such as ``do **not** merge``). When ``strict_directives`` is
-    true (pull-request descriptions), imperative phrases match only in directive
-    position (including markdown list, emphasis, and ``@mention`` prefixes). When
-    ``strict_directives`` is false (owner/Barb comments), any un-negated
-    imperative match also holds so owner phrasing fails closed (#5369), and a
-    bare un-negated ``hold``/``holding`` in directive position is a hold too.
+    inline emphasis such as ``do **not** merge`` or irregular whitespace such as
+    ``do  not merge``). When ``strict_directives`` is true (pull-request
+    descriptions), imperative phrases match only in directive position (including
+    markdown list, emphasis, and ``@mention`` prefixes) and a bare ``hold`` is not
+    a hold (#5108). When ``strict_directives`` is false (owner/Barb comments), any
+    un-negated imperative match that is not a noun use (``The hold this PR had``)
+    also holds, and so does an un-negated bare ``hold``/``holding`` verb wherever
+    it sits, reported as that verb, so owner phrasing fails closed (#5369).
     """
     clean, index_map = _strip_markdown_emphasis_with_map(text)
     matches: list[tuple[int, str]] = []
     for phrase in phrases:
-        for match in phrase_regex((phrase,)).finditer(clean):
+        for match in _hold_phrase_regex(phrase).finditer(clean):
             if phrase in OWNER_HOLD_IMPERATIVE_PHRASES and not _directive_position(clean, match.start()):
-                if strict_directives or _is_negated_in_clause(clean, match.start()):
+                if (
+                    strict_directives
+                    or _is_negated_in_clause(clean, match.start())
+                    or _is_hold_noun(clean, match.start(), phrase)
+                ):
                     continue
             matches.append((index_map[match.start()], phrase))
     if not strict_directives:
-        for verb in OWNER_HOLD_BARE_VERBS:
-            for match in phrase_regex((verb,)).finditer(clean):
-                if not _directive_position(clean, match.start()):
-                    continue
-                if _is_negated_in_clause(clean, match.start()):
-                    continue
-                matches.append((index_map[match.start()], verb))
+        matches.extend((index_map[start], verb) for start, verb in _bare_comment_holds(clean))
     return sorted(matches, key=lambda row: (row[0], -len(row[1])))
 
 
@@ -279,9 +335,11 @@ def ambiguous_owner_hold(text: str) -> str | None:
     """Return the hedge word when ``text`` hedges a merge decision, else ``None``.
 
     Post: a sentence carrying a hedge word and merge-decision vocabulary without a
-    plain hold phrase is ambiguous, so callers treat the PR as held (#5369).
+    plain hold phrase is ambiguous, so callers treat the PR as held (#5369). A
+    third-person forecast (``This might merge today``) is not a merge decision.
     """
     for sentence in _SENTENCE_SPLIT_RE.split(text):
+        sentence = _MERGE_FORECAST_RE.sub(" ", sentence)
         hedge = _OWNER_HOLD_HEDGE_RE.search(sentence)
         if hedge and _OWNER_HOLD_INTENT_RE.search(sentence):
             return hedge.group(0)

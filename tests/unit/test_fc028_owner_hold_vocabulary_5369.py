@@ -101,6 +101,35 @@ BARE_OWNER_HOLDS = (
     "stop the merge",
 )
 
+#: Un-negated ``hold``/``holding`` outside a directive position (#5369 review
+#: 6510308574). In an owner or Barb comment these hold wherever they sit.
+ANYWHERE_OWNER_HOLDS = (
+    "I'm holding this PR",
+    "We are holding this",
+    "Let's hold",
+    "Let's hold for now",
+    "We should hold",
+    "Please do hold",
+    "OK, hold",
+    "Wait, hold",
+    "Not yet - hold",
+    "LGTM but hold",
+    "Owner hold",
+)
+
+#: Owner text that mentions a hold or a merge without holding (review 6510229308).
+NEGATED_OR_FORECAST_NOT_HOLDS = (
+    "Nothing is on hold anymore",
+    "The hold this PR had is lifted",
+    "This might merge today",
+)
+
+#: Declarative holds split by irregular whitespace (review 6510229308, non-blocking).
+WHITESPACE_VARIANT_HOLDS = (
+    "Do not\nmerge",
+    "do  not merge",
+)
+
 #: Owner text that carries no hold intent must not hold.
 NOT_HOLDS = (
     "LGTM",
@@ -199,6 +228,33 @@ def test_owner_comment_markdown_mentions_and_unnegated_imperatives_hold(author: 
 def test_plain_owner_hold_in_directive_position_fails_closed(author: str, body: str) -> None:
     assert _owner_unarmed_active([(AT, author, body)]) is True
     assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", ANYWHERE_OWNER_HOLDS)
+def test_unnegated_hold_anywhere_in_an_owner_comment_fails_closed(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("body", NEGATED_OR_FORECAST_NOT_HOLDS)
+def test_negated_or_forecast_owner_text_does_not_hold(body: str) -> None:
+    assert _owner_unarmed_active([(AT, OWNER, body)]) is False
+    assert _suppression(body) == ""
+
+
+@pytest.mark.parametrize("body", WHITESPACE_VARIANT_HOLDS)
+def test_declarative_hold_split_by_irregular_whitespace_holds(body: str) -> None:
+    assert _owner_unarmed_active([(AT, OWNER, body)]) is True
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is True
+    assert body_hold_phrase(body) == "do not merge"
+
+
+@pytest.mark.parametrize("body", ("Hold timeouts are documented in the playbook.", "hold", "Holding pattern notes."))
+def test_bare_hold_rule_is_comment_only_and_descriptions_stay_strict(body: str) -> None:
+    assert body_hold_phrase(body) is None
+    assert _description_hold({"body": body, "createdAt": AT}) is None
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is False
 
 
 @pytest.mark.parametrize("body", DESCRIPTION_NON_DIRECTIVE_PROSE)
