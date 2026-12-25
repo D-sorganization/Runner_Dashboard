@@ -67,6 +67,23 @@ def test_24h_checker_is_scheduled_in_a_workflow() -> None:
         assert isinstance(job.get("timeout-minutes"), int)
 
 
+def test_checker_workflow_routes_to_the_fleet_not_a_hosted_runner() -> None:
+    """local-only-runner-guard rejects hosted routing: this repo is fleet-only."""
+    data = yaml.safe_load(CHECK_WORKFLOW.read_text(encoding="utf-8"))
+    jobs = data.get("jobs") or {}
+    assert jobs
+    for job_id, job in jobs.items():
+        runs_on = job.get("runs-on")
+        values = [runs_on] if isinstance(runs_on, str) else list(runs_on or [])
+        routing = " ".join(str(value) for value in values).strip()
+        assert not re.fullmatch(r"(ubuntu|macos|windows)(-latest|-\d+)?", routing), (
+            f"{job_id} runs on hosted runner {routing!r}; local-only-runner-guard rejects it"
+        )
+        assert "d-sorg-fleet" in routing or "self-hosted" in routing, (
+            f"{job_id} must route to a d-sorg-fleet label, got {routing!r}"
+        )
+
+
 def test_run_age_threshold_covers_one_cron_interval() -> None:
     interval = _cron_interval_minutes(SHEPHERD_WORKFLOW)
     assert RUN_AGE_MAX_MINUTES >= interval, (
