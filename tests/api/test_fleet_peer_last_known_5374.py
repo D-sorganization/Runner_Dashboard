@@ -129,7 +129,9 @@ def test_offline_replay_preserves_sample_time_stays_stale_and_never_pollutes_his
     from fleet_status_cache import with_host_telemetry_freshness
     from host_metric_history import HostMetricHistory
 
-    now = datetime(2026, 12, 25, 21, 55, 0, tzinfo=UTC)
+    # The replay window is measured against the wall clock, so the sample time must
+    # be relative to now: a fixed instant ages out of ``MAX_PEER_LAST_KNOWN_AGE_S``.
+    now = datetime.now(UTC)
     real_ts = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
     healthy = {**_PAYLOAD, "_sampled_at": real_ts}
     fleet._record_peer_success("ControlTower-SSD", {"HostA": healthy})

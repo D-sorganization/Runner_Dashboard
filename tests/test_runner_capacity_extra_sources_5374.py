@@ -187,6 +187,16 @@ def test_read_extra_runner_source_rejects_non_finite_and_invalid_max_age(
         assert sources._max_age_s() == sources.DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S
 
 
+def test_blank_max_age_env_still_reads_a_configured_snapshot(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("RUNNER_EXTRA_SNAPSHOT", str(_write_snapshot(tmp_path)))
+    monkeypatch.setenv("RUNNER_EXTRA_SNAPSHOT_MAX_AGE_S", "")
+
+    records = sources.collect_extra_runner_sources()
+
+    assert [record["status"] for record in records] == ["ok"]
+    assert records[0]["stale"] is False
+
+
 def test_build_runner_capacity_snapshot_attaches_configured_sources(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
