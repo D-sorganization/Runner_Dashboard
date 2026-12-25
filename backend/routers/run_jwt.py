@@ -48,5 +48,11 @@ async def post_run_jwt(
         principal_id=grant.lease_principal,
         caller_node=fleet_node or "",
     )
-    audit_mint(kind="jwt", run_id=grant.run_id, principal_id=grant.lease_principal, caller_id=caller.id)
+    audit_mint(
+        kind="jwt",
+        run_id=grant.run_id,
+        principal_id=grant.lease_principal,
+        caller_id=caller.id,
+        repositories=grant.repositories,
+    )
     return RunJwtResponse(token=cred.token, expires_at=cred.expires_at, jti=cred.jti)
