@@ -189,7 +189,14 @@ def test_local_cursor_pr_run_releases_shared_claim_state_epoch(
         name="maintenance",
         title="Maintenance",
         providers=("cursor-agent",),
-        permissions={"lease": False, "push_branch": True, "open_pr": True, "merge": False, "host_shell": False, "notify_user": False},
+        permissions={
+            "lease": False,
+            "push_branch": True,
+            "open_pr": True,
+            "merge": False,
+            "host_shell": False,
+            "notify_user": False,
+        },
     )
     runner._roles_loader = lambda: {"maintenance": role}
     rec = RunRecord(
@@ -231,7 +238,10 @@ def test_local_cursor_pr_run_releases_shared_claim_state_epoch(
         return mock_proc
 
     with (
-        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor-agent (local)", None)),
+        patch(
+            "staff.cloud_dispatch.resolve_execute_launch",
+            return_value=(["cursor-agent"], "cursor-agent (local)", None),
+        ),
         patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
         patch("subprocess.Popen", side_effect=fake_popen),
     ):
@@ -283,7 +293,10 @@ def test_popen_exception_releases_cursor_claim_state_epoch(tmp_path: Path, monke
     workdir.mkdir()
 
     with (
-        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor-agent (cloud)", None)),
+        patch(
+            "staff.cloud_dispatch.resolve_execute_launch",
+            return_value=(["cursor-agent"], "cursor-agent (cloud)", None),
+        ),
         patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
         patch("subprocess.Popen", side_effect=RuntimeError("boom")),
     ):

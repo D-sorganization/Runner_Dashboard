@@ -418,6 +418,7 @@ class StaffRunner:
                 watchdog_error=watchdog.error_message or "",
             )
         finally:
+            cursor_finalize_on_publish(store, rec.id)
             revoke_run_token(rec.id)
             workspace.finalize_run_worktree(self.store, rec.id, workdir, plan.repo, branch=plan.branch)
 

@@ -230,8 +230,22 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
     from staff.store import _now
 
     issue_number, pr_number = targets_from_record(plan.target_kind, plan.target_ref)
-    ritual_holds_claim = bool(getattr(plan, "lease_ritual", False) and issue_number)
-    claim_session = expected_staff_session(rec.id) if ritual_holds_claim else rec.id
+    ritual_session = expected_staff_session(rec.id)
+    ritual_holds_claim = False
+    if getattr(plan, "lease_ritual", False) and issue_number:
+        latest = run_store.get_run(rec.id) if hasattr(run_store, "get_run") else None
+        current = latest if latest is not None else rec
+        if getattr(current, "lease_id", None) or getattr(current, "lease_token", None):
+            ritual_holds_claim = True
+        else:
+            bare, kind, number, _ = _target_key(plan.repo, issue_number, None)
+            row = claim_state_mod.get_store().read(bare, number, kind=kind)
+            ritual_holds_claim = (
+                row is not None
+                and (row.expires_at is None or not is_expired(row.expires_at, now=time.time()))
+                and (row.agent, row.session) == (CURSOR_LEASE_AGENT, ritual_session)
+            )
+    claim_session = ritual_session if ritual_holds_claim else rec.id
     lease = pre_launch_lease_recheck(
         plan.repo,
         issue_number,
