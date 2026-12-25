@@ -100,13 +100,14 @@ OWNER_HOLD_IMPERATIVE_PHRASES: tuple[str, ...] = (
     "wait for me",
 )
 
-#: Bare un-negated hold verbs. In owner and Barb comments a plain ``hold`` or
-#: ``holding`` anywhere holds unless it is negated in its clause or used as a
-#: noun after a determiner, so ordinary owner language fails closed (#5369,
-#: review 6510308574). Pull-request descriptions keep the named phrases only, so
-#: author prose such as "Hold on while the CI run finishes" stays non-holding
-#: (#5108).
-OWNER_HOLD_BARE_VERBS: tuple[str, ...] = ("hold", "holding")
+#: Bare un-negated hold verbs. In owner and Barb comments a plain ``hold``,
+#: ``holding``, ``holds`` or ``held`` anywhere holds unless it is negated in its
+#: clause or used as a noun after a determiner, so ordinary owner language in
+#: any grammatical person fails closed (#5369, reviews 6510308574 and the
+#: third-person probe on 900138d4). Pull-request descriptions keep the named
+#: phrases only, so author prose such as "Hold on while the CI run finishes"
+#: stays non-holding (#5108).
+OWNER_HOLD_BARE_VERBS: tuple[str, ...] = ("hold", "holding", "holds", "held")
 
 OWNER_HOLD_PHRASES: tuple[str, ...] = OWNER_HOLD_DECLARATIVE_PHRASES + OWNER_HOLD_IMPERATIVE_PHRASES
 
@@ -299,7 +300,7 @@ def _hold_is_lifted_in_clause(clean: str, end: int, *, allow_clause_body: bool) 
 
 
 def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
-    """``(offset, verb)`` for every un-negated bare ``hold``/``holding`` verb in ``clean``.
+    """``(offset, verb)`` for every un-negated bare hold verb in ``clean``.
 
     Pre: ``clean`` is an owner/Barb comment with emphasis stripped.
     Post: the verb holds wherever it sits (``hold``, ``Let's hold``, ``OK, hold``,
@@ -340,8 +341,9 @@ def owner_hold_matches(
     markdown list, emphasis, and ``@mention`` prefixes) and a bare ``hold`` is not
     a hold (#5108). When ``strict_directives`` is false (owner/Barb comments), any
     un-negated imperative match that is not a noun use (``The hold this PR had``)
-    also holds, and so does an un-negated bare ``hold``/``holding`` verb wherever
-    it sits, reported as that verb, so owner phrasing fails closed (#5369).
+    also holds, and so does an un-negated bare hold verb (``hold``, ``holding``,
+    ``holds`` or ``held``) wherever it sits, reported as that verb, so owner
+    phrasing fails closed (#5369).
     """
     clean, index_map = _strip_markdown_emphasis_with_map(text)
     matches: list[tuple[int, str]] = []

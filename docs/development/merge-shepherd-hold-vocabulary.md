@@ -54,11 +54,12 @@ matches a run of spaces or a single line break (`do  not merge`, `Do not` then
 - `stop the merge`
 - `wait for me`
 
-In owner and Barb comments a bare un-negated `hold` or `holding` holds wherever
-it sits, so plain owner language such as `hold`, `Hold.`,
+In owner and Barb comments a bare un-negated `hold`, `holding`, `holds` or
+`held` holds wherever it sits, so plain owner language such as `hold`, `Hold.`,
 `Please hold until Monday`, `Holding this for now`, `Let's hold`, `OK, hold`,
-`I'm holding this PR`, `LGTM but hold` or `Owner hold` fails closed (#5369
-reviews 6510229308 and 6510308574). It does not hold when its clause negates it
+`I'm holding this PR`, `LGTM but hold`, `Owner hold`, `Barb holds this PR` or
+`This PR is held` fails closed (#5369 reviews 6510229308 and 6510308574, and the
+third-person probe on `900138d4`). It does not hold when its clause negates it
 (`Nothing is on hold anymore`) or when a determiner makes it a noun
 (`The hold this PR had is lifted`); a spaced dash ends a clause, so
 `Not yet - hold` still holds. Pull-request descriptions keep the named phrases
