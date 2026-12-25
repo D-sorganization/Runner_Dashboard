@@ -13,8 +13,10 @@ from coordination.merge_shepherd_carry_forward import (
     pass_with_carry_forward,
 )
 from coordination.merge_shepherd_exact_head import HeadReviewPass, head_sha_matches, pass_at_head
+from staff.review import parse_review_verdict
 
 from shared_scripts import independent_exact_head_review as guard
+from staff import independent_exact_head_verdict as verdict
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
 STAMP = "2026-12-23T10:00:00Z"
@@ -41,11 +43,10 @@ def test_invalid_candidate_does_not_excuse_manual_dequeue() -> None:
     )
 
 
-def test_unvalidatable_head_still_anchors_a_deterministic_failure_hold() -> None:
-    """Validation restricts what a head can grant; it must not silently drop a hold (#4784)."""
-    short = "abc123"
+@pytest.mark.parametrize("short,head", [("abc123", "abc123"), (HEAD[:7], HEAD + "-bad")])
+def test_unvalidatable_head_still_anchors_a_deterministic_failure_hold(short: str, head: str) -> None:
     comment = {"body": f"deterministic failure on head {short} in merge_group", "createdAt": STAMP}
-    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=short) == (
+    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=head) == (
         True,
         "deterministic_failure_unchanged_head",
     )
@@ -111,14 +112,6 @@ def test_invalid_quorum_head_is_a_contract_error(bad: str) -> None:
         family_quorum_at_head([], pr=1, head_sha=bad, author_provider="claude")
 
 
-def test_malformed_head_suffix_preserves_failure_hold_on_short_prefix() -> None:
-    comment = {"body": f"deterministic failure on head {HEAD[:7]} in merge_group", "createdAt": STAMP}
-    assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD + "-bad") == (
-        True,
-        "deterministic_failure_unchanged_head",
-    )
-
-
 @pytest.mark.parametrize("head", [HEAD + "-bad", HEAD.ljust(65, "a")])
 def test_relay_cannot_expand_a_review_pin_into_a_malformed_head(head: str) -> None:
     from staff.review_arm.relay_publish import compose_relay_body
@@ -131,22 +124,14 @@ def test_relay_cannot_expand_a_review_pin_into_a_malformed_head(head: str) -> No
 
 
 def test_verdict_cannot_bind_a_numeric_run_head() -> None:
-    from staff.independent_exact_head_verdict import (
-        IndependentExactHeadStaffResult,
-        VerdictContextMismatch,
-        validate_independent_verdict_against_run,
-    )
-
-    parsed = IndependentExactHeadStaffResult(verdict="PASS", pr_number=1, head_sha="1234567")
-    with pytest.raises(VerdictContextMismatch):
-        validate_independent_verdict_against_run(parsed, expected_pr_number=1, expected_head_sha=1234567)
+    parsed = verdict.IndependentExactHeadStaffResult(verdict="PASS", pr_number=1, head_sha="1234567")
+    with pytest.raises(verdict.VerdictContextMismatch):
+        verdict.validate_independent_verdict_against_run(parsed, expected_pr_number=1, expected_head_sha=1234567)
 
 
 @pytest.mark.parametrize("sha", [1234567, HEAD + "-bad"])
 def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
     from unittest.mock import Mock, patch
-
-    from staff import independent_exact_head_verdict as verdict
 
     response = Mock(status_code=200)
     response.json.return_value = {"head": {"sha": sha}}
@@ -177,16 +162,13 @@ def test_review_ingest_never_truncates_an_invalid_pin(template: str, pin: str) -
 
 
 def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
-    from staff.independent_exact_head_verdict import parse_independent_exact_head_staff_result
-    from staff.review import parse_review_verdict
-
     pin = HEAD[:7] + "-old"
     body = f"Independent Exact-Head Acceptance Review\nVerdict: PASS @{pin}\nclearing prior manual dequeue"
     comment = {"body": body, "author": {"login": "d-sorggeminiagent[bot]"}, "createdAt": STAMP}
     assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD)[0]
     assert not shepherd.collect_review_passes_from_comments([comment], pr=1, author_login="d-sorgcodexagent[bot]")
     line = f"STAFF_RESULT: independent_review PASS #1 @{pin}"
-    assert parse_independent_exact_head_staff_result(line) is None
+    assert verdict.parse_independent_exact_head_staff_result(line) is None
     assert not parse_review_verdict(line).head_sha
     assert not parse_review_verdict(f"STAFF_RESULT: review approve #1 @{pin}").head_sha
 
@@ -225,3 +207,21 @@ def test_punctuation_cannot_hide_a_later_veto(suffix: str, veto: str) -> None:
     line = f"STAFF_RESULT: {decision} #1 @{HEAD[:8]}{suffix}tests red"
     assert guard.parse_staff_result_comment(line)
     assert shepherd.collect_review_passes_from_comments([{**comments[1], "body": line}], pr=1)[0].verdict == "reject"
+
+
+@pytest.mark.parametrize("pin", [" " + HEAD, f"`{HEAD}`", HEAD[:6], "HEAD"])
+def test_unreadable_relay_preserves_a_veto_and_distinguishes_escalation(pin: str) -> None:
+    line = f"STAFF_RESULT: review changes #1 @{pin}"
+    review = {"state": "COMMENTED", "body": line, "commit": {"oid": HEAD}, "submittedAt": "2026-12-23T11:00:00Z"}
+    prior = HeadReviewPass(1, HEAD, "approve", STAMP)
+    rows = shepherd.collect_review_passes_from_github_reviews([review], pr=1)
+    assert pass_at_head([prior, *rows], pr=1, head_sha=HEAD, now=NOW) == (False, "rejected_at_head")
+    assert parse_review_verdict(line.replace("changes", "escalate")).verdict == "escalate"
+    assert parse_review_verdict(line.replace("changes", "approve")).verdict is None
+
+
+def test_guard_preserves_six_digit_objections_without_granting_a_pass() -> None:
+    marker = "Independent Exact-Head Acceptance Review\nVerdict: "
+    veto = guard.parse_independent_review_comment(f"{marker}FIX-NEEDED @{HEAD[:6]}")
+    assert veto and veto.head_sha == HEAD[:6]
+    assert guard.parse_independent_review_comment(f"{marker}PASS @{HEAD[:6]}") is None
