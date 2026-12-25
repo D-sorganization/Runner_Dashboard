@@ -11,7 +11,7 @@
     "recorded_at": "",
     "evidence_ref": ""
   },
-  "allow_same_provider_fallback_standard": true,
+  "allow_same_provider_fallback_standard": false,
   "tiers": {
     "normal": {
       "review_passes": 1,

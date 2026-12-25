@@ -110,6 +110,8 @@ def evaluate_shadow(
     fixed_after_review: bool,
     checks_green: bool,
     policy: Decision,
+    author_provider: str = "",
+    author_model: str = "",
 ) -> ShadowComparison:
     """Compare playbook and policy at one head.
 
@@ -124,6 +126,8 @@ def evaluate_shadow(
         approved_providers=approved_providers,
         fixed_after_review=fixed_after_review,
         checks_green=checks_green,
+        author_provider=author_provider,
+        author_model=author_model,
     )
     return ShadowComparison(
         tier=risk.tier,

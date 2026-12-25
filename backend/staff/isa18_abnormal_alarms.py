@@ -24,7 +24,7 @@ import os
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
@@ -150,15 +150,38 @@ def _head_at(node: Mapping[str, Any]) -> str:
     return str(_head_commit(node).get("committedDate") or "")
 
 
+def _parse_utc_timestamp(value: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp into an aware UTC datetime, or ``None``.
+
+    Pre: ``value`` is a string.
+    Post: returns a timezone-aware UTC ``datetime`` or ``None`` when empty,
+    unparseable, or naive (no offset).
+    """
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = f"{text[:-1]}+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return parsed.astimezone(UTC)
+
+
 def _manual_dequeue(node: Mapping[str, Any]) -> bool:
-    head_at = _head_at(node)
+    head_dt = _parse_utc_timestamp(_head_at(node))
     for event in (node.get("timelineItems") or {}).get("nodes") or []:
         if not isinstance(event, Mapping):
             continue
         if str(event.get("reason") or "").casefold() not in _MANUAL:
             continue
-        created = str(event.get("createdAt") or "")
-        if not head_at or created > head_at:
+        if head_dt is None:
+            return True
+        created_dt = _parse_utc_timestamp(str(event.get("createdAt") or ""))
+        if created_dt is not None and created_dt > head_dt:
             return True
     return False
 
@@ -534,7 +557,10 @@ class Isa18AlarmController:
         raw = self._meta_get("heartbeat")
         if not raw:
             return None
-        age = (now - datetime.fromisoformat(raw)).total_seconds()
+        stored = _parse_utc_timestamp(raw)
+        if stored is None:
+            return None
+        age = (now.astimezone(UTC) - stored).total_seconds()
         return 0.0 if age < 0 else age
 
     def _record_heartbeat(self, now: datetime) -> None:
@@ -547,8 +573,8 @@ class Isa18AlarmController:
             row = conn.execute("SELECT v FROM meta WHERE k = 'heartbeat'").fetchone()
             stamp = now
             if row is not None:
-                stored = datetime.fromisoformat(str(row["v"]))
-                if now <= stored:
+                stored = _parse_utc_timestamp(str(row["v"]))
+                if stored is not None and now.astimezone(UTC) <= stored:
                     stamp = stored
             conn.execute(
                 "INSERT INTO meta (k, v) VALUES ('heartbeat', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",

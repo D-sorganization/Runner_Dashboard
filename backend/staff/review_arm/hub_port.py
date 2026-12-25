@@ -188,6 +188,8 @@ class RDHubPort:
                 fixed_after_review=False,
                 checks_green=candidate.checks_green,
                 policy=decision,
+                author_provider=candidate.author_provider,
+                author_model=candidate.author_model,
             )
         except Exception:  # noqa: BLE001 — observation must never break a decision
             log.exception("review-arm: playbook shadow unavailable on %s#%s", candidate.repo, candidate.pr)

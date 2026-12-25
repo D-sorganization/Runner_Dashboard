@@ -100,5 +100,5 @@ def test_config_keeps_canonical_driver_on_hold() -> None:
     assert raw["enabled"] is False
     assert raw["precondition_gate"]["recorded_verdict"] == ""
     assert raw["precondition_gate"]["issue_ref"] == "#4897"
-    assert raw["allow_same_provider_fallback_standard"] is True
+    assert raw["allow_same_provider_fallback_standard"] is False
     assert all(spec["required_families"] >= 1 for spec in raw["risk_classes"].values())

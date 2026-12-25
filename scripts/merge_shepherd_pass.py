@@ -988,25 +988,37 @@ def _resolve_hub_holds(
     )
 
 
-def _revalidate_disarm(*, repo: str, pr: int, head_sha: str, repo_root: Path, runner: _Runner | None = None) -> bool:
+def _revalidate_disarm(
+    *,
+    repo: str,
+    pr: int,
+    head_sha: str,
+    repo_root: Path,
+    holds: Sequence[Mapping[str, Any]] = (),
+    runner: _Runner | None = None,
+) -> bool:
     """Ask the planner whether this disarm is still wanted at this exact head.
 
-    ``holds`` is empty on purpose, not an oversight: :func:`plan_repo_disarms` applies
-    hub holds to *arming* only, so a hold can never make a planned disarm unexecutable
-    here. Passing the live holds would change nothing and would add a hub read to every
-    executed disarm; the invariant is pinned by
-    ``tests/unit/test_merge_shepherd_retry_after_4788.py`` (#4788).
+    Reuses the pass's already-fetched ``holds`` so no extra hub read is issued
+    while active hub-hold disarms stay valid at revalidation time (#5368).
     """
     owner, name = repo.split("/", 1)
     payload = _graphql(owner, name, runner=runner) if runner else _graphql(owner, name)
     nodes, _, _ = graphql_nodes(payload)
     passes = collect_review_passes_from_store(store=resolve_merge_shepherd_review_store(repo_root=repo_root), repo=name)
-    actions = plan_repo_disarms(repo, nodes, skip_list=frozenset(), holds=(), live=True, review_passes=passes)
+    actions = plan_repo_disarms(repo, nodes, skip_list=frozenset(), holds=holds, live=True, review_passes=passes)
     return any(action.pr_number == pr and action.head_sha == head_sha for action in actions)
 
 
 def _disarm_via_guard(
-    repo: str, pr: int, *, repo_root: Path, head_sha: str, detail: str = "", runner: _Runner | None = None
+    repo: str,
+    pr: int,
+    *,
+    repo_root: Path,
+    head_sha: str,
+    detail: str = "",
+    holds: Sequence[Mapping[str, Any]] = (),
+    runner: _Runner | None = None,
 ) -> dict[str, Any]:
     _SCRIPT_DIR = str(Path(__file__).resolve().parent)
     if _SCRIPT_DIR not in sys.path:
@@ -1035,7 +1047,7 @@ def _disarm_via_guard(
             detail=detail,
             head_sha=head_sha,
             revalidate=lambda: _revalidate_disarm(
-                repo=repo, pr=pr, head_sha=head_sha, repo_root=repo_root, **runner_kwargs
+                repo=repo, pr=pr, head_sha=head_sha, repo_root=repo_root, holds=holds, **runner_kwargs
             ),
             **runner_kwargs,
         )
@@ -1338,6 +1350,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=config.repo_root,
                 head_sha=str(row.get("head_sha") or ""),
                 detail=str(row.get("detail") or ""),
+                holds=holds,
                 runner=action_runner,
             )
             executed_disarms.append({"repo": row["repo"], "pr": row["pr"], **result})
