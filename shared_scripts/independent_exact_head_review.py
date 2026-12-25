@@ -64,18 +64,22 @@ REVIEW_ABORTED_VERDICT = "REVIEW-ABORTED"
 
 # Mirror backend/head_sha.py for the standalone guard (no backend imports).
 REVIEW_PIN = r"[0-9a-fA-F]{7,64}(?=$|[\s`*'\",;:!?)\]]|\.(?!\w))"
+# Only objections bind at loose punctuation. A PASS or withdrawal can clear a hold.
+VETO_PIN = r"[0-9a-fA-F]{7,64}(?![0-9a-zA-Z])"
+MARKER_VERDICT = rf"FIX-NEEDED|BLOCKED|(?:PASS|WITHDRAWN)(?=(?:\*\*)?\s*@{REVIEW_PIN})"
+STAFF_GRANT = rf"(?!\s+#\d+\s+@(?!{REVIEW_PIN}))"
 
 _VERDICT_AT_SHA = re.compile(
-    rf"(?P<verdict>REVIEW-ABORTED|FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>{REVIEW_PIN})",
+    rf"(?P<verdict>REVIEW-ABORTED|{MARKER_VERDICT})\s*@(?P<sha>{VETO_PIN})",
     re.IGNORECASE,
 )
 #: Structured backend verdict line, mirroring ``staff.review.parse_review_verdict``.
 #: The hub relay publishes objections this way without the marker header, so a
 #: marker-only read misses a standing veto (RD#4805 replay, #4884).
 _STAFF_RESULT = re.compile(
-    r"STAFF_RESULT:\s*(?:review\s+(?P<word>approve|changes|escalate)"
-    r"|independent_review\s+(?P<std>PASS|FIX-NEEDED))"
-    rf"\s+#(?P<pr>\d+)\s+@(?P<sha>{REVIEW_PIN})",
+    rf"STAFF_RESULT:\s*(?:review\s+(?P<word>approve{STAFF_GRANT}|changes|escalate)"
+    rf"|independent_review\s+(?P<std>PASS{STAFF_GRANT}|FIX-NEEDED))"
+    rf"\s+#(?P<pr>\d+)\s+@(?P<sha>{VETO_PIN})",
     re.IGNORECASE,
 )
 _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)

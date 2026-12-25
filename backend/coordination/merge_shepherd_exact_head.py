@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
-from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, REVIEW_PIN, head_sha_or_empty
+from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, MARKER_VERDICT, REVIEW_PIN, VETO_PIN, head_sha_or_empty
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
@@ -647,8 +647,8 @@ def _strip_quoted_text(body: str) -> str:
 
 
 _HOLD_VERDICT_RE = re.compile(
-    rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@({REVIEW_PIN})"
-    rf"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@({REVIEW_PIN})",
+    rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)({MARKER_VERDICT})\s*@({VETO_PIN})"
+    rf"|\*\*[^*\n]*?\b({MARKER_VERDICT})\*\*\s*@({VETO_PIN})",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -849,7 +849,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         if field_sha:
             return head_sha_matches(field_sha, commit_sha)
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+            rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -859,7 +859,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+        rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -867,7 +867,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\b(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+        rf"\b(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
         unquoted,
         re.IGNORECASE,
     )
@@ -878,7 +878,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
 
 # MIRRORED from shared_scripts.independent_exact_head_review._VERDICT_AT_SHA (#4359).
 _MARKER_VERDICT_AT_SHA = re.compile(
-    rf"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>{REVIEW_PIN})",
+    rf"(?P<verdict>{MARKER_VERDICT})\s*@(?P<sha>{VETO_PIN})",
     re.IGNORECASE,
 )
 

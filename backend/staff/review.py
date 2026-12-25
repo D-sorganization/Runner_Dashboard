@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from head_sha import REVIEW_PIN, is_canonical_head_sha
+from head_sha import STAFF_GRANT, VETO_PIN, is_canonical_head_sha
 from staff.verification import GhCliPrProbe
 
 log = logging.getLogger("dashboard.staff.review")
@@ -382,7 +382,7 @@ FORBIDDEN_REVIEW_KEYS: frozenset[str] = frozenset(
 )
 
 _VERDICT_RE = re.compile(
-    rf"STAFF_RESULT:\s*review\s+(approve|changes|escalate)\s+#(\d+)(?:\s+@({REVIEW_PIN}))?(?!\d|\s+@)",
+    rf"STAFF_RESULT:\s*review\s+(approve{STAFF_GRANT}|changes|escalate)\s+#(\d+)(?:\s+@({VETO_PIN}))?(?!\d|\s+@)",
     re.IGNORECASE,
 )
 
@@ -657,7 +657,7 @@ def parse_review_verdict(text: str, *, same_provider: bool = False) -> ReviewVer
     if normalized:
         text = f"STAFF_RESULT: {text.strip()}"
     independent = re.search(
-        rf"STAFF_RESULT:\s*independent_review\s+(PASS|FIX-NEEDED)\s+#(\d+)\s+@({REVIEW_PIN})",
+        rf"STAFF_RESULT:\s*independent_review\s+(PASS{STAFF_GRANT}|FIX-NEEDED)\s+#(\d+)\s+@({VETO_PIN})",
         text,
         re.IGNORECASE,
     )

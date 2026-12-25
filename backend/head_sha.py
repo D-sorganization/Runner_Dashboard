@@ -21,6 +21,10 @@ FULL_SHA_CHARS = 40
 # Use the same widths in review text. Require a token boundary before
 # Markdown or prose punctuation, never a prefix of a malformed object ID.
 REVIEW_PIN = rf"[0-9a-fA-F]{{{HEAD_MIN_CHARS},{HEAD_MAX_CHARS}}}(?=$|[\s`*'\",;:!?)\]]|\.(?!\w))"
+# Only objections bind at loose punctuation. A PASS or withdrawal can clear a hold.
+VETO_PIN = rf"[0-9a-fA-F]{{{HEAD_MIN_CHARS},{HEAD_MAX_CHARS}}}(?![0-9a-zA-Z])"
+MARKER_VERDICT = rf"FIX-NEEDED|BLOCKED|(?:PASS|WITHDRAWN)(?=(?:\*\*)?\s*@{REVIEW_PIN})"
+STAFF_GRANT = rf"(?!\s+#\d+\s+@(?!{REVIEW_PIN}))"
 
 _HEX_ONLY = re.compile(r"[0-9a-fA-F]+\Z")
 
