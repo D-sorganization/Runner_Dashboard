@@ -1629,21 +1629,23 @@ def test_run_age_verdict_pins_eligibility_and_the_boundary() -> None:
     The boundary side is pinned deliberately: the limit itself is stale, matching the
     holds-snapshot rule (``>=`` the limit is stale) so one pass has one convention.
     """
-    from coordination.merge_shepherd_pass import judge_run_age_clock
+    from coordination.merge_shepherd_pass import RUN_AGE_MAX_MINUTES, judge_run_age_clock
 
     now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
 
-    inside = judge_run_age_clock(enqueued_at=now - timedelta(minutes=9, seconds=59), now=now)
+    inside = judge_run_age_clock(
+        enqueued_at=now - (timedelta(minutes=RUN_AGE_MAX_MINUTES) - timedelta(seconds=1)), now=now
+    )
     assert inside.eligible is True
     assert inside.status == "eligible"
 
-    boundary = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    boundary = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=now)
     assert boundary.eligible is False
     assert boundary.status == "queue_stale"
     assert boundary.at_boundary is True
-    assert boundary.age_minutes == pytest.approx(10.0)
+    assert boundary.age_minutes == pytest.approx(RUN_AGE_MAX_MINUTES)
 
-    over = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10, seconds=1), now=now)
+    over = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES, seconds=1), now=now)
     assert over.status == "queue_stale"
     assert over.at_boundary is False
 
@@ -1660,15 +1662,15 @@ def test_run_age_verdict_pins_eligibility_and_the_boundary() -> None:
 
 
 def test_run_age_guard_record_carries_the_boundary_and_clock_status() -> None:
-    from coordination.merge_shepherd_pass import judge_run_age_clock
+    from coordination.merge_shepherd_pass import RUN_AGE_MAX_MINUTES, judge_run_age_clock
 
     now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
-    verdict = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    verdict = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=now)
     record = verdict.to_guard()
     assert record["guard"] == "run_age_clock"
     assert record["status"] == "queue_stale"
     assert record["at_boundary"] is True
-    assert record["max_age_minutes"] == 10.0
+    assert record["max_age_minutes"] == RUN_AGE_MAX_MINUTES
     unknown = judge_run_age_clock(enqueued_at=None, now=now).to_guard()
     assert unknown["status"] == "clock_unknown"
     assert unknown["age_minutes"] is None
