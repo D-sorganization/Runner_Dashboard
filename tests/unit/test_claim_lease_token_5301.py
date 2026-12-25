@@ -80,9 +80,14 @@ def test_renewal_keeps_the_token_and_release_retires_it(rm: FakeRM) -> None:
 
 
 @pytest.mark.unit
-def test_release_without_a_token_still_works(rm: FakeRM) -> None:
+def test_release_without_a_token_needs_the_hub_force_path(rm: FakeRM) -> None:
+    """#5278 retired the agent+session fallback: only a hub force close works token-less."""
     _claim()
-    assert _release(None)["released"] is True
+    with pytest.raises(claims_mod.MissingLeaseTokenError):
+        _release(None)
+    assert _release_calls(rm) == 0
+    assert claim_state_mod.get_store().read(REPO, ISSUE) is not None
+    assert claims_mod.release(REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", force=True)["released"] is True
     assert claim_state_mod.get_store().read(REPO, ISSUE) is None
 
 

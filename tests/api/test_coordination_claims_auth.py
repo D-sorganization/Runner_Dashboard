@@ -116,12 +116,16 @@ def test_unknown_agent_lease_without_json_is_502(rm: FakeRM, client: TestClient)
 
 @pytest.mark.unit
 def test_claim_release(rm: FakeRM, client: TestClient) -> None:
+    rm.respond("check_agent_claim", claim_status(False))
+    rm.respond("post_agent_lease", lease_result())
+    claimed = client.post("/api/coordination/claims", json=_CLAIM, headers=_BOT)
+    assert claimed.status_code == 200, claimed.text
     rm.respond("release_agent_lease", release_result())
-    body = {**_CLAIM, "reason": "handed off"}
+    body = {**_CLAIM, "reason": "handed off", "lease_token": claimed.json()["lease_token"]}
     body.pop("intent")
     resp = client.post("/api/coordination/claims/release", json=body, headers=_BOT)
     assert resp.status_code == 200, resp.text
-    argv = rm.calls()[0][1]
+    argv = [argv for name, argv in rm.calls() if name == "release_agent_lease"][0]
     # No PR/branch evidence in the fake GitHub (#3274): the agent's own "handed off" is kept
     # as a note, not trusted as the outcome.
     assert argv[argv.index("--reason") + 1] == "abandoned: no PR or branch found for #12; agent reported: handed off"

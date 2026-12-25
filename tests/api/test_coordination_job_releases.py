@@ -50,9 +50,13 @@ def test_job_releases_lists_manual_release_after_claim_release(
     claim_body = {"session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "intent": "implement"}
     rm.respond("check_agent_claim", claim_status(False))
     rm.respond("post_agent_lease", lease_result())
-    assert client.post("/api/coordination/claims", json=claim_body, headers=_BOT).status_code == 200
+    claimed = client.post("/api/coordination/claims", json=claim_body, headers=_BOT)
+    assert claimed.status_code == 200
 
-    rel_body = {"session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "reason": "done"}
+    rel_body = {
+        "session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "reason": "done",
+        "lease_token": claimed.json()["lease_token"],
+    }  # fmt: skip
     rm.respond("release_agent_lease", release_result())
     assert client.post("/api/coordination/claims/release", json=rel_body, headers=_BOT).status_code == 200
 
@@ -77,8 +81,12 @@ def _claim_and_release(rm: FakeRM, client: TestClient) -> None:
     claim_body = {"session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "intent": "implement"}
     rm.respond("check_agent_claim", claim_status(False))
     rm.respond("post_agent_lease", lease_result())
-    assert client.post("/api/coordination/claims", json=claim_body, headers=_BOT).status_code == 200
-    rel_body = {"session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "reason": "done"}
+    claimed = client.post("/api/coordination/claims", json=claim_body, headers=_BOT)
+    assert claimed.status_code == 200
+    rel_body = {
+        "session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "reason": "done",
+        "lease_token": claimed.json()["lease_token"],
+    }  # fmt: skip
     rm.respond("release_agent_lease", release_result())
     assert client.post("/api/coordination/claims/release", json=rel_body, headers=_BOT).status_code == 200
 

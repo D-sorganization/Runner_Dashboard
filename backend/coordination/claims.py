@@ -142,6 +142,18 @@ class StaleLeaseTokenError(RuntimeError):
         }
 
 
+class MissingLeaseTokenError(RuntimeError):
+    """A release names no lease epoch and the caller is not the hub; the API maps this to 422 (#5278)."""
+
+    def to_detail(self) -> dict[str, Any]:
+        return {
+            "error": str(self),
+            "reason": "lease token required",
+            "guidance": "Send the lease_token returned by your claim; a stale one is a 409. There is no "
+            "agent+session fallback — only the hub closes an epoch without a token (#5278).",
+        }
+
+
 def require_lease_token(repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue") -> None:
     """Reject a malformed token or a lease that no longer belongs to this caller before remote writes."""
     # Contract first: a bool/float/str token must never ``==`` the epoch (#5301).
@@ -550,15 +562,21 @@ def release(
     fencing_token: str | None = None,
     lease_token: int | None = None,
     kind: str = "issue",
+    force: bool = False,
 ) -> dict[str, Any]:
     """Release the GitHub mirror, then the SQLite row in the ``kind`` key space (#5301).
 
-    With ``lease_token`` (returned by :func:`claim`), a token that is not current in that
-    key space raises ``StaleLeaseTokenError`` before any GitHub write. Without it,
-    agent+session alone decide. A ``kind`` outside ``{issue, pr}`` raises ``ValueError``
-    before any I/O.
+    ``lease_token`` (returned by :func:`claim`) is required: a token that is not
+    current in that key space raises ``StaleLeaseTokenError`` before any GitHub
+    write, and omitting it raises ``MissingLeaseTokenError`` — there is no
+    agent+session fallback (#5278). The only token-less close is the hub-side
+    ``force=True`` path: it mirrors the release for ``agent``/``session`` and
+    closes whatever epoch is current as one logged ``force_released`` decision.
+    A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
+    if lease_token is None and not force:
+        raise MissingLeaseTokenError(f"release of {repo}#{kind}#{issue} must name its lease token (#5278)")
     if lease_token is not None:  # refuse early: classifying the outcome below reads GitHub
         require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
     outcome_reason = classify_release_reason(repo, issue, agent_reason=reason)
@@ -578,7 +596,10 @@ def release(
         if lease_token is not None:
             require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
-        claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
+        if lease_token is None:
+            claim_state_mod.get_store().force_release(repo, issue, actor=holder_principal or "hub", kind=kind)
+        else:
+            claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
         activity_kind: str = "expiry" if "expired" in reason.lower() else "release"
         record_job_claim_activity(
@@ -590,6 +611,6 @@ def release(
             holder_principal=holder_principal,
             receipt=receipt,
             fencing_token=fencing_token,
-            extra={"reason": outcome_reason},
+            extra={"reason": outcome_reason, "forced": lease_token is None},
         )
     return {"released": True, "kind": kind, "result": done["result"], "warnings": done["warnings"]}

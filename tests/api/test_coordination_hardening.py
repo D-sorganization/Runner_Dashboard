@@ -369,11 +369,15 @@ def test_lease_comment_failure_is_502_with_rm_errors(rm: FakeRM, client: TestCli
 
 @pytest.mark.unit
 def test_release_errors_are_surfaced(rm: FakeRM, client: TestClient) -> None:
+    rm.respond("check_agent_claim", claim_status(False))
+    rm.respond("post_agent_lease", lease_result())
+    assert client.post("/api/coordination/claims", json=_CLAIM, headers=_BOT).status_code == 200
+    body = {**_RELEASE, "lease_token": 1}  # the lane names the epoch it closes (#5278)
     errs = ["Release requires the current lease's exact agent and session; no mutation performed"]
     rm.respond("release_agent_lease", release_result(label=False, comment=False, errors=errs), rc=1)
-    resp = client.post("/api/coordination/claims/release", json=_RELEASE, headers=_BOT)
+    resp = client.post("/api/coordination/claims/release", json=body, headers=_BOT)
     assert resp.status_code == 502 and "exact agent and session" in resp.json()["detail"]["error"]
     partial = ["read-after-comment: CalledProcessError: 500"]
     rm.respond("release_agent_lease", release_result(label=False, errors=partial), rc=1)
-    resp = client.post("/api/coordination/claims/release", json=_RELEASE, headers=_BOT)
+    resp = client.post("/api/coordination/claims/release", json=body, headers=_BOT)
     assert resp.status_code == 200 and resp.json()["warnings"] == partial

@@ -189,6 +189,7 @@ def release_child_lease(
             agent=agent,
             session=session,
             reason=reason,
+            force=True,  # the executor kept no lease token; the hub closes the epoch as a force event (#5278)
         )
         return True, "released"
     except Exception as exc:  # noqa: BLE001
