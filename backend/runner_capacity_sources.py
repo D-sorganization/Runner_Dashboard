@@ -153,7 +153,7 @@ def read_extra_runner_source(
         return _unknown(label, snapshot_path, "missing")
     except OSError:
         return _unknown(label, snapshot_path, "unreadable")
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, UnicodeDecodeError):
         return _unknown(label, snapshot_path, "invalid")
     if not isinstance(payload, dict):
         return _unknown(label, snapshot_path, "invalid")

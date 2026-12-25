@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import math
 import os
 from collections.abc import Awaitable
 from datetime import UTC, datetime
@@ -141,7 +142,25 @@ async def _fleet_control_local(action: str) -> dict:
 # numbers it last reported instead of answering with an empty offline stub
 # (#5374). Bounded by ``MAX_PEER_LAST_KNOWN_AGE_S``; a row kept from beyond the
 # window is dropped, so a long-dead host reads absent rather than stale-healthy.
-MAX_PEER_LAST_KNOWN_AGE_S = float(os.environ.get("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S", "600"))
+def _parse_peer_last_known_age_s(raw: str | None, default: float = 600.0) -> float:
+    """Parse ``RUNNER_DASHBOARD_PEER_LAST_KNOWN_S``, failing back to ``default``.
+
+    Blank, invalid, non-finite, or negative values return ``default`` so a bad
+    env override cannot block backend import or disable expiry.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0.0:
+        return default
+    return value
+
+
+MAX_PEER_LAST_KNOWN_AGE_S = _parse_peer_last_known_age_s(os.environ.get("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S"))
 _LAST_GOOD_PEER_METRICS: dict[str, dict[str, Any]] = {}
 
 
