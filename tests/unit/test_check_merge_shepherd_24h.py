@@ -132,6 +132,55 @@ def test_a_refused_run_is_its_own_state_not_success_and_not_partial_coverage(sta
     assert not any("scan_complete" in failure for failure in verdict.failures)
 
 
+def test_a_refusal_between_partials_does_not_mask_repeated_partial_coverage(partial_log: str) -> None:
+    """A run that did no work is neither credit nor debit (#5367, spec invariant 9).
+
+    The observed starvation is partial(3) alternating with queue_stale(4): every run
+    that scanned left UpstreamDrift incomplete, yet the old streak logic reset on the
+    refused runs, so the repeated-partial alarm never fired across the whole outage.
+    """
+    verdict = chk.evaluate_runs([_run(1, partial_log), _run(2, _refusal_log("queue_stale")), _run(3, partial_log)])
+    assert any("repeated partial coverage" in failure for failure in verdict.failures)
+
+
+def test_a_complete_scan_still_resets_the_partial_streak(partial_log: str, complete_log: str) -> None:
+    """The carry is over no-work runs only; a completed scan clears the regression."""
+    verdict = chk.evaluate_runs([_run(1, partial_log), _run(2, _refusal_log("queue_stale")), _run(3, complete_log)])
+    assert not any("repeated partial coverage" in failure for failure in verdict.failures)
+
+
+def test_consecutive_refusals_escalate_once_as_a_starvation_streak() -> None:
+    """13-run queue_stale streaks on #5367 exited per-run only; the streak itself is
+    the finding the alarm must name so the lane is escalated, not blind-retried."""
+    verdict = chk.evaluate_runs([_run(n, _refusal_log("queue_stale")) for n in (1, 2, 3)])
+    escalations = [failure for failure in verdict.failures if "queue_stale_streak" in failure]
+    assert len(escalations) == 1
+    assert "3 consecutive" in escalations[0]
+    # The per-run refusal lines stay: the escalation supplements, never replaces them.
+    assert sum("refused before scanning" in failure for failure in verdict.failures) == 3
+
+
+@pytest.mark.parametrize("count", (1, 2))
+def test_short_refusal_bursts_do_not_escalate(count: int) -> None:
+    """Below the streak threshold the alarm stays per-run — no alert fatigue (#5367 §6)."""
+    verdict = chk.evaluate_runs([_run(n, _refusal_log("queue_stale")) for n in range(1, count + 1)])
+    assert not any("queue_stale_streak" in failure for failure in verdict.failures)
+    assert sum("refused before scanning" in failure for failure in verdict.failures) == count
+
+
+def test_a_complete_scan_breaks_the_starvation_streak(partial_log: str) -> None:
+    """Only *consecutive* no-work runs escalate; recovery resets the streak."""
+    verdict = chk.evaluate_runs(
+        [
+            _run(1, _refusal_log("queue_stale")),
+            _run(2, _refusal_log("queue_stale")),
+            _run(3, partial_log),
+            _run(4, _refusal_log("queue_stale")),
+        ]
+    )
+    assert not any("queue_stale_streak" in failure for failure in verdict.failures)
+
+
 def test_refusal_vocabulary_matches_the_pass_exit_codes() -> None:
     import merge_shepherd_pass as msp
 
