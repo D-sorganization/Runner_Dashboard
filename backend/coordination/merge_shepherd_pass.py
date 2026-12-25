@@ -207,7 +207,14 @@ PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
 #: Run-age guard before starting work (#5204). The age is measured from the run's
 #: creation stamp when the check executes, so it is an upper bound on queue wait.
 QUEUE_STALE_STATUS = "queue_stale"
-RUN_AGE_MAX_MINUTES = 10.0
+#: One scheduled cron interval (``merge-shepherd.yml`` runs every 20 minutes).
+#: At half an interval, ordinary ``d-sorg-fleet-bulk`` queue waits refused the
+#: pass before it scanned (``queue_stale: 16.0m>=10.0m``; 118 of 477 scheduled
+#: runs failed 2026-12-19..25, #5367). Decisions are still made fresh at
+#: execution (exact-head and hub-hold reads), so a run queued within one tick
+#: is not acting on stale evidence; a run older than a full tick is superseded
+#: by the next scheduled run and still refuses.
+RUN_AGE_MAX_MINUTES = 20.0
 #: Run-age eligibility verdicts (#5205). Only :data:`RUN_AGE_ELIGIBLE` may start a pass:
 #: an unknown or nonsensical clock is not evidence of a young run, so it blocks work
 #: instead of continuing on a guess ("probably fine" is never an eligibility verdict).

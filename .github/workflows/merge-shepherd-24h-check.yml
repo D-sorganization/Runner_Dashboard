@@ -1,0 +1,39 @@
+# FC-027 (#5367): hourly read-only 24h coverage alarm for scheduled Merge
+# Shepherd runs. The checker existed (scripts/check_merge_shepherd_24h.py,
+# PR #5170) but no workflow scheduled it, so repeated-partial coverage and
+# queue_stale starvation never alerted. It only reads run lists/logs via the
+# gh API, so it is lightweight governance: it stays on d-sorg-fleet-bulk
+# (docs/runner-labels.md) with a read-only token, and never routes to a
+# hosted runner (local-only-runner-guard).
+name: Merge shepherd 24h coverage check
+
+on:
+  schedule:
+    # Hourly, offset from the shepherd's */20 ticks.
+    - cron: "17 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: merge-shepherd-24h-${{ github.repository }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: [self-hosted, Linux, X64, d-sorg-fleet-bulk]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check last 24h of scheduled shepherd runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # Self-hosted fleet runner: use gh from PATH, never the Windows fleet wrapper.
+          MERGE_SHEPHERD_GH: gh
+        run: |
+          set -euo pipefail
+          python3 scripts/check_merge_shepherd_24h.py --hours 24

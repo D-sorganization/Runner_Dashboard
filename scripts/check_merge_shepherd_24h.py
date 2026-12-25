@@ -187,8 +187,17 @@ def _default_gh() -> str:
 
 
 def _run_gh(args: Sequence[str], *, runner: _Runner | None = None) -> subprocess.CompletedProcess[str]:
+    """Run one ``gh`` command.
+
+    Post: on a stall the raise is the ``OSError`` this module's callers document —
+    ``subprocess.TimeoutExpired`` is a ``SubprocessError``, not an ``OSError``, and a
+    hung call on a starved runner must not traceback out of the scheduled alarm (#5367).
+    """
     run = runner or subprocess.run
-    return run([_default_gh(), *args], capture_output=True, text=True, timeout=120, check=False)
+    try:
+        return run([_default_gh(), *args], capture_output=True, text=True, timeout=120, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raise OSError(f"gh {args[0] if args else ''} timed out after 120s") from exc
 
 
 def _list_scheduled_runs(
@@ -224,7 +233,11 @@ def _list_scheduled_runs(
 
 
 def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
-    """Fetch one run's log text via ``gh run view --log`` ("" on failure)."""
+    """Fetch one run's log text via ``gh run view --log`` ("" when gh exits nonzero).
+
+    A stalled call raises the :class:`OSError` :func:`_run_gh` documents instead of
+    reading as a missing ledger.
+    """
     proc = _run_gh(["run", "view", str(run_id), "--repo", repo, "--log"], runner=runner)
     return proc.stdout or "" if proc.returncode == 0 else ""
 

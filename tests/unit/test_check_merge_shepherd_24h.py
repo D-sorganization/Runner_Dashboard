@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -136,3 +137,30 @@ def test_refusal_vocabulary_matches_the_pass_exit_codes() -> None:
 
     assert chk.REFUSAL_STATUSES == frozenset(msp.RUN_AGE_EXIT_CODES)
     assert msp.pass_state_for_exit_code(msp.EXIT_CLOCK_FUTURE) == "clock_future"
+
+
+def test_a_hung_gh_reaches_main_as_the_documented_oserror() -> None:
+    """``_list_scheduled_runs`` promises ``OSError`` on *any* gh failure (#5367).
+
+    The hourly alarm this issue schedules runs on the starved bulk lane, where a
+    ``gh`` call can stall; ``subprocess.TimeoutExpired`` is a ``SubprocessError``,
+    not an ``OSError``, so without the conversion the scheduled job dies with a
+    traceback instead of the JSON verdict ``main`` prints.
+    """
+
+    def _hung(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired(cmd=["gh", "run", "list"], timeout=120)
+
+    with pytest.raises(OSError, match="timed out"):
+        chk._run_gh(["run", "list"], runner=_hung)
+
+
+def test_main_reports_a_timed_out_gh_as_a_json_checker_error(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    def _hung(**kwargs: object) -> list[dict[str, object]]:
+        raise OSError("gh run list timed out after 120s")
+
+    monkeypatch.setattr(chk, "_list_scheduled_runs", _hung)
+    assert chk.main([]) == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False
+    assert "timed out" in payload["failures"][0]
