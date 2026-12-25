@@ -5,8 +5,10 @@ Lists the last 24h of *scheduled* Merge Shepherd workflow runs via the fleet
 ``gh`` wrapper, reads each run's log, and FAILS (exit 1) unless every scheduled
 run shows ``UpstreamDrift`` with ``scan_complete=True``. Also fails — as a
 repeated-partial-coverage alert — when any repo is incomplete in 2+ consecutive
-scheduled runs. In-progress runs are skipped (reported, not assessed); a
-window with no completed scheduled runs fails rather than passing vacuously.
+scanning runs, and escalates a starvation streak once 3+ consecutive scheduled
+runs did no work at all (#5367). In-progress runs are skipped (reported, not
+assessed); a window with no completed scheduled runs fails rather than passing
+vacuously.
 
 This checker is where cross-pass repetition lives: the shepherd pass itself
 keeps only in-memory cut streaks plus last-complete scan timestamps, so it
@@ -50,6 +52,11 @@ _RUN_AGE_GUARD = re.compile(r'"guard"\s*:\s*"run_age_clock"[^}]{0,400}?"status"\
 #: Run-age verdicts that refuse to start a pass. Such a run never scanned anything, so it
 #: must not be judged as partial coverage: it is its own state (exit 4/5/6 in the pass).
 REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
+
+#: Consecutive no-work scheduled runs (one per ``*/20`` tick, so ~1h of starvation) at
+#: which the per-run refusals escalate into one explicit streak alarm (#5367). The
+#: observed outage ran 13 such ticks while each refusal was reported in isolation.
+QUEUE_STALE_STREAK_ESCALATION = 3
 
 
 @dataclass(frozen=True)
@@ -138,14 +145,41 @@ def parse_refusal(log_text: str) -> str:
     return ""
 
 
+def _worst_refusal_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
+    """Length of the longest consecutive no-work refusal streak and its statuses.
+
+    Pre: ``assessments`` chronological. Post: ``(0, frozenset())`` unless some run
+    refused; the returned statuses belong to that longest streak only.
+    """
+    best = 0
+    best_statuses: frozenset[str] = frozenset()
+    streak = 0
+    statuses: set[str] = set()
+    for assessment in assessments:
+        if assessment.refusal:
+            streak += 1
+            statuses.add(assessment.refusal)
+        else:
+            streak = 0
+            statuses = set()
+        if streak > best:
+            best = streak
+            best_statuses = frozenset(statuses)
+    return best, best_statuses
+
+
 def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     """Judge chronological scheduled-run assessments.
 
     Failures: no runs at all; any run refused by the run-age guard before scanning
-    (reported as its own state, never as success or as partial coverage); any run
-    missing UpstreamDrift or with it ``scan_complete=False``; any repo incomplete in
-    :data:`REPEATED_PARTIAL_THRESHOLD`+ consecutive runs (repeated partial
-    coverage alert).
+    (reported as its own state, never as success or as partial coverage); one
+    ``queue_stale_streak`` escalation once :data:`QUEUE_STALE_STREAK_ESCALATION`
+    consecutive runs did no work; any run missing UpstreamDrift or with it
+    ``scan_complete=False``; any repo incomplete in
+    :data:`REPEATED_PARTIAL_THRESHOLD`+ *scanning* runs with no completed scan between
+    (repeated partial coverage alert). A no-work refusal is neither credit nor debit:
+    it does not reset a partial streak, because the #5367 outage alternated
+    partial/queue_stale and stayed unalarmed under the old reset-on-any-run rule.
     """
     failures: list[str] = []
     if not assessments:
@@ -166,12 +200,20 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
         streak = 0
         worst = 0
         for assessment in assessments:
+            if assessment.refusal:
+                continue
             streak = streak + 1 if assessment.scan_complete.get(repo) is False else 0
             worst = max(worst, streak)
         if worst >= REPEATED_PARTIAL_THRESHOLD:
             failures.append(
-                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scheduled runs"
+                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scanning runs"
             )
+    streak, statuses = _worst_refusal_streak(assessments)
+    if streak >= QUEUE_STALE_STREAK_ESCALATION:
+        failures.append(
+            f"queue_stale_streak escalation: {streak} consecutive scheduled runs exited without scanning "
+            f"({'+'.join(sorted(statuses))}); the shepherd lane is starving — escalate runner capacity (#5367)"
+        )
     return Verdict(ok=not failures, failures=tuple(failures))
 
 
