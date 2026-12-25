@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 import pytest
+from coordination import merge_shepherd_exact_head as shepherd
 from coordination.merge_shepherd import has_deterministic_failure_or_unauthorized_requeue
 from coordination.merge_shepherd_carry_forward import (
     HeadCheckFailure,
@@ -12,6 +13,8 @@ from coordination.merge_shepherd_carry_forward import (
     pass_with_carry_forward,
 )
 from coordination.merge_shepherd_exact_head import HeadReviewPass, head_sha_matches, pass_at_head
+
+from shared_scripts import independent_exact_head_review as guard
 
 NOW = datetime(2026, 12, 23, 12, tzinfo=UTC)
 STAMP = "2026-12-23T10:00:00Z"
@@ -86,10 +89,8 @@ def test_change_request_needs_proof_of_a_different_head(oid: object) -> None:
 
 
 def test_numeric_oid_is_not_github_review_evidence() -> None:
-    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
-
     request = {"state": "CHANGES_REQUESTED", "commit": {"oid": 1234567}}
-    assert collect_review_passes_from_github_reviews([request], pr=1) == ()
+    assert shepherd.collect_review_passes_from_github_reviews([request], pr=1) == ()
 
 
 def test_requeue_history_uses_the_same_normalized_head() -> None:
@@ -167,20 +168,15 @@ def test_lookup_rejects_invalid_github_head_before_binding(sha: object) -> None:
     ],
 )
 def test_review_ingest_never_truncates_an_invalid_pin(template: str, pin: str) -> None:
-    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
-
-    from shared_scripts.independent_exact_head_review import parse_github_reviews
-
     reviewer = {"login": "d-sorggeminiagent[bot]"}
     review = {"state": "APPROVED", "body": template.format(pin=pin, head=HEAD)}
     graphql = {**review, "author": reviewer, "commit": {"oid": HEAD}}
     rest = {**review, "user": reviewer, "commit_id": HEAD}
-    assert not collect_review_passes_from_github_reviews([graphql], pr=1, author_login="d-sorgcodexagent[bot]")
-    assert not parse_github_reviews([rest])
+    assert not shepherd.collect_review_passes_from_github_reviews([graphql], pr=1, author_login="d-sorgcodexagent[bot]")
+    assert not guard.parse_github_reviews([rest])
 
 
 def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
-    from coordination.merge_shepherd_exact_head import collect_review_passes_from_comments
     from staff.independent_exact_head_verdict import parse_independent_exact_head_staff_result
     from staff.review import parse_review_verdict
 
@@ -188,7 +184,7 @@ def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
     body = f"Independent Exact-Head Acceptance Review\nVerdict: PASS @{pin}\nclearing prior manual dequeue"
     comment = {"body": body, "author": {"login": "d-sorggeminiagent[bot]"}, "createdAt": STAMP}
     assert has_deterministic_failure_or_unauthorized_requeue([], [comment], head_sha=HEAD)[0]
-    assert not collect_review_passes_from_comments([comment], pr=1, author_login="d-sorgcodexagent[bot]")
+    assert not shepherd.collect_review_passes_from_comments([comment], pr=1, author_login="d-sorgcodexagent[bot]")
     line = f"STAFF_RESULT: independent_review PASS #1 @{pin}"
     assert parse_independent_exact_head_staff_result(line) is None
     assert not parse_review_verdict(line).head_sha
@@ -196,10 +192,6 @@ def test_invalid_pin_cannot_clear_manual_dequeue_or_publish_a_pass() -> None:
 
 
 def test_long_review_pin_is_preserved_and_never_approves_a_different_full_id() -> None:
-    from coordination.merge_shepherd_exact_head import collect_review_passes_from_github_reviews
-
-    from shared_scripts import independent_exact_head_review as guard
-
     long_id = HEAD + "b" * 24
     body = f"Independent Exact-Head Acceptance Review\nVerdict: PASS @{long_id}."
     parsed = guard.parse_independent_review_comment(body)
@@ -207,7 +199,7 @@ def test_long_review_pin_is_preserved_and_never_approves_a_different_full_id() -
     assert not guard.head_sha_matches(parsed.head_sha, HEAD)
     review = {"state": "APPROVED", "body": body, "author": {"login": "d-sorggeminiagent[bot]"}}
     for oid in (long_id, HEAD):
-        rows = collect_review_passes_from_github_reviews(
+        rows = shepherd.collect_review_passes_from_github_reviews(
             [{**review, "commit": {"oid": oid}}], pr=1, author_login="d-sorgcodexagent[bot]"
         )
         assert bool(rows) == (oid == long_id)
@@ -216,10 +208,6 @@ def test_long_review_pin_is_preserved_and_never_approves_a_different_full_id() -
 @pytest.mark.parametrize("suffix", "—(|<…-/_")
 @pytest.mark.parametrize("veto", ["FIX-NEEDED", "BLOCKED"])
 def test_punctuation_cannot_hide_a_later_veto(suffix: str, veto: str) -> None:
-    from coordination import merge_shepherd_exact_head as shepherd
-
-    from shared_scripts import independent_exact_head_review as guard
-
     marker = "Independent Exact-Head Acceptance Review\nVerdict: "
     author = {"login": "d-sorggeminiagent[bot]"}
     body = f"{marker}{veto} @{HEAD[:8]}{suffix}tests red"
@@ -233,3 +221,7 @@ def test_punctuation_cannot_hide_a_later_veto(suffix: str, veto: str) -> None:
     assert shepherd.collect_review_passes_from_github_reviews([review], pr=1)[0].verdict == "reject"
     parsed = guard.parse_independent_review_comment(body)
     assert parsed and (parsed.verdict, parsed.head_sha) == (veto, HEAD[:8])
+    decision = "review changes" if veto == "BLOCKED" else "independent_review FIX-NEEDED"
+    line = f"STAFF_RESULT: {decision} #1 @{HEAD[:8]}{suffix}tests red"
+    assert guard.parse_staff_result_comment(line)
+    assert shepherd.collect_review_passes_from_comments([{**comments[1], "body": line}], pr=1)[0].verdict == "reject"
