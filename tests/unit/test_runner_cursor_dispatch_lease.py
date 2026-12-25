@@ -173,3 +173,124 @@ def test_pre_launch_passes_through_and_releases_lease_after_publish_recheck(
 
     store2 = PathLeaseStore(default_path_lease_db_path())
     assert store2.check("D-sorganization/Runner_Dashboard", "issue:101") is None
+
+
+def test_local_cursor_pr_run_releases_shared_claim_state_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Blocking 1: local cursor-agent runs on PR targets must release their claim_state epoch."""
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    store = RunStore(tmp_path / "runs.db")
+    runner = StaffRunner(store=store)
+    runner._adapters = {"cursor-agent": _DummyCloudAdapter()}
+    from staff.roles import RoleSpec
+
+    role = RoleSpec(
+        name="maintenance",
+        title="Maintenance",
+        providers=("cursor-agent",),
+        permissions={"lease": False, "push_branch": True, "open_pr": True, "merge": False, "host_shell": False, "notify_user": False},
+    )
+    runner._roles_loader = lambda: {"maintenance": role}
+    rec = RunRecord(
+        id="run-cursor-local-pr",
+        role="maintenance",
+        provider="cursor-agent",
+        model="default",
+        machine="local",
+        repo="D-sorganization/Runner_Dashboard",
+        target_kind="pr",
+        target_ref="#202",
+        prompt="test",
+    )
+    store.create_run(rec)
+    plan = RunPlan(
+        role="maintenance",
+        provider="cursor-agent",
+        model="default",
+        repo="D-sorganization/Runner_Dashboard",
+        target_kind="pr",
+        target_ref="#202",
+        operator_prompt="",
+        prompt="test",
+        argv=[],
+        branch="",
+        lease_ritual=False,
+        execution_mode="local",
+    )
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    def fake_popen(*args: Any, **kwargs: Any) -> Any:
+        mock_proc = MagicMock()
+        mock_proc.pid = 4243
+        mock_proc.stdin = None
+        mock_proc.stdout = iter(["STAFF_RESULT: ok\n"])
+        mock_proc.wait.return_value = 0
+        mock_proc.poll.return_value = 0
+        return mock_proc
+
+    with (
+        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor-agent (local)", None)),
+        patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
+        patch("subprocess.Popen", side_effect=fake_popen),
+    ):
+        runner._execute(rec, plan, workdir, lease_note="")
+
+    res = claim_state_mod.get_store().try_acquire(
+        "Runner_Dashboard", 202, agent="codex", session="next-lane", kind="pr"
+    )
+    assert res.acquired is True
+
+
+def test_skipped_ritual_releases_hook_owned_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocking 2: lease_ritual=True with empty rec.lease_id/lease_token means the hook owns release."""
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    _, store, rec = _runner(tmp_path)
+    plan = RunPlan(
+        role="maintenance",
+        provider="cursor-agent",
+        model="default",
+        repo="D-sorganization/Runner_Dashboard",
+        target_kind="issue",
+        target_ref="#101",
+        operator_prompt="",
+        prompt="test",
+        argv=[],
+        branch="",
+        lease_ritual=True,
+        execution_mode="cloud",
+    )
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is True
+    cursor_finalize_on_publish(store, rec.id)
+    # Idempotent repeat finalize is a clean no-op.
+    cursor_finalize_on_publish(store, rec.id)
+
+    res = claim_state_mod.get_store().try_acquire(
+        "Runner_Dashboard", 101, agent="codex", session="next-lane", kind="issue"
+    )
+    assert res.acquired is True
+
+
+def test_popen_exception_releases_cursor_claim_state_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Blocking 3: abnormal exit after pre-launch releases claim_state epoch in finally."""
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    runner, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    with (
+        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor-agent (cloud)", None)),
+        patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
+        patch("subprocess.Popen", side_effect=RuntimeError("boom")),
+    ):
+        with pytest.raises(RuntimeError, match="boom"):
+            runner._execute(rec, plan, workdir, lease_note="")
+
+    res = claim_state_mod.get_store().try_acquire(
+        "Runner_Dashboard", 101, agent="codex", session="retry-lane", kind="issue"
+    )
+    assert res.acquired is True
