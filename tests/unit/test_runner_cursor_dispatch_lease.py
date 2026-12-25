@@ -2,17 +2,31 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
+from coordination import claim_state as claim_state_mod
 from staff.github_run_env import StaffGithubToken
 from staff.plan import RunPlan
 from staff.runner import RunRecord, StaffRunner
 from staff.store import RunStore
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def _isolated_claim_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Cursor dispatch shares claim_state (#5278); give every test a fresh CAS table."""
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    claim_state_mod.reset_claim_state_store()
+    try:
+        yield
+    finally:
+        claim_state_mod.reset_claim_state_store()
+
 
 _FAKE_GHS = "ghs_" + "A" * 40 + "_jwtbody"
 _FAKE_GITHUB_ENV = {"PATH": "/bin", "GH_TOKEN": _FAKE_GHS, "GITHUB_TOKEN": _FAKE_GHS}
