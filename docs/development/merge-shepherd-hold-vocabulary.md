@@ -1,0 +1,71 @@
+# Merge-shepherd owner-hold vocabulary (FC-028, #5369)
+
+One canonical list of the words an owner or Barb writes to keep a PR out of the
+merge queue, and the words that lift the hold. Two gates read it, so a phrase
+recognized by one is recognized by the other:
+
+| Gate | Entry point | What it decides |
+| --- | --- | --- |
+| Auto-arm worker | `auto_arm_contract.body_hold_phrase` | refuse to arm a PR whose body carries a hold |
+| Merge shepherd requeue | `coordination.merge_shepherd_requeue._has_owner_unarmed_instruction` | refuse to requeue a PR whose owner comment carries a hold |
+
+The list itself lives in `backend/coordination/merge_shepherd_holds.py`
+(`OWNER_HOLD_PHRASES`, `OWNER_HOLD_RELEASE_PHRASES`); change it there, never in a
+caller.
+
+## Hold phrases
+
+Declarative phrases state the merge decision outright and hold anywhere in prose:
+
+- `do not merge`
+- `don't merge`
+- `don’t merge`
+- `not ready to merge`
+- `leave unarmed`
+- `stay unarmed`
+- `keep unarmed`
+- `remain unarmed`
+- `deliberately unarmed`
+- `intentionally unarmed`
+
+Imperative phrases hold only in a directive position — line start, after
+sentence punctuation, after `please`/`kindly`, or after a short `Label:` prefix —
+so prose that quotes the vocabulary is not a hold:
+
+- `hold this`
+- `hold it`
+- `hold off`
+- `hold, please`
+- `hold please`
+- `on hold`
+- `pause merge`
+- `pause the merge`
+- `wait for me`
+
+The requeue gate additionally reads the arming verbs `do not arm`,
+`don't arm`, `do not requeue`, `don't requeue` and their curly-apostrophe
+spellings. They are not part of the auto-arm body vocabulary because an author
+handoff line ("Do not arm (this head)") is not an owner hold (#4931).
+
+## Ambiguous owner language fails closed
+
+An owner or Barb comment that hedges the merge decision holds the PR until it is
+released: `maybe hold`, `not sure we should merge yet`, `might hold off until the
+audit lands`, `perhaps pause the merge`. The hedge must be about the merge
+decision, so `hmm, let me look` and `This PR might affect merge throughput.` are
+not holds. Ambiguity is read only in comments from the owner or Barb login, and
+only in comments — a hedged pull-request description is author text and is not a
+hold.
+
+## Release phrases
+
+A hold is lifted only by a later word from the same authority:
+
+- `retry authorized`
+- `requeue authorized`
+- `owner unblock approved`
+
+An owner approval, an owner unblock, or a ready-for-review event at least as new
+as the hold also releases it, and `do-not-merge` / `needs-canonical-model` keep
+the hold in force regardless. The release words themselves are
+`OWNER_HOLD_RELEASE_PHRASES` in `backend/coordination/merge_shepherd_holds.py`.
