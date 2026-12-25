@@ -2279,6 +2279,7 @@ def node_to_candidate(
     deletions: int = 0,
     files_complete: bool = True,
     now: datetime | None = None,
+    hub_hold_reason: str = "",
 ) -> PRCandidate:
     number = int(node["number"])
     mergeable = str(node.get("mergeable") or "UNKNOWN").upper()
@@ -2360,6 +2361,7 @@ def node_to_candidate(
         retry_suppressed_detail=retry_detail,
         now=now,
         owner_release_at=owner_release_at,
+        hub_hold_reason=hub_hold_reason,
     )
 
 
@@ -2389,14 +2391,17 @@ def plan_repo_disarms(
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
     drained: bool = False,
 ) -> list[PassAction]:
-    """Plan disarm actions for queued/armed PRs with a fresh FIX-NEEDED at head (#4618).
+    """Plan disarm actions for queued/armed PRs with a fresh FIX-NEEDED or active hub hold (#4618, #5368).
 
     Runs even when the merge queue is in backoff (arming is throttled, safety disarm is not).
 
+    Pre: ``holds`` are hub hold rows (unreadable rows fail closed via :func:`hub_hold_blocks_pr`).
+    Post: active hub holds emit ``DISARM`` actions for armed/queued PRs only; unarmed/unqueued
+    PRs are never disarmed. ``skip_list`` gates arming only.
+
     Disarm is evaluated before the arm pre-filter (#4708): the pre-filter rejects queued,
     blocked, unstable, changes-requested and failing PRs, which are exactly the PRs whose
-    head-bound FIX-NEEDED must still dequeue them. ``skip_list`` and ``holds`` gate arming
-    only and are deliberately not applied to disarm.
+    head-bound FIX-NEEDED or active hub hold must still dequeue/disarm them.
     """
     effective_line_cap = line_cap if line_cap is not None else default_low_risk_line_cap()
     is_drained = drained
@@ -2413,6 +2418,7 @@ def plan_repo_disarms(
         node_reviews = (node.get("reviews") or {}).get("nodes") or []
         github_passes = collect_review_passes_from_github_reviews(node_reviews, pr=number, author_login=author_login)
         all_passes = (*review_passes, *comment_passes, *github_passes)
+        hub_hold = hub_hold_blocks_pr(repo=repo, pr_number=number, holds=holds)
         cand = node_to_candidate(
             repo,
             node,
@@ -2425,6 +2431,7 @@ def plan_repo_disarms(
             additions=additions,
             deletions=deletions,
             files_complete=files_complete,
+            hub_hold_reason=hub_hold,
         )
         gate = evaluate_pr_shepherd_eligibility(cand)
         if gate.action != ShepherdAction.DISARM:

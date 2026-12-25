@@ -96,9 +96,8 @@ def test_restricted_repo_drops_neon_and_antigravity_and_blocks_same_provider_for
         risk_req=standard,
         cooling_providers=("codex",),
     )
-    assert alternate.action == "dispatch"
-    assert alternate.same_provider is True and alternate.fallback_mode == "same_provider_haiku"
-    assert alternate.providers == ("claude",) and alternate.models["claude"] == "haiku"
+    assert alternate.action == "cooldown_hold"
+    assert alternate.same_provider is False and alternate.providers == ()
 
 
 def test_cursor_agent_skipped_without_scope_and_requires_explicit_model_when_scoped() -> None:

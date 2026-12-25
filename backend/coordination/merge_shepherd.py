@@ -161,6 +161,7 @@ class PRCandidate:
     retry_suppressed_detail: str = ""
     now: datetime | None = None
     owner_release_at: str = ""
+    hub_hold_reason: str = ""
 
 
 @dataclass(frozen=True)
@@ -657,6 +658,15 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
         suppression = requeue_suppression(candidate)
         if suppression:
             return ShepherdDecision(ShepherdAction.DISARM, pr_num, repo, detail=suppression, priority=priority)
+        if candidate.hub_hold_reason:
+            return ShepherdDecision(
+                ShepherdAction.DISARM,
+                pr_num,
+                repo,
+                reason=IneligibleReason.HELD,
+                detail=candidate.hub_hold_reason,
+                priority=priority,
+            )
     else:
         suppression = requeue_suppression(candidate)
         if suppression == "deterministic_merge_group":
@@ -685,6 +695,15 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
         return ShepherdDecision(_action, pr_num, repo, reason=IneligibleReason.CONFLICT, priority=priority)
     if is_pr_held(candidate.labels, candidate.title):
         return ShepherdDecision(_action, pr_num, repo, reason=IneligibleReason.HELD, priority=priority)
+    if candidate.hub_hold_reason:
+        return ShepherdDecision(
+            _action,
+            pr_num,
+            repo,
+            reason=IneligibleReason.HELD,
+            detail=candidate.hub_hold_reason,
+            priority=priority,
+        )
     if candidate.bounces >= BOUNCE_LIMIT:
         return ShepherdDecision(_action, pr_num, repo, reason=IneligibleReason.BOUNCE_LIMIT, priority=priority)
     if candidate.retry_suppressed:
