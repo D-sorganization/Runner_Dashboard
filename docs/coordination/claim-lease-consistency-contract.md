@@ -23,8 +23,12 @@ cites), #4170 (lifecycle-fence re-assertion at prompt-execute time).
   Since #5301, once that live read passes, admission additionally mints an
   atomic CAS lease token in the typed `issue` key space before posting the
   lease comment (`staff.lease.acquire` → `claim_state.acquire_compare_and_set`),
-  so two dispatches that both pass the live read cannot both claim; the exit
-  release is fenced by that token.
+  so two competing lanes that both pass the live read cannot both claim.
+  On exit, staff checks the recorded agent, session and token before releasing
+  presence and again before releasing the GitHub lease. A missing or replaced
+  lease stops cleanup. The final SQLite update compares the token in its own
+  transaction. The issue lock serializes local writers only. A remote command
+  already in flight cannot be recalled if another process replaces the lease.
 - **Operator/public claim lookup**: `backend/coordination/claims.py::check()`
   (and `claim()`, which calls `check()` first). It calls the _same_ RM
   `check_agent_claim` subprocess, independently, plus (only on an un-held

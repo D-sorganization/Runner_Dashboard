@@ -12,6 +12,7 @@ issue contend for exactly one epoch in the typed ``issue`` key space.
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
 
@@ -100,7 +101,9 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         store.append_event(run_id, "lease", f"atomic lease fencing skipped: non-numeric issue {issue!r}")
         cas_token: int | None = None
     else:
-        cas = claim_state_mod.acquire_compare_and_set(repo, issue_num, agent=agent, session=session, kind="issue")
+        # Do not replace an epoch while this process is releasing its remote mirror.
+        with claims_mod.hold_issue(repo, issue_num):
+            cas = claim_state_mod.acquire_compare_and_set(repo, issue_num, agent=agent, session=session, kind="issue")
         if not cas.acquired:
             transition_to(
                 store,
@@ -268,36 +271,53 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
     if root is None or current is None or not current.lease_id:
         return
     token = current.lease_token
-    if token is not None:
-        # Refuse early: a forged epoch must not degrade into an unfenced release (#5301).
-        claim_state_mod.validate_lease_token(token)
     session = current.lease_id
-    run_module("agent_communicate", "--repo", repo, "--session", session, "release", root=root)
-    run_module(
-        "release_agent_lease",
-        "--repo",
-        repo,
-        "--issue",
-        issue,
-        "--agent",
-        agent,
-        "--session",
-        session,
-        "--reason",
-        reason,
-        root=root,
-    )
     issue_num = _issue_number(issue)
-    if issue_num is not None:
-        released = claim_state_mod.get_store().release(
-            repo, issue_num, agent=agent, session=session, kind="issue", token=token
+
+    def still_owned() -> bool:
+        if token is None:
+            return True  # Pre-binding runs release by identity.
+        if issue_num is None:
+            store.append_event(run_id, "lease", "tokened release skipped: missing issue key")
+            return False
+        try:
+            claims_mod.require_lease_token(repo, issue_num, agent=agent, session=session, token=token)
+        except claims_mod.StaleLeaseTokenError:
+            store.append_event(run_id, "lease", "release skipped: stale issue lease")
+            return False
+        return True
+
+    with claims_mod.hold_issue(repo, issue_num) if issue_num is not None else nullcontext():
+        if not still_owned():
+            return
+        run_module("agent_communicate", "--repo", repo, "--session", session, "release", root=root)
+        # A different worker may have replaced the epoch during the presence call.
+        if not still_owned():
+            return
+        run_module(
+            "release_agent_lease",
+            "--repo",
+            repo,
+            "--issue",
+            issue,
+            "--agent",
+            agent,
+            "--session",
+            session,
+            "--reason",
+            reason,
+            root=root,
         )
-        store.append_event(
-            run_id,
-            "lease",
-            f"atomic lease row released={released}" + ("" if token is not None else " (unbound legacy run)"),
-        )
-    store.append_event(run_id, "lease", "lease and presence released")
+        if issue_num is not None:
+            released = claim_state_mod.get_store().release(
+                repo, issue_num, agent=agent, session=session, kind="issue", token=token
+            )
+            store.append_event(
+                run_id,
+                "lease",
+                f"atomic lease row released={released}" + ("" if token is not None else " (unbound legacy run)"),
+            )
+        store.append_event(run_id, "lease", "lease and presence released")
 
 
 def _now() -> str:
