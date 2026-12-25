@@ -93,14 +93,20 @@ def test_release_token_is_fenced_to_its_kind(rm: FakeRM) -> None:
 
 
 @pytest.mark.unit
-def test_release_without_token_only_touches_its_kind(rm: FakeRM) -> None:
-    """No-token release is still key-space-local; epochs of the two kinds advance apart."""
+def test_release_without_token_is_refused_and_a_force_close_stays_kind_local(rm: FakeRM) -> None:
+    """#5278 retired the token-less fallback; only the hub force close remains, still key-space-local."""
     first = _claim("issue")
     assert _claim("pr") == 1
     _release("issue", first)
     assert _claim("issue") == first + 1
     assert _row("pr").token == 1
-    assert _release("pr", None)["released"] is True
+    with pytest.raises(claims_mod.MissingLeaseTokenError):
+        _release("pr", None)
+    assert _row("pr").token == 1  # the refusal wrote nothing
+    forced = claims_mod.release(
+        REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", kind="pr", force=True
+    )  # fmt: skip
+    assert forced["released"] is True
     assert _row("pr") is None
     assert _row("issue") is not None
 

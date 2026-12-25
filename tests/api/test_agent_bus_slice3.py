@@ -83,10 +83,12 @@ def test_reaper_releases_tracked_claim_when_lease_expires(
     get_store().expire_session(sess)
     released: list[tuple[str, int, str]] = []
     release_agents: list[str] = []
+    release_forced: list[bool] = []
 
-    def fake_release(repo: str, issue: int, *, agent: str, session: str, reason: str) -> dict:
+    def fake_release(repo: str, issue: int, *, agent: str, session: str, reason: str, force: bool) -> dict:
         released.append((repo, issue, reason))
         release_agents.append(agent)
+        release_forced.append(force)
         return {"released": True, "result": {}, "warnings": []}
 
     # The reaper releases as the lease holder RM reports, not as the bus role (#4270 B-10).
@@ -101,6 +103,8 @@ def test_reaper_releases_tracked_claim_when_lease_expires(
     assert summary["released_claims"] >= 1
     assert ("Tools", 42, "agent_bus lease expired") in released
     assert release_agents == ["codex"]
+    # The reaper holds no lease token, so every hub settle is a force release (#5278).
+    assert release_forced and all(release_forced)
 
 
 @pytest.mark.unit

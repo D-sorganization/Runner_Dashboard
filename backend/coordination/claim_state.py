@@ -549,6 +549,101 @@ class ClaimStateStore(JobBoardRows):
 
             return self._retry(_mutate)
 
+    def force_release(
+        self,
+        repo: str,
+        issue: int,
+        *,
+        actor: str,
+        kind: str = "issue",
+        expected_agent: str | None = None,
+        expected_session: str | None = None,
+    ) -> int | None:
+        """Hub-side close of the live epoch on one key, logged as a force event (#5278).
+
+        The counterpart of :meth:`release` for the hub itself (reaper sweeps,
+        operator cleanup): there is no holder token to fence on, so it closes
+        the current epoch and the claim log records the acting ``actor`` and
+        the holder being abandoned. Callers that name the holder they mean to
+        close pass ``expected_agent``/``expected_session`` (both or neither):
+        a live epoch held by anyone else is then refused — logged as a
+        rejected force entry and left held — so a stale lane's cleanup can
+        never retire its successor's epoch. Returns the closed epoch, or
+        ``None`` when nothing was closed — the refusal is logged too, so a
+        force event never passes unrecorded. Raises ``ValueError`` unless
+        ``actor`` (and any expected holder) is a non-blank single-line string;
+        a closed key is never revived.
+        """
+        if not isinstance(actor, str) or not actor.strip() or not actor.isprintable():
+            raise ValueError(f"actor must be a non-blank single-line string, got {actor!r}")
+        if (expected_agent is None) != (expected_session is None):
+            raise ValueError("expected_agent and expected_session must be given together or not at all")
+        for name, expected in (("expected_agent", expected_agent), ("expected_session", expected_session)):
+            if expected is not None and (
+                not isinstance(expected, str) or not expected.strip() or not expected.isprintable()
+            ):
+                raise ValueError(f"{name} must be a non-blank single-line string, got {expected!r}")
+        repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = (repo_key, kind_key, issue_num)
+        caller = (actor, "")
+        now = time.time()
+
+        with self._lock:
+
+            def _mutate() -> int | None:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    row = self._db.execute(
+                        "SELECT agent, session, state, token FROM issue_claims "
+                        "WHERE repo = ? AND kind = ? AND issue = ?",
+                        (repo_key, kind_key, issue_num),
+                    ).fetchone()
+                    if row is None or str(row["state"]) == ClaimState.UNHELD:
+                        self._log(
+                            key,
+                            "force_released",
+                            "rejected",
+                            caller,
+                            int(row["token"]) if row is not None else 0,
+                            reason="no live epoch to force",
+                        )
+                        self._db.execute("COMMIT")
+                        return None
+                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
+                        self._log(
+                            key,
+                            "force_released",
+                            "rejected",
+                            caller,
+                            row_token,
+                            (row_agent, row_session),
+                            "expected holder mismatch",
+                        )
+                        self._db.execute("COMMIT")
+                        return None
+                    self._db.execute(
+                        "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
+                        (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),
+                    )
+                    self._log(
+                        key,
+                        "force_released",
+                        "accepted",
+                        caller,
+                        row_token,
+                        (row_agent, row_session),
+                        "hub force release",
+                        row_token,
+                    )
+                    self._db.execute("COMMIT")
+                    return row_token
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    raise
+
+            return self._retry(_mutate)
+
     def abandon_acquire(
         self, repo: str, issue: int, *, agent: str, session: str, kind: str = "issue", token: int | None = None
     ) -> None:

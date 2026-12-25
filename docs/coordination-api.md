@@ -241,14 +241,19 @@ comment was posted it is a 502 with the errors joined. A check that cannot answe
 
 ### `POST /api/coordination/claims/release`
 
-Body `{repo, issue, kind?, agent?, session, reason, lease_token?}` (`kind` must match the kind the lease was
+Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
 taken in; default `issue`) → RM `release_agent_lease` →
 `{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
-→ 502 with RM's errors. Send the `lease_token` from the claim: if that lease was released or replaced in its
-key space, the answer is **409** `{error, reason: "stale lease token", guidance}` and nothing is written to
-GitHub. Without a token, agent and session decide **within that kind**, so a late release can still drop the
-same session's newer lease of the same kind, but never the other kind's.
+→ 502 with RM's errors. The `lease_token` from the claim is required for a lane release (#5278): if that lease
+was released or replaced in its key space, the answer is **409** `{error, reason: "stale lease token",
+guidance}` and nothing is written to GitHub; a bot-principal release that omits it is **422**
+`{error, reason: "lease token required", guidance}` with nothing written — there is no agent+session fallback.
+Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
+closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as
+one `force_released` decision naming the acting principal and the abandoned holder. Naming a holder who no longer
+holds the lease is refused — **409** with one rejected `force_released` entry — and never retires a successor's
+epoch (#5278).
 
 ### `GET /api/coordination/pr-duplicates?repo=&issue=&branch=`
 
