@@ -18,7 +18,9 @@ of trusted.
 A database that predates the log seeds one `baseline` entry per existing claim row when the table is
 created, so healthy pre-upgrade leases are not reported as unminted history and the lineage rises by one
 from that baseline. The seeding is a one-time upgrade step: a log deleted afterwards leaves no baseline
-behind and is still reported as an unminted live epoch. The lineage scan pages the whole log, so it never
+behind and is still reported as an unminted live epoch. Baseline seeding checks for the table inside
+its creation transaction, so concurrent upgraders cannot seed a second baseline, and the lineage audit
+reads the log and the live row in one snapshot transaction. The lineage scan pages the whole log, so it never
 fabricates violations past one page of entries, and a scan stopped by the hard entry cap is reported
 rather than read as clean. Refusals still change no lease state, so holder-visible acquire/release
 results are unchanged. Remaining for #5278 (named in the PR body): making the lease token mandatory on

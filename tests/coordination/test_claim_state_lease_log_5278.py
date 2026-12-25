@@ -359,6 +359,86 @@ def test_lineage_scan_reads_past_one_page_of_entries(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> None:
+    """Two processes upgrading one pre-#5278 database seed exactly one baseline per row.
+
+    Simulates the competing process completing its upgrade between this
+    process's existence check and its ``BEGIN IMMEDIATE``: when the check ran
+    outside any transaction, this process then seeded a second baseline for
+    the same row. The check must run inside the write transaction.
+    """
+    path = _pre_upgrade_database(tmp_path)
+    store = claim_state.ClaimStateStore(path)
+    store._execute("DROP TABLE claim_decisions")
+    original_execute = store._execute
+    fired = False
+
+    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> object:
+        nonlocal fired
+        if "sqlite_master" in sql and not fired and not store._db.in_transaction:
+            fired = True
+            stale = original_execute(sql, parameters)
+            rival = claim_state.ClaimStateStore(path)
+            try:
+                rival.try_acquire(REPO, ISSUE, agent="legacy", session="legacy-1")
+            finally:
+                rival.close()
+            return stale
+        return original_execute(sql, parameters)
+
+    store._execute = competing_upgrade  # type: ignore[method-assign]
+    try:
+        store._ensure_claim_decisions()
+    finally:
+        del store.__dict__["_execute"]
+
+    baselines = [entry for entry in _entries(store) if entry["event"] == "baseline"]
+    assert len(baselines) == 1
+    assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+    store.close()
+
+
+@pytest.mark.unit
+def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
+    """A mint landing between the log scan and the live-row read is not a false violation.
+
+    The rival mint runs when the live row is read (the old code read the log
+    first, then the row, with no transaction spanning both). One read
+    transaction around both reads keeps the verdict on a single snapshot.
+    """
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    original_read = store.read
+    fired = False
+
+    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> object:
+        nonlocal fired
+        if not fired:
+            fired = True
+            rival = claim_state.ClaimStateStore(store._path)
+            try:
+                rival._execute(
+                    "UPDATE issue_claims SET expires_at = 1 WHERE repo = ? AND kind = 'issue' AND issue = ?",
+                    (REPO.casefold(), ISSUE),
+                )
+                rival.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+            finally:
+                rival.close()
+        return original_read(repo, issue, kind=kind)
+
+    store.read = rival_mint_between_reads  # type: ignore[method-assign]
+    try:
+        audit = store.verify_claim_lineage(REPO, ISSUE)
+    finally:
+        del store.__dict__["read"]
+
+    assert fired is True
+    assert audit.consistent is True and audit.violations == ()
+    store.close()
+
+
+@pytest.mark.unit
 def test_deleting_the_log_does_not_re_seed_a_clean_baseline(tmp_path: Path) -> None:
     """Only the upgrade seeds a baseline; a later wipe stays visible as an unminted live epoch."""
     path = tmp_path / "claims.sqlite3"

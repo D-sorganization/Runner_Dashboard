@@ -258,20 +258,31 @@ class ClaimStateStore(JobBoardRows):
         self._ensure_claim_decisions()
 
     def _ensure_claim_decisions(self) -> None:
-        """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278)."""
-        existing = self._execute(
-            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
-        ).fetchone()
-        self._db.execute("BEGIN IMMEDIATE")
-        try:
-            for statement in _CLAIM_DECISIONS_SCHEMA:
-                self._db.execute(statement)
-            if existing is None:
-                self._db.execute(_BASELINE_INSERT, (time.time(),))
-            self._db.execute("COMMIT")
-        except Exception:
-            self._db.execute("ROLLBACK")
-            raise
+        """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278).
+
+        The existence check runs inside the ``BEGIN IMMEDIATE`` transaction
+        (and the whole creation retries on a locked database): two processes
+        upgrading one pre-#5278 database cannot both observe a missing table
+        and seed a second baseline for the same row.
+        """
+
+        def create_log() -> None:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
+                ).fetchone()
+                for statement in _CLAIM_DECISIONS_SCHEMA:
+                    self._db.execute(statement)
+                if existing is None:
+                    self._db.execute(_BASELINE_INSERT, (time.time(),))
+                self._db.execute("COMMIT")
+            except Exception:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
+                raise
+
+        self._retry(create_log)
 
     def _migrate_issue_claims_key_space(self) -> None:
         """Re-key a pre-#5301 table onto ``(repo, kind, issue)``; every legacy row was an issue lease."""
@@ -596,10 +607,23 @@ class ClaimStateStore(JobBoardRows):
         The verdict is derived here from the stored entries and the live row, so a
         forged or rewritten entry is reported rather than trusted. ``limit`` bounds
         one page of the scan, never the history: the whole log is read, and a scan
-        stopped by the hard cap is reported instead of read as clean.
+        stopped by the hard cap is reported instead of read as clean. The log scan
+        and the live-row read run in one read transaction, so a mint by another
+        process landing in between cannot fabricate a violation. The audit catches
+        mistakes and simple edits; a writer with direct database access can forge
+        a consistent log (for example a hand-inserted ``baseline`` row on a wiped
+        log), so it is not a tamper-proof record against that writer.
         """
         key = self._key(repo, issue, kind)
-        entries, capped = self._claim_log_scan(key, page=_require_claim_log_limit(limit))
+        page = _require_claim_log_limit(limit)
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                entries, capped = self._claim_log_scan(key, page=page)
+                row = self.read(repo, issue, kind=kind)
+            finally:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
         anchors = {int(entry["token"]) for entry in entries if entry["event"] == _BASELINE_EVENT}
         mints = [entry for entry in entries if entry["outcome"] == "accepted" and entry["event"] in _MINT_EVENTS]
         minted = tuple(int(entry["token"]) for entry in mints)
@@ -623,7 +647,6 @@ class ClaimStateStore(JobBoardRows):
                 continue
             if int(entry["token"]) not in known:
                 violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
-        row = self.read(repo, issue, kind=kind)
         if row is not None and row.token not in known:
             violations.append(f"live row token {row.token} was never minted")
         if capped:
