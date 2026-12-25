@@ -401,9 +401,19 @@ def _seed_temp(temp: Path) -> None:
     (temp / "step.sh").write_text("echo\n", encoding="utf-8")
 
 
-def test_job_completed_clears_runner_temp_contents(tmp_path: Path) -> None:
+def _age(path: Path, minutes: int) -> None:
+    """Backdate a file or a whole tree, so the age filter has something to judge."""
+    stamp = time.time() - minutes * 60
+    targets = [path] + (sorted(path.rglob("*"), reverse=True) if path.is_dir() else [])
+    for target in targets:
+        os.utime(target, (stamp, stamp))
+
+
+def test_job_completed_clears_only_stale_runner_temp_contents(tmp_path: Path) -> None:
     temp = tmp_path / "runner-1" / "_work" / "_temp"
     _seed_temp(temp)
+    _age(temp / "docker-ctx", 30)
+    _age(temp / "step.sh", 30)
     locks = tmp_path / "locks"
     locks.mkdir()
     (locks / "r1.lock").write_text("", encoding="utf-8")
@@ -412,18 +422,69 @@ def test_job_completed_clears_runner_temp_contents(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr
     assert temp.is_dir(), "the _temp dir itself stays"
-    assert sorted(p.name for p in temp.iterdir()) == ["_runner_file_commands"]
+    assert not (temp / "docker-ctx").exists(), "30 minute old litter goes"
+    assert not (temp / "step.sh").exists()
     assert (temp / "_runner_file_commands" / "set_env_x").exists(), "this step's file commands are still read"
     assert not (locks / "r1.lock").exists(), "the busy lockfile is still removed"
+
+
+def test_job_completed_keeps_temp_the_next_job_just_created(tmp_path: Path) -> None:
+    """The 4-second job-to-job gap on one runner host is the bug this pins (#5364).
+
+    The previous job's exit used to wipe the next job's fresh TMPDIR base, and
+    pytest then failed every later test with FileNotFoundError on
+    ``_work/_temp/tmp/pytest-of-<user>/pytest-0``.
+    """
+    temp = tmp_path / "runner-1" / "_work" / "_temp"
+    _seed_temp(temp)
+    _age(temp / "docker-ctx", 30)  # last job's litter, old enough to go
+    family = temp / "tmp" / "pytest-of-runner"
+    (family / "pytest-0").mkdir(parents=True)
+    (family / "pytest-0" / "old.txt").write_text("x", encoding="utf-8")
+    _age(family, 30)  # the previous job's session is old
+    fresh = family / "pytest-4" / "case.txt"
+    fresh.parent.mkdir(parents=True)
+    fresh.write_text("x", encoding="utf-8")  # as pytest does: this bumps the family's mtime
+
+    result = _run_job_completed(tmp_path, {"RUNNER_TEMP": as_bash_path(temp)})
+
+    assert result.returncode == 0, result.stderr
+    assert fresh.exists(), "a test dir created seconds ago must survive the previous job's hook"
+    assert not (temp / "docker-ctx").exists(), "the old litter still goes"
+
+
+def test_job_completed_never_removes_the_shared_caches(tmp_path: Path) -> None:
+    """_tool_cache interpreters are symlinked from virtualenvs kept in the workspace.
+
+    Removing the cache under a persistent ``ci-venv`` is what produced
+    ``FileNotFoundError: .../ci-venv/bin/python3`` on Gasification_Model run
+    51783174644, so this hook no longer touches either cache at any age.
+    """
+    temp = tmp_path / "runner-1" / "_work" / "_temp"
+    _seed_temp(temp)
+    (temp / "_tool_cache" / "Python" / "3.12.16").mkdir(parents=True)
+    (temp / "_tool_cache" / "Python" / "3.12.16" / "python3").write_text("", encoding="utf-8")
+    (temp / "_actions" / "checkout").mkdir(parents=True)
+    _age(temp / "_tool_cache", 240)
+    _age(temp / "_actions", 240)
+
+    result = _run_job_completed(tmp_path, {"RUNNER_TEMP": as_bash_path(temp)})
+
+    assert result.returncode == 0, result.stderr
+    assert (temp / "_tool_cache" / "Python" / "3.12.16" / "python3").exists()
+    assert (temp / "_actions" / "checkout").exists()
 
 
 def test_job_completed_derives_temp_from_the_workspace(outside_work_tree_path: Path) -> None:
     temp = outside_work_tree_path / "runner-1" / "_work" / "_temp"
     _seed_temp(temp)
+    _age(temp / "docker-ctx", 30)
+    _age(temp / "step.sh", 30)
     ws = outside_work_tree_path / "runner-1" / "_work" / "Demo" / "Demo"
     ws.mkdir(parents=True)
 
     assert _run_job_completed(outside_work_tree_path, {"GITHUB_WORKSPACE": as_bash_path(ws)}).returncode == 0
+    assert not (temp / "docker-ctx").exists()
     assert sorted(p.name for p in temp.iterdir()) == ["_runner_file_commands"]
 
 
