@@ -125,11 +125,12 @@ def _has_owner_unarmed_instruction(body: str, *, strict_directives: bool = True)
     ``strict_directives=False`` for owner/Barb comments so un-negated imperative
     phrases fail closed while pull-request descriptions keep the strict directive rule.
     """
-    for start, _phrase in owner_hold_matches(body, _OWNER_HOLD_PHRASES, strict_directives=strict_directives):
-        prefix = body[max(0, start - 64) : start]
-        same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
-        if _FIRST_PERSON_SUBJECT.search(same_sentence):
-            continue
+    for start, phrase in owner_hold_matches(body, _OWNER_HOLD_PHRASES, strict_directives=strict_directives):
+        if phrase in _OWNER_UNARMED_PHRASES:
+            prefix = body[max(0, start - 64) : start]
+            same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
+            if _FIRST_PERSON_SUBJECT.search(same_sentence):
+                continue
         return True
     return False
 

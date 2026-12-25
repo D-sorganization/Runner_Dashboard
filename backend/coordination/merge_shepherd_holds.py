@@ -153,7 +153,10 @@ _DIRECTIVE_AFTER_POLITE_RE = re.compile(r"(?:^|[\s*_>#-])(?:please|kindly)\s+$",
 _DIRECTIVE_LABEL_PREFIX_RE = re.compile(r"[ \t]*[*_#>\-]*[A-Za-z][A-Za-z \-]{0,30}[ \t]*:[ \t]*\**[ \t]*")
 #: Clause boundaries that isolate a negation from a following hold instruction
 #: (a spaced hyphen or en dash counts too: ``Not yet - hold``).
-_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n,]|--+|—|\s[-–]\s|\b(?:so|but|therefore|hence)\b", re.IGNORECASE)
+_CLAUSE_SPLIT_RE = re.compile(
+    r"[.!?;:\n,]|--+|—|\s[-–]\s|\b(?:so|but|therefore|hence|and)\b",
+    re.IGNORECASE,
+)
 #: Negations that invert an imperative hold phrase in the same clause
 #: (``not a directive to hold this PR``, ``no longer on hold``, ``don't hold this``,
 #: ``Nothing is on hold anymore``).
@@ -163,6 +166,7 @@ _IMPERATIVE_NEGATION_RE = re.compile(
     r"|(?:can['’]t|cannot|couldn['’]t|shouldn['’]t|wouldn['’]t)(?!\s+(?:we|you|i)\b))\b",
     re.IGNORECASE,
 )
+_BARE_NO_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
 #: A bare ``hold``/``holding`` verb; hyphenated tokens (``hold-label``) are not one.
 _BARE_HOLD_RE = re.compile(
     rf"(?<![\w-])(?:{'|'.join(re.escape(verb) for verb in OWNER_HOLD_BARE_VERBS)})(?![\w-])",
@@ -173,9 +177,19 @@ _HOLD_NOUN_DETERMINER_RE = re.compile(
     r"\b(?:the|a|an|this|that|its|his|her|their|our|your|my|any|no|every)\s+$",
     re.IGNORECASE,
 )
-#: A lifted-hold status note (``hold is lifted``, ``Hold was lifted``) is not a hold.
+#: A lifted-hold status note (``hold is lifted``, ``Hold was cleared``) is not a hold
+#: unless a condition or reversal follows in the same clause.
 _HOLD_LIFTED_SUFFIX_RE = re.compile(
-    r"^\s+(?:(?:is|was|has\s+been)\s+)?(?:lifted|cleared|removed)\b",
+    r"^\s+(?:(?:is|was|has\s+been)\s+)?(?:lifted|cleared|removed|released)\b",
+    re.IGNORECASE,
+)
+_HOLD_LIFTED_IN_CLAUSE_RE = re.compile(
+    r"\b(?:is|was|has\s+been)\s+(?:lifted|cleared|removed|released)\b",
+    re.IGNORECASE,
+)
+_HOLD_LIFTED_CONDITION_RE = re.compile(
+    r"\b(?:only|once|after|until|unless|when|if|by\s+mistake|by\s+accident"
+    r"|accidentally|mistakenly|prematurely|not\s+yet)\b",
     re.IGNORECASE,
 )
 #: A third-person forecast about the PR merging (``This might merge today``) is
@@ -265,7 +279,7 @@ def _directive_position(text: str, start: int) -> bool:
 def _is_negated_in_clause(text: str, start: int) -> bool:
     """True when ``text`` negates the imperative hold phrase at ``start`` in the same clause."""
     clause_prefix = _CLAUSE_SPLIT_RE.split(text[:start])[-1]
-    return bool(_IMPERATIVE_NEGATION_RE.search(clause_prefix))
+    return bool(_IMPERATIVE_NEGATION_RE.search(clause_prefix) or _BARE_NO_PREFIX_RE.search(clause_prefix))
 
 
 def _is_hold_noun(text: str, start: int, phrase: str) -> bool:
@@ -273,26 +287,36 @@ def _is_hold_noun(text: str, start: int, phrase: str) -> bool:
     return phrase.casefold().startswith("hold") and bool(_HOLD_NOUN_DETERMINER_RE.search(text[:start]))
 
 
+def _hold_is_lifted_in_clause(clean: str, end: int, *, allow_clause_body: bool) -> bool:
+    """True when the clause after ``hold`` reports an unconditional, un-reversed lift."""
+    clause_tail = _CLAUSE_SPLIT_RE.split(clean[end:])[0]
+    match = _HOLD_LIFTED_SUFFIX_RE.search(clause_tail)
+    if match is None and allow_clause_body:
+        match = _HOLD_LIFTED_IN_CLAUSE_RE.search(clause_tail)
+    if match is None:
+        return False
+    return _HOLD_LIFTED_CONDITION_RE.search(clause_tail[match.end() :]) is None
+
+
 def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
     """``(offset, verb)`` for every un-negated bare ``hold``/``holding`` verb in ``clean``.
 
     Pre: ``clean`` is an owner/Barb comment with emphasis stripped.
     Post: the verb holds wherever it sits (``hold``, ``Let's hold``, ``OK, hold``,
-    ``I'm holding this PR``, ``LGTM but hold``, ``Owner hold``) unless its clause
-    negates it (``Nothing is on hold anymore``), a determiner makes it a noun
-    (``The hold this PR had is lifted``), or it states that a hold is lifted
-    (``hold is lifted``). Hyphenated tokens such as ``hold-label`` are not verbs
-    (#5369 review 6510308574).
+    ``I'm holding this PR``, ``LGTM but hold``, ``Owner hold``, ``My hold still
+    applies``, ``Put a hold on this``) unless its clause negates it (``Nothing is
+    on hold anymore``, ``no hold on this PR``) or states unconditionally that the
+    hold is lifted/cleared/removed/released (``hold is lifted``, ``The hold this
+    PR had is lifted``). Conditional or reversed lifts fail closed (#5369).
     """
     rows: list[tuple[int, str]] = []
     for match in _BARE_HOLD_RE.finditer(clean):
         start = match.start()
         verb = match.group(0).casefold()
-        if (
-            _is_negated_in_clause(clean, start)
-            or _HOLD_NOUN_DETERMINER_RE.search(clean[:start])
-            or (verb == "hold" and _HOLD_LIFTED_SUFFIX_RE.search(clean[match.end() :]))
-        ):
+        if _is_negated_in_clause(clean, start):
+            continue
+        is_det_noun = bool(_HOLD_NOUN_DETERMINER_RE.search(clean[:start]))
+        if verb == "hold" and _hold_is_lifted_in_clause(clean, match.end(), allow_clause_body=is_det_noun):
             continue
         rows.append((start, verb))
     return rows
