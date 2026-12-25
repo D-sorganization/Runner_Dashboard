@@ -160,7 +160,33 @@ def test_unknown_source_never_inflates_capacity(tmp_path: Path) -> None:
 def test_extra_snapshot_paths_split_configured_list(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("RUNNER_EXTRA_SNAPSHOT", " /mnt/f/a.json , /mnt/f/b.json ")
 
-    assert [str(p) for p in sources.extra_snapshot_paths()] == ["/mnt/f/a.json", "/mnt/f/b.json"]
+    assert sources.extra_snapshot_paths() == (Path("/mnt/f/a.json"), Path("/mnt/f/b.json"))
+
+
+@pytest.mark.parametrize("bad_runners", ["corrupt", None, {}])
+def test_read_extra_runner_source_rejects_non_list_runners(
+    tmp_path: Path, bad_runners: object
+) -> None:
+    snap = tmp_path / "bad.json"
+    written = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    payload: dict[str, object] = {"source": "S", "written_at": written}
+    if bad_runners is not None:
+        payload["runners"] = bad_runners
+    snap.write_text(json.dumps(payload), encoding="utf-8")
+    rec = sources.read_extra_runner_source(snap)
+    assert rec["status"] == "unknown"
+    assert rec["counts"] == {"installed": None, "online": None, "busy": None}
+
+
+def test_read_extra_runner_source_rejects_non_finite_and_invalid_max_age(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    snap = _write_snapshot(tmp_path)
+    with pytest.raises(ValueError, match="max_age_s"):
+        sources.read_extra_runner_source(snap, max_age_s=float("nan"))
+    for bad_env in ("nan", "inf", "", "not-a-number"):
+        monkeypatch.setenv("RUNNER_EXTRA_SNAPSHOT_MAX_AGE_S", bad_env)
+        assert sources._max_age_s() == sources.DEFAULT_EXTRA_SNAPSHOT_MAX_AGE_S
 
 
 def test_build_runner_capacity_snapshot_attaches_configured_sources(

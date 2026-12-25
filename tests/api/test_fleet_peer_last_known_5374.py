@@ -121,3 +121,32 @@ async def test_peer_that_never_answered_gets_the_empty_stub(monkeypatch: pytest.
     result = await fleet._fetch_peer_pool(_PEER, local_dashboard_urls=frozenset())
 
     assert sorted(result["ControlTower-SSD"]) == ["error", "offline_detail", "offline_reason", "status"]
+
+
+def test_offline_replay_preserves_sample_time_stays_stale_and_never_pollutes_history(
+    tmp_path: Path,
+) -> None:
+    from fleet_status_cache import with_host_telemetry_freshness
+    from host_metric_history import HostMetricHistory
+
+    now = datetime(2026, 12, 25, 21, 55, 0, tzinfo=UTC)
+    real_ts = (now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+    healthy = {**_PAYLOAD, "_sampled_at": real_ts}
+    fleet._record_peer_success("ControlTower-SSD", {"HostA": healthy})
+    # A subsequent peer 200 payload marking HostA offline must NOT overwrite cached metrics.
+    fleet._record_peer_success(
+        "ControlTower-SSD",
+        {"HostA": {"status": "offline", "offline_reason": "timeout"}},
+    )
+    replayed = fleet._offline_peer_rows(
+        "ControlTower-SSD", {"offline_reason": "timeout", "offline_detail": "timed out"}
+    )
+    assert replayed["HostA"]["cpu"] == {"percent": 12.5}
+    assert replayed["HostA"]["_sampled_at"] == real_ts
+    finalized = with_host_telemetry_freshness(replayed, now=now, stale_after_s=300.0)
+    assert finalized["HostA"]["status"] == "offline"
+    assert finalized["HostA"]["metrics_stale"] is True
+    assert finalized["HostA"]["stale"] is True
+    hist = HostMetricHistory(tmp_path / "hist.json")
+    hist.observe(finalized, now=now)
+    assert hist.snapshot(now=now) == {}
