@@ -23,6 +23,6 @@ local distro's own `state` counts. The sibling distro is not controllable from
 this dashboard, so counting it into scheduling would over-allocate.
 
 Deferred (host ops, not code): installing the five-minute timer inside the
-`CT-NVMe` distro that writes its runner state to the shared path, and confirming
-the live "ControlTower 2 of 6" reading on that Windows/WSL host — neither is
+sibling distro that writes its runner state to the shared path, and confirming
+the live "peer host 2 of 6" reading on that Windows/WSL host — neither is
 reproducible on this plain-Linux lane.
