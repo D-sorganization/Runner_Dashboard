@@ -50,6 +50,7 @@
         "publish-guard.yml",
         "rd-barb-hold-integrity.yml",
         "merge-shepherd.yml",
+        "merge-shepherd-24h-check.yml",
         "noreply-identity-check.yml",
         "recurring-scan.yml",
         "reusable-pr-cap.yml",

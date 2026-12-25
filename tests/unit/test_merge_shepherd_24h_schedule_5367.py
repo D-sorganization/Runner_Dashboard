@@ -10,6 +10,7 @@ tests but no workflow scheduled it, so the alarm never ran.
 
 from __future__ import annotations
 
+import json
 import re
 import sys
 from datetime import UTC, datetime, timedelta
@@ -19,6 +20,7 @@ import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _WORKFLOWS = _REPO_ROOT / ".github" / "workflows"
+_ROUTING_POLICY = _REPO_ROOT / "config" / "workflow_runner_routing_policy.json"
 sys.path.insert(0, str(_REPO_ROOT / "backend"))
 sys.path.insert(0, str(_REPO_ROOT / "scripts"))
 
@@ -82,6 +84,15 @@ def test_checker_workflow_routes_to_the_fleet_not_a_hosted_runner() -> None:
         assert "d-sorg-fleet" in routing or "self-hosted" in routing, (
             f"{job_id} must route to a d-sorg-fleet label, got {routing!r}"
         )
+
+
+def test_checker_workflow_is_classified_as_bulk_in_routing_policy() -> None:
+    """Every workflow must declare a routing tier in workflow_runner_routing_policy.json."""
+    policy = json.loads(_ROUTING_POLICY.read_text(encoding="utf-8"))
+    bulk_workflows = policy["workflow_classes"]["bulk"]["workflows"]
+    assert CHECK_WORKFLOW.name in bulk_workflows, (
+        f"{CHECK_WORKFLOW.name} must be classified under bulk in {_ROUTING_POLICY.name}"
+    )
 
 
 def test_run_age_threshold_covers_one_cron_interval() -> None:
