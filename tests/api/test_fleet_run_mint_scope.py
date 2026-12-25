@@ -12,6 +12,7 @@ import pytest
 from fastapi.testclient import TestClient
 from identity import Principal, TokenRecord, identity_manager, principal_has_scope
 from server import app
+from staff.fleet_run_mint_policy import audit_mint
 from staff.github_run_env import StaffGithubToken
 from staff.roles import RoleSpec
 from staff.run_jwt_service import RunJwtCredential
@@ -397,3 +398,174 @@ def test_hub_local_runs_are_exempt_from_node_binding(hub_env: dict[str, Any]) ->
             resp, _gh, jwt_mint = _post_mint(hub_env, "/api/fleet/run-jwt", {"run_id": "run-scope-1"}, _PEER_HEADERS)
     assert resp.status_code == 200
     jwt_mint.assert_called_once()
+
+
+# --- RM#2855 F-02 follow-up: per-mint audit log records principal, run_id, and repos (never token) ---
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_mint_audit_log_includes_principal_run_id_and_repos(
+    hub_env: dict[str, Any], route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Each successful mint emits one audit line naming principal, run_id, and repos, never secrets."""
+    caplog.set_level("INFO", logger="dashboard.staff.fleet_run_mint")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role()}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role()}):
+            resp, _gh, _jwt = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+    mint_records = [r.getMessage() for r in caplog.records if "fleet run credential mint" in r.getMessage()]
+    assert len(mint_records) == 1
+    line = mint_records[0]
+    assert "run_id=run-scope-1" in line
+    assert "principal=agent-claude" in line
+    assert "repos=Runner_Dashboard" in line
+    assert _FAKE_GHS not in line
+    assert "a.b.c" not in line
+    assert _FLEET_SECRET not in line
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_mint_audit_log_records_only_the_runs_minted_repo(
+    hub_env: dict[str, Any], route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """When a role allows multiple repos, the audit line logs the run's minted repo, not the whole role list."""
+    multi_role = _role(repos=("Runner_Dashboard", "Repository_Management"))
+    hub_env["store"].update_run("run-scope-1", repo="Repository_Management")
+    caplog.set_level("INFO", logger="dashboard.staff.fleet_run_mint")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": multi_role}):
+        with patch("staff.fleet_run_token_service.load_roles", return_value={"maintenance": multi_role}):
+            resp, _gh, _jwt = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 200
+    assert "repos=Repository_Management" in caplog.text
+    assert "Runner_Dashboard" not in caplog.text
+
+
+@pytest.mark.parametrize("route", _MINT_ROUTES)
+def test_denied_mint_emits_no_audit_mint_line(
+    hub_env: dict[str, Any], route: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 403 refusal before minting must not emit a successful mint audit line."""
+    caplog.set_level("INFO", logger="dashboard.staff.fleet_run_mint")
+    with patch("staff.fleet_run_mint_policy.load_roles", return_value={"maintenance": _role(repos=("Other_Repo",))}):
+        with patch(
+            "staff.fleet_run_token_service.load_roles", return_value={"maintenance": _role(repos=("Other_Repo",))}
+        ):
+            resp, _gh, _jwt = _post_mint(hub_env, route, {"run_id": "run-scope-1"}, _PEER_HEADERS)
+    assert resp.status_code == 403
+    assert "fleet run credential mint" not in caplog.text
+
+
+def test_audit_mint_formats_multiple_repositories(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level("INFO", logger="dashboard.staff.fleet_run_mint")
+    audit_mint(
+        kind="github",
+        run_id="run-multi-1",
+        principal_id="agent-claude",
+        caller_id="fleet-peer",
+        repositories=["Runner_Dashboard", "Repository_Management"],
+    )
+    assert (
+        "fleet run credential mint kind=github run_id=run-multi-1 principal=agent-claude "
+        "caller=fleet-peer repos=Runner_Dashboard,Repository_Management"
+    ) in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "exc_type", "match"),
+    [
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": "Runner_Dashboard",
+            },
+            TypeError,
+            "repositories must be a sequence",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": [],
+            },
+            ValueError,
+            "repositories must be non-empty",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": [""],
+            },
+            ValueError,
+            "repository must be a non-empty str",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": [True],
+            },
+            TypeError,
+            "repository must be a non-empty str",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": ["Runner_Dashboard\nforged=1"],
+            },
+            ValueError,
+            "must not contain line breaks",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": True,
+                "principal_id": "agent-claude",
+                "caller_id": "fleet-peer",
+                "repositories": ["Runner_Dashboard"],
+            },
+            TypeError,
+            "run_id must be a non-empty str",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": float("nan"),
+                "caller_id": "fleet-peer",
+                "repositories": ["Runner_Dashboard"],
+            },
+            TypeError,
+            "principal_id must be a non-empty str",
+        ),
+        (
+            {
+                "kind": "github",
+                "run_id": "run-1",
+                "principal_id": "agent-claude\r\nforged",
+                "caller_id": "fleet-peer",
+                "repositories": ["Runner_Dashboard"],
+            },
+            ValueError,
+            "must not contain line breaks",
+        ),
+    ],
+)
+def test_audit_mint_rejects_invalid_boundary_inputs(
+    kwargs: dict[str, Any], exc_type: type[Exception], match: str
+) -> None:
+    """Design-by-Contract boundary validation on audit_mint (bool/NaN/bare-str/empty/newline)."""
+    with pytest.raises(exc_type, match=match):
+        audit_mint(**kwargs)

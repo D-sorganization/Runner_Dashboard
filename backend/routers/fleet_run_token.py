@@ -76,5 +76,11 @@ async def post_fleet_run_token(
         repositories=grant.repositories,
         caller_node=fleet_node or "",
     )
-    audit_mint(kind="github", run_id=grant.run_id, principal_id=grant.lease_principal, caller_id=caller.id)
+    audit_mint(
+        kind="github",
+        run_id=grant.run_id,
+        principal_id=grant.lease_principal,
+        caller_id=caller.id,
+        repositories=grant.repositories,
+    )
     return FleetRunTokenResponse(token=cred.token, expires_at=cred.expires_at)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from fastapi import HTTPException
@@ -157,12 +158,52 @@ def assert_mint_caller_bound_to_run(
     raise HTTPException(status_code=403, detail="caller is not authorized to mint for this run")
 
 
-def audit_mint(*, kind: str, run_id: str, principal_id: str, caller_id: str) -> None:
-    """Audit log for mint operations (ids only, never bearer secrets)."""
+def _validate_audit_token_field(name: str, value: object) -> str:
+    """Validate an audit log scalar identifier (non-empty str without line breaks)."""
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a non-empty str")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must be a non-empty str")
+    if "\n" in cleaned or "\r" in cleaned:
+        raise ValueError(f"{name} must not contain line breaks")
+    return cleaned
+
+
+def _validate_audit_repositories(repositories: Sequence[str]) -> tuple[str, ...]:
+    """Validate audit log repositories (non-empty sequence of non-empty repo slugs, never bare str)."""
+    if isinstance(repositories, (str, bytes)) or not isinstance(repositories, Sequence):
+        raise TypeError("repositories must be a sequence of non-empty repository slugs")
+    cleaned = tuple(_validate_audit_token_field("repository", repo) for repo in repositories)
+    if not cleaned:
+        raise ValueError("repositories must be non-empty")
+    return cleaned
+
+
+def audit_mint(
+    *,
+    kind: str,
+    run_id: str,
+    principal_id: str,
+    caller_id: str,
+    repositories: Sequence[str],
+) -> None:
+    """Audit log for mint operations (ids and repos only, never bearer secrets).
+
+    Pre: ``kind``, ``run_id``, ``principal_id``, ``caller_id`` are non-empty strings
+    without line breaks; ``repositories`` is a non-empty sequence of repository slugs.
+    Post: emits one structured INFO line with kind, run_id, principal, caller, and repos.
+    """
+    kind_s = _validate_audit_token_field("kind", kind)
+    run_id_s = _validate_audit_token_field("run_id", run_id)
+    principal_s = _validate_audit_token_field("principal_id", principal_id)
+    caller_s = _validate_audit_token_field("caller_id", caller_id)
+    repos = _validate_audit_repositories(repositories)
     log.info(
-        "fleet run credential mint kind=%s run_id=%s principal=%s caller=%s",
-        kind,
-        run_id,
-        principal_id,
-        caller_id,
+        "fleet run credential mint kind=%s run_id=%s principal=%s caller=%s repos=%s",
+        kind_s,
+        run_id_s,
+        principal_s,
+        caller_s,
+        ",".join(repos),
     )
