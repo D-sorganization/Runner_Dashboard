@@ -117,6 +117,28 @@ ANYWHERE_OWNER_HOLDS = (
     "Owner hold",
 )
 
+#: Owner/Barb phrasings that previously failed open under #5369 review of 12645069.
+REVIEW_12645069_HOLDS = (
+    # First-person subject skip must apply only to arm/requeue disclaimers, not holds.
+    "We hold until the audit lands",
+    "I hold this one",
+    "Can we hold?",
+    "Could we hold off until the audit lands?",
+    # Determiner-led hold nouns remain holds unless negated or lifted in-clause.
+    "the hold stands until review",
+    "The hold is still in place",
+    "My hold still applies",
+    "Put a hold on this",
+    "Keep the hold on this PR",
+    # ``and`` starts a new clause so an earlier negation cannot cancel a hold verb.
+    "CI is not green and we should hold",
+    "The audit isn't done and I am holding this",
+    # Conditional or reversed lifted notes fail closed.
+    "hold lifted only after review",
+    "hold is removed only after I approve",
+    "hold was lifted by mistake",
+)
+
 #: Owner text that mentions a hold or a merge without holding (review 6510229308).
 NEGATED_OR_FORECAST_NOT_HOLDS = (
     "Nothing is on hold anymore",
@@ -149,6 +171,9 @@ NOT_HOLDS = (
     "not holding",
     "no need to hold",
     "hold is lifted",
+    "Hold is lifted.",
+    "The hold was cleared.",
+    "no hold on this PR",
 )
 
 #: Mid-sentence imperative prose in a PR description must stay non-holding (#5108),
@@ -238,6 +263,13 @@ def test_plain_owner_hold_in_directive_position_fails_closed(author: str, body: 
 @pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
 @pytest.mark.parametrize("body", ANYWHERE_OWNER_HOLDS)
 def test_unnegated_hold_anywhere_in_an_owner_comment_fails_closed(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", REVIEW_12645069_HOLDS)
+def test_review_12645069_unnegated_owner_holds_fail_closed(author: str, body: str) -> None:
     assert _owner_unarmed_active([(AT, author, body)]) is True
     assert _suppression(body, author=author) == "owner_unarmed"
 
