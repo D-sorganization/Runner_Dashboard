@@ -4,9 +4,9 @@ One canonical list of the words an owner or Barb writes to keep a PR out of the
 merge queue, and the words that lift the hold. Two gates read it, so a phrase
 recognized by one is recognized by the other:
 
-| Gate | Entry point | What it decides |
-| --- | --- | --- |
-| Auto-arm worker | `auto_arm_contract.body_hold_phrase` | refuse to arm a PR whose body carries a hold |
+| Gate                   | Entry point                                                          | What it decides                                           |
+| ---------------------- | -------------------------------------------------------------------- | --------------------------------------------------------- |
+| Auto-arm worker        | `auto_arm_contract.body_hold_phrase`                                 | refuse to arm a PR whose body carries a hold              |
 | Merge shepherd requeue | `coordination.merge_shepherd_requeue._has_owner_unarmed_instruction` | refuse to requeue a PR whose owner comment carries a hold |
 
 The list itself lives in `backend/coordination/merge_shepherd_holds.py`
