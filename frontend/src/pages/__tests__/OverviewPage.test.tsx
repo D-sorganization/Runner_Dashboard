@@ -138,6 +138,23 @@ function endpointPayload(url: string): unknown {
         warnings: [],
         generated_at: "2026-12-22T10:00:00Z",
       };
+    case "/api/usage":
+      return {
+        observed_scope: { source: "staff-run-ledger", machine: "hub-a", since: "2026-12-25T00:00:00Z" },
+        providers: [
+          {
+            provider: "claude", label: "Claude Code", billing: "subscription",
+            observed: { runs: 4, input_tokens: 12000, output_tokens: 3400, wall_seconds: 185 },
+            used_percent: 42, limit_label: "100% of 5-hour window",
+            resets_at: "2026-12-25T15:00:00Z", reset_label: "2026-12-25T15:00:00Z", limit_source: "claude-plan",
+          },
+          {
+            provider: "codex", label: "Codex", billing: "subscription",
+            observed: { runs: 2, input_tokens: 8000, output_tokens: 1500, wall_seconds: 90 },
+            used_percent: null, limit_label: "Unknown", resets_at: null, reset_label: "Unknown", limit_source: null,
+          },
+        ],
+      };
     default:
       throw new Error("unexpected GET " + url);
   }
@@ -510,6 +527,43 @@ describe("OverviewPage", () => {
     releaseLanes(jsonResponse(endpointPayload("/api/coordination/host-lanes")));
     expect(await screen.findByText("hub-a")).toBeInTheDocument();
     expect(screen.queryByText(/Loading host lanes…/)).not.toBeInTheDocument();
+  });
+
+  it("renders Fleet Home provider usage rows with unknown limits labelled from /api/usage (#5222)", async () => {
+    mockOverviewFetch();
+
+    renderOverview();
+
+    const region = await screen.findByRole("region", { name: "Provider Usage" });
+    expect(within(region).getByText("Claude Code")).toBeInTheDocument();
+    expect(within(region).getByText("42%")).toBeInTheDocument();
+    expect(within(region).getByText("Codex")).toBeInTheDocument();
+    expect(within(region).getByText(/Limit: Unknown/)).toBeInTheDocument();
+  });
+
+  it("holds only the provider usage panel pending while /api/usage stalls (#5222)", async () => {
+    let releaseUsage!: (value: Response) => void;
+    const usageStalled = new Promise<Response>((resolve) => {
+      releaseUsage = resolve;
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = String(input);
+      if (url === "/api/usage") return usageStalled;
+      return Promise.resolve(jsonResponse(endpointPayload(url)));
+    });
+
+    renderOverview();
+
+    // Other sections render from their own sources while /api/usage is outstanding.
+    expect(
+      await screen.findByRole("button", { name: "expand node-a telemetry" }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/Loading provider usage…/)).toBeInTheDocument();
+
+    // When /api/usage answers, its provider rows replace the pending state.
+    releaseUsage(jsonResponse(endpointPayload("/api/usage")));
+    expect(await screen.findByText("Claude Code")).toBeInTheDocument();
+    expect(screen.queryByText(/Loading provider usage…/)).not.toBeInTheDocument();
   });
 
   it("opens Maintenance action modal with dry-run on 'Take offline', executes upon approval, and verifies (SC-E6)", async () => {

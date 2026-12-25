@@ -5,6 +5,7 @@ import {
   FleetStatusBanner,
   FleetCapacityTiles,
   FleetHostLanesSection,
+  FleetProviderUsageSection,
   FleetMachinesSection,
   FleetRunnersSection,
   FleetAlertsSection,
@@ -34,6 +35,7 @@ interface OverviewState {
   deployment: Record<string, any>;
   runnerAudit: { violations?: any[]; last_checked?: string | null; error?: string | null };
   hostLanes: Record<string, any>;
+  providerUsage: Record<string, any>;
   driftInfo: { is_drifted?: boolean; summary?: string } | null;
 }
 
@@ -48,6 +50,7 @@ const EMPTY_STATE: OverviewState = {
   deployment: {},
   runnerAudit: { violations: [] },
   hostLanes: {},
+  providerUsage: {},
   driftInfo: null,
 };
 
@@ -93,6 +96,7 @@ function applyOverviewPayload(
     case "deployment":
     case "runnerAudit":
     case "hostLanes":
+    case "providerUsage":
       return { ...prev, [key]: normalizeObjectPayload(data) };
     case "driftInfo":
       return { ...prev, driftInfo: normalizeObjectPayload(data) };
@@ -211,6 +215,7 @@ const OVERVIEW_ENDPOINTS: Array<{ key: OverviewSourceKey; url: string }> = [
   { key: "deployment", url: "/api/deployment" },
   { key: "runnerAudit", url: "/api/runner-routing-audit" },
   { key: "hostLanes", url: "/api/coordination/host-lanes" },
+  { key: "providerUsage", url: "/api/usage" },
   { key: "github", url: "/api/github/status" },
   { key: "driftInfo", url: "/api/deployment/git-drift" },
 ];
@@ -241,6 +246,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
   const [runnersError, setRunnersError] = useState<string | null>(null);
   const [auditError, setAuditError] = useState<string | null>(null);
   const [hostLanesError, setHostLanesError] = useState<string | null>(null);
+  const [providerUsageError, setProviderUsageError] = useState<string | null>(null);
 
   const {
     events,
@@ -276,6 +282,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
     setRunnersError(null);
     setAuditError(null);
     setHostLanesError(null);
+    setProviderUsageError(null);
     setPendingSources(OVERVIEW_ENDPOINTS.map((ep) => ep.key));
 
     const failures: string[] = [];
@@ -325,6 +332,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
           if (ep.key === "runners") setRunnersError(formatted);
           if (ep.key === "runnerAudit") setAuditError(formatted);
           if (ep.key === "hostLanes") setHostLanesError(formatted);
+          if (ep.key === "providerUsage") setProviderUsageError(formatted);
         })
         .finally(() => {
           if (signal?.aborted) return;
@@ -512,6 +520,14 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
         payload={state.hostLanes}
         loading={sourcePending("hostLanes")}
         error={hostLanesError}
+        onRetry={() => refresh()}
+      />
+
+      {/* 1d. Provider Usage: 7 subscription provider rows with unknown limits labelled (#5222 slice 11) */}
+      <FleetProviderUsageSection
+        payload={state.providerUsage}
+        loading={sourcePending("providerUsage")}
+        error={providerUsageError}
         onRetry={() => refresh()}
       />
 
