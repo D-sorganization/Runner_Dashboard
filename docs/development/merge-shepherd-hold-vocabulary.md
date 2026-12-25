@@ -28,9 +28,14 @@ Declarative phrases state the merge decision outright and hold anywhere in prose
 - `deliberately unarmed`
 - `intentionally unarmed`
 
-Imperative phrases hold only in a directive position — line start, after
-sentence punctuation, after `please`/`kindly`, or after a short `Label:` prefix —
-so prose that quotes the vocabulary is not a hold:
+Imperative phrases hold in pull-request descriptions only in a directive
+position — line start (including markdown list bullets, checkboxes, emphasis,
+and `@mention` prefixes), after sentence punctuation, after `please`/`kindly`,
+or after a short `Label:` prefix — so prose that quotes the vocabulary is not a
+hold. In owner and Barb comments, any un-negated imperative match holds (failing
+closed), while explicit negations such as `no longer on hold` or
+`not a directive to hold this PR` stay non-holding. Inline markdown emphasis
+(such as `do **not** merge` or `**On hold**`) is stripped before matching:
 
 - `hold this`
 - `hold it`

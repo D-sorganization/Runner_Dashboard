@@ -63,6 +63,27 @@ AMBIGUOUS_HOLDS = (
     "hmm, maybe merge after lunch",
 )
 
+#: Owner/Barb comment holds using markdown lists, emphasis, @mentions, or
+#: un-negated natural-language imperatives (#5369 review 6510043862).
+OWNER_COMMENT_HOLDS = (
+    "- hold this",
+    "* on hold",
+    "- [ ] hold this",
+    "**On hold** until review",
+    "**Hold off** until the audit",
+    "@openbot-barb hold this",
+    "@barb, pause merge",
+    "Let's hold off on this",
+    "Please put this on hold",
+    "Keep this on hold",
+    "Hey, hold off",
+    "Can you hold off?",
+    "do **not** merge",
+    "No, hold off",
+    "Not ready yet, keep this on hold",
+    "CI isn't green yet so hold off",
+)
+
 #: Owner text that carries no hold intent must not hold.
 NOT_HOLDS = (
     "LGTM",
@@ -70,6 +91,21 @@ NOT_HOLDS = (
     "hmm, let me look",
     "This PR might affect merge throughput.",
     "The summary describes the CI hold-label vocabulary, including needs-owner and do-not-arm tokens.",
+    "Labels such as needs-owner are vocabulary here, not a directive to hold this PR.",
+    "no longer on hold",
+    "This PR is no longer on hold.",
+    "not on hold",
+    "don't hold this",
+    "do not hold off",
+    "no need to wait for me",
+)
+
+#: Mid-sentence imperative prose in a PR description must stay non-holding (#5108),
+#: even though the same phrasing in an owner comment fails closed.
+DESCRIPTION_NON_DIRECTIVE_PROSE = (
+    "Let's hold off on changing unrelated files in this summary.",
+    "This PR documents when reviewers put a PR on hold.",
+    "Keep this on hold vocabulary synced with the playbook.",
     "Labels such as needs-owner are vocabulary here, not a directive to hold this PR.",
 )
 
@@ -128,6 +164,32 @@ def test_suppression_stops_requeue_on_an_ordinary_owner_hold(body: str, expected
 def test_ambiguous_hold_language_fails_closed_on_requeue(body: str) -> None:
     assert _owner_unarmed_active([(AT, OWNER, body)]) is True
     assert _suppression(body) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", OWNER_COMMENT_HOLDS)
+def test_owner_comment_markdown_mentions_and_unnegated_imperatives_hold(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("body", DESCRIPTION_NON_DIRECTIVE_PROSE)
+def test_pr_description_keeps_strict_directive_rule_for_imperative_prose(body: str) -> None:
+    assert body_hold_phrase(body) is None
+    assert _description_hold({"body": body, "createdAt": AT}) is None
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is False
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "I do **not** arm this PR myself.",
+        "**Note:** I do not arm this PR myself.",
+    ],
+)
+def test_first_person_disclaimer_with_markdown_emphasis_still_does_not_hold(body: str) -> None:
+    assert _owner_unarmed_active([(AT, OWNER, body)]) is False
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is False
 
 
 @pytest.mark.parametrize("body", NOT_HOLDS)

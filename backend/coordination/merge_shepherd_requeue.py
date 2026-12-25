@@ -113,17 +113,19 @@ _FIRST_PERSON_SUBJECT = re.compile(
 _SENTENCE_BOUNDARY = re.compile(r"[.;:\n!?]")
 
 
-def _has_owner_unarmed_instruction(body: str) -> bool:
-    """True when ``body`` carries an imperative owner-unarmed instruction.
+def _has_owner_unarmed_instruction(body: str, *, strict_directives: bool = True) -> bool:
+    """True when ``body`` carries an owner-unarmed instruction.
 
     Pre: ``body`` is comment or description text; a description reaches this
     function already stripped of markdown code, because a code span is prose (#5108).
     Post: a match governed by a first-person subject in the same sentence
     (``I do not arm ... myself``, ``I don't arm PRs``) is an author handoff
-    disclaimer and does not count. A later imperative match still counts. Any
-    canonical hold phrase from ``merge_shepherd_holds`` counts (#5369).
+    disclaimer and does not count. A later hold match still counts. Any canonical
+    hold phrase from ``merge_shepherd_holds`` counts (#5369); pass
+    ``strict_directives=False`` for owner/Barb comments so un-negated imperative
+    phrases fail closed while pull-request descriptions keep the strict directive rule.
     """
-    for start, _phrase in owner_hold_matches(body, _OWNER_HOLD_PHRASES):
+    for start, _phrase in owner_hold_matches(body, _OWNER_HOLD_PHRASES, strict_directives=strict_directives):
         prefix = body[max(0, start - 64) : start]
         same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
         if _FIRST_PERSON_SUBJECT.search(same_sentence):
@@ -886,7 +888,7 @@ def _description_hold(node: Mapping[str, Any]) -> tuple[str, str, str] | None:
     and cannot clear one.
     """
     body = _text(node.get("body"))
-    if not body or not _has_owner_unarmed_instruction(strip_markdown_code(body)):
+    if not body or not _has_owner_unarmed_instruction(strip_markdown_code(body), strict_directives=True):
         return None
     stamp = _text(node.get("lastEditedAt")) or _text(node.get("createdAt"))
     if not stamp:
@@ -942,7 +944,7 @@ def _owner_unarmed_active(
     saw_unarmed = False
     for created_at, author, body in sorted(comments, key=lambda row: row[0]):
         if author == _PR_DESCRIPTION_AUTHOR:
-            if _has_owner_unarmed_instruction(strip_markdown_code(body)):
+            if _has_owner_unarmed_instruction(strip_markdown_code(body), strict_directives=True):
                 held = True
                 held_at = created_at
                 saw_unarmed = True
@@ -952,7 +954,7 @@ def _owner_unarmed_active(
         if _RETRY_AUTHORIZED.search(body):
             held = False
             held_at = ""
-        elif _has_owner_unarmed_instruction(body) or ambiguous_owner_hold(body):
+        elif _has_owner_unarmed_instruction(body, strict_directives=False) or ambiguous_owner_hold(body):
             held = True
             held_at = created_at
             saw_unarmed = True

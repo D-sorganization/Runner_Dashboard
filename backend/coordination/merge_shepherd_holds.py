@@ -120,11 +120,36 @@ _OWNER_HOLD_INTENT_RE = re.compile(
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?;\n]")
 _FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
 _INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+#: Paired inline markdown emphasis delimiters (``**bold**``, ``__bold__``,
+#: ``*italic*``, ``_italic_``) without touching identifier underscores or list bullets.
+_EMPHASIS_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<!\w)(\*\*|__)(?!\s)([^\n]+?)(?<!\s)\1(?!\w)"),
+    re.compile(r"(?<!\w)([*_])(?!\s|\1)([^\n]+?)(?<!\s|\1)\1(?!\w)"),
+)
+#: Optional markdown lead at the start of a line: blockquotes, headings,
+#: unordered/ordered list bullets, task checkboxes, and ``@mentions``.
+_LINE_LEAD_PREFIX_RE = re.compile(
+    r"[ \t]*(?:>[ \t]*)*(?:(?:[#\-*+]+|\d+[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)*"
+    r"(?:@[A-Za-z0-9][A-Za-z0-9_-]*[:,]?[ \t]+)*",
+)
 #: A phrase at the start of a line, after sentence punctuation, after ``please``,
 #: or after a short ``Label:`` prefix is a directive, not a prose mention.
-_DIRECTIVE_AFTER_PUNCTUATION_RE = re.compile(r"[.!?;:]\s*(?:please\s+|kindly\s+)?$", re.IGNORECASE)
+_DIRECTIVE_AFTER_PUNCTUATION_RE = re.compile(
+    r"[.!?;:]\s*(?:@[A-Za-z0-9][A-Za-z0-9_-]*[:,]?\s+)*(?:please\s+|kindly\s+)?$",
+    re.IGNORECASE,
+)
 _DIRECTIVE_AFTER_POLITE_RE = re.compile(r"(?:^|[\s*_>#-])(?:please|kindly)\s+$", re.IGNORECASE)
 _DIRECTIVE_LABEL_PREFIX_RE = re.compile(r"[ \t]*[*_#>\-]*[A-Za-z][A-Za-z \-]{0,30}[ \t]*:[ \t]*\**[ \t]*")
+#: Clause boundaries that isolate a negation from a following hold instruction.
+_CLAUSE_SPLIT_RE = re.compile(r"[.!?;:\n,]|--+|—|\b(?:so|but|therefore|hence)\b", re.IGNORECASE)
+#: Negations that invert an imperative hold phrase in the same clause
+#: (``not a directive to hold this PR``, ``no longer on hold``, ``don't hold this``).
+_IMPERATIVE_NEGATION_RE = re.compile(
+    r"\b(?:not|never|without|no\s+(?:longer|need|reason)"
+    r"|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|won['’]t|needn['’]t"
+    r"|(?:can['’]t|cannot|couldn['’]t|shouldn['’]t|wouldn['’]t)(?!\s+(?:we|you|i)\b))\b",
+    re.IGNORECASE,
+)
 
 
 @lru_cache(maxsize=64)
@@ -151,35 +176,77 @@ def strip_markdown_code(text: str) -> str:
     return _INLINE_CODE_RE.sub(" ", without_fences)
 
 
+def _strip_markdown_emphasis_with_map(text: str) -> tuple[str, list[int]]:
+    """Strip paired inline emphasis markers while tracking original character offsets.
+
+    Pre: ``text`` is markdown; identifier underscores (``a_b``) and list bullets
+    (``* item``) are not paired emphasis.
+    Post: returns ``(clean, index_map)`` where ``len(clean) == len(index_map)`` and
+    ``index_map[i]`` is the original offset of ``clean[i]`` in ``text``.
+    """
+    chars = list(text)
+    indices = list(range(len(text)))
+    for pattern in _EMPHASIS_PATTERNS:
+        while True:
+            joined = "".join(chars)
+            matches = list(pattern.finditer(joined))
+            if not matches:
+                break
+            drop: set[int] = set()
+            for match in matches:
+                delim_len = len(match.group(1))
+                drop.update(range(match.start(), match.start() + delim_len))
+                drop.update(range(match.end() - delim_len, match.end()))
+            chars = [ch for idx, ch in enumerate(chars) if idx not in drop]
+            indices = [orig for idx, orig in enumerate(indices) if idx not in drop]
+    return "".join(chars), indices
+
+
 def _directive_position(text: str, start: int) -> bool:
     """True when the phrase at ``start`` sits in an imperative position."""
     prefix = text[:start]
     line_prefix = prefix.rsplit("\n", 1)[-1]
-    if not line_prefix.strip():
+    lead = _LINE_LEAD_PREFIX_RE.match(line_prefix)
+    remainder = line_prefix[lead.end() :] if lead else line_prefix
+    if not remainder.strip():
         return True
-    if _DIRECTIVE_AFTER_PUNCTUATION_RE.search(prefix) or _DIRECTIVE_AFTER_POLITE_RE.search(prefix):
+    if _DIRECTIVE_AFTER_PUNCTUATION_RE.search(prefix) or _DIRECTIVE_AFTER_POLITE_RE.search(remainder):
         return True
-    return bool(_DIRECTIVE_LABEL_PREFIX_RE.fullmatch(line_prefix))
+    return bool(_DIRECTIVE_LABEL_PREFIX_RE.fullmatch(remainder))
+
+
+def _is_negated_in_clause(text: str, start: int) -> bool:
+    """True when ``text`` negates the imperative hold phrase at ``start`` in the same clause."""
+    clause_prefix = _CLAUSE_SPLIT_RE.split(text[:start])[-1]
+    return bool(_IMPERATIVE_NEGATION_RE.search(clause_prefix))
 
 
 def owner_hold_matches(
     text: str,
     phrases: Sequence[str] = OWNER_HOLD_PHRASES,
+    *,
+    strict_directives: bool = True,
 ) -> list[tuple[int, str]]:
     """Return ``(start, phrase)`` for every owner-hold phrase in ``text``.
 
     Pre: ``text`` is the owner's own words; callers pass
     :func:`strip_markdown_code` first when the text is a pull-request body.
-    Post: earliest match first, longest phrase at the same offset; declarative
-    phrases match anywhere and imperative phrases only in directive position.
+    Post: earliest match first, longest phrase at the same offset (with offsets
+    mapped back to ``text``); declarative phrases match anywhere (even across
+    inline emphasis such as ``do **not** merge``). When ``strict_directives`` is
+    true (pull-request descriptions), imperative phrases match only in directive
+    position (including markdown list, emphasis, and ``@mention`` prefixes). When
+    ``strict_directives`` is false (owner/Barb comments), any un-negated
+    imperative match also holds so owner phrasing fails closed (#5369).
     """
-    lowered = text.casefold()
+    clean, index_map = _strip_markdown_emphasis_with_map(text)
     matches: list[tuple[int, str]] = []
     for phrase in phrases:
-        for match in phrase_regex((phrase,)).finditer(lowered):
-            if phrase in OWNER_HOLD_IMPERATIVE_PHRASES and not _directive_position(lowered, match.start()):
-                continue
-            matches.append((match.start(), phrase))
+        for match in phrase_regex((phrase,)).finditer(clean):
+            if phrase in OWNER_HOLD_IMPERATIVE_PHRASES and not _directive_position(clean, match.start()):
+                if strict_directives or _is_negated_in_clause(clean, match.start()):
+                    continue
+            matches.append((index_map[match.start()], phrase))
     return sorted(matches, key=lambda row: (row[0], -len(row[1])))
 
 
