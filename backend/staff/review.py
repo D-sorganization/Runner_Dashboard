@@ -382,7 +382,7 @@ FORBIDDEN_REVIEW_KEYS: frozenset[str] = frozenset(
 )
 
 _VERDICT_RE = re.compile(
-    rf"STAFF_RESULT:\s*review\s+(approve{STAFF_GRANT}|changes|escalate)\s+#(\d+)(?:\s+@({VETO_PIN}))?(?!\d|\s+@)",
+    rf"STAFF_RESULT:\s*review\s+(approve{STAFF_GRANT}|changes|escalate)\s+#(\d+)(?:\s+@({VETO_PIN}))?(?!\d)",
     re.IGNORECASE,
 )
 

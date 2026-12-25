@@ -69,8 +69,10 @@ VETO_PIN = r"[0-9a-fA-F]{7,64}(?![0-9a-zA-Z])"
 MARKER_VERDICT = rf"FIX-NEEDED|BLOCKED|(?:PASS|WITHDRAWN)(?=(?:\*\*)?\s*@{REVIEW_PIN})"
 STAFF_GRANT = rf"(?!\s+#\d+\s+@(?!{REVIEW_PIN}))"
 
+# Retain historical six-digit objections for unbound-veto checks. Grants still require REVIEW_PIN.
+_MARKER_PIN = r"[0-9a-fA-F]{6,64}(?![0-9a-zA-Z])"
 _VERDICT_AT_SHA = re.compile(
-    rf"(?P<verdict>REVIEW-ABORTED|{MARKER_VERDICT})\s*@(?P<sha>{VETO_PIN})",
+    rf"(?P<verdict>REVIEW-ABORTED|{MARKER_VERDICT})\s*@(?P<sha>{_MARKER_PIN})",
     re.IGNORECASE,
 )
 #: Structured backend verdict line, mirroring ``staff.review.parse_review_verdict``.
