@@ -11,7 +11,9 @@ source/version/as_of) lives in ``coordination.claims_mirror`` (#4596).
 #5278 makes this table self-auditing: every accepted or rejected acquire and
 release decision appends one entry to the append-only ``claim_decisions`` log, and
 ``ClaimStateStore.verify_claim_lineage`` recomputes the epoch invariant from those
-entries instead of trusting a flag. A refusal changes no lease state.
+entries instead of trusting a flag. A refusal changes no lease state. Creating the
+log seeds one ``baseline`` entry per claim row that already exists, so a database
+from before this change is audited from the epoch it actually held.
 """
 
 from __future__ import annotations
@@ -55,11 +57,35 @@ _DECISION_INSERT = (
     "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
     " predecessor_token, abandoned_agent, abandoned_session, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
-_DECISION_COLUMNS = (
-    "event, outcome, agent, session, token, predecessor_token, abandoned_agent, abandoned_session, reason, at"
+_DECISION_COLUMN_NAMES = (
+    "event",
+    "outcome",
+    "agent",
+    "session",
+    "token",
+    "predecessor_token",
+    "abandoned_agent",
+    "abandoned_session",
+    "reason",
+    "at",
 )
+_DECISION_COLUMNS = ", ".join(_DECISION_COLUMN_NAMES)
+# A database that predates this log already holds live claim rows whose epochs
+# were never logged. On upgrade one ``baseline`` entry per such row records the
+# epoch it was holding, so the lineage starts there instead of reporting healthy
+# pre-upgrade history as unminted. Seeded once, when the table is created: a log
+# deleted afterwards leaves no baseline behind and stays visibly broken.
+_BASELINE_INSERT = (
+    "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+    " predecessor_token, abandoned_agent, abandoned_session, reason, at)"
+    " SELECT repo, kind, issue, 'baseline', 'accepted', agent, session, token, 0, NULL, NULL,"
+    " 'pre-upgrade claim row at log creation', ? FROM issue_claims"
+)
+_BASELINE_EVENT = "baseline"
 _MINT_EVENTS = frozenset({"minted", "reclaimed"})
 _LINEAGE_SCAN_LIMIT = 1000
+#: Hard bound on one lineage scan, so a corrupted or hostile log cannot pin memory.
+_LINEAGE_MAX_ENTRIES = 100_000
 
 
 def _parse_ttl(raw: str | None) -> float | None:
@@ -178,9 +204,11 @@ class LineageAudit:
     """Verdict recomputed from the claim log alone (#5278); never a stored flag.
 
     ``violations`` is empty exactly when the log satisfies the invariant: one
-    accepted mint per predecessor epoch, minted epochs rising by one from 1, and
-    no accepted write naming an epoch the log never minted. A scan that reaches
-    its limit is a violation, so a partial read never reads as clean.
+    accepted mint per predecessor epoch, minted epochs rising by one from the
+    lineage's first epoch (1, or one past the baseline a pre-upgrade row was
+    seeded with), and no accepted write naming an epoch the log never minted. A
+    scan stopped by the hard entry cap is a violation, so a partial read never
+    reads as clean.
     """
 
     consistent: bool
@@ -227,8 +255,23 @@ class ClaimStateStore(JobBoardRows):
         if "kind" not in columns:
             self._migrate_issue_claims_key_space()
         self._create_job_board_tables()
-        for statement in _CLAIM_DECISIONS_SCHEMA:
-            self._execute(statement)
+        self._ensure_claim_decisions()
+
+    def _ensure_claim_decisions(self) -> None:
+        """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278)."""
+        existing = self._execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
+        ).fetchone()
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            for statement in _CLAIM_DECISIONS_SCHEMA:
+                self._db.execute(statement)
+            if existing is None:
+                self._db.execute(_BASELINE_INSERT, (time.time(),))
+            self._db.execute("COMMIT")
+        except Exception:
+            self._db.execute("ROLLBACK")
+            raise
 
     def _migrate_issue_claims_key_space(self) -> None:
         """Re-key a pre-#5301 table onto ``(repo, kind, issue)``; every legacy row was an issue lease."""
@@ -523,42 +566,68 @@ class ClaimStateStore(JobBoardRows):
             ).fetchall()
         return [dict(row) for row in reversed(rows)]
 
+    def _claim_log_scan(self, key: tuple[str, str, int], *, page: int) -> tuple[list[dict[str, Any]], bool]:
+        """Every decision for one key, oldest first, paged by id (#5278).
+
+        Returns the entries and whether the hard cap cut the scan short. ``page``
+        bounds one read, not the history, so a long log is still read whole.
+        """
+        entries: list[dict[str, Any]] = []
+        cursor = 0
+        with self._lock:
+            while True:
+                rows = self._execute(
+                    f"SELECT id, {_DECISION_COLUMNS} FROM claim_decisions"
+                    " WHERE repo = ? AND kind = ? AND issue = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                    (*key, cursor, page),
+                ).fetchall()
+                if not rows:
+                    return entries, False
+                cursor = int(rows[-1]["id"])
+                entries.extend({name: row[name] for name in _DECISION_COLUMN_NAMES} for row in rows)
+                if len(entries) > _LINEAGE_MAX_ENTRIES:
+                    return entries, True
+
     def verify_claim_lineage(
         self, repo: str, issue: int, *, kind: str = "issue", limit: int = _LINEAGE_SCAN_LIMIT
     ) -> LineageAudit:
         """Recompute the epoch invariant for one key from its claim log (#5278).
 
-        The verdict is derived here from the stored entries and the live row, so
-        a forged or rewritten entry is reported rather than trusted; a scan that
-        reaches ``limit`` is reported, never read as clean.
+        The verdict is derived here from the stored entries and the live row, so a
+        forged or rewritten entry is reported rather than trusted. ``limit`` bounds
+        one page of the scan, never the history: the whole log is read, and a scan
+        stopped by the hard cap is reported instead of read as clean.
         """
-        entries = self.claim_log(repo, issue, kind=kind, limit=limit)
+        key = self._key(repo, issue, kind)
+        entries, capped = self._claim_log_scan(key, page=_require_claim_log_limit(limit))
+        anchors = {int(entry["token"]) for entry in entries if entry["event"] == _BASELINE_EVENT}
         mints = [entry for entry in entries if entry["outcome"] == "accepted" and entry["event"] in _MINT_EVENTS]
         minted = tuple(int(entry["token"]) for entry in mints)
         violations: list[str] = []
         epochs_by_predecessor: dict[int, list[int]] = {}
-        minted_before: set[int] = set()
+        known: set[int] = set(anchors)
+        first_epoch = max(anchors) + 1 if anchors else 1
         for entry in mints:
             epoch, predecessor = int(entry["token"]), int(entry["predecessor_token"])
             epochs_by_predecessor.setdefault(predecessor, []).append(epoch)
-            if predecessor and predecessor not in minted_before:
+            if predecessor and predecessor not in known:
                 violations.append(f"mint of epoch {epoch} names predecessor {predecessor}, never minted before it")
-            minted_before.add(epoch)
+            known.add(epoch)
         for predecessor, epochs in sorted(epochs_by_predecessor.items()):
             if len(epochs) > 1:
                 violations.append(f"predecessor {predecessor} has {len(epochs)} accepted mints: epochs {epochs}")
-        if minted != tuple(range(1, len(minted) + 1)):
-            violations.append(f"minted epochs must rise by one from 1, got {minted}")
+        if minted != tuple(range(first_epoch, first_epoch + len(minted))):
+            violations.append(f"minted epochs must rise by one from {first_epoch}, got {minted}")
         for entry in entries:
-            if entry["outcome"] != "accepted" or entry["event"] in _MINT_EVENTS:
+            if entry["outcome"] != "accepted" or entry["event"] in _MINT_EVENTS | {_BASELINE_EVENT}:
                 continue
-            if int(entry["token"]) not in minted:
+            if int(entry["token"]) not in known:
                 violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
         row = self.read(repo, issue, kind=kind)
-        if row is not None and row.token not in minted:
+        if row is not None and row.token not in known:
             violations.append(f"live row token {row.token} was never minted")
-        if len(entries) >= limit:
-            violations.append(f"claim log scan truncated at {limit} entries; the verdict is incomplete")
+        if capped:
+            violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
         return LineageAudit(
             consistent=not violations,
             violations=tuple(violations),

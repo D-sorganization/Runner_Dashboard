@@ -300,3 +300,75 @@ def test_a_rejected_read_writes_no_decision(tmp_path: Path) -> None:
     with pytest.raises(ValueError):
         store.claim_log(REPO, ISSUE, limit=0)
     assert [entry["event"] for entry in _entries(store)] == ["minted"]
+
+
+_LEGACY_ROW = (
+    "INSERT INTO issue_claims (repo, kind, issue, agent, session, state, updated_at, expires_at, token)"
+    " VALUES (?, 'issue', ?, 'legacy', 'legacy-1', 'held', 1.0, 1.0e12, 3)"
+)
+
+
+def _pre_upgrade_database(tmp_path: Path) -> Path:
+    """A database from before #5278: a live claimed row and no claim log at all."""
+    path = tmp_path / "claims.sqlite3"
+    store = claim_state.ClaimStateStore(path)
+    store._execute("DROP TABLE claim_decisions")
+    store._execute(_LEGACY_ROW, (REPO.casefold(), ISSUE))
+    store.close()
+    return path
+
+
+@pytest.mark.unit
+def test_upgrade_seeds_a_baseline_for_a_pre_existing_row(tmp_path: Path) -> None:
+    """A pre-#5278 lease is healthy history, not corruption: the log starts at a baseline."""
+    upgraded = claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))
+
+    audit = upgraded.verify_claim_lineage(REPO, ISSUE)
+    assert audit.consistent is True and audit.violations == ()
+    assert [entry["event"] for entry in _entries(upgraded)] == ["baseline"]
+    assert _entries(upgraded)[0]["token"] == 3
+
+    renew = upgraded.try_acquire(REPO, ISSUE, agent="legacy", session="legacy-1")
+    assert renew.renewed and renew.token == 3
+    assert upgraded.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+    _expire(upgraded)
+    reclaim = upgraded.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+    assert reclaim.acquired and reclaim.token == 4
+    assert upgraded.release(REPO, ISSUE, agent="cursor", session="cursor-1") is True
+
+    after = upgraded.verify_claim_lineage(REPO, ISSUE)
+    assert after.consistent is True and after.violations == ()
+    assert after.minted_tokens == (4,)
+
+
+@pytest.mark.unit
+def test_lineage_scan_reads_past_one_page_of_entries(tmp_path: Path) -> None:
+    """A long log is fully scanned, so early mints outside the newest page never look forged."""
+    store = _store(tmp_path)
+    for index in range(4):
+        store.try_acquire(REPO, ISSUE, agent=f"a{index}", session=f"s{index}", reserve_ttl_s=0.001)
+        _expire(store)
+    store.release(REPO, ISSUE, agent="a3", session="s3")
+
+    total = len(store.claim_log(REPO, ISSUE))
+    assert total == 5
+    audit = store.verify_claim_lineage(REPO, ISSUE, limit=2)
+    assert audit.consistent is True and audit.violations == ()
+    assert audit.entry_count == total and audit.minted_tokens == (1, 2, 3, 4)
+
+
+@pytest.mark.unit
+def test_deleting_the_log_does_not_re_seed_a_clean_baseline(tmp_path: Path) -> None:
+    """Only the upgrade seeds a baseline; a later wipe stays visible as an unminted live epoch."""
+    path = tmp_path / "claims.sqlite3"
+    store = claim_state.ClaimStateStore(path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    store._execute("DELETE FROM claim_decisions")
+    store.close()
+
+    reopened = claim_state.ClaimStateStore(path)
+    audit = reopened.verify_claim_lineage(REPO, ISSUE)
+    assert audit.consistent is False
+    assert any("never minted" in violation for violation in audit.violations)
