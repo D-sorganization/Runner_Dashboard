@@ -84,6 +84,23 @@ OWNER_COMMENT_HOLDS = (
     "CI isn't green yet so hold off",
 )
 
+#: Plain unhedged owner holds (#5369 review 6510229308). A bare ``hold`` or
+#: ``holding`` in directive position is an owner hold; the gate must fail closed.
+BARE_OWNER_HOLDS = (
+    "hold",
+    "HOLD",
+    "Hold.",
+    "please hold",
+    "Please hold until Monday",
+    "Hold until the audit lands",
+    "HOLD: waiting on the audit",
+    "Holding this PR",
+    "Holding this for now",
+    "hold the merge",
+    "Hold merging for now",
+    "stop the merge",
+)
+
 #: Owner text that carries no hold intent must not hold.
 NOT_HOLDS = (
     "LGTM",
@@ -107,6 +124,7 @@ DESCRIPTION_NON_DIRECTIVE_PROSE = (
     "This PR documents when reviewers put a PR on hold.",
     "Keep this on hold vocabulary synced with the playbook.",
     "Labels such as needs-owner are vocabulary here, not a directive to hold this PR.",
+    "Hold on while the CI run finishes, then read the summary.",
 )
 
 CANONICAL_HOLD_PHRASES = (
@@ -126,8 +144,11 @@ CANONICAL_HOLD_PHRASES = (
     "hold, please",
     "hold please",
     "on hold",
+    "hold the merge",
+    "hold merging",
     "pause merge",
     "pause the merge",
+    "stop the merge",
     "wait for me",
 )
 
@@ -169,6 +190,13 @@ def test_ambiguous_hold_language_fails_closed_on_requeue(body: str) -> None:
 @pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
 @pytest.mark.parametrize("body", OWNER_COMMENT_HOLDS)
 def test_owner_comment_markdown_mentions_and_unnegated_imperatives_hold(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", BARE_OWNER_HOLDS)
+def test_plain_owner_hold_in_directive_position_fails_closed(author: str, body: str) -> None:
     assert _owner_unarmed_active([(AT, author, body)]) is True
     assert _suppression(body, author=author) == "owner_unarmed"
 

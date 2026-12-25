@@ -43,9 +43,18 @@ closed), while explicit negations such as `no longer on hold` or
 - `hold, please`
 - `hold please`
 - `on hold`
+- `hold the merge`
+- `hold merging`
 - `pause merge`
 - `pause the merge`
+- `stop the merge`
 - `wait for me`
+
+In owner and Barb comments a bare un-negated `hold` or `holding` in directive
+position holds too, so plain owner language such as `hold`, `Hold.`,
+`Please hold until Monday` or `Holding this for now` fails closed. Pull-request
+descriptions keep the named phrases only, so author prose such as
+`Hold on while the CI run finishes` is not a hold (#5108).
 
 The requeue gate additionally reads the arming verbs `do not arm`,
 `don't arm`, `do not requeue`, `don't requeue` and their curly-apostrophe

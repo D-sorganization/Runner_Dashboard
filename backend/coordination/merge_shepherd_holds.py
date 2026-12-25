@@ -92,10 +92,20 @@ OWNER_HOLD_IMPERATIVE_PHRASES: tuple[str, ...] = (
     "hold, please",
     "hold please",
     "on hold",
+    "hold the merge",
+    "hold merging",
     "pause merge",
     "pause the merge",
+    "stop the merge",
     "wait for me",
 )
+
+#: Bare un-negated hold verbs. In owner and Barb comments a plain ``hold`` or
+#: ``holding`` in directive position holds, so ordinary owner language fails
+#: closed (#5369). Pull-request descriptions keep the named phrases only, so
+#: author prose such as "Hold on while the CI run finishes" stays non-holding
+#: (#5108).
+OWNER_HOLD_BARE_VERBS: tuple[str, ...] = ("hold", "holding")
 
 OWNER_HOLD_PHRASES: tuple[str, ...] = OWNER_HOLD_DECLARATIVE_PHRASES + OWNER_HOLD_IMPERATIVE_PHRASES
 
@@ -237,7 +247,8 @@ def owner_hold_matches(
     true (pull-request descriptions), imperative phrases match only in directive
     position (including markdown list, emphasis, and ``@mention`` prefixes). When
     ``strict_directives`` is false (owner/Barb comments), any un-negated
-    imperative match also holds so owner phrasing fails closed (#5369).
+    imperative match also holds so owner phrasing fails closed (#5369), and a
+    bare un-negated ``hold``/``holding`` in directive position is a hold too.
     """
     clean, index_map = _strip_markdown_emphasis_with_map(text)
     matches: list[tuple[int, str]] = []
@@ -247,6 +258,14 @@ def owner_hold_matches(
                 if strict_directives or _is_negated_in_clause(clean, match.start()):
                     continue
             matches.append((index_map[match.start()], phrase))
+    if not strict_directives:
+        for verb in OWNER_HOLD_BARE_VERBS:
+            for match in phrase_regex((verb,)).finditer(clean):
+                if not _directive_position(clean, match.start()):
+                    continue
+                if _is_negated_in_clause(clean, match.start()):
+                    continue
+                matches.append((index_map[match.start()], verb))
     return sorted(matches, key=lambda row: (row[0], -len(row[1])))
 
 
