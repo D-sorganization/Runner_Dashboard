@@ -152,3 +152,26 @@ def test_offline_replay_preserves_sample_time_stays_stale_and_never_pollutes_his
     hist = HostMetricHistory(tmp_path / "hist.json", window_s=3600, interval_s=60)
     hist.observe(finalized, now=now)
     assert hist.snapshot(now=now) == {}
+
+
+@pytest.mark.parametrize("raw_value", ["", "   ", "not-a-float", "nan", "inf", "-inf", "-1"])
+def test_parse_peer_last_known_age_falls_back_to_default(raw_value: str) -> None:
+    assert fleet._parse_peer_last_known_age_s(raw_value) == 600.0
+
+
+def test_parse_peer_last_known_age_accepts_valid_values() -> None:
+    assert fleet._parse_peer_last_known_age_s(None) == 600.0
+    assert fleet._parse_peer_last_known_age_s("120") == 120.0
+    assert fleet._parse_peer_last_known_age_s(" 0 ") == 0.0
+
+
+def test_blank_peer_last_known_env_does_not_break_fleet_import(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib
+
+    monkeypatch.setenv("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S", "")
+    reloaded = importlib.reload(fleet)
+    try:
+        assert reloaded.MAX_PEER_LAST_KNOWN_AGE_S == 600.0
+    finally:
+        monkeypatch.delenv("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S", raising=False)
+        importlib.reload(fleet)

@@ -219,3 +219,22 @@ def test_build_runner_capacity_snapshot_attaches_configured_sources(
     assert snapshot["installed_runners"] == 1
     assert [s["source"] for s in snapshot["extra_runner_sources"]] == ["CT-NVMe"]
     assert snapshot["combined_runner_counts"]["total"] == {"installed": 5, "online": 5, "busy": 0}
+
+
+def test_non_utf8_snapshot_reads_unknown_instead_of_crashing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    snap = tmp_path / "utf16.json"
+    written = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    payload = {"source": "CT-NVMe", "written_at": written, "runners": [{"unit": "u-1", "status": "online"}]}
+    snap.write_bytes(json.dumps(payload).encode("utf-16"))
+
+    record = sources.read_extra_runner_source(snap)
+
+    assert record["status"] == "unknown"
+    assert record["reason"] == "invalid"
+    assert record["counts"] == {"installed": None, "online": None, "busy": None}
+    assert record["runners"] == []
+
+    monkeypatch.setenv("RUNNER_EXTRA_SNAPSHOT", str(snap))
+    collected = sources.collect_extra_runner_sources()
+    assert [item["status"] for item in collected] == ["unknown"]
+    assert [item["reason"] for item in collected] == ["invalid"]
