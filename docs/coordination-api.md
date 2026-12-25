@@ -513,8 +513,19 @@ to five minutes. Omit `starting_at` once a worker is running.
   "complete": true,
   "e2e_eligible": true,
   "slots": [
-    {"host": "sample", "lane_id": "one", "kind": "implementer", "run_id": "r1", "starting_at": 1799999995},
-    {"host": "sample", "lane_id": "two", "kind": "implementer", "accepts_e2e": true}
+    {
+      "host": "sample",
+      "lane_id": "one",
+      "kind": "implementer",
+      "run_id": "r1",
+      "starting_at": 1799999995
+    },
+    {
+      "host": "sample",
+      "lane_id": "two",
+      "kind": "implementer",
+      "accepts_e2e": true
+    }
   ]
 }
 ```
