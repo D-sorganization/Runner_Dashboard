@@ -27,6 +27,7 @@ from coordination.merge_shepherd_holds import (
     ambiguous_owner_hold,
     owner_hold_matches,
     phrase_regex,
+    strip_markdown_code,
 )
 from head_sha import head_sha_or_empty
 
@@ -115,7 +116,8 @@ _SENTENCE_BOUNDARY = re.compile(r"[.;:\n!?]")
 def _has_owner_unarmed_instruction(body: str) -> bool:
     """True when ``body`` carries an imperative owner-unarmed instruction.
 
-    Pre: ``body`` is comment or description text.
+    Pre: ``body`` is comment or description text; a description reaches this
+    function already stripped of markdown code, because a code span is prose (#5108).
     Post: a match governed by a first-person subject in the same sentence
     (``I do not arm ... myself``, ``I don't arm PRs``) is an author handoff
     disclaimer and does not count. A later imperative match still counts. Any
@@ -878,11 +880,13 @@ def _description_hold(node: Mapping[str, Any]) -> tuple[str, str, str] | None:
 
     Pre: ``body`` may be absent. ``lastEditedAt`` wins over ``createdAt``.
     Post: ``None`` when the text is not an unarmed instruction or has no stamp.
+    A phrase quoted in a code span is prose, not an instruction, so the body is read
+    through :func:`coordination.merge_shepherd_holds.strip_markdown_code` first (#5108).
     The author is :data:`_PR_DESCRIPTION_AUTHOR`, so the description can set a hold
     and cannot clear one.
     """
     body = _text(node.get("body"))
-    if not body or not _has_owner_unarmed_instruction(body):
+    if not body or not _has_owner_unarmed_instruction(strip_markdown_code(body)):
         return None
     stamp = _text(node.get("lastEditedAt")) or _text(node.get("createdAt"))
     if not stamp:
@@ -929,14 +933,16 @@ def _owner_unarmed_active(
     ``force_hold`` keeps the instruction in force. A newer head commit does not
     clear it. Other logins do not set or lift it. An owner comment that hedges the
     merge decision (``maybe hold``, ``not sure we should merge yet``) holds too, so
-    unclear owner intent fails closed (#5369); an explicit retry still wins.
+    unclear owner intent fails closed (#5369); an explicit retry still wins. A
+    description row (:data:`_PR_DESCRIPTION_AUTHOR`) is read without markdown code,
+    so a body quoting the vocabulary in a code span is not a hold (#5108).
     """
     held = False
     held_at = ""
     saw_unarmed = False
     for created_at, author, body in sorted(comments, key=lambda row: row[0]):
         if author == _PR_DESCRIPTION_AUTHOR:
-            if _has_owner_unarmed_instruction(body):
+            if _has_owner_unarmed_instruction(strip_markdown_code(body)):
                 held = True
                 held_at = created_at
                 saw_unarmed = True

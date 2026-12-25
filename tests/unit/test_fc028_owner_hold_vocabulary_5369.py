@@ -1,9 +1,12 @@
 """FC-028 (#5369): one canonical owner-hold vocabulary, fail closed on ambiguity.
 
-Grounding at ``origin/main`` ``efbb7373``: ``auto_arm_contract.body_hold_phrase``
-matched only ``do not merge yet`` of the ordinary hold phrasings below (10 of 11
-missed) and ``merge_shepherd_requeue._has_owner_unarmed_instruction`` matched none
-of them (11 of 11 missed), so ``suppression_detail`` returned ``""`` for a held PR.
+Grounding at ``origin/main`` ``efbb7373``, over the twelve ordinary hold cases below
+(eleven distinct canonical phrases): ``auto_arm_contract.body_hold_phrase`` matched
+1 of 12 (``do not merge yet``), missing 10 of the 11 distinct phrases, and
+``merge_shepherd_requeue._has_owner_unarmed_instruction`` matched 2 of 12
+(``Status: keep unarmed`` and ``Owner directive: stay unarmed``, via its old
+``(leave|stay|keep|remain) unarmed`` regex), missing 9 of the 11 distinct phrases,
+so ``suppression_detail`` still returned ``""`` for a held PR in the other ten.
 
 The vocabulary is canonical in ``backend/coordination/merge_shepherd_holds.py`` and
 documented in ``docs/development/merge-shepherd-hold-vocabulary.md``.
@@ -23,6 +26,7 @@ for _sub in ("backend", "scripts"):
 
 from auto_arm_contract import body_hold_phrase  # noqa: E402
 from coordination.merge_shepherd_requeue import (  # noqa: E402
+    _description_hold,
     _has_owner_unarmed_instruction,
     _owner_unarmed_active,
     suppression_detail,
@@ -139,6 +143,32 @@ def test_ambiguous_author_description_is_not_a_hold() -> None:
     assert _owner_unarmed_active([(AT, "pr-description", "maybe hold")]) is False
 
 
+@pytest.mark.parametrize(
+    "body",
+    [
+        "Document `needs-owner`, `do-not-arm`, and `do not merge` tokens.",
+        "The results table quotes `don't merge` and `keep unarmed` (#5369).",
+        "It says `stay unarmed` where the gate reads the canonical vocabulary.",
+        "```\nhold this\npause merge\n```",
+        "```text\nwait for me\n```",
+    ],
+)
+def test_a_code_span_in_the_description_is_never_an_owner_hold(body: str) -> None:
+    """``owner_hold_matches`` needs markdown-stripped text from a pull-request body."""
+    assert _description_hold({"body": body, "createdAt": AT}) is None
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is False
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["HOLD: do not merge until the audit lands.", "please hold this", "wait for me"],
+)
+def test_a_description_directive_outside_code_still_holds(body: str) -> None:
+    hold = _description_hold({"body": body, "createdAt": AT})
+    assert hold is not None
+    assert _owner_unarmed_active([(AT, "pr-description", body)]) is True
+
+
 def test_an_explicit_release_still_lifts_an_ambiguous_hold() -> None:
     comments = [
         (AT, OWNER, "maybe hold"),
@@ -164,5 +194,5 @@ def test_playbook_documents_the_canonical_hold_and_release_phrases() -> None:
     doc = (_REPO_ROOT / "docs/development/merge-shepherd-hold-vocabulary.md").read_text(encoding="utf-8")
     for phrase in CANONICAL_HOLD_PHRASES + CANONICAL_RELEASE_PHRASES:
         assert f"`{phrase}`" in doc, phrase
-    for entry_point in ("body_hold_phrase", "_has_owner_unarmed_instruction"):
+    for entry_point in ("body_hold_phrase", "_has_owner_unarmed_instruction", "strip_markdown_code"):
         assert entry_point in doc, entry_point

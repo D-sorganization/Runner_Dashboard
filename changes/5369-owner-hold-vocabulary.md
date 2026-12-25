@@ -1,6 +1,6 @@
 ---
 issue: 5369
-summary: "One canonical owner-hold phrase vocabulary in merge_shepherd_holds, read by the auto-arm body check and the requeue suppression; ambiguous owner hold language fails closed; canonical hold/release phrases documented."
+summary: "One canonical owner-hold phrase vocabulary in merge_shepherd_holds, read by the auto-arm body check and the requeue suppression; ambiguous owner hold language fails closed; pull-request bodies are read without markdown code spans, so a description tabulating the vocabulary is not a hold (#5108); canonical hold/release phrases documented."
 dl_state: "in_review"
 next_step: "Independent exact-head review of PR"
 title: "Merge-shepherd owner-hold vocabulary, fail closed on ambiguous holds"

@@ -4,7 +4,8 @@ Pre: callers compare GitHub issue/PR labels case-insensitively.
 Post: every merge-shepherd code path uses ``MERGE_SHEPHERD_HOLD_LABELS`` (or a documented subset)
 from this module, not a locally defined hold set; every owner-hold phrase check reads
 ``OWNER_HOLD_PHRASES`` through :func:`owner_hold_matches`, so the auto-arm and requeue gates
-cannot drift apart. The list is documented in
+cannot drift apart, and every pull-request body is read through :func:`strip_markdown_code`
+so prose quoting the vocabulary in code spans is not a hold. The list is documented in
 ``docs/development/merge-shepherd-hold-vocabulary.md``.
 """
 
@@ -117,6 +118,8 @@ _OWNER_HOLD_INTENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SENTENCE_SPLIT_RE = re.compile(r"[.!?;\n]")
+_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
+_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 #: A phrase at the start of a line, after sentence punctuation, after ``please``,
 #: or after a short ``Label:`` prefix is a directive, not a prose mention.
 _DIRECTIVE_AFTER_PUNCTUATION_RE = re.compile(r"[.!?;:]\s*(?:please\s+|kindly\s+)?$", re.IGNORECASE)
@@ -136,6 +139,18 @@ def phrase_regex(phrases: Sequence[str]) -> re.Pattern[str]:
     return _phrase_regex(tuple(phrases))
 
 
+def strip_markdown_code(text: str) -> str:
+    """Remove fenced code blocks and paired inline code spans; leave unclosed spans intact.
+
+    Pre: ``text`` is markdown that may quote the vocabulary in code.
+    Post: the returned text keeps every non-code character, so a phrase quoted in a
+    code span no longer reads as a directive. Unpaired backticks are kept, so a
+    malformed span fails closed instead of hiding a hold.
+    """
+    without_fences = _FENCED_CODE_RE.sub(" ", text)
+    return _INLINE_CODE_RE.sub(" ", without_fences)
+
+
 def _directive_position(text: str, start: int) -> bool:
     """True when the phrase at ``start`` sits in an imperative position."""
     prefix = text[:start]
@@ -153,8 +168,8 @@ def owner_hold_matches(
 ) -> list[tuple[int, str]]:
     """Return ``(start, phrase)`` for every owner-hold phrase in ``text``.
 
-    Pre: ``text`` is the owner's own words; callers strip markdown code first when
-    the text is a pull-request body.
+    Pre: ``text`` is the owner's own words; callers pass
+    :func:`strip_markdown_code` first when the text is a pull-request body.
     Post: earliest match first, longest phrase at the same offset; declarative
     phrases match anywhere and imperative phrases only in directive position.
     """

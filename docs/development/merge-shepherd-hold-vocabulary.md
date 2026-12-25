@@ -47,6 +47,17 @@ The requeue gate additionally reads the arming verbs `do not arm`,
 spellings. They are not part of the auto-arm body vocabulary because an author
 handoff line ("Do not arm (this head)") is not an owner hold (#4931).
 
+## Code spans are prose, not directives
+
+A hold phrase quoted in markdown code is documentation, not an instruction. The
+`strip_markdown_code` helper in `backend/coordination/merge_shepherd_holds.py`
+removes fenced blocks and paired inline code spans, and every pull-request body is
+read through it before either gate matches a phrase (#5108). So a PR description
+that tabulates the vocabulary — `` `do not merge` ``, `` `keep unarmed` `` — is not
+a hold, and neither is the same text inside a fenced block. Unpaired backticks are
+kept, so a malformed span fails closed. An owner or Barb comment is still read as
+written: words there are the owner's own instruction even inside a code span.
+
 ## Ambiguous owner language fails closed
 
 An owner or Barb comment that hedges the merge decision holds the PR until it is
