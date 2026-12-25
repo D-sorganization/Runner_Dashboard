@@ -496,3 +496,49 @@ Returns `{assigned, text, items, header_only, holds_readable}` where each item i
 | `POSTMAN_DATA_DIR`                   | Where postman dry-run reports are kept (default `backend/data`).              |
 | `PROVIDER_MARKER_RESTORE_INTERVAL_S` | Hub auto-restore tick interval for shared provider markers (default `300`).   |
 | `CLAIMS_MIRROR_*`                    | Claims read-model ingest/reconcile knobs, documented in #4596 above.          |
+
+## Observed Refill on Lane Exit and Sweep
+
+On its periodic reconciliation, the refill driver can POST a complete census to
+`/api/coordination/lane-exit/sweep` with the lane-exit bearer credential. The driver
+determines slot compatibility and whether eligible e2e work exists. Include all
+occupied slots across the fleet and only usable openings on the refill host.
+Report a unique run ID for each launch. Send an exit with the same host, lane ID
+and run ID even if startup fails. An unconfirmed start occupies its slot for up
+to five minutes. Omit `starting_at` once a worker is running.
+
+```json
+{
+  "observed_at": 1800000000,
+  "complete": true,
+  "e2e_eligible": true,
+  "slots": [
+    {
+      "host": "sample",
+      "lane_id": "one",
+      "kind": "implementer",
+      "run_id": "r1",
+      "starting_at": 1799999995
+    },
+    {
+      "host": "sample",
+      "lane_id": "two",
+      "kind": "implementer",
+      "accepts_e2e": true
+    }
+  ]
+}
+```
+
+Substitute current Unix seconds and the configured hosts. Each slot's kind is
+its current job or normal vacancy type. An e2e worker returns to general work
+on exit. The first compatible opening takes eligible e2e work when no e2e
+worker is running or starting. No slot stays reserved.
+
+The sweep response and signed wake data include `inventory` only while the
+census is fresh (90 seconds). Pair `launch_slots` with `refill.launch_kinds`
+in order. Treat this as a plan, never a claim. Check the live slot and acquire
+the issue lease before starting work. If the plan is absent, refresh the census.
+Stale, future or incomplete input returns 422. Older or conflicting replacements
+return 409. Omitting the body preserves the existing sweep and wake controls.
+To roll back, stop submitting observations and let the last census expire.

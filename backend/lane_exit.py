@@ -26,6 +26,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from activity_sessions import LIVE_WINDOW_SECONDS
+from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -271,6 +273,9 @@ class LaneExitService:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.executescript(
             """
+            CREATE TABLE IF NOT EXISTS refill_census (
+              id INTEGER PRIMARY KEY CHECK (id=1), observed_at REAL NOT NULL, payload TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS lane_exits (
               run_id TEXT PRIMARY KEY,
               host TEXT NOT NULL,
@@ -385,12 +390,25 @@ class LaneExitService:
             self._set_control("starved_since", now)
             return {"starved_until": until}
 
-    def sweep(self) -> dict[str, object]:
+    def sweep(self, census: RefillCensus | None = None) -> dict[str, object]:
         with self._mu:
+            if census is not None:
+                if not 0 <= self._clock() - census.observed_at <= LIVE_WINDOW_SECONDS:
+                    raise ContractError("require a fresh census")
+                result = self._db.execute(
+                    "INSERT INTO refill_census VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                    "observed_at=excluded.observed_at, payload=excluded.payload "
+                    "WHERE excluded.observed_at > observed_at OR excluded.payload = payload",
+                    (census.observed_at, census.model_dump_json()),
+                )
+                if not result.rowcount:
+                    raise LeaseConflictError("a newer or conflicting census already exists")
             cleared = self._clear_latches()
             self._set_control("starved_until", 0.0)
         wakes = self._flush()
-        return {"wakes_sent": wakes, "quarantines_cleared": cleared, "starvation_cleared": True}
+        with self._mu:
+            inventory = current_inventory(self._db, self._clock())
+        return {"wakes_sent": wakes, "quarantines_cleared": cleared, "starvation_cleared": True, **inventory}
 
     def metrics(self) -> dict[str, object]:
         with self._mu:
@@ -726,6 +744,7 @@ class LaneExitService:
             "exit_code": newest.exit_code,
             "elapsed_s": newest.elapsed_s,
             "coalesced_count": len(rows),
+            **current_inventory(self._db, now),
         }
         if newest.artifact_url:
             data["artifact_url"] = newest.artifact_url
@@ -976,8 +995,8 @@ def post_lane_exit_starved(body: StarvedIn, service: LaneExitService = _LaneAuth
 
 
 @router.post("/lane-exit/sweep")
-def post_lane_exit_sweep(service: LaneExitService = _LaneAuth) -> dict[str, object]:
-    return service.sweep()
+def post_lane_exit_sweep(service: LaneExitService = _LaneAuth, census: RefillCensus | None = None) -> dict[str, object]:
+    return _or_contract(lambda: service.sweep(census))
 
 
 @router.get("/lane-exit/metrics")

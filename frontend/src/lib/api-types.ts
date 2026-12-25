@@ -13013,6 +13013,41 @@ export interface components {
             /** Events */
             events: components["schemas"]["EventIn"][];
         };
+        /**
+         * RefillCensus
+         * @description One fleet-wide observation with Unix seconds and driver-confirmed eligibility.
+         */
+        RefillCensus: {
+            /** Complete */
+            complete: boolean;
+            /** E2E Eligible */
+            e2e_eligible: boolean;
+            /** Observed At */
+            observed_at: number;
+            /** Slots */
+            slots: components["schemas"]["RefillSlot"][];
+        };
+        /**
+         * RefillSlot
+         * @description One physical slot. Omit run_id for a vacancy and starting_at once running.
+         */
+        RefillSlot: {
+            /**
+             * Accepts E2E
+             * @default false
+             */
+            accepts_e2e: boolean;
+            /** Host */
+            host: string;
+            /** Kind */
+            kind: string;
+            /** Lane Id */
+            lane_id: string;
+            /** Run Id */
+            run_id?: string | null;
+            /** Starting At */
+            starting_at?: number | null;
+        };
         /** RegisterBeginRequest */
         RegisterBeginRequest: {
             /** Label */
@@ -18588,7 +18623,11 @@ export interface operations {
             path?: never;
             cookie?: never;
         };
-        requestBody?: never;
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["RefillCensus"] | null;
+            };
+        };
         responses: {
             /** @description Successful Response */
             200: {
@@ -18599,6 +18638,15 @@ export interface operations {
                     "application/json": {
                         [key: string]: unknown;
                     };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };
