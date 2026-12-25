@@ -39,11 +39,11 @@ def test_head_sha_matches_rejects_ambiguous_prefix() -> None:
 def test_pass_at_head_rejects_when_later_rejection_at_same_head() -> None:
     ok, detail = pass_at_head(
         [
-            HeadReviewPass(1, "sha1full", "approve", "2026-11-10T12:00:00+00:00"),
-            HeadReviewPass(1, "sha1full", "reject", "2026-11-10T13:00:00+00:00"),
+            HeadReviewPass(1, "a1f12345", "approve", "2026-11-10T12:00:00+00:00"),
+            HeadReviewPass(1, "a1f12345", "reject", "2026-11-10T13:00:00+00:00"),
         ],
         pr=1,
-        head_sha="sha1full",
+        head_sha="a1f12345",
         now=datetime(2026, 11, 10, 14, tzinfo=UTC),
     )
     assert not ok and detail == "rejected_at_head"
@@ -114,7 +114,7 @@ def test_shepherd_arm_eligibility_reviewed_requires_pass_at_head() -> None:
         checks_state="SUCCESS",
         files_complete=True,
         pr_number=42,
-        head_sha="sha42full",
+        head_sha="a42f12345",
         review_passes=(),
     )
     assert kind == "no_approval"
@@ -130,8 +130,8 @@ def test_shepherd_arm_eligibility_reviewed_requires_pass_at_head() -> None:
         checks_state="SUCCESS",
         files_complete=True,
         pr_number=42,
-        head_sha="sha42full",
-        review_passes=[_pass(42, "sha42fu")],
+        head_sha="a42f12345",
+        review_passes=[_pass(42, "a42f123")],
         now=datetime(2026, 11, 10, 13, tzinfo=UTC),
     )
     assert kind2 == "reviewed"

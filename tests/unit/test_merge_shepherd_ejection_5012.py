@@ -114,7 +114,7 @@ def test_a_ledger_entry_for_this_head_blocks_the_auto_arm_action(tmp_path: Path,
                     {
                         "repo": REPO,
                         "pr": 103,
-                        "head_sha": "sha103",
+                        "head_sha": "00000067",
                         "reason": "failed_checks",
                         "ejected_at": LATER,
                     }
@@ -138,5 +138,5 @@ def test_a_detected_bot_ejection_is_recorded_for_every_armer(tmp_path: Path, mon
     assert actions == []
     rows = _ledger_rows(ledger)
     assert len(rows) == 1
-    assert (rows[0]["repo"], rows[0]["pr"], rows[0]["head_sha"]) == (REPO, 104, "sha104")
+    assert (rows[0]["repo"], rows[0]["pr"], rows[0]["head_sha"]) == (REPO, 104, "00000068")
     assert rows[0]["reason"] == "failed_checks"

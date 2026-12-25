@@ -85,7 +85,7 @@ def _run(monkeypatch: pytest.MonkeyPatch, *, flag: str, drained: Any) -> tuple[A
 
     monkeypatch.setenv(DRAIN_GATE_ENV, flag)
     monkeypatch.setattr(pass_mod, "SHEPHERD_REPOS", (REPO,))
-    monkeypatch.setattr(pass_mod, "collect_review_passes_from_store", lambda **_: [_review_pass(300, "sha300")])
+    monkeypatch.setattr(pass_mod, "collect_review_passes_from_store", lambda **_: [_review_pass(300, "0000012c")])
     monkeypatch.setattr(pass_mod, "load_skip_list", lambda _path: frozenset())
     summary = run_merge_shepherd_pass(config=PassConfig(live=False, is_drained=is_drained), fetch_graphql=fetch)
     return summary, asked

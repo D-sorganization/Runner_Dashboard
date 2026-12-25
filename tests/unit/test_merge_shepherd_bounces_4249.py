@@ -105,18 +105,18 @@ def test_the_candidate_carries_the_bounce_count() -> None:
 
 def test_a_pr_at_the_bounce_limit_is_not_armed_again() -> None:
     bounced = _node(100, [_proven_ejection(LATER_1)] * BOUNCE_LIMIT)
-    actions, skips = _plan([bounced], [_review_pass(100, "sha100")])
+    actions, skips = _plan([bounced], [_review_pass(100, "00000064")])
     assert actions == []
     assert {"repo": REPO, "pr": 100, "reason": "bounce_limit"} in skips
 
 
 def test_a_pr_below_the_bounce_limit_is_still_armed() -> None:
     once = _node(101, [_proven_ejection(LATER_1)] * (BOUNCE_LIMIT - 1))
-    actions, _ = _plan([once], [_review_pass(101, "sha101")])
+    actions, _ = _plan([once], [_review_pass(101, "00000065")])
     assert [action.pr_number for action in actions] == [101]
 
 
 def test_a_new_head_commit_clears_the_bounces() -> None:
     pushed = _node(102, [_ejection(LATER_1), _ejection(LATER_2)], head_at="2026-11-15T03:00:00Z")
-    actions, _ = _plan([pushed], [_review_pass(102, "sha102")])
+    actions, _ = _plan([pushed], [_review_pass(102, "00000066")])
     assert [action.pr_number for action in actions] == [102]

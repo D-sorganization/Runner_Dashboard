@@ -20,6 +20,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
+from head_sha import head_sha_or_empty
 
 # GitHub's dequeue reason for a failing queue check. ``failed_checks`` stays a
 # generic bounce (``count_queue_bounces``) so older fixtures keep that gate.
@@ -646,7 +647,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     commits = (node.get("commits") or {}).get("nodes") or []
     last = commits[-1] if commits and isinstance(commits[-1], Mapping) else {}
     head_at = _text((last.get("commit") or {}).get("committedDate"))
-    head_sha = _text(node.get("headRefOid"))
+    head_sha = head_sha_or_empty(node.get("headRefOid"))
     removals: list[tuple[str, str]] = []
     failures: list[tuple[str, str, str, str]] = []
     checks_truncated = False
@@ -682,7 +683,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
             attributed.add(token)
         failures.append(
             (
-                _text(run.get("headOid") or run.get("head_sha")),
+                head_sha_or_empty(run.get("headOid") or run.get("head_sha")),
                 _text(run.get("classification")).casefold(),
                 _text(run.get("signature")),
                 _text(run.get("removed_at")),
@@ -714,8 +715,6 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _deterministic_signatures(
-    *,
-    head_sha: str,
     failures: Sequence[tuple[str, str, str, str]],
 ) -> bool:
     """True when one head has the same deterministic signature at least twice.
@@ -724,10 +723,9 @@ def _deterministic_signatures(
     already limited to attempts on this head.
     Post: transient signatures and a single deterministic signature do not match.
     """
-    head = head_sha.casefold()
     counts: dict[str, int] = {}
-    for run_head, classification, signature, _removed_at in failures:
-        if run_head.casefold() != head or classification != "deterministic" or not signature:
+    for _run_head, classification, signature, _removed_at in failures:
+        if classification != "deterministic" or not signature:
             continue
         counts[signature] = counts.get(signature, 0) + 1
     return any(count >= 2 for count in counts.values())
@@ -1062,14 +1060,15 @@ def suppression_detail(
     A truncated comment page fails closed when that instruction could be off-page.
     """
     force_hold = stale_hold_label_present(labels)
-    if _deterministic_signatures(head_sha=head_sha, failures=failures):
+    head = head_sha_or_empty(head_sha)
+    at_head = [row for row in failures if head and head_sha_or_empty(row[0]) == head]
+    if _deterministic_signatures(at_head):
         return "deterministic_merge_group"
     if checks_truncated:
         return "incomplete_check_page"
     if queue_history_truncated:
         return "incomplete_queue_history"
-    head = head_sha.casefold()
-    attempts = [kind for run_head, kind, _signature, _removed_at in failures if head and run_head.casefold() == head]
+    attempts = [row[1] for row in at_head]
     if any(kind not in {"deterministic", "transient"} for kind in attempts):
         return "unknown_merge_group"
     if len(attempts) >= 2:
@@ -1086,7 +1085,7 @@ def suppression_detail(
     if _owner_unarmed_active(comments, owner_release_at=owner_release_at, force_hold=force_hold):
         return "owner_unarmed"
     if "transient" in attempts:
-        removed_at = [row[3] for row in failures if head and row[0].casefold() == head and row[1] == "transient"]
+        removed_at = [row[3] for row in at_head if row[1] == "transient"]
         provable = bool(removed_at) and all(_stamp(stamp) is not None for stamp in removed_at)
         newest = max(removed_at) if provable else ""
         fresh_pass = provable and pass_supersedes_dequeue(dequeue_at=newest, pass_at=superseding_pass_at)
@@ -1164,7 +1163,9 @@ def removal_receipts(repo: str, node: Mapping[str, Any]) -> list[dict[str, Any]]
                 "removed_at": removed_at,
                 "reason": reason,
                 "actor": _text((event.get("actor") or {}).get("login")),
-                "head_sha": _text(node.get("headRefOid")) if head_at and _after_head(removed_at, head_at) else "",
+                "head_sha": head_sha_or_empty(node.get("headRefOid"))
+                if head_at and _after_head(removed_at, head_at)
+                else "",
                 "merge_group_sha": _text(before.get("oid")) if isinstance(before, Mapping) else "",
                 "workflow_run_ids": sorted(run_id for run_id in run_ids if isinstance(run_id, int)),
                 "failed_checks": [

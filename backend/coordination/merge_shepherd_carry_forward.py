@@ -28,6 +28,7 @@ from coordination.merge_shepherd_exact_head import (
     head_sha_matches,
     pass_at_head,
 )
+from head_sha import head_sha_or_empty, is_head_sha
 
 MAX_FIX_PASSES = 1
 _CI_FAILURE_STATES = frozenset({"FAILURE", "ERROR"})
@@ -73,7 +74,7 @@ def pass_with_carry_forward(
 ) -> tuple[bool, str]:
     """Exact-head PASS, else a fresh PASS whose reviewed diff equals the current diff."""
     ok, detail = pass_at_head(passes, pr=pr, head_sha=head_sha, now=now, ttl_hours=ttl_hours)
-    if ok or not head_fingerprint:
+    if ok or not head_fingerprint or not is_head_sha(head_sha):
         return ok, detail
     for row in passes:
         if row.pr != pr or row.verdict != "approve":
@@ -119,7 +120,7 @@ def failed_fix_passes_from_cycle(
         if review.pr != pr:
             continue
         stamp = _parse_recorded_at(review.recorded_at)
-        sha = review.head_sha.strip().lower()
+        sha = head_sha_or_empty(review.head_sha)
         if stamp is None or not sha:
             continue
         kind = "approve" if review.verdict.strip().lower() == "approve" else "fail"
@@ -128,7 +129,7 @@ def failed_fix_passes_from_cycle(
         if failure.pr != pr or failure.state.strip().upper() not in _CI_FAILURE_STATES:
             continue
         stamp = _parse_recorded_at(failure.recorded_at)
-        sha = failure.head_sha.strip().lower()
+        sha = head_sha_or_empty(failure.head_sha)
         if stamp is None or not sha:
             continue
         events.append((stamp, sha, "fail"))

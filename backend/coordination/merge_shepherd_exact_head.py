@@ -10,6 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
+from head_sha import FULL_SHA_CHARS, HEAD_MAX_CHARS, MARKER_VERDICT, REVIEW_PIN, VETO_PIN, head_sha_or_empty
 
 DEFAULT_REVIEW_PASS_TTL_HOURS = 72
 
@@ -39,28 +40,24 @@ class HeadReviewPass:
 HoldReasonFn = Callable[[str, int], str]
 
 
-def _normalize_sha(sha: str) -> str:
-    return sha.strip().lower()
-
-
 def head_sha_matches(recorded: str, head: str, *, known_shas: Sequence[str] = ()) -> bool:
-    """True when ``recorded`` matches ``head`` by full SHA or a unique short prefix."""
-    rec, act = _normalize_sha(recorded), _normalize_sha(head)
+    """Match validated object IDs or an unambiguous prefix. Invalid evidence cannot bind a review."""
+    rec, act = head_sha_or_empty(recorded), head_sha_or_empty(head)
     if not rec or not act:
         return False
-    if rec == act:
+    full_widths = (FULL_SHA_CHARS, HEAD_MAX_CHARS)
+    if rec == act and len(act) in full_widths:
         return True
-    shorter, longer = (rec, act) if len(rec) <= len(act) else (act, rec)
-    if len(shorter) < 7 or not longer.startswith(shorter):
+    shorter, longer = sorted((rec, act), key=len)
+    if not longer.startswith(shorter):
         return False
-    pool = {_normalize_sha(s) for s in known_shas if _normalize_sha(s)}
-    pool.update({rec, act})
-    full_shas = {s for s in pool if len(s) == 40}
+    pool = {head_sha_or_empty(sha) for sha in known_shas}
+    pool.update((rec, act))
+    full_shas = {sha for sha in pool if len(sha) in full_widths}
     if not full_shas:
         return True
-    prefix = shorter
-    matches = [s for s in full_shas if s.startswith(prefix)]
-    return len(matches) == 1
+    matches = [sha for sha in full_shas if sha.startswith(shorter)]
+    return len(matches) == 1 and matches[0].startswith(longer)
 
 
 def _parse_recorded_at(stamp: str) -> datetime | None:
@@ -650,8 +647,8 @@ def _strip_quoted_text(body: str) -> str:
 
 
 _HOLD_VERDICT_RE = re.compile(
-    r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\s*@([0-9a-fA-F]{7,40})\b"
-    r"|\*\*[^*\n]*?\b(PASS|FIX-NEEDED|BLOCKED|WITHDRAWN)\*\*\s*@([0-9a-fA-F]{7,40})\b",
+    rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)({MARKER_VERDICT})\s*@({VETO_PIN})"
+    rf"|\*\*[^*\n]*?\b({MARKER_VERDICT})\*\*\s*@({VETO_PIN})",
     re.IGNORECASE | re.MULTILINE,
 )
 
@@ -852,7 +849,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         if field_sha:
             return head_sha_matches(field_sha, commit_sha)
         match = re.search(
-            r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+            rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
             unquoted,
             re.IGNORECASE | re.MULTILINE,
         )
@@ -862,7 +859,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
     if verdict.status == "succeeded" and verdict.verdict == "changes":
         return not verdict.head_sha or head_sha_matches(verdict.head_sha, commit_sha)
     match = re.search(
-        r"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+        rf"(?:Verdict:\s*[`'\"]?|^\s*|Blocking:\s*)(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
         unquoted,
         re.IGNORECASE | re.MULTILINE,
     )
@@ -870,7 +867,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
         return head_sha_matches(match.group(1), commit_sha)
     # After quoted mentions are stripped, a bound FIX-NEEDED @sha is a real verdict (not prose).
     match = re.search(
-        r"\b(?:FIX-NEEDED|BLOCKED)\s*@([0-9a-fA-F]{7,40})\b",
+        rf"\b(?:FIX-NEEDED|BLOCKED)\s*@({VETO_PIN})",
         unquoted,
         re.IGNORECASE,
     )
@@ -881,7 +878,7 @@ def _commented_review_is_fix_needed(body: str, commit_sha: str) -> bool:
 
 # MIRRORED from shared_scripts.independent_exact_head_review._VERDICT_AT_SHA (#4359).
 _MARKER_VERDICT_AT_SHA = re.compile(
-    r"(?P<verdict>FIX-NEEDED|BLOCKED|WITHDRAWN|PASS)\s*@(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"(?P<verdict>{MARKER_VERDICT})\s*@(?P<sha>{VETO_PIN})",
     re.IGNORECASE,
 )
 
@@ -897,13 +894,13 @@ _APPROVED_ANY_VERDICT = re.compile(
 _APPROVED_VERDICT_AT_SHA = re.compile(
     r"^[ \t\-#*]*VERDICT[ \t]*:[ \t*`]*(?P<verdict>APPROVED|APPROVE|PASS)"
     r"(?:[ \t*`]*\([ \t*`]*(?:APPROVED|APPROVE|PASS)[ \t*`]*\))?"
-    r"[ \t*`.!]*@[ \t`]*(?P<sha>[0-9a-fA-F]{6,40})",
+    rf"[ \t*`.!]*@[ \t`]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 _APPROVED_HEAD_DECLARATION = re.compile(
     r"\bhead(?:[ \t_-]*sha)?"
     r"(?:[ \t:*`\u2014\u2013-]+(?:is(?:[ \t]+still)?|still|unchanged|remains?(?:[ \t]+still)?|re-?review[ \t]+at))?"
-    r"[ \t:*`\u2014\u2013-]*(?P<sha>[0-9a-fA-F]{6,40})\b",
+    rf"[ \t:*`\u2014\u2013-]*(?P<sha>{REVIEW_PIN})",
     re.IGNORECASE,
 )
 
@@ -931,6 +928,8 @@ def _fleet_approved_review_names_head(text: str, commit_sha: str, reviewer_login
     inline = _APPROVED_VERDICT_AT_SHA.match(line)
     if inline is not None:
         return head_sha_matches(inline.group("sha"), commit_sha)
+    if "@" in line:  # A malformed inline pin cannot fall back to a prose head.
+        return False
     heads = {found.group("sha").lower() for found in _APPROVED_HEAD_DECLARATION.finditer(text)}
     return len(heads) == 1 and head_sha_matches(next(iter(heads)), commit_sha)
 
@@ -971,7 +970,7 @@ def collect_review_passes_from_github_reviews(
         if state not in {"APPROVED", "CHANGES_REQUESTED", "COMMENTED"}:
             continue
         commit = r.get("commit") or {}
-        sha = str(commit.get("oid") or "") if isinstance(commit, Mapping) else ""
+        sha = head_sha_or_empty(commit.get("oid")) if isinstance(commit, Mapping) else ""
         if not sha:
             continue
         reviewer_login = str((r.get("author") or {}).get("login") or "")

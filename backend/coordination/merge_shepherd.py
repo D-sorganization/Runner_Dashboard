@@ -31,6 +31,7 @@ from coordination.merge_shepherd_requeue import (
     retry_authorized,
     suppression_detail,
 )
+from head_sha import REVIEW_PIN, head_sha_or_empty
 
 
 class _StrEnum(str, enum.Enum):  # noqa: UP042
@@ -64,7 +65,7 @@ _MANUAL_COMMENT_PHRASES = (
 #: A verdict line of its own, as reviewers post it. At most three leading spaces.
 #: A four-space indent is a markdown code block and does not match. Blockquotes
 #: and inline mentions do not match. Fenced blocks are removed before matching.
-_PASS_VERDICT_LINE = re.compile(r"^[ \t]{0,3}verdict:[ \t]*pass[ \t]*@([0-9a-f]{7,40})\b", re.MULTILINE)
+_PASS_VERDICT_LINE = re.compile(rf"^[ \t]{{0,3}}verdict:[ \t]*pass[ \t]*@({REVIEW_PIN})", re.MULTILINE)
 _MARKDOWN_FENCE_LINE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
 _UNARMED_PHRASES = (
     "not armed; not merged",
@@ -460,8 +461,8 @@ def _is_pass_verdict_at_head(body_lower: str, head_sha: str) -> bool:
     manual-dequeue hold fails closed. A pin matches only when it is a prefix
     of the full head.
     """
-    head = head_sha.strip().lower()
-    if len(head) < 7:
+    head = head_sha_or_empty(head_sha)
+    if not head:
         return False
     visible = _body_outside_markdown_fences(body_lower)
     return any(head.startswith(pin) for pin in _PASS_VERDICT_LINE.findall(visible))
@@ -508,8 +509,10 @@ def has_deterministic_failure_or_unauthorized_requeue(
     When it is at least as new as a manual dequeue or unarmed note, that hold lifts (#4906).
     ``force_hold`` keeps both when ``do-not-merge`` or ``needs-canonical-model`` is present.
     """
-    head_key = head_sha.lower() if head_sha else ""
-    head_prefix = head_key[:7]
+    head_key = head_sha_or_empty(head_sha)
+    # Validation bounds what a head may grant (a PASS lift), not what it keeps held: an
+    # unparseable head still anchors a hold, so it cannot silently open an arm (#4784).
+    head_prefix = (head_key or str(head_sha or "").strip().lower())[:7]
     manual_dequeue = False
     unarmed_direction = False
     deterministic_fail = False
@@ -716,7 +719,7 @@ def evaluate_pr_shepherd_eligibility(candidate: PRCandidate) -> ShepherdDecision
             ShepherdAction.SKIP, pr_num, repo, reason=IneligibleReason.ALREADY_ARMED, priority=priority
         )
 
-    head_sha = str(candidate.head_sha or "").strip()
+    head_sha = head_sha_or_empty(candidate.head_sha)
     if not head_sha:
         return ShepherdDecision(
             ShepherdAction.SKIP,

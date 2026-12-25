@@ -53,7 +53,7 @@ def test_receipt_joins_removal_actor_head_and_merge_group_checks() -> None:
         "removed_at": LATER,
         "reason": "failed_checks",
         "actor": "github-merge-queue",
-        "head_sha": "sha7",
+        "head_sha": "00000007",
         "merge_group_sha": GROUP_SHA,
         "workflow_run_ids": [77],
         "failed_checks": [{"name": "tests", "conclusion": "failure"}],
@@ -65,7 +65,7 @@ def test_receipt_joins_removal_actor_head_and_merge_group_checks() -> None:
 def test_one_receipt_per_removal_and_older_heads_are_not_misattributed() -> None:
     newest = _removal(LATER, OFFLINE)
     receipts = requeue.removal_receipts(REPO, _node(7, [_removal(EARLIER, OFFLINE), newest, newest]))
-    assert [(row["removed_at"], row["head_sha"]) for row in receipts] == [(EARLIER, ""), (LATER, "sha7")]
+    assert [(row["removed_at"], row["head_sha"]) for row in receipts] == [(EARLIER, ""), (LATER, "00000007")]
 
 
 @pytest.mark.parametrize(
@@ -139,7 +139,7 @@ def test_live_pass_stores_receipts_before_it_arms(tmp_path: Path, monkeypatch) -
     store = tmp_path / ".merge-shepherd-removal-receipts.json"
     receipts = requeue.removal_receipts(REPO, _node(7, [_removal(LATER, OFFLINE)]))
     summary = PassSummary(
-        armed=[{"repo": REPO, "pr": 8, "head_sha": "sha8", "strategy": "merge", "dry_run": False}],
+        armed=[{"repo": REPO, "pr": 8, "head_sha": "00000008", "strategy": "merge", "dry_run": False}],
         removal_receipts=receipts,
     )
     seen: list[Any] = []
@@ -178,7 +178,7 @@ AGAIN = "2026-11-15T02:00:00Z"
 def _stop(*events: dict[str, Any], **qualified: Any) -> str:
     evidence = requeue.evidence_from_node(_node(7, list(events)))
     return requeue.suppression_detail(
-        head_sha="sha7",
+        head_sha="00000007",
         head_committed_at=HEAD_AT,
         removals=evidence["queue_removals"],
         failures=evidence["merge_group_failures"],
@@ -240,9 +240,9 @@ def test_queue_episode_and_operator_removals_keep_their_own_gates() -> None:
 
 def test_an_unclassified_merge_group_run_is_unknown() -> None:
     node = _node(7, [])
-    node["mergeGroupRuns"] = [{"headOid": "sha7", "conclusion": "failure"}]
+    node["mergeGroupRuns"] = [{"headOid": "00000007", "conclusion": "failure"}]
     failures = requeue.evidence_from_node(node)["merge_group_failures"]
     detail = requeue.suppression_detail(
-        head_sha="sha7", head_committed_at=HEAD_AT, removals=(), failures=failures, comments=(), **PASSED
+        head_sha="00000007", head_committed_at=HEAD_AT, removals=(), failures=failures, comments=(), **PASSED
     )
     assert detail == "unknown_merge_group"

@@ -684,11 +684,11 @@ def test_superseded_change_requests_still_walk_later_check_pages() -> None:
 
     event = _shared_commit_removal("s" * 40)
     node = _removal_pr(1, event, review_decision="CHANGES_REQUESTED")
-    node["headRefOid"] = "h" * 40
+    node["headRefOid"] = "a" * 40
     node["reviews"] = {
         "totalCount": 1,
         "pageInfo": {"hasPreviousPage": False, "hasNextPage": False},
-        "nodes": [{"state": "CHANGES_REQUESTED", "commit": {"oid": "o" * 40}}],
+        "nodes": [{"state": "CHANGES_REQUESTED", "commit": {"oid": "b" * 40}}],
     }
     enriched = enrich_open_pr_nodes(
         [node],
