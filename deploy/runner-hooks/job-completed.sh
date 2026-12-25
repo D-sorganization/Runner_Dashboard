@@ -33,7 +33,7 @@ rm -f "$LOCK_FILE" 2>/dev/null || true
 # commands after the hook exits.  Best-effort, --one-file-system, bounded.
 #
 # AGE FILTERED (2026-12-25): this used to delete every entry in _temp no matter
-# how new.  On OGLaptop the next job starts two to five seconds after the
+# how new.  On one runner host the next job starts two to five seconds after the
 # previous one finishes, so the wipe landed INSIDE the new job: its
 # _temp/tmp/pytest-of-<user> base vanished mid-run (pytest then reports
 # FileNotFoundError on it for every later test) and _tool_cache was removed

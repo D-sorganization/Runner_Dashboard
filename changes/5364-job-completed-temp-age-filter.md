@@ -6,7 +6,7 @@ summary: "Age filter the job-completed temp cleanup so it cannot wipe the next j
 `deploy/runner-hooks/job-completed.sh` used to delete every entry in
 `<runner>/_work/_temp` except `_runner_file_commands`, immediately after each job.
 
-On OGLaptop the next job starts two to five seconds after the previous one ends, so
+On one runner host the next job starts two to five seconds after the previous one ends, so
 that wipe landed inside the new job. Its `_temp/tmp` base (which is `TMPDIR`) vanished
 mid-run, and pytest then failed every later test with `FileNotFoundError` on
 `pytest-of-<user>/pytest-0`. Removing `_tool_cache` also broke persistent virtualenvs

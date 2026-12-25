@@ -429,7 +429,7 @@ def test_job_completed_clears_only_stale_runner_temp_contents(tmp_path: Path) ->
 
 
 def test_job_completed_keeps_temp_the_next_job_just_created(tmp_path: Path) -> None:
-    """The 4-second job-to-job gap on OGLaptop is the bug this pins (#5364).
+    """The 4-second job-to-job gap on one runner host is the bug this pins (#5364).
 
     The previous job's exit used to wipe the next job's fresh TMPDIR base, and
     pytest then failed every later test with FileNotFoundError on
