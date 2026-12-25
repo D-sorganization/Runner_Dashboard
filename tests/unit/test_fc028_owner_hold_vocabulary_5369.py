@@ -144,6 +144,11 @@ NOT_HOLDS = (
     "don't hold this",
     "do not hold off",
     "no need to wait for me",
+    "do not hold",
+    "don't hold",
+    "not holding",
+    "no need to hold",
+    "hold is lifted",
 )
 
 #: Mid-sentence imperative prose in a PR description must stay non-holding (#5108),

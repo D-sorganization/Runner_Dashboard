@@ -173,6 +173,11 @@ _HOLD_NOUN_DETERMINER_RE = re.compile(
     r"\b(?:the|a|an|this|that|its|his|her|their|our|your|my|any|no|every)\s+$",
     re.IGNORECASE,
 )
+#: A lifted-hold status note (``hold is lifted``, ``Hold was lifted``) is not a hold.
+_HOLD_LIFTED_SUFFIX_RE = re.compile(
+    r"^\s+(?:(?:is|was|has\s+been)\s+)?(?:lifted|cleared|removed)\b",
+    re.IGNORECASE,
+)
 #: A third-person forecast about the PR merging (``This might merge today``) is
 #: not a hedged merge decision by the owner.
 _MERGE_FORECAST_RE = re.compile(
@@ -274,16 +279,22 @@ def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
     Pre: ``clean`` is an owner/Barb comment with emphasis stripped.
     Post: the verb holds wherever it sits (``hold``, ``Let's hold``, ``OK, hold``,
     ``I'm holding this PR``, ``LGTM but hold``, ``Owner hold``) unless its clause
-    negates it (``Nothing is on hold anymore``) or a determiner makes it a noun
-    (``The hold this PR had is lifted``). Hyphenated tokens such as ``hold-label``
-    are not verbs (#5369 review 6510308574).
+    negates it (``Nothing is on hold anymore``), a determiner makes it a noun
+    (``The hold this PR had is lifted``), or it states that a hold is lifted
+    (``hold is lifted``). Hyphenated tokens such as ``hold-label`` are not verbs
+    (#5369 review 6510308574).
     """
     rows: list[tuple[int, str]] = []
     for match in _BARE_HOLD_RE.finditer(clean):
         start = match.start()
-        if _is_negated_in_clause(clean, start) or _HOLD_NOUN_DETERMINER_RE.search(clean[:start]):
+        verb = match.group(0).casefold()
+        if (
+            _is_negated_in_clause(clean, start)
+            or _HOLD_NOUN_DETERMINER_RE.search(clean[:start])
+            or (verb == "hold" and _HOLD_LIFTED_SUFFIX_RE.search(clean[match.end() :]))
+        ):
             continue
-        rows.append((start, match.group(0).casefold()))
+        rows.append((start, verb))
     return rows
 
 
