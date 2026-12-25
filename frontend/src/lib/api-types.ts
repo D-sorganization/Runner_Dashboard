@@ -10939,6 +10939,10 @@ export interface components {
         };
         /** ClaimIn */
         ClaimIn: {
+            /** Expect Epoch */
+            expect_epoch?: number | null;
+            /** Head Sha */
+            head_sha?: string | null;
             /** Holder */
             holder: string;
             /** Item Number */
@@ -10947,6 +10951,8 @@ export interface components {
             item_type: string;
             /** Lane Id */
             lane_id: string;
+            /** Lease Token */
+            lease_token?: string | null;
             /** Repo */
             repo: string;
             /** Run Id */
@@ -13157,6 +13163,8 @@ export interface components {
             item_number: number;
             /** Item Type */
             item_type: string;
+            /** Lease Token */
+            lease_token: string;
             /** Repo */
             repo: string;
         };

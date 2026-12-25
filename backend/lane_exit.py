@@ -14,6 +14,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import sqlite3
 import threading
 import time
@@ -24,12 +25,13 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from activity_sessions import LIVE_WINDOW_SECONDS
+from coordination.lease_expiry import is_expired
 from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 log = logging.getLogger("dashboard.lane_exit")
 
@@ -59,6 +61,19 @@ _HARD_WEBHOOK_STATUSES = frozenset({400, 401, 404, 413})
 _DELIVERED_STATUSES = frozenset({200, 202})
 
 Sender = Callable[[str, dict[str, str], bytes], int]
+_T = TypeVar("_T")
+_WL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
+_WL_W = "repo=? AND item_type=? AND item_number=?"
+_WL_COLS = (
+    "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
+    "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
+)
+_WL_LCOLS = "id, event, outcome, epoch, prev_epoch, holder, lane_id, run_id, head_sha, reason, at"
+_WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
+_WL_MIGS = (
+    "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|state TEXT NOT NULL DEFAULT 'active'|"
+    "lease_token TEXT NOT NULL DEFAULT ''|head_sha TEXT|closed_at REAL|close_reason TEXT"
+).split("|")
 
 
 class ContractError(ValueError):
@@ -346,6 +361,7 @@ class LaneExitService:
             );
             """
         )
+        self._init_work_leases()
 
     @classmethod
     def from_env(cls) -> LaneExitService:
@@ -490,77 +506,217 @@ class LaneExitService:
         ttl_sec = _require_int(payload.get("ttl_sec"), "ttl_sec")
         if ttl_sec <= 0 or ttl_sec > 86400:
             raise ContractError("ttl_sec is out of range")
-        with self._mu:
+        exp_ep, sha, raw_tok = payload.get("expect_epoch"), payload.get("head_sha"), payload.get("lease_token")
+        if exp_ep is not None and (isinstance(exp_ep, bool) or not isinstance(exp_ep, int) or exp_ep < 0):
+            raise ContractError("expect_epoch must be None or a non-negative integer")
+        if sha is not None and (not isinstance(sha, str) or not _WL_SHA_RE.fullmatch(sha)):
+            raise ContractError("head_sha must be a 40-character lowercase hex SHA")
+        tok_in = None if raw_tok is None else _require_text(raw_tok, "lease_token", 128)
+        k, actor, lbl = (repo, item_type, item_number), (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
+
+        def _body() -> tuple[str, dict[str, object] | None]:
             now = self._clock()
-            expires_at = now + ttl_sec
-            cursor = self._db.execute(
-                "INSERT INTO work_leases ("
-                "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
+            ep, st = (int(row[10]), str(row[11])) if row else (0, "free")
+            h, exp = (str(row[3]), float(row[7])) if row else ("", 0.0)
+            ctx = f"holder={h} epoch={ep} expires_at={exp}"
+
+            def _rej(ev: str, why: str, prev: int | None = None) -> tuple[str, None]:
+                self._wl_log((*k, ev, "rejected", ep, prev, *actor, sha, why, now))
+                return f"{ev}: {lbl} ({ctx})", None
+
+            if exp_ep is not None and exp_ep != ep:
+                return _rej("stale_read", f"expect_epoch={exp_ep}", exp_ep)
+            if row is not None and st == "active" and not is_expired(exp, now=now):
+                if (h, str(row[4]), str(row[5])) != actor:
+                    return _rej("held", "held")
+                if tok_in is not None and tok_in != str(row[12]):
+                    return _rej("stale_token", "stale_token")
+                if (row[13] is not None or sha is not None) and sha != row[13]:
+                    return _rej("head_mismatch", "head_mismatch")
+                new_exp = now + ttl_sec
+                self._db.execute(
+                    f"UPDATE work_leases SET ttl_sec=?, expires_at=?, claimed_at=? WHERE {_WL_W}",
+                    (ttl_sec, new_exp, now, *k),
+                )
+                self._wl_log((*k, "renewed", "accepted", ep, None, *actor, row[13], "renew", now))
+                return "", self._wl_view(
+                    (*k, *actor, ttl_sec, new_exp, now, row[9], ep, "active", row[12], row[13]), tok=True
+                )
+            if tok_in is not None:
+                is_exp = row is not None and st == "active" and tok_in == str(row[12])
+                return _rej("lease_expired" if is_exp else "stale_token", "non_live_token")
+            used = (row is not None and str(row[5]) == run_id) or self._db.execute(
+                f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' AND run_id=? LIMIT 1", (*k, run_id)
+            ).fetchone() is not None
+            if used:
+                return _rej("lease_expired", "run_id_reused")
+            if row is not None and st == "active":
+                self._wl_log((*k, "abandoned", "accepted", ep, None, *row[3:6], row[13], "expired", now))
+            new_ep, new_tok, new_exp = ep + 1, f"{ep + 1}:{uuid.uuid4().hex}", now + ttl_sec
+            why = "fresh" if row is None else ("reclaim_released" if st == "released" else "reclaim_expired")
+            self._db.execute(
+                f"INSERT INTO work_leases ({_WL_COLS}) VALUES "
+                "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?, NULL, NULL) "
                 "ON CONFLICT(repo, item_type, item_number) DO UPDATE SET "
                 "holder=excluded.holder, lane_id=excluded.lane_id, run_id=excluded.run_id, "
-                "ttl_sec=excluded.ttl_sec, expires_at=excluded.expires_at, claimed_at=excluded.claimed_at "
-                "WHERE work_leases.expires_at <= excluded.claimed_at OR work_leases.holder = excluded.holder",
-                (repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, now),
+                "ttl_sec=excluded.ttl_sec, expires_at=excluded.expires_at, claimed_at=excluded.claimed_at, "
+                "started_at=excluded.started_at, epoch=excluded.epoch, state='active', "
+                "lease_token=excluded.lease_token, head_sha=excluded.head_sha, closed_at=NULL, close_reason=NULL",
+                (*k, *actor, ttl_sec, new_exp, now, now, new_ep, new_tok, sha),
             )
-            del cursor
-            changes = int(self._db.execute("SELECT changes()").fetchone()[0])
-            if changes == 0:
+            self._wl_log((*k, "minted", "accepted", new_ep, ep, *actor, sha, why, now))
+            return "", self._wl_view((*k, *actor, ttl_sec, new_exp, now, now, new_ep, "active", new_tok, sha), tok=True)
+
+        with self._mu:
+            err, rec = self._wl_tx(_body)
+            if rec is None:
                 self._bump("claim_collisions")
-                raise LeaseConflictError(f"{repo} {item_type}#{item_number} is already leased")
+                raise LeaseConflictError(err)
             self._bump("claims")
-            return {
-                "repo": repo,
-                "item_type": item_type,
-                "item_number": item_number,
-                "holder": holder,
-                "lane_id": lane_id,
-                "run_id": run_id,
-                "ttl_sec": ttl_sec,
-                "expires_at": expires_at,
-                "claimed_at": now,
-            }
+            return rec
 
     def release(self, payload: Mapping[str, object]) -> None:
         repo = _require_text(payload.get("repo"), "repo", 200)
         item_type = _require_text(payload.get("item_type"), "item_type", 16)
         item_number = _require_int(payload.get("item_number"), "item_number")
         holder = _require_text(payload.get("holder"), "holder", 128)
-        with self._mu:
+        tok = _require_text(payload.get("lease_token"), "lease_token", 128)
+        k, lbl = self._wl_key(repo, item_type, item_number), f"{repo} {item_type}#{item_number}"
+
+        def _body() -> str:
+            now = self._clock()
+            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
+            if row is None or str(row[11]) != "active" or str(row[12]) != tok:
+                ep = int(row[10]) if row else 0
+                self._wl_log((*k, "release", "rejected", ep, None, holder, None, None, None, "stale_token", now))
+                return f"stale_token: {lbl} is not active for presented token"
+            if str(row[3]) != holder:
+                self._wl_log(
+                    (*k, "release", "rejected", int(row[10]), None, holder, None, None, None, "holder_mismatch", now)
+                )
+                return f"holder_mismatch: {lbl} is not held by {holder}"
             self._db.execute(
-                "DELETE FROM work_leases WHERE repo=? AND item_type=? AND item_number=? AND holder=?",
-                (repo, item_type, item_number, holder),
+                f"UPDATE work_leases SET state='released', closed_at=?, close_reason='released' WHERE {_WL_W}",
+                (now, *k),
             )
-            if int(self._db.execute("SELECT changes()").fetchone()[0]) == 0:
-                raise LeaseConflictError(f"{repo} {item_type}#{item_number} is not held by {holder}")
+            self._wl_log(
+                (*k, "released", "accepted", int(row[10]), None, holder, row[4], row[5], row[13], "released", now)
+            )
+            return ""
+
+        with self._mu:
+            if err := self._wl_tx(_body):
+                raise LeaseConflictError(err)
 
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
         with self._mu:
             now = self._clock()
-            if repo:
-                rows = self._db.execute(
-                    "SELECT repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at "
-                    "FROM work_leases WHERE repo=? AND expires_at > ? ORDER BY repo, item_type, item_number",
-                    (repo, now),
-                ).fetchall()
-            else:
-                rows = self._db.execute(
-                    "SELECT repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, claimed_at "
-                    "FROM work_leases WHERE expires_at > ? ORDER BY repo, item_type, item_number",
-                    (now,),
-                ).fetchall()
-        keys = (
-            "repo",
-            "item_type",
-            "item_number",
-            "holder",
-            "lane_id",
-            "run_id",
-            "ttl_sec",
-            "expires_at",
-            "claimed_at",
+            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (" AND repo=?" if repo else "")
+            rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
+        return [self._wl_view(r, tok=False) for r in rows if not is_expired(r[7], now=now)]
+
+    def _wl_tx(self, body: Callable[[], _T]) -> _T:
+        for i in range(8):
+            try:
+                self._db.execute("BEGIN IMMEDIATE")
+                try:
+                    res = body()
+                except Exception:
+                    self._db.execute("ROLLBACK")
+                    raise
+                self._db.execute("COMMIT")
+                return res
+            except sqlite3.OperationalError as exc:
+                if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or i == 7:
+                    raise
+                time.sleep(0.02 * (2**i))
+        raise AssertionError("unreachable")
+
+    def _init_work_leases(self) -> None:
+        def _init() -> None:
+            cols = {str(r[1]) for r in self._db.execute("PRAGMA table_info(work_leases)").fetchall()}
+            for spec in _WL_MIGS:
+                if spec.split(" ", 1)[0] not in cols:
+                    self._db.execute(f"ALTER TABLE work_leases ADD COLUMN {spec}")
+            q = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_lease_log'"
+            had = self._db.execute(q).fetchone()
+            self._db.execute(
+                "CREATE TABLE IF NOT EXISTS work_lease_log (id INTEGER PRIMARY KEY AUTOINCREMENT, repo TEXT NOT NULL, "
+                "item_type TEXT NOT NULL, item_number INTEGER NOT NULL, event TEXT NOT NULL, outcome TEXT NOT NULL, "
+                "epoch INTEGER NOT NULL, prev_epoch INTEGER, holder TEXT, lane_id TEXT, run_id TEXT, head_sha TEXT, "
+                "reason TEXT, at REAL NOT NULL)"
+            )
+            idx = "CREATE INDEX IF NOT EXISTS idx_wl_key ON work_lease_log (repo, item_type, item_number, id)"
+            self._db.execute(idx)
+            upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
+            self._db.execute(f"{upd} WHERE lease_token=''")
+            if had is None:
+                now = self._clock()
+                for r in self._db.execute(f"SELECT {_WL_COLS} FROM work_leases").fetchall():
+                    ep = int(r[10])
+                    self._wl_log((*r[:3], "baseline", "accepted", ep, ep - 1, *r[3:6], r[13], "pre_upgrade", now))
+
+        self._wl_tx(_init)
+
+    def _wl_log(self, values: tuple[Any, ...]) -> None:
+        self._db.execute(
+            "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
+            "holder, lane_id, run_id, head_sha, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            values,
         )
-        return [dict(zip(keys, row, strict=True)) for row in rows]
+
+    @staticmethod
+    def _wl_key(repo: object, item_type: object, item_number: object) -> tuple[str, str, int]:
+        r, t = _require_text(repo, "repo", 200), _require_text(item_type, "item_type", 16)
+        n = _require_int(item_number, "item_number")
+        if t not in {"issue", "pr"} or n <= 0:
+            raise ContractError("invalid work-lease key")
+        return r, t, n
+
+    @staticmethod
+    def _wl_view(r: tuple[Any, ...], *, tok: bool) -> dict[str, object]:
+        out: dict[str, object] = dict(zip(_WL_VKEYS, r[:12], strict=True))
+        out.update(started_at=float(r[9]), epoch=int(r[10]), state=str(r[11]), head_sha=r[13])
+        return {**out, "lease_token": str(r[12])} if tok else out
+
+    def work_lease_log(
+        self, repo: str, item_type: str, item_number: int, *, limit: int = 200
+    ) -> list[dict[str, object]]:
+        k, lim = self._wl_key(repo, item_type, item_number), _require_int(limit, "limit")
+        if not 1 <= lim <= 1000:
+            raise ContractError("limit must be in 1..1000")
+        with self._mu:
+            sql = f"SELECT {_WL_LCOLS} FROM work_lease_log WHERE {_WL_W} ORDER BY id DESC LIMIT ?"
+            rows = self._db.execute(sql, (*k, lim)).fetchall()
+        return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
+
+    def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
+        k, cap = self._wl_key(repo, item_type, item_number), 100_000
+        with self._mu:
+            sql = f"SELECT {_WL_LCOLS} FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
+            rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
+            live = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W}", k).fetchone()
+        bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
+        for r in rows[:cap]:
+            ev, out, ep, prev = str(r[1]), str(r[2]), int(r[3]), r[4]
+            if out != "accepted":
+                continue
+            if ev == "baseline":
+                known.add(ep)
+                last_ep = max(last_ep, ep)
+            elif ev == "minted":
+                if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
+                    bad.append(f"invalid mint epoch={ep} prev={prev}")
+                if prev is not None:
+                    prevs.add(int(prev))
+                known.add(ep)
+                last_ep = ep
+            elif ev in {"renewed", "released", "abandoned"} and ep not in known:
+                bad.append(f"unminted {ev} epoch={ep}")
+        if live is not None and int(live[0]) != last_ep:
+            bad.append(f"live epoch {live[0]} != logged {last_ep}")
+        return bad
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
         exit_row = _parse_exit(payload)
@@ -962,6 +1118,18 @@ class ClaimIn(BaseModel):
     lane_id: str = Field(min_length=1, max_length=128)
     run_id: str = Field(min_length=1, max_length=128)
     ttl_sec: int = Field(ge=1, le=86400)
+    expect_epoch: int | None = Field(default=None, ge=0)
+    head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
+    lease_token: str | None = Field(default=None, min_length=1, max_length=128)
+
+    @field_validator("expect_epoch", mode="before")
+    @classmethod
+    def _expect_epoch_plain_int(cls, value: Any) -> Any:
+        if value is None:
+            return value
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("expect_epoch must be a non-negative integer")
+        return value
 
 
 class ReleaseIn(BaseModel):
@@ -970,6 +1138,7 @@ class ReleaseIn(BaseModel):
     item_type: str = Field(pattern=r"^(issue|pr)$")
     item_number: int = Field(gt=0)
     holder: str = Field(min_length=1, max_length=128)
+    lease_token: str = Field(min_length=1, max_length=128)
 
 
 _LaneAuth = Depends(require_lane_exit_auth)

@@ -1664,6 +1664,30 @@
       "ClaimIn": {
         "additionalProperties": false,
         "properties": {
+          "expect_epoch": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expect Epoch"
+          },
+          "head_sha": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{40}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Head Sha"
+          },
           "holder": {
             "maxLength": 128,
             "minLength": 1,
@@ -1685,6 +1709,19 @@
             "minLength": 1,
             "title": "Lane Id",
             "type": "string"
+          },
+          "lease_token": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lease Token"
           },
           "repo": {
             "maxLength": 200,
@@ -6820,6 +6857,12 @@
             "title": "Item Type",
             "type": "string"
           },
+          "lease_token": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Lease Token",
+            "type": "string"
+          },
           "repo": {
             "maxLength": 200,
             "minLength": 1,
@@ -6827,7 +6870,13 @@
             "type": "string"
           }
         },
-        "required": ["repo", "item_type", "item_number", "holder"],
+        "required": [
+          "repo",
+          "item_type",
+          "item_number",
+          "holder",
+          "lease_token"
+        ],
         "title": "ReleaseIn",
         "type": "object"
       },
