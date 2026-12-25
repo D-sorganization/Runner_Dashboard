@@ -1,0 +1,302 @@
+"""Single claim log for the durable operator claim table (#5278).
+
+#5279/#5326/#5347/#5350 gave ``backend/path_lease_store.py`` the shared-table
+contract (never-deleted row per key, monotonic epoch, append-only claim log,
+stale-read CAS) and served it over HTTP. The other claim authority the lane-claim
+ritual runs through -- ``claim_state.issue_claims``, behind
+``POST /api/coordination/claims`` -- has the atomic upsert and derived expiry but
+kept no claim log, so a refused claim left no durable per-key record and the epoch
+invariant could not be audited from the table. These tests pin the log and the
+verifier that recomputes its verdict; holder-visible results are unchanged.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from coordination import claim_state
+
+REPO = "Tools"
+ISSUE = 77
+CALLER = ("codex", "codex-1")
+_MINTS = ("minted", "reclaimed")
+
+
+def _store(tmp_path: Path) -> claim_state.ClaimStateStore:
+    return claim_state.ClaimStateStore(tmp_path / "claims.sqlite3")
+
+
+def _entries(
+    store: claim_state.ClaimStateStore, *, outcome: str | None = None, kind: str = "issue"
+) -> list[dict[str, object]]:
+    entries = store.claim_log(REPO, ISSUE, kind=kind)
+    return entries if outcome is None else [entry for entry in entries if entry["outcome"] == outcome]
+
+
+def _expire(store: claim_state.ClaimStateStore) -> None:
+    """Force the live row's deadline into the past instead of waiting on the wall clock."""
+    store._execute(
+        "UPDATE issue_claims SET expires_at = 1 WHERE repo = ? AND kind = 'issue' AND issue = ?",
+        (REPO.casefold(), ISSUE),
+    )
+
+
+@pytest.mark.unit
+def test_claim_log_and_lineage_are_empty_before_any_decision(tmp_path: Path) -> None:
+    """Reading an untouched key returns nothing, reads clean, and creates no claim row."""
+    store = _store(tmp_path)
+    assert store.claim_log(REPO, ISSUE) == [] and store.read(REPO, ISSUE) is None
+    assert store.claim_log(REPO, ISSUE, kind="pr") == []
+    audit = store.verify_claim_lineage(REPO, 999)
+    assert audit.consistent is True and audit.entry_count == 0 and audit.minted_tokens == ()
+
+
+@pytest.mark.unit
+def test_mint_then_renewal_are_logged_in_order(tmp_path: Path) -> None:
+    """Accepted decisions append oldest-first, one entry per decision."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    first = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    second = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    assert second.renewed and second.token == first.token
+
+    entries = _entries(store)
+    assert [(entry["event"], entry["outcome"], entry["token"]) for entry in entries] == [
+        ("minted", "accepted", 1),
+        ("renewed", "accepted", 1),
+    ]
+    assert (entries[0]["predecessor_token"], entries[1]["predecessor_token"]) == (0, 1)
+
+
+@pytest.mark.unit
+def test_two_holders_racing_one_pr_log_exactly_one_accepted_mint(tmp_path: Path) -> None:
+    """Issue acceptance item 1 on this table: one claim, and the loser is recorded."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session, kind="pr")
+    blocked = store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1", kind="pr")
+    assert not blocked.acquired and blocked.holder_agent == agent
+
+    assert [entry["event"] for entry in _entries(store, outcome="accepted", kind="pr")] == ["minted"]
+    rejected = _entries(store, outcome="rejected", kind="pr")
+    assert [entry["event"] for entry in rejected] == ["held"]
+    assert rejected[0]["agent"] == "cursor" and rejected[0]["token"] == 1
+    assert rejected[0]["abandoned_agent"] == agent and rejected[0]["abandoned_session"] == session
+
+
+@pytest.mark.unit
+def test_expired_reclaim_logs_the_abandoned_generation(tmp_path: Path) -> None:
+    """Issue acceptance item 2: reclaim mints the next epoch and records what it replaced."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    first = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    _expire(store)
+    reclaimed = store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+    assert reclaimed.acquired and reclaimed.token == first.token + 1
+
+    mints = [entry for entry in _entries(store) if entry["event"] in _MINTS]
+    assert [entry["token"] for entry in mints] == [1, 2]
+    assert mints[1]["predecessor_token"] == 1 and mints[1]["reason"] == "expired"
+    assert mints[1]["abandoned_agent"] == agent and mints[1]["abandoned_session"] == session
+
+
+@pytest.mark.unit
+def test_release_then_reclaim_never_rewinds_the_epoch(tmp_path: Path) -> None:
+    """Falsifier: releasing keeps the row, so the next claim is epoch 2, never epoch 1 again."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    first = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    assert store.release(REPO, ISSUE, agent=agent, session=session) is True
+    assert store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1").token == first.token + 1
+
+    mints = [entry for entry in _entries(store) if entry["event"] in _MINTS]
+    assert [entry["token"] for entry in mints] == [1, 2]
+    assert mints[1]["predecessor_token"] == 1 and mints[1]["reason"] == "released"
+    assert mints[1]["abandoned_agent"] == agent
+    assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+
+@pytest.mark.unit
+def test_release_of_a_key_never_claimed_is_logged_as_rejected(tmp_path: Path) -> None:
+    """A release that frees nothing is still a decision, so it belongs on the log."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    assert store.release(REPO, ISSUE, agent=agent, session=session) is False
+    assert [entry["event"] for entry in _entries(store, outcome="rejected")] == ["absent"]
+    assert store.read(REPO, ISSUE) is None
+
+
+@pytest.mark.unit
+def test_foreign_holder_release_is_refused_and_logged(tmp_path: Path) -> None:
+    """A release by a non-holder is a rejected decision, never a silent success."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    assert store.release(REPO, ISSUE, agent="jules", session="jules-1") is False
+
+    rejected = _entries(store, outcome="rejected")
+    assert [entry["event"] for entry in rejected] == ["foreign_holder"]
+    assert rejected[0]["token"] == 1 and rejected[0]["abandoned_agent"] == agent
+    held = store.read(REPO, ISSUE)
+    assert held is not None and held.agent == agent and held.token == 1
+
+
+@pytest.mark.unit
+def test_stale_token_release_is_refused_and_logged(tmp_path: Path) -> None:
+    """Issue acceptance item 3 on this table: a superseded epoch cannot free the live lease."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    old = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    _expire(store)
+    live = store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+    assert live.token == old.token + 1
+
+    assert store.release(REPO, ISSUE, agent="cursor", session="cursor-1", token=old.token) is False
+    rejected = _entries(store, outcome="rejected")
+    assert [entry["event"] for entry in rejected] == ["stale_token"]
+    assert rejected[0]["token"] == live.token and str(old.token) in str(rejected[0]["reason"])
+    held = store.read(REPO, ISSUE)
+    assert held is not None and held.token == live.token
+
+    assert store.release(REPO, ISSUE, agent="cursor", session="cursor-1", token=live.token) is True
+    assert [entry["event"] for entry in _entries(store)] == ["minted", "reclaimed", "stale_token", "released"]
+
+
+@pytest.mark.unit
+def test_a_lost_takeover_race_is_logged_as_stale_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A compare-and-set that lost to a committed replacement is recorded, not swallowed."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    _expire(store)
+    real_is_expired = claim_state.is_expired
+    key = store._key(REPO, ISSUE)
+    injected = {"done": False}
+
+    def racing_is_expired(expires_at: object, *, now: float) -> bool:
+        expired = real_is_expired(expires_at, now=now)
+        if expired and not injected["done"]:
+            injected["done"] = True
+            # Stands in for a writer that committed a replacement lease between
+            # this transaction's read and its compare-and-set update.
+            store._execute(
+                "UPDATE issue_claims SET agent = 'cursor', session = 'cursor-1'"
+                " WHERE repo = ? AND kind = ? AND issue = ?",
+                key,
+            )
+        return expired
+
+    monkeypatch.setattr(claim_state, "is_expired", racing_is_expired)
+    assert not store.try_acquire(REPO, ISSUE, agent="jules", session="jules-1").acquired
+
+    rejected = _entries(store, outcome="rejected")
+    assert [entry["event"] for entry in rejected] == ["stale_read"]
+    assert rejected[0]["agent"] == "jules" and rejected[0]["token"] == 1
+    # A lost compare-and-set raises no epoch: the row is still at the read epoch.
+    token_row = store._execute("SELECT token FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key)
+    assert int(token_row.fetchone()["token"]) == 1
+
+
+@pytest.mark.unit
+def test_issue_and_pr_key_spaces_log_independent_lineages(tmp_path: Path) -> None:
+    """issue #N and pr #N are different keys: each keeps its own epoch and log."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 1
+    assert store.try_acquire(REPO, ISSUE, agent="other", session="other-1", kind="pr").token == 1
+
+    assert [entry["event"] for entry in store.claim_log(REPO, ISSUE)] == ["minted"]
+    assert [entry["event"] for entry in store.claim_log(REPO, ISSUE, kind="pr")] == ["minted"]
+    assert store.verify_claim_lineage(REPO, ISSUE).minted_tokens == (1,)
+    assert store.verify_claim_lineage(REPO, ISSUE, kind="pr").minted_tokens == (1,)
+
+
+@pytest.mark.unit
+def test_lineage_verdict_is_consistent_after_a_real_sequence(tmp_path: Path) -> None:
+    """The audit reads clean only when it recomputes a real one-mint-per-epoch lineage."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    _expire(store)
+    live = store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+    store.release(REPO, ISSUE, agent="cursor", session="cursor-1", token=live.token)
+
+    audit = store.verify_claim_lineage(REPO, ISSUE)
+    assert audit.consistent is True and audit.violations == ()
+    assert audit.minted_tokens == (1, 2) and audit.entry_count == 3
+
+
+@pytest.mark.unit
+def test_forged_double_mint_on_one_predecessor_is_detected(tmp_path: Path) -> None:
+    """A forged record claiming a second mint of epoch 2 must not read as clean."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    _expire(store)
+    store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+    assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+    store._execute(
+        "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+        " predecessor_token, abandoned_agent, abandoned_session, reason, at)"
+        " VALUES (?, 'issue', ?, 'reclaimed', 'accepted', 'forger', 'forger-1', 2, 1, 'cursor',"
+        " 'cursor-1', 'expired', 1.0)",
+        (REPO.casefold(), ISSUE),
+    )
+    audit = store.verify_claim_lineage(REPO, ISSUE)
+    assert audit.consistent is False
+    assert any("predecessor 1" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+def test_forged_epoch_gap_and_unminted_renewal_are_detected(tmp_path: Path) -> None:
+    """Rewritten epochs and a renewal that was never minted both break the verdict."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    store._execute("UPDATE claim_decisions SET token = 5 WHERE event = 'renewed'")
+    store._execute(
+        "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+        " predecessor_token, abandoned_agent, abandoned_session, reason, at)"
+        " VALUES (?, 'issue', ?, 'reclaimed', 'accepted', ?, ?, 4, 1, ?, ?, 'expired', 2.0)",
+        (REPO.casefold(), ISSUE, agent, session, agent, session),
+    )
+
+    audit = store.verify_claim_lineage(REPO, ISSUE)
+    assert audit.consistent is False and audit.minted_tokens == (1, 4)
+    assert any("rise by one" in violation for violation in audit.violations)
+    assert any("never minted" in violation for violation in audit.violations)
+
+
+_BAD_CALLS = {
+    "limit": lambda store, bad: store.claim_log(REPO, ISSUE, limit=bad),
+    "issue": lambda store, bad: store.claim_log(REPO, bad),
+    "kind": lambda store, bad: store.claim_log(REPO, ISSUE, kind=bad),
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [("limit", value) for value in (True, False, 0, -1, 1.5, float("nan"), float("inf"), "2", 1001)]
+    + [("issue", value) for value in (True, 77.0, "77", 0, -3, float("nan"))]
+    + [("kind", value) for value in ("", "branch", "ISSUE!", None, 1)],
+)
+def test_invalid_claim_log_argument_is_refused_before_any_read(tmp_path: Path, field: str, bad: object) -> None:
+    """The log reader validates its key and page size before touching the table."""
+    store = _store(tmp_path)
+    with pytest.raises(ValueError, match=field):
+        _BAD_CALLS[field](store, bad)
+
+
+@pytest.mark.unit
+def test_a_rejected_read_writes_no_decision(tmp_path: Path) -> None:
+    """Validation failures are not claim decisions: nothing reaches the log."""
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    with pytest.raises(ValueError):
+        store.claim_log(REPO, ISSUE, limit=0)
+    assert [entry["event"] for entry in _entries(store)] == ["minted"]
