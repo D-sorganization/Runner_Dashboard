@@ -244,14 +244,22 @@ def _is_canary_transcript_path(value: str) -> bool:
     """True only for a #4975 desktop transcript artifact path.
 
     One place states which file may serve as the transcript, so the rule
-    and its refusal message cannot drift apart.
+    and its refusal message cannot drift apart. The path is canonical:
+    it must already be in normalized POSIX form, carry a lowercase
+    suffix, and name a non-empty run after the prefix, so an alias that
+    only reaches the artifact through normalization is refused.
     """
     parts = PurePosixPath(value)
+    if parts.as_posix() != value:
+        return False
     if parts.parent != CANARY_EVIDENCE_DIR:
         return False
     if not parts.name.startswith(CANARY_TRANSCRIPT_PREFIX):
         return False
-    return parts.suffix.lower() in _TRANSCRIPT_SUFFIXES
+    if parts.suffix not in _TRANSCRIPT_SUFFIXES:
+        return False
+    run = parts.stem[len(CANARY_TRANSCRIPT_PREFIX) :].removeprefix("_")
+    return bool(run)
 
 
 def _require_repo_relative_evidence_path(receipt: Mapping[str, Any]) -> str:

@@ -697,3 +697,33 @@ def test_canary_transcript_path_convention_is_accepted() -> None:
     # the transcript rule cannot over-reject the real capture.
     validated = validate(evidence_path=TRANSCRIPT_EVIDENCE_PATH)
     assert validated.evidence_path == TRANSCRIPT_EVIDENCE_PATH
+
+
+@pytest.mark.parametrize(
+    "evidence",
+    [
+        "tests/fixtures//rd_prompt_canary_4975_transcript.txt",
+        "tests/./fixtures/rd_prompt_canary_4975_transcript.txt",
+        "tests/fixtures/rd_prompt_canary_4975_transcript.TXT",
+        "tests/fixtures/rd_prompt_canary_4975_.txt",
+    ],
+)
+def test_noncanonical_evidence_path_is_refused(evidence: str) -> None:
+    # The closed schema is canonical (lowercase hex digests, unpadded text):
+    # a transcript path that only names the artifact after normalization —
+    # doubled or dot segments, an uppercase suffix, or an empty run id —
+    # is a different claim than the section 4 capture path, so it refuses
+    # instead of being quietly normalized onto the real transcript.
+    with pytest.raises(RdPromptCanaryRefusal):
+        validate(evidence_path=evidence)
+    assert not is_rd_prompt_canary_satisfied([receipt(evidence_path=evidence)], now=RECEIPT_NOW)
+
+
+def test_forged_noncanonical_evidence_path_never_satisfies_recorded_gate(tmp_path: Path) -> None:
+    # Forged-record control: the digest matches the real transcript bytes,
+    # but the recorded claim reaches them through a non-canonical alias.
+    # The recorded gate recomputes the digest, yet must still refuse,
+    # because the alias is not the canonical section 4 artifact path.
+    forged = bound_receipt(evidence_path="tests/fixtures//rd_prompt_canary_4975_transcript.txt")
+    path = write_bound_fixture(tmp_path, [forged])
+    assert is_recorded_rd_prompt_canary_satisfied(path, now=RECEIPT_NOW, evidence_root=tmp_path) is False
