@@ -10,11 +10,20 @@ runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
 
+Run-level judging is blind to the schedule itself: #5367's loudest symptom was a
+272-minute stretch with no run at all, whose neighbouring ticks both scanned
+cleanly. So the checker additionally projects the shepherd's cron cadence onto the
+window and fails with ``schedule_gap`` when the silence between fired ticks (or
+after the last one) exceeds :data:`SCHEDULE_GAP_INTERVAL_FACTOR` intervals, and
+with ``zero_runs`` when no scheduled tick fired at all — the disabled-workflow and
+silently-skipped-schedule cases that leave no run history to judge (#5367).
+
 This checker is where cross-pass repetition lives: the shepherd pass itself
 keeps only in-memory cut streaks plus last-complete scan timestamps, so it
 cannot see that the same repo was cut run after run.
 
     python scripts/check_merge_shepherd_24h.py [--hours 24] [--repo R] [--workflow F]
+                                               [--cadence-minutes N]
 """
 
 from __future__ import annotations
@@ -31,6 +40,8 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+
+import yaml
 
 UPSTREAMDRIFT = "D-sorganization/UpstreamDrift"
 REPEATED_PARTIAL_THRESHOLD = 2
@@ -57,6 +68,26 @@ REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 #: which the per-run refusals escalate into one explicit streak alarm (#5367). The
 #: observed outage ran 13 such ticks while each refusal was reported in isolation.
 QUEUE_STALE_STREAK_ESCALATION = 3
+
+#: Silence (in cron intervals) tolerated between fired scheduled runs before the lane is
+#: declared stalled (#5367). A single skipped tick is ordinary runner contention; the
+#: measured outage ran 272 minutes without a run at all, which is 13.6 intervals at the
+#: shepherd's 20-minute cadence. A run that never started produces no log and no
+#: assessment, so no per-run rule can see it — only the shape of the timeline can.
+SCHEDULE_GAP_INTERVAL_FACTOR = 3
+
+#: Widest cadence a lane's cron may imply. Anything broader cannot be projected onto a
+#: 24-hour window as a tick count, so it is refused rather than guessed at.
+MAX_CRON_INTERVAL_MINUTES = 1440
+
+#: The scheduled shepherd lane whose cron cadence bounds the silence check (#5367). The
+#: checker runs from a repository checkout, so the workflow file is readable and is the
+#: only place the cadence is authoritative — a hardcoded copy here would go stale the
+#: moment the lane is re-timed and then alarm on ordinary ticks.
+SHEPHERD_WORKFLOW_PATH = ".github/workflows/merge-shepherd.yml"
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_CRON_FIELDS = 5
 
 
 @dataclass(frozen=True)
@@ -217,6 +248,159 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     return Verdict(ok=not failures, failures=tuple(failures))
 
 
+def _require_int_minutes(value: object, *, name: str, low: int, high: int) -> int:
+    """Validate a minutes-valued bound.
+
+    Post: returns ``value`` when it is a genuine ``int`` in ``[low, high]``. ``bool`` is
+    rejected although it subclasses ``int`` — a flag handed over by mistake would read as
+    a 1-minute cadence and alarm on every tick. Raises: TypeError on a wrong type
+    (including NaN/inf, which are floats, not minutes), ValueError out of range. A junk
+    cadence must fail closed, never be coerced into a bound that silently never trips.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}: {value!r}")
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be within [{low}, {high}], got {value}")
+    return value
+
+
+def _as_aware_utc(value: object, *, name: str) -> datetime:
+    """Validate a timezone-aware timestamp and normalise it to UTC.
+
+    Raises: TypeError on a non-datetime, ValueError on a naive one. A naive stamp would
+    be compared against the UTC-anchored window as if it were local and could shrink a
+    real silence into a passing one.
+    """
+    if not isinstance(value, datetime):
+        raise TypeError(f"{name} must be a datetime, got {type(value).__name__}: {value!r}")
+    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+        raise ValueError(f"{name} must be a timezone-aware UTC timestamp, got {value!r}")
+    return value.astimezone(UTC)
+
+
+def cron_minute_interval(cron: str) -> int:
+    """Interval in minutes implied by a five-field cron's minute field.
+
+    Post: ``*/N * * * *`` yields ``N``; a fixed minute yields ``60`` (once per hour).
+    Raises: ValueError unless the cron repeats inside every hour — a lane scheduled daily
+    has no meaningful tick count for a 24h window, and guessing one would fabricate the
+    bound the alarm rests on (#5367 §4: the bound must trace to the configured cadence).
+    """
+    if not isinstance(cron, str):
+        raise TypeError(f"cron must be a string, got {type(cron).__name__}: {cron!r}")
+    fields = cron.split()
+    if len(fields) != _CRON_FIELDS:
+        raise ValueError(f"expected a {_CRON_FIELDS}-field cron, got {cron!r}")
+    if any(field != "*" for field in fields[1:]):
+        raise ValueError(f"only an intra-hour cadence can be projected onto a window: {cron!r}")
+    minute = fields[0]
+    if minute.startswith("*/"):
+        step = minute[2:]
+        if not step.isdigit():
+            raise ValueError(f"cron step is not a whole number of minutes: {cron!r}")
+        return _require_int_minutes(int(step), name="cron interval", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    if minute.isdigit():
+        return _require_int_minutes(60, name="cron interval", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    raise ValueError(f"cron minute field is neither */N nor a fixed minute: {cron!r}")
+
+
+def shepherd_cadence_minutes(workflow: Path | None = None) -> int:
+    """Read the scheduled shepherd cadence from its workflow file (single source of truth).
+
+    Pre: ``workflow`` defaults to ``.github/workflows/merge-shepherd.yml`` beside this
+    script's repository. Post: the cron interval in minutes. Raises: OSError/ValueError
+    when the file or its schedule is absent or unreadable — the bound is then unknown,
+    and an alarm must fail closed instead of assuming a cadence it can no longer verify.
+    """
+    path = Path(workflow) if workflow is not None else _REPO_ROOT / SHEPHERD_WORKFLOW_PATH
+    text = path.read_text(encoding="utf-8")
+    data = yaml.safe_load(text)
+    if not isinstance(data, dict):
+        raise ValueError(f"{path.name} is not a workflow mapping")
+    # YAML 1.1 reads a bare ``on:`` key as boolean True, which is what Actions stores.
+    triggers = data.get(True) or data.get("on") or {}
+    if not isinstance(triggers, dict):
+        raise ValueError(f"{path.name} has no usable trigger block")
+    schedule = triggers.get("schedule")
+    if not isinstance(schedule, list) or not schedule:
+        raise ValueError(f"{path.name} declares no schedule trigger")
+    first = schedule[0]
+    cron = str(first.get("cron") or "") if isinstance(first, dict) else ""
+    if not cron:
+        raise ValueError(f"{path.name} schedule entry carries no cron")
+    return cron_minute_interval(cron)
+
+
+def largest_silence_minutes(stamps: Sequence[datetime], *, window_end: datetime) -> float:
+    """Longest stretch of the window in which no scheduled run fired.
+
+    Pre: ``stamps`` non-empty, timezone-aware, ``window_end`` aware. Post: the maximum of
+    the gaps between consecutive fired ticks and the trailing silence from the newest
+    tick to ``window_end``; monotone under removing a stamp, because a stamp the checker
+    cannot place in time is skipped upstream and can only widen a silence, never shorten
+    one. The leading edge is deliberately excluded: ``gh run list`` is capped by
+    ``--limit``, so the oldest visible stamp is a truncation boundary, not evidence.
+    """
+    end = _as_aware_utc(window_end, name="window_end")
+    if not stamps:
+        raise ValueError("stamps must be a non-empty sequence of scheduled-run timestamps")
+    ordered = sorted(_as_aware_utc(stamp, name="run stamp") for stamp in stamps)
+    gaps = [(later - earlier).total_seconds() / 60.0 for earlier, later in zip(ordered, ordered[1:], strict=False)]
+    gaps.append((end - ordered[-1]).total_seconds() / 60.0)
+    return max(gaps)
+
+
+def schedule_gap_failures(
+    stamps: Sequence[datetime],
+    *,
+    window_start: datetime,
+    window_end: datetime,
+    cadence_minutes: object,
+    factor: object = SCHEDULE_GAP_INTERVAL_FACTOR,
+) -> tuple[str, ...]:
+    """Alarm lines for a schedule that stopped producing runs (#5367, spec §1/§7 cases 5+9).
+
+    Pre: ``window_start`` precedes ``window_end``, both timezone-aware;
+    ``1 <= cadence_minutes <= MAX_CRON_INTERVAL_MINUTES``; ``factor >= 1``; and the bound
+    ``factor * cadence_minutes`` must fit strictly inside the window, else the check could
+    never trip and would report a clean pass it has not earned.
+    Post: at most one line — ``zero_runs`` naming the expected tick count when no
+    scheduled run fired at all, or ``schedule_gap`` naming the observed silence, the
+    bound, the cadence it derives from and both window bounds. Returns ``()`` for a
+    healthy timeline, and never contradicts :func:`largest_silence_minutes`.
+    """
+    start = _as_aware_utc(window_start, name="window_start")
+    end = _as_aware_utc(window_end, name="window_end")
+    if start >= end:
+        raise ValueError(f"window_start must precede window_end, got {start!r} >= {end!r}")
+    cadence = _require_int_minutes(cadence_minutes, name="cadence_minutes", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    multiplier = _require_int_minutes(factor, name="factor", low=1, high=1000)
+    window_minutes = (end - start).total_seconds() / 60.0
+    limit_minutes = cadence * multiplier
+    if limit_minutes >= window_minutes:
+        raise ValueError(
+            f"schedule-gap bound {limit_minutes:.0f}m ({multiplier} x {cadence}m cadence) is not "
+            f"inside the {window_minutes:.0f}m window: the check could never trip"
+        )
+    bounds = f"window {start:%Y-%m-%dT%H:%M:%SZ} .. {end:%Y-%m-%dT%H:%M:%SZ}"
+    if not stamps:
+        expected = int(window_minutes // cadence)
+        return (
+            f"zero_runs: no scheduled Merge Shepherd run fired in {bounds} "
+            f"(expected ~{expected} ticks at a {cadence} min cadence); a disabled workflow or a "
+            f"schedule on a non-default branch is silent here (#5367)",
+        )
+    silence = largest_silence_minutes(stamps, window_end=end)
+    if silence <= limit_minutes:
+        return ()
+    missing = int(silence // cadence)
+    return (
+        f"schedule_gap: {silence:.0f} min with no scheduled Merge Shepherd run "
+        f"(limit {limit_minutes:.0f} min = {multiplier} x {cadence} min cadence, ~{missing} ticks missing) "
+        f"in {bounds}; the lane is not dispatching, which no run-level check can see (#5367)",
+    )
+
+
 def _default_gh() -> str:
     """Fleet gh wrapper first (``MERGE_SHEPHERD_GH`` overrides), else ``gh`` on PATH."""
     override = os.environ.get("MERGE_SHEPHERD_GH", "").strip()
@@ -300,10 +484,13 @@ def assess_window(
     limit: int = 100,
     now: datetime | None = None,
     runner: _Runner | None = None,
-) -> tuple[list[RunAssessment], int]:
+) -> tuple[list[RunAssessment], int, list[datetime]]:
     """Assess completed scheduled runs created in ``(now-hours, now]``.
 
-    Returns ``(assessments, skipped_in_progress)``. Pre: ``hours > 0``.
+    Returns ``(assessments, skipped_in_progress, tick_stamps)``. ``tick_stamps`` carries
+    the UTC start of *every* scheduled run in the window regardless of status, because a
+    run that fired and is still running proves the schedule is alive and must not read as
+    silence (#5367). Pre: ``hours > 0``.
     """
     if hours <= 0:
         raise ValueError("hours must be > 0")
@@ -312,12 +499,14 @@ def assess_window(
         moment = moment.replace(tzinfo=UTC)
     earliest = moment - timedelta(hours=hours)
     assessments: list[RunAssessment] = []
+    tick_stamps: list[datetime] = []
     skipped = 0
     for row in _list_scheduled_runs(repo=repo, workflow=workflow, limit=limit, runner=runner):
         created = str(row.get("createdAt") or "")
         stamp = _parse_ts(created)
         if stamp is None or not (earliest < stamp <= moment):
             continue
+        tick_stamps.append(stamp)
         if str(row.get("status") or "") != "completed":
             skipped += 1
             continue
@@ -332,33 +521,63 @@ def assess_window(
             )
         )
     assessments.sort(key=lambda item: item.created_at)
-    return assessments, skipped
+    return assessments, skipped, tick_stamps
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Exit 0 only when every completed scheduled run in the window is complete."""
+    """Exit 0 only when every completed scheduled run in the window is complete *and* the
+    schedule itself kept firing."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW)
     parser.add_argument("--hours", type=float, default=24)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--now", help="ISO timestamp anchoring the window (default: current UTC)")
+    parser.add_argument(
+        "--cadence-minutes",
+        type=int,
+        help="shepherd tick interval; defaults to the cron in .github/workflows/merge-shepherd.yml",
+    )
     args = parser.parse_args(argv)
     now = _parse_ts(args.now) if args.now else None
     if args.now and now is None:
         parser.error(f"--now is not an ISO timestamp: {args.now}")
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    window_start = moment - timedelta(hours=args.hours)
     try:
-        assessments, skipped = assess_window(
-            repo=args.repo, workflow=args.workflow, hours=args.hours, limit=args.limit, now=now
+        cadence = (
+            args.cadence_minutes
+            if args.cadence_minutes is not None
+            else shepherd_cadence_minutes(_REPO_ROOT / SHEPHERD_WORKFLOW_PATH)
+        )
+        assessments, skipped, tick_stamps = assess_window(
+            repo=args.repo, workflow=args.workflow, hours=args.hours, limit=args.limit, now=moment
+        )
+        verdict = evaluate_runs(assessments)
+        gap_failures = schedule_gap_failures(
+            tick_stamps, window_start=window_start, window_end=moment, cadence_minutes=cadence
         )
     except (OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "failures": [f"checker error: {exc}"]}, indent=2, sort_keys=True))
         return 1
-    verdict = evaluate_runs(assessments)
+    failures = (*verdict.failures, *gap_failures)
+    max_silence = (
+        largest_silence_minutes(tick_stamps, window_end=moment)
+        if tick_stamps
+        else (moment - window_start).total_seconds() / 60.0
+    )
     report = {
-        "ok": verdict.ok,
-        "failures": list(verdict.failures),
+        "ok": not failures,
+        "failures": list(failures),
         "skipped_in_progress": skipped,
+        "scheduled_ticks": len(tick_stamps),
+        "cadence_minutes": cadence,
+        "schedule_gap_limit_minutes": cadence * SCHEDULE_GAP_INTERVAL_FACTOR,
+        "max_silence_minutes": round(max_silence, 1),
+        "window_start_utc": f"{window_start:%Y-%m-%dT%H:%M:%SZ}",
+        "window_end_utc": f"{moment:%Y-%m-%dT%H:%M:%SZ}",
         "runs": [
             {
                 "run_id": item.run_id,
@@ -370,7 +589,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ],
     }
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if verdict.ok else 1
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":
