@@ -176,6 +176,52 @@ def test_release_fences_a_replacement_lease_with_the_stale_token(rm: FakeRM, sto
     assert row is not None and row.agent == "jules" and row.token == fresh.token
 
 
+@pytest.mark.parametrize("replacement", ["before", "during", "absent"])
+def test_stale_release_stops_before_next_mirror_write(
+    rm: FakeRM, store: RunStore, monkeypatch: pytest.MonkeyPatch, replacement: str
+) -> None:
+    """A retry with the same identity must not release a newer lease or its presence."""
+    cas = claim_state_mod.get_store()
+    first = cas.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION)
+    _seed_run(store, lease_id=SESSION, lease_token=first.token)
+
+    def retire_epoch() -> None:
+        assert cas.release(REPO, ISSUE, agent=AGENT, session=SESSION, token=first.token)
+        if replacement != "absent":
+            fresh = cas.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION)
+            assert fresh.acquired and fresh.token > first.token
+
+    if replacement == "during":
+        invoke = lease_mod.run_module
+
+        def replace_after_presence(name, *args, **kwargs):
+            result = invoke(name, *args, **kwargs)
+            if name == "agent_communicate":
+                retire_epoch()
+            return result
+
+        monkeypatch.setattr(lease_mod, "run_module", replace_after_presence)
+    else:
+        retire_epoch()
+
+    lease_mod.release(store, RUN_ID, repo=REPO, issue=ISSUE_STR, agent=AGENT, reason="done")
+
+    assert [name for name, _ in rm.calls()] == (["agent_communicate"] if replacement == "during" else [])
+    row = _row()
+    if replacement == "absent":
+        assert row is None
+    else:
+        assert row is not None and row.token > first.token
+    assert any("stale" in event["text"] for event in store.events_after(RUN_ID))
+
+
+def test_bound_release_refuses_an_unusable_issue_key(rm: FakeRM, store: RunStore) -> None:
+    """A missing issue number must not turn a tokened run into an unbound release."""
+    _seed_run(store, lease_id=SESSION, lease_token=1)
+    lease_mod.release(store, RUN_ID, repo=REPO, issue="", agent=AGENT, reason="orphaned")
+    assert not rm.calls()
+
+
 def test_release_releases_the_matching_epoch(rm: FakeRM, store: RunStore) -> None:
     _accept_flows(rm)
     rm.respond("release_agent_lease", release_result())
@@ -185,6 +231,7 @@ def test_release_releases_the_matching_epoch(rm: FakeRM, store: RunStore) -> Non
     lease_mod.release(store, RUN_ID, repo=REPO, issue=ISSUE_STR, agent=AGENT, reason="completed: PR #1")
 
     assert _row() is None
+    assert [name for name, _ in rm.calls()][-2:] == ["agent_communicate", "release_agent_lease"]
 
 
 def test_release_refuses_forged_token_before_any_subprocess(tmp_path: Path, store: RunStore, monkeypatch) -> None:
