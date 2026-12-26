@@ -1,4 +1,4 @@
-"""Deferred-validation catalog contract for Runner_Dashboard (#2511, #4312)."""
+"""Deferred-validation catalog contract for Runner_Dashboard (#2511, #3249, #4312, #5173)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,9 @@ import json
 from pathlib import Path
 from typing import Any
 
-_CATALOG = Path(__file__).resolve().parents[2] / "docs" / "planning" / "deferred-validation.json"
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_CATALOG = _REPO_ROOT / "docs" / "planning" / "deferred-validation.json"
+_PLANNING_README = _REPO_ROOT / "docs" / "planning" / "README.md"
 
 # Mirrors the closed sets in Repository_Management/shared_scripts/deferred_validation.py, which is
 # the fleet validator for this catalog. The enum is deliberately closed and has no "complete"
@@ -57,3 +59,46 @@ def test_deferred_validation_catalog_lists_resource_shaping_trial() -> None:
     assert row["validation_state"] == "blocked_external"
     assert "go/no-go" in row["acceptance_criteria"][0]
     assert "docs/runbooks/resource-shaping-trial.md" in row["evidence"]
+
+
+def test_deferred_validation_catalog_lists_private_mode_owner_signoff() -> None:
+    data = json.loads(_CATALOG.read_text(encoding="utf-8"))
+    ids = {row["id"] for row in data["records"]}
+    assert "DV-#3249" in ids
+    row = _record("DV-#3249")
+    assert row["origin_issue_url"] == "https://github.com/D-sorganization/Runner_Dashboard/issues/3249"
+    assert row["origin_state"] == "open"
+    assert row["disposition"] == "migrate"
+    assert row["retained_issue_url"] is None
+    assert row["validation_state"] in _VALIDATION_STATES
+    assert row["validation_state"] == "blocked_external"
+    assert row["blocked_on"] and set(row["blocked_on"]) <= _EXTERNAL_BLOCKERS
+    assert {"specialized_hardware", "human_trial"} <= set(row["blocked_on"])
+    assert row["discovery"] in _DISCOVERY_MODES
+    assert row["reviewed_by"] is None
+    assert row["reviewed_on"] is None
+    assert row["record_url"] is None
+    assert len(row["justification"].strip()) >= 40
+    assert row["resource_prerequisites"] and all(s.strip() for s in row["resource_prerequisites"])
+    assert row["reopen_criteria"] and all(s.strip() for s in row["reopen_criteria"])
+    criteria_joined = " ".join(row["acceptance_criteria"])
+    assert "Example Corp" in criteria_joined
+    assert "private CI pool" in criteria_joined
+    assert "signs off" in criteria_joined
+    expected_evidence = {
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/3249",
+        "backend/private_mode_dry_run.py",
+        "backend/ci/private_required_check.py",
+        "docs/adr/0009-private-mode-classification-levels.md",
+        "docs/architecture/private-mode-policy-schema.md",
+        "docs/architecture/private-mode-threat-model.md",
+    }
+    assert expected_evidence <= set(row["evidence"])
+    for ref in row["evidence"]:
+        if not ref.startswith("https://"):
+            assert (_REPO_ROOT / ref).is_file(), f"Missing repo evidence path: {ref}"
+
+
+def test_deferred_validation_readme_lists_private_mode_record() -> None:
+    readme = _PLANNING_README.read_text(encoding="utf-8")
+    assert "| DV-#3249 |" in readme
