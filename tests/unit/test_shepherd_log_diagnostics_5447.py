@@ -11,9 +11,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import pytest
 
@@ -31,6 +29,7 @@ def _assess(
     ticks: list[tuple[str, int, str]],
     *,
     timeout_ids: set[int] | None = None,
+    undecodable: dict[int, bytes] | None = None,
 ) -> checker.WindowAssessment:
     """Assess a window through the real reader with a fake ``gh`` runner.
 
@@ -38,6 +37,7 @@ def _assess(
     are 1-based in that order. The jobs endpoint always verifies zero jobs.
     """
     timeout_ids = timeout_ids or set()
+    undecodable = undecodable or {}
     start = datetime(2026, 12, 25, 16, tzinfo=UTC)
     rows = [
         {
@@ -57,6 +57,8 @@ def _assess(
             run_id = int(cmd[3])
             if run_id in timeout_ids:
                 raise subprocess.TimeoutExpired(cmd=cmd, timeout=120)
+            if run_id in undecodable:
+                undecodable[run_id].decode("utf-8")  # the real error subprocess.run(text=True) raises
             _, exit_code, stdout = ticks[run_id - 1]
             return subprocess.CompletedProcess(cmd, exit_code, stdout)
         assert cmd[1] == "api"
@@ -107,7 +109,6 @@ def test_timed_out_log_fetch_is_unavailable_for_that_run_only() -> None:
     assert any("run 1" in line and checker.LOG_UNAVAILABLE in line for line in verdict.failures)
 
 
-@pytest.mark.requires_posix
 @pytest.mark.parametrize(
     ("exit_code", "raw_log"),
     [
@@ -115,52 +116,29 @@ def test_timed_out_log_fetch_is_unavailable_for_that_run_only() -> None:
         pytest.param(1, _MARKER.encode() + "\u2713".encode()[:2], id="partial-stdout-cut-mid-character"),
     ],
 )
-def test_undecodable_log_is_unavailable_for_that_run_only(
-    exit_code: int,
-    raw_log: bytes,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """A real ``gh`` child, because ``subprocess.run`` itself raises ``UnicodeDecodeError``."""
-    rows = [
-        {
-            "databaseId": run_id,
-            "event": "schedule",
-            "createdAt": f"2026-12-18T00:{20 * (run_id - 1):02d}:00Z",
-            "status": "completed",
-            "conclusion": "success",
-        }
-        for run_id in (3, 2, 1)
-    ]
-    logs = {"1": (0, _COMPLETE.encode()), "2": (exit_code, raw_log), "3": (0, _COMPLETE.encode())}
-    fake_gh = tmp_path / "gh"
-    fake_gh.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        f"exit_code, stdout = (0, {json.dumps(rows).encode()!r})\n"
-        "if sys.argv[1:3] == ['run', 'view']:\n"
-        f"    exit_code, stdout = {logs!r}[sys.argv[3]]\n"
-        "sys.stdout.buffer.write(stdout)\n"
-        "sys.exit(exit_code)\n",
-        encoding="utf-8",
-    )
-    fake_gh.chmod(0o755)
-    monkeypatch.setenv("MERGE_SHEPHERD_GH", str(fake_gh))
+def test_undecodable_log_is_unavailable_for_that_run_only(exit_code: int, raw_log: bytes) -> None:
+    """Portable: the runner seam raises the real UnicodeDecodeError from decoding raw bytes.
 
-    assert checker.main(["--now", "2026-12-18T00:40:00Z", "--hours", "1.25", "--cadence-minutes", "20"]) == 1
-    out = capsys.readouterr().out
-    report = json.loads(out)
-    (failure,) = report["failures"]  # the undecodable log is the only defect reported
-    assert failure.startswith("run 2: ") and checker.LOG_UNAVAILABLE in failure
-    by_id = {item["run_id"]: item for item in report["runs"]}
-    assert {run_id: item["log_diagnostic"] for run_id, item in by_id.items()} == {
+    The previous POSIX-only shebang fake-gh test failed on Windows (WinError 193)
+    when run under plain pytest, hiding the guard it was meant to pin.
+    """
+    window = _assess(
+        [("success", 0, _COMPLETE), ("success", exit_code, _MARKER), ("success", 0, _COMPLETE)],
+        undecodable={2: raw_log},
+    )
+    by_id = {item.run_id: item for item in window.assessments}
+    assert {run_id: item.log_diagnostic for run_id, item in by_id.items()} == {
         1: "",
         2: checker.LOG_UNAVAILABLE,
         3: "",
     }
-    assert {run_id: item["upstream_complete"] for run_id, item in by_id.items()} == {1: True, 2: None, 3: True}
-    assert _MARKER not in out
+    assert by_id[2].scan_complete == {}
+    assert by_id[1].scan_complete[checker.UPSTREAMDRIFT] is True
+    assert by_id[3].scan_complete[checker.UPSTREAMDRIFT] is True
+    failures = checker.evaluate_runs(window.assessments).failures
+    assert [line.split(":")[0] for line in failures] == ["run 2"]
+    assert checker.LOG_UNAVAILABLE in failures[0]
+    assert not any(_MARKER in line for line in failures)
 
 
 def test_verified_zero_job_cancellation_survives_an_unavailable_log() -> None:
