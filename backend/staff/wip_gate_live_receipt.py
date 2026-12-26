@@ -41,6 +41,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from staff.gh_wip_gate_guard import generation_ref  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -105,11 +106,16 @@ class Receipt:
 
 def slot_ref(run_id: str, slot: int) -> str:
     """Ref for one harness slot, scoped under ``REF_PREFIX``; invalid inputs refuse."""
-    if not _RUN_ID_RE.match(run_id or ""):
+    if not _RUN_ID_RE.fullmatch(run_id or ""):
         raise LiveReceiptRefused(f"invalid run_id {run_id!r}")
     if not isinstance(slot, int) or isinstance(slot, bool) or slot < 0:
         raise LiveReceiptRefused(f"invalid slot {slot!r}")
     return f"{REF_PREFIX}{run_id}/slot-{slot}"
+
+
+def _validate_repo(repo: str) -> None:
+    if not _REPO_RE.fullmatch(repo or "") or any(part in {".", ".."} for part in repo.split("/")):
+        raise LiveReceiptRefused(f"invalid repo {repo!r}")
 
 
 def _api(
@@ -219,6 +225,13 @@ def _wait_for(path: Path, *, timeout: float = 120.0) -> bool:
 
 def _worker_create(args: argparse.Namespace) -> int:
     """Worker mode: wait at the barrier, create the ref once, report, then hold if winner."""
+    _validate_repo(args.repo)
+    if args.worker not in _WORKERS or args.ref != slot_ref(args.run_id, 0):
+        raise LiveReceiptRefused("worker must target this run's contention slot")
+    if not is_canonical_head_sha(args.sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS):
+        raise LiveReceiptRefused("worker requires a full commit SHA")
+    if not all((args.barrier, args.release, args.out)):
+        raise LiveReceiptRefused("worker requires barrier, release and outcome paths")
     if not _wait_for(Path(args.barrier)):
         return 3
     env = dict(os.environ)
@@ -246,7 +259,7 @@ def _worker_create(args: argparse.Namespace) -> int:
 
 
 def _process_contention(
-    *, repo: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
+    *, repo: str, run_id: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
 ) -> list[CreateOutcome]:  # noqa: ARG001
     """Race two real worker processes; kill the winner once its create has landed."""
     import tempfile
@@ -264,6 +277,8 @@ def _process_contention(
                 "-m",
                 "staff.wip_gate_live_receipt",
                 "--worker-create",
+                "--run-id",
+                run_id,
                 "--gh",
                 gh,
                 "--repo",
@@ -361,8 +376,7 @@ def run_receipt(
     """Run contention, kill/reacquire, interval-CAS, and scoped cleanup; fail closed."""
     if not enable_live:
         raise LiveReceiptRefused(f"live receipt disabled: set {LIVE_ENV}=1 to run it")
-    if not _REPO_RE.match(repo or ""):
-        raise LiveReceiptRefused(f"invalid repo {repo!r}")
+    _validate_repo(repo)
     ref0, ref1 = slot_ref(run_id, 0), slot_ref(run_id, 1)  # validates run_id
     at = now or datetime.now(UTC)
     if at.tzinfo is None:
@@ -373,7 +387,7 @@ def run_receipt(
             raise LiveReceiptRefused(f"run ref {ref} pre-exists; refusing to touch it")
     receipt = Receipt(repo=repo, run_id=run_id, started_at=at.isoformat())
     owned_refs: dict[str, str] = {}
-    race: Contention = contention or (lambda **kw: _process_contention(gh=gh, **kw))
+    race: Contention = contention or (lambda **kw: _process_contention(gh=gh, run_id=run_id, **kw))
     try:
         receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, owned_refs)
     except Exception as exc:  # fail closed: report, attempt scoped cleanup, never raise mid-run
@@ -485,13 +499,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--release", default="")
     parser.add_argument("--out", default="")
     args = parser.parse_args(argv)
-    if args.worker_create:
-        return _worker_create(args)
     if os.environ.get(LIVE_ENV, "").strip() != "1":
         logger.error("refusing: live receipt disabled (set %s=1)", LIVE_ENV)
         return 2
-    run_id = args.run_id or f"receipt-{datetime.now(UTC):%Y%m%d}-{uuid.uuid4().hex[:8]}"
     try:
+        if args.worker_create:
+            return _worker_create(args)
+        run_id = args.run_id or f"receipt-{datetime.now(UTC):%Y%m%d}-{uuid.uuid4().hex[:8]}"
         receipt = run_receipt(repo=args.repo, run_id=run_id, gh=args.gh, enable_live=True)
     except LiveReceiptRefused as exc:
         logger.error("refusing: %s", exc)

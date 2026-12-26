@@ -48,6 +48,9 @@ def _row(index: int, mutate: dict[str, object] | None) -> dict[str, object]:
                 row.pop(key, None)
             else:
                 row[key] = value
+        # Live runs carry no conclusion (#5401); only an explicit mutate sets one.
+        if "conclusion" not in mutate and row.get("status") != "completed":
+            row["conclusion"] = None
     return row
 
 
@@ -96,14 +99,15 @@ def test_clean_window_still_passes_the_metadata_check() -> None:
 def test_null_or_unknown_in_window_status_fails_closed(mutate: dict[str, object]) -> None:
     window = _assess(_rows(mutate=mutate))
     assert window.skipped_in_progress == 0, "an unreadable status must not be counted as in progress"
-    assert checker.evaluate_runs(window.assessments).ok is True, "the bad row vanished from the run verdict"
+    # Merged with #5401: a defect withholds all log fetches; main() fails on defects.
+    assert window.assessments == []
     assert any(f"run {_BAD_RUN}" in line and "status" in line and "#5400" in line for line in window.defects)
 
 
 @pytest.mark.parametrize("mutate", [{"createdAt": None}, {"createdAt": ...}, {"createdAt": ""}, {"createdAt": "soon"}])
 def test_unreadable_created_at_fails_closed(mutate: dict[str, object]) -> None:
     window = _assess(_rows(mutate=mutate))
-    assert checker.evaluate_runs(window.assessments).ok is True, "the bad row was silently dropped"
+    assert window.assessments == []
     assert any(f"run {_BAD_RUN}" in line and "createdAt" in line and "#5400" in line for line in window.defects)
 
 
@@ -116,7 +120,9 @@ def test_invalid_completed_run_id_fails_without_a_coerced_log_fetch(mutate: dict
     assert any(str(_BAD_RUN) not in line and "run id" in line and "#5400" in line for line in window.defects)
     assert 0 not in fetches, "a log must never be fetched under a coerced run id"
     assert _BAD_RUN not in fetches
-    assert len(fetches) == 23
+    # Merged with #5401: classification completes before any fetch, so an
+    # unreadable listing fetches no logs at all.
+    assert fetches == []
 
 
 def test_non_object_row_fails_and_counts_toward_truncation() -> None:

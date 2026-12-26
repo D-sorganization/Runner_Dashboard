@@ -494,11 +494,13 @@ def _list_scheduled_runs(
     if proc.returncode != 0:
         raise OSError(f"gh run list failed ({proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[:400]}")
     try:
-        data = json.loads(proc.stdout or "[]")
+        data = json.loads(proc.stdout or "")
     except ValueError as exc:
         raise OSError(f"gh run list returned invalid JSON: {exc}") from exc
     if not isinstance(data, list):
-        return []
+        raise OSError("gh run list did not return an array")
+    # Rows are validated in assess_window, which reports every unreadable row
+    # as a defect (#5400); the raw page length feeds the truncation check.
     return list(data)
 
 
@@ -539,28 +541,46 @@ def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
     return type(count) is int and count == 0 and data.get("jobs") == []
 
 
-def _parse_ts(value: str) -> datetime | None:
+def _parse_ts(value: object, *, assume_utc: bool = True) -> datetime | None:
+    """Allow naive --now values for compatibility. Run timestamps must identify an instant."""
+    if not isinstance(value, str):
+        return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC) if assume_utc else None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+# GitHub Actions nonterminal workflow run statuses. Unknown states cannot prove a run is still live.
+_LIVE_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+LIVE_STATUSES = _LIVE_STATUSES
+
+
+def _is_live(row: Mapping[str, Any], index: int) -> bool:
+    """Only skip a known nonterminal state with no terminal result."""
+    status = row.get("status")
+    if status == "completed":
+        return False
+    if not isinstance(status, str) or status not in _LIVE_STATUSES:
+        raise ValueError(f"gh run list row {index} has invalid status")
+    if row.get("conclusion") not in (None, ""):
+        raise ValueError(f"gh run list row {index} has a conclusion with live status")
+    return True
 
 
 def _validated_run_id(value: object) -> int | None:
     """A positive workflow-run id from listing metadata, ``None`` when unreadable.
 
-    Pre: ``value`` is any decoded JSON value (or absent). Post: an ``int > 0``
-    only for ints/digit strings; ``bool``, ``None`` and non-numeric values are
-    rejected so callers never fetch a log under a coerced id (#5400).
+    Pre: ``value`` is any decoded JSON value (or absent). Post: ``value`` itself
+    only when ``type(value) is int and value > 0``; ``bool``, floats, digit
+    strings, ``None`` and non-numeric values are rejected so callers never
+    fetch a log under a coerced id (#5400, #5401).
     """
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        return value if value > 0 else None
-    if isinstance(value, str) and value.strip().isdigit():
-        parsed = int(value.strip())
-        return parsed if parsed > 0 else None
+    if type(value) is int and value > 0:
+        return value
     return None
 
 
@@ -597,20 +617,26 @@ def assess_window(
     prior_stamps: list[datetime] = []
     defects: list[str] = []
     skipped = 0
-    counted = 0
-    for index, row in enumerate(rows):
+    # Phase 1 classifies every row and collects defects (#5400/#5401); phase 2
+    # fetches logs only for a clean listing, so no log is ever fetched under a
+    # coerced id and an unreadable row cannot hide behind fetched neighbours.
+    pending: list[tuple[int, Mapping[str, Any]]] = []
+    for index, row in enumerate(rows, start=1):
         if not isinstance(row, Mapping):
-            counted += 1
             defects.append(
                 f"scheduled run listing row {index} is {type(row).__name__}, not an object: "
                 "unreadable scheduled history (#5400)"
             )
             continue
-        if row.get("event", "schedule") != "schedule":
+        event = row.get("event")
+        if not isinstance(event, str) or not event.strip():
+            defects.append(
+                f"scheduled run listing row {index} has invalid event {event!r}: unreadable scheduled history (#5400)"
+            )
             continue
-        counted += 1
-        created = str(row.get("createdAt") or "")
-        stamp = _parse_ts(created)
+        if event != "schedule":
+            continue
+        stamp = _parse_ts(row.get("createdAt"), assume_utc=False)
         if stamp is None:
             defects.append(
                 f"scheduled run {row.get('databaseId')!r}: invalid createdAt {row.get('createdAt')!r}; "
@@ -623,29 +649,34 @@ def assess_window(
         if stamp > moment:
             continue
         tick_stamps.append(stamp)
-        status = row.get("status")
-        if not isinstance(status, str) or not status:
-            defects.append(
-                f"scheduled run {row.get('databaseId')!r}: unreadable status {status!r}; "
-                "in-window coverage cannot be certified (#5400)"
-            )
+        try:
+            live = _is_live(row, index)
+        except ValueError as exc:
+            defects.append(f"scheduled run {row.get('databaseId')!r}: {exc} (#5400)")
             continue
-        if status != "completed":
-            if status not in LIVE_STATUSES:
-                defects.append(
-                    f"scheduled run {row.get('databaseId')!r}: unknown in-window status {status!r}; "
-                    "not counted as in progress (#5400)"
-                )
-                continue
+        if live:
             skipped += 1
             continue
         run_id = _validated_run_id(row.get("databaseId"))
         if run_id is None:
             defects.append(
-                f"scheduled run with invalid run id {row.get('databaseId')!r} (completed at {created}): "
-                f"no log fetched under a coerced id (#5400)"
+                f"scheduled run with invalid run id (databaseId={row.get('databaseId')!r}): "
+                "no log fetched under a coerced id (#5400)"
             )
             continue
+        pending.append((run_id, row))
+    if defects:
+        assessments = []
+        leading_anchor = max(prior_stamps) if prior_stamps else None
+        return WindowAssessment(
+            assessments=assessments,
+            skipped_in_progress=skipped,
+            tick_stamps=tick_stamps,
+            leading_anchor=leading_anchor,
+            truncated=leading_anchor is None and len(rows) >= limit,
+            defects=tuple(defects),
+        )
+    for run_id, row in pending:
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
         ledger = parse_scan_ledger(log_text)
         refusal = parse_refusal(log_text)
@@ -658,7 +689,7 @@ def assess_window(
         assessments.append(
             RunAssessment(
                 run_id=run_id,
-                created_at=created,
+                created_at=row["createdAt"],
                 scan_complete=ledger,
                 refusal=refusal,
                 cancelled_before_start=cancelled_before_start,
@@ -666,7 +697,7 @@ def assess_window(
         )
     assessments.sort(key=lambda item: item.created_at)
     leading_anchor = max(prior_stamps) if prior_stamps else None
-    truncated = leading_anchor is None and counted >= limit
+    truncated = leading_anchor is None and len(rows) >= limit
     return WindowAssessment(
         assessments=assessments,
         skipped_in_progress=skipped,
