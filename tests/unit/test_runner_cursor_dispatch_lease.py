@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -9,6 +11,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from coordination import claim_state as claim_state_mod
+from path_lease_store import PathLeaseStore
 from staff.github_run_env import StaffGithubToken
 from staff.plan import RunPlan
 from staff.runner import RunRecord, StaffRunner
@@ -307,3 +310,62 @@ def test_popen_exception_releases_cursor_claim_state_epoch(tmp_path: Path, monke
         "Runner_Dashboard", 101, agent="codex", session="retry-lane", kind="issue"
     )
     assert res.acquired is True
+
+
+@pytest.mark.parametrize(
+    ("store_cls", "method"),
+    [
+        (claim_state_mod.ClaimStateStore, "read"),
+        (claim_state_mod.ClaimStateStore, "release"),
+        (PathLeaseStore, "check"),
+        (PathLeaseStore, "release"),
+    ],
+)
+def test_lease_store_failure_never_skips_the_rest_of_run_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, store_cls: type, method: str
+) -> None:
+    """A locked lease database must not skip token revocation or worktree cleanup, or hide the run's own error."""
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    runner, _, rec = _runner(tmp_path)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+
+    with (
+        patch(
+            "staff.cloud_dispatch.resolve_execute_launch",
+            return_value=(["cursor-agent"], "cursor-agent (cloud)", None),
+        ),
+        patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
+        patch("subprocess.Popen", side_effect=RuntimeError("boom")),
+        patch("staff.runner.revoke_run_token") as revoke,
+        patch("staff.runner.workspace.finalize_run_worktree") as finalize_worktree,
+        patch.object(store_cls, method, side_effect=sqlite3.OperationalError("database is locked")),
+    ):
+        with pytest.raises(RuntimeError, match="boom"):
+            runner._execute(rec, _cursor_plan(), workdir, lease_note="")
+
+    revoke.assert_called_once_with(rec.id)
+    finalize_worktree.assert_called_once()
+
+
+def test_epoch_reminted_after_ritual_expiry_is_released_by_the_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the ritual's epoch expired before launch, the hook mints a new one and must free it."""
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    _, store, rec = _runner(tmp_path)
+    session = expected_staff_session(rec.id)
+    claims = claim_state_mod.get_store()
+    ritual = claims.try_acquire("Runner_Dashboard", 101, agent="cursor-agent", session=session, kind="issue")
+    store.update_run(rec.id, lease_id=session, lease_token=ritual.token)
+    claims._execute("UPDATE issue_claims SET expires_at = 1")
+
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is True
+    cursor_finalize_on_publish(store, rec.id)
+
+    # The ritual's own release still carries the expired epoch's token, so it cannot free this one.
+    assert claims.read("Runner_Dashboard", 101, kind="issue") is None

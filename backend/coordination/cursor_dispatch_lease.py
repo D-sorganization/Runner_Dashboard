@@ -10,6 +10,7 @@ when held by an external path-lease caller, and can never grant a lease alone.
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
@@ -22,6 +23,8 @@ from coordination.models import bare_repo
 from path_lease_store import LeaseConflictError, PathLeaseRecord, PathLeaseStore, default_path_lease_db_path
 
 CURSOR_LEASE_AGENT = "cursor-agent"
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -147,7 +150,8 @@ def pre_launch_lease_recheck(
 
     with _registry_lock:
         existing = _claim_bindings.get(record.lease_id)
-        keep_owned = owned_by_hook or (cas.renewed and existing is not None and existing.owned_by_hook)
+        # An epoch minted here (not renewed) is ours to free, even when the ritual's own has expired.
+        keep_owned = owned_by_hook or not cas.renewed or (existing is not None and existing.owned_by_hook)
         _claim_bindings[record.lease_id] = _ClaimBinding(
             bare_repo=bare,
             kind=kind,
@@ -196,15 +200,21 @@ def release_lease_quietly(lease: PathLeaseRecord) -> None:
     with _registry_lock:
         binding = _claim_bindings.pop(lease.lease_id, None)
 
-    store = PathLeaseStore(default_path_lease_db_path())
+    # Each store is freed on its own: a failure in one is logged and its row expires by TTL.
     try:
-        store.release(lease.lease_id, lease.owner)
+        store = PathLeaseStore(default_path_lease_db_path())
+        try:
+            store.release(lease.lease_id, lease.owner)
+        finally:
+            store.close()
     except LeaseConflictError:
         pass
-    finally:
-        store.close()
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
 
-    if binding is not None and binding.owned_by_hook:
+    if binding is None or not binding.owned_by_hook:
+        return
+    try:
         claim_state_mod.get_store().release(
             binding.bare_repo,
             binding.number,
@@ -213,6 +223,8 @@ def release_lease_quietly(lease: PathLeaseRecord) -> None:
             kind=binding.kind,
             token=binding.token,
         )
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: claim_state release failed", lease.lease_id)
 
 
 def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_timeout: float) -> bool:
@@ -274,7 +286,11 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
 
 
 def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
-    """Runner hook: re-check + release a registered Cursor lease when a cloud run publishes."""
+    """Runner hook: re-check + release a registered Cursor lease; never raises.
+
+    The runner calls this first in its ``finally`` block, so an error here must not skip
+    the run-token revocation and worktree cleanup that follow.
+    """
     with _registry_lock:
         entry = _active_leases.pop(rec_id, None)
         binding = _claim_bindings.get(entry[0].lease_id) if entry is not None else None
@@ -282,8 +298,11 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
         return
     lease, issue_number, pr_number = entry
     claim_session = binding.session if binding is not None else rec_id
-    if not pre_publish_lease_recheck(lease.repo, issue_number, pr_number, rec_id, claim_session=claim_session):
-        run_store.append_event(
-            rec_id, "lease", "pre-publish path-lease re-check: scope taken over by another run since launch"
-        )
+    try:
+        if not pre_publish_lease_recheck(lease.repo, issue_number, pr_number, rec_id, claim_session=claim_session):
+            run_store.append_event(
+                rec_id, "lease", "pre-publish path-lease re-check: scope taken over by another run since launch"
+            )
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: pre-publish re-check failed", lease.lease_id)
     release_lease_quietly(lease)
