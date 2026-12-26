@@ -150,6 +150,24 @@ def submit_shadow_sample(**sample: Any) -> None:
         log.warning("ci-fix shadow sample not submitted: %s", type(exc).__name__)
 
 
+def _sample_groups() -> list[tuple[str, str, int, str, str]]:
+    """Read counts and recording bounds in one SQLite snapshot. Only writers initialize storage."""
+    path = shadow_db_path()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise sqlite3.OperationalError("cannot inspect shadow sample store") from exc
+
+    uri = path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=_DB_TIMEOUT_SECONDS)) as db:
+        return db.execute(
+            "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
+            "FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall()
+
+
 def shadow_summary() -> dict[str, Any]:
     """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
 
@@ -160,12 +178,10 @@ def shadow_summary() -> dict[str, Any]:
     """
     by_bucket = dict.fromkeys(BUCKETS, 0)
     cross_tab: dict[str, dict[str, int]] = {}
-    with closing(_connect()) as db:
-        pairs = db.execute(
-            "SELECT bucket, live_failure_type, COUNT(*) FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
-        ).fetchall()
-        first, last = db.execute("SELECT MIN(recorded_at), MAX(recorded_at) FROM ci_fix_shadow_buckets").fetchone()
-    for bucket, live_type, count in pairs:
+    groups = _sample_groups()
+    first = min((start for _, _, _, start, _ in groups), default=None)
+    last = max((end for _, _, _, _, end in groups), default=None)
+    for bucket, live_type, count, _, _ in groups:
         by_bucket[bucket] = by_bucket.get(bucket, 0) + count
         cross_tab.setdefault(bucket, {})[live_type] = count
     samples = sum(by_bucket.values())
