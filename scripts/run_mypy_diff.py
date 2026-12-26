@@ -56,7 +56,7 @@ def _run_git(args: Sequence[str], cwd: Path | None = None) -> list[str]:
     """Execute a git command and return stripped non-empty lines."""
     try:
         result = subprocess.run(
-            ["git", *args],
+            ["git", "-c", "core.quotepath=false", *args],
             cwd=cwd or Path.cwd(),
             capture_output=True,
             text=True,

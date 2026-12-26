@@ -219,6 +219,48 @@ def test_ci_standard_wires_the_era001_gate_on_pr_and_merge_group() -> None:
     assert "RD_ERA001_MODE" in json.dumps(step["env"])
 
 
+def test_ruff_exit1_with_empty_output_is_a_gate_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    target = tmp_path / "backend" / "a.py"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(VIOLATION_SRC, encoding="utf-8")
+
+    def fake_run(*args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(args[0], 1, stdout="", stderr="No module named ruff")
+
+    monkeypatch.setattr(run_era001_diff.subprocess, "run", fake_run)
+    code, findings = run_era001_diff.run_ruff_era001(["backend/a.py"], tmp_path)
+    assert code >= 2
+    assert findings == []
+
+
+def test_parse_added_lines_unquotes_git_quoted_path() -> None:
+    diff = '+++ "b/backend/\\303\\251.py"\n@@ -0,0 +1,2 @@\n+# x = compute(1 + 2)\n+return 3\n'
+    assert run_era001_diff.parse_added_lines(diff) == {"backend/é.py": {1, 2}}
+
+
+def test_non_ascii_filename_violation_is_detected(tmp_path: Path) -> None:
+    _require_ruff()
+    repo = _make_repo(tmp_path)
+    _add_change(repo, "backend/é.py", VIOLATION_SRC)
+    assert run_era001_diff.run_era001_diff(base_ref="main", mode="blocking", root=repo) == 1
+
+
+def test_dirty_tracked_file_does_not_shadow_committed_violation(tmp_path: Path) -> None:
+    _require_ruff()
+    repo = _make_repo(tmp_path, {"README.md": "base\n"})
+    _add_change(repo, "backend/leak.py", VIOLATION_SRC)
+    (repo / "README.md").write_text("dirty\n", encoding="utf-8")
+    assert run_era001_diff.run_era001_diff(base_ref="main", mode="blocking", root=repo) == 1
+
+
+def test_unresolvable_explicit_base_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(run_era001_diff, "resolve_changed_files", lambda **kwargs: ["backend/a.py"])
+    (tmp_path / "backend").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "backend" / "a.py").write_text(VIOLATION_SRC, encoding="utf-8")
+    assert run_era001_diff.run_era001_diff(base_ref="no-such-ref", mode="blocking", root=tmp_path) == 1
+    assert run_era001_diff.run_era001_diff(base_ref="no-such-ref", mode="report", root=tmp_path) == 0
+
+
 def test_lint_job_checkout_carries_full_history_for_merge_base() -> None:
     checkout = next(s for s in _ci_lint_steps() if "checkout" in str(s.get("uses", "")))
     assert checkout["with"]["fetch-depth"] == 0

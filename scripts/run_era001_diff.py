@@ -43,6 +43,10 @@ _GIT_DIFF_ARGS = ("--unified=0", "--no-color")
 _RUFF_ERA001_ARGS = ("check", "--isolated", "--no-cache", "--select", "ERA001", "--output-format", "json")
 
 
+class Era001GateError(RuntimeError):
+    """The gate could not resolve its diff scope; callers fail closed."""
+
+
 class Violation(NamedTuple):
     file: str
     row: int
@@ -63,14 +67,58 @@ def resolve_mode(raw: str | None) -> str:
     return normalised
 
 
-def _run_git_text(args: Sequence[str], cwd: Path) -> str:
+def _run_git_checked(args: Sequence[str], cwd: Path) -> tuple[int, str]:
     try:
         result = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False
+            ["git", "-c", "core.quotepath=false", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
         )
-    except (subprocess.SubprocessError, OSError):
-        return ""
-    return result.stdout if result.returncode == 0 else ""
+    except (subprocess.SubprocessError, OSError) as exc:
+        logger.error(f"git {' '.join(args)} failed to run: {exc}")
+        return 2, ""
+    if result.returncode != 0:
+        logger.error(f"git {' '.join(args)} exited {result.returncode}: {result.stderr.strip()[:500]}")
+    return result.returncode, result.stdout
+
+
+def _run_git_text(args: Sequence[str], cwd: Path) -> str:
+    code, stdout = _run_git_checked(args, cwd)
+    return stdout if code == 0 else ""
+
+
+def _unquote_git_path(target: str) -> str:
+    """Decode a C-quoted git path (``\"b/backend/\\303\\251.py\"``) to its raw
+    form; an unquoted path passes through unchanged."""
+    if len(target) < 2 or not (target.startswith('"') and target.endswith('"')):
+        return target
+    body = target[1:-1]
+    raw = bytearray()
+    idx = 0
+    while idx < len(body):
+        ch = body[idx]
+        if ch == "\\" and idx + 1 < len(body):
+            nxt = body[idx + 1]
+            escapes = {"n": 10, "t": 9, '"': 34, "\\": 92}
+            if nxt in escapes:
+                raw.append(escapes[nxt])
+                idx += 2
+                continue
+            oct_digits = body[idx + 1 : idx + 4]
+            if len(oct_digits) == 3 and all(c in "01234567" for c in oct_digits):
+                raw.append(int(oct_digits, 8))
+                idx += 4
+                continue
+            raw.extend(nxt.encode("utf-8"))
+            idx += 2
+            continue
+        raw.extend(ch.encode("utf-8"))
+        idx += 1
+    return raw.decode("utf-8", errors="replace")
 
 
 def parse_added_lines(diff_text: str) -> dict[str, set[int]]:
@@ -83,7 +131,7 @@ def parse_added_lines(diff_text: str) -> dict[str, set[int]]:
     current: str | None = None
     for line in diff_text.splitlines():
         if line.startswith("+++ "):
-            target = line[4:].strip()
+            target = _unquote_git_path(line[4:].strip())
             if target.startswith("b/") and target != "b/dev/null":
                 current = target[2:].replace("\\", "/").lstrip("./")
                 added.setdefault(current, set())
@@ -102,29 +150,77 @@ def parse_added_lines(diff_text: str) -> dict[str, set[int]]:
     return {path: rows for path, rows in added.items() if rows}
 
 
-def _diff_specs(base_ref: str | None, cwd: Path) -> Iterable[Sequence[str]]:
-    """Yield git-diff argument sets in resolve_changed_files' priority order."""
+def _committed_range(base_ref: str | None, cwd: Path) -> str | None:
+    """Committed ``from..to`` range for an explicit scope, else None.
+
+    An explicit base (or hook env range) wins over staged/working-tree
+    diffs: a dirty tracked file must never shadow committed violations.
+    An unresolvable explicit base raises ``Era001GateError`` (fail closed)
+    instead of silently falling back to ``HEAD~1``.
+    """
     env_from = os.environ.get("FLEET_HOOK_FROM_REF")
     env_to = os.environ.get("FLEET_HOOK_TO_REF")
     if env_from and env_to:
-        yield ["diff", *_GIT_DIFF_ARGS, f"{env_from}..{env_to}"]
+        return f"{env_from}..{env_to}"
+    if base_ref:
+        base = resolve_merge_base(base_ref, "HEAD", cwd=cwd)
+        if not base:
+            raise Era001GateError(f"cannot resolve merge-base for base ref {base_ref!r}")
+        head_code, head_out = _run_git_checked(["rev-parse", "HEAD"], cwd)
+        if head_code == 0 and head_out.strip() == base:
+            # HEAD sits on the base tip (local run): the change set is the
+            # tip commit itself, so diff its parent instead of an empty range.
+            parent_code, _ = _run_git_checked(["rev-parse", "HEAD~1"], cwd)
+            if parent_code != 0:
+                raise Era001GateError(f"cannot resolve parent of HEAD for base ref {base_ref!r}")
+            return "HEAD~1..HEAD"
+        return f"{base}..HEAD"
+    return None
+
+
+def _diff_specs(base_ref: str | None, cwd: Path) -> Iterable[Sequence[str]]:
+    """Yield git-diff argument sets: committed range first when explicit."""
+    committed = _committed_range(base_ref, cwd)
+    if committed:
+        yield ["diff", *_GIT_DIFF_ARGS, committed]
+        return
     yield ["diff", "--cached", *_GIT_DIFF_ARGS]
     yield ["diff", "HEAD", *_GIT_DIFF_ARGS]
-    candidates: list[str] = [base_ref] if base_ref else list(BASE_CANDIDATES)
+    candidates = list(BASE_CANDIDATES)
     for candidate in candidates:
         base = resolve_merge_base(candidate, "HEAD", cwd=cwd)
         if base:
             yield ["diff", *_GIT_DIFF_ARGS, f"{base}..HEAD"]
     for candidate in candidates:
         yield ["diff", *_GIT_DIFF_ARGS, f"{candidate}...HEAD"]
-    yield ["diff", *_GIT_DIFF_ARGS, "HEAD~1..HEAD"]
+
+
+def resolve_committed_changed_files(base_ref: str | None, cwd: Path) -> list[str]:
+    """Changed files in the committed range for an explicit scope."""
+    committed = _committed_range(base_ref, cwd)
+    if not committed:
+        raise Era001GateError("no committed range resolved")
+    code, stdout = _run_git_checked(["diff", "--name-only", "--diff-filter=ACMR", committed], cwd)
+    if code != 0:
+        raise Era001GateError(f"git diff --name-only {committed} failed")
+    return sorted({_unquote_git_path(line.strip()) for line in stdout.splitlines() if line.strip()})
 
 
 def resolve_added_lines(base_ref: str | None = None, cwd: Path | None = None) -> dict[str, set[int]]:
-    """Added line numbers per file for the change set; first non-empty diff wins."""
+    """Added line numbers per file; first non-empty diff wins.
+
+    Raises ``Era001GateError`` when an explicit base cannot be resolved or
+    its diff fails, so callers fail closed rather than reporting clean.
+    """
     root = cwd or Path.cwd()
+    explicit = _committed_range(base_ref, root) is not None
     for spec in _diff_specs(base_ref, root):
-        parsed = parse_added_lines(_run_git_text(spec, root))
+        code, stdout = _run_git_checked(spec, root)
+        if code != 0:
+            if explicit:
+                raise Era001GateError(f"git {' '.join(spec)} failed")
+            continue
+        parsed = parse_added_lines(stdout)
         if parsed:
             return parsed
     return {}
@@ -154,7 +250,13 @@ def run_ruff_era001(files: Sequence[str], root: Path) -> tuple[int, list[dict[st
     if not isinstance(parsed, list):
         logger.error("Unexpected ruff output: expected a JSON list of findings")
         return 2, []
-    return result.returncode, [f for f in parsed if isinstance(f, dict)]
+    findings = [f for f in parsed if isinstance(f, dict)]
+    if result.returncode == 1 and not findings:
+        # Exit 1 means findings exist; empty output here is ruff failing to
+        # run at all (e.g. not importable), never a clean gate.
+        logger.error("ruff exited 1 with no findings; treating as a gate error")
+        return 2, []
+    return result.returncode, findings
 
 
 def collect_violations(
@@ -202,7 +304,17 @@ def run_era001_diff(
     """Execute the diff-scoped ERA001 gate; see the module docstring for exit codes."""
     base_dir = root or Path.cwd()
     active_mode = resolve_mode(mode)
-    candidate_files = list(files) if files else resolve_changed_files(base_ref=base_ref, cwd=base_dir)
+    try:
+        if files:
+            candidate_files = list(files)
+        elif base_ref or (os.environ.get("FLEET_HOOK_FROM_REF") and os.environ.get("FLEET_HOOK_TO_REF")):
+            candidate_files = resolve_committed_changed_files(base_ref, base_dir)
+        else:
+            candidate_files = resolve_changed_files(base_ref=base_ref, cwd=base_dir)
+    except Era001GateError as exc:
+        logger.error(str(exc))
+        print("::error::ERA001 diff gate could not resolve its diff scope.")
+        return 0 if active_mode == "report" else 1
     checked = filter_python_files(
         candidate_files, root=base_dir, target_prefixes=ERA001_TARGET_PREFIXES, include_tests=False
     )
@@ -210,7 +322,12 @@ def run_era001_diff(
         logger.info("No changed Python files to check for commented-out code.")
         return 0
 
-    added = None if files else resolve_added_lines(base_ref=base_ref, cwd=base_dir)
+    try:
+        added = None if files else resolve_added_lines(base_ref=base_ref, cwd=base_dir)
+    except Era001GateError as exc:
+        logger.error(str(exc))
+        print("::error::ERA001 diff gate could not resolve its diff scope.")
+        return 0 if active_mode == "report" else 1
     logger.info(f"Checking {len(checked)} changed Python file(s) for added commented-out code (mode: {active_mode}).")
     ruff_code, findings = run_ruff_era001(checked, base_dir)
     if ruff_code >= 2:
