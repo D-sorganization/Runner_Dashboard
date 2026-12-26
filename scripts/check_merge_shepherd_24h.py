@@ -10,6 +10,12 @@ runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
 
+Unreadable scheduled-run metadata fails the coverage check closed (#5400): a
+non-object listing row, an invalid timestamp, a null or unknown in-window
+status, or an invalid completed-run id produces a diagnostic failure instead of
+being dropped or counted as in progress, and no log is fetched under a coerced
+run id.
+
 Run-level judging is blind to a silent schedule (#5367): this checker projects
 the shepherd's cron cadence onto the window and fails with ``schedule_gap`` when
 silence (anchored leading edge, between ticks, or trailing to ``window_end``)
@@ -61,6 +67,11 @@ _RUN_AGE_GUARD = re.compile(r'"guard"\s*:\s*"run_age_clock"[^}]{0,400}?"status"\
 #: must not be judged as partial coverage: it is its own state (exit 4/5/6 in the pass).
 REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 
+#: Run statuses that are legitimately live while the window is open and may be
+#: skipped. Anything else (``null``, ``""``, unknown values) is unreadable
+#: history, not progress, and must fail the check (#5400).
+LIVE_STATUSES = frozenset({"queued", "in_progress", "requested", "waiting", "pending"})
+
 #: Consecutive no-work scheduled runs (one per ``*/20`` tick, so ~1h of starvation) at
 #: which the per-run refusals escalate into one explicit streak alarm (#5367). The
 #: observed outage ran 13 such ticks while each refusal was reported in isolation.
@@ -110,13 +121,18 @@ class Verdict:
 
 @dataclass(frozen=True)
 class WindowAssessment:
-    """Scheduled runs in ``(window_start, window_end]`` plus leading-edge state."""
+    """Scheduled runs in ``(window_start, window_end]`` plus leading-edge state.
+
+    ``defects`` holds one diagnostic per unreadable listing row (#5400); a
+    non-empty ``defects`` fails the coverage check regardless of the run verdict.
+    """
 
     assessments: list[RunAssessment]
     skipped_in_progress: int
     tick_stamps: list[datetime]
     leading_anchor: datetime | None = None
     truncated: bool = False
+    defects: tuple[str, ...] = ()
 
 
 def _ledger_from_payload(payload: Any) -> dict[str, bool]:
@@ -451,8 +467,13 @@ def _run_gh(args: Sequence[str], *, runner: _Runner | None = None) -> subprocess
 
 def _list_scheduled_runs(
     *, repo: str = DEFAULT_REPO, workflow: str = DEFAULT_WORKFLOW, limit: int = 100, runner: _Runner | None = None
-) -> list[dict[str, Any]]:
-    """List scheduled runs via ``gh run list``. Raises OSError on gh failure."""
+) -> list[Any]:
+    """List scheduled runs via ``gh run list``. Raises OSError on gh failure.
+
+    Returns the decoded listing unchanged; :func:`assess_window` filters the
+    schedule event and reports unreadable rows so the truncation count cannot
+    hide behind a silent filter (#5400).
+    """
     proc = _run_gh(
         [
             "run",
@@ -478,7 +499,7 @@ def _list_scheduled_runs(
         raise OSError(f"gh run list returned invalid JSON: {exc}") from exc
     if not isinstance(data, list):
         return []
-    return [row for row in data if isinstance(row, dict) and row.get("event", "schedule") == "schedule"]
+    return list(data)
 
 
 def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
@@ -526,6 +547,23 @@ def _parse_ts(value: str) -> datetime | None:
     return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
 
 
+def _validated_run_id(value: object) -> int | None:
+    """A positive workflow-run id from listing metadata, ``None`` when unreadable.
+
+    Pre: ``value`` is any decoded JSON value (or absent). Post: an ``int > 0``
+    only for ints/digit strings; ``bool``, ``None`` and non-numeric values are
+    rejected so callers never fetch a log under a coerced id (#5400).
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str) and value.strip().isdigit():
+        parsed = int(value.strip())
+        return parsed if parsed > 0 else None
+    return None
+
+
 def assess_window(
     *,
     repo: str = DEFAULT_REPO,
@@ -539,7 +577,11 @@ def assess_window(
 
     Captures ``tick_stamps`` for every scheduled run in the window (including in-progress),
     ``leading_anchor`` as the newest scheduled row at or before ``window_start``, and
-    ``truncated=True`` only when ``len(rows) >= limit`` without reaching ``window_start``.
+    ``truncated=True`` only when the listing reached ``limit`` without a row at or before
+    ``window_start``. Rows whose metadata cannot be read (non-object listings, invalid
+    timestamps, null or unknown in-window status, invalid completed-run ids) are reported
+    in ``defects`` and count toward truncation; they are never dropped or counted as
+    in progress (#5400).
     """
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
         raise ValueError(f"hours must be a finite number > 0, got {hours!r}")
@@ -553,11 +595,27 @@ def assess_window(
     assessments: list[RunAssessment] = []
     tick_stamps: list[datetime] = []
     prior_stamps: list[datetime] = []
+    defects: list[str] = []
     skipped = 0
-    for row in rows:
+    counted = 0
+    for index, row in enumerate(rows):
+        if not isinstance(row, Mapping):
+            counted += 1
+            defects.append(
+                f"scheduled run listing row {index} is {type(row).__name__}, not an object: "
+                "unreadable scheduled history (#5400)"
+            )
+            continue
+        if row.get("event", "schedule") != "schedule":
+            continue
+        counted += 1
         created = str(row.get("createdAt") or "")
         stamp = _parse_ts(created)
         if stamp is None:
+            defects.append(
+                f"scheduled run {row.get('databaseId')!r}: invalid createdAt {row.get('createdAt')!r}; "
+                "the tick cannot be placed in the window (#5400)"
+            )
             continue
         if stamp <= earliest:
             prior_stamps.append(stamp)
@@ -565,10 +623,29 @@ def assess_window(
         if stamp > moment:
             continue
         tick_stamps.append(stamp)
-        if str(row.get("status") or "") != "completed":
+        status = row.get("status")
+        if not isinstance(status, str) or not status:
+            defects.append(
+                f"scheduled run {row.get('databaseId')!r}: unreadable status {status!r}; "
+                "in-window coverage cannot be certified (#5400)"
+            )
+            continue
+        if status != "completed":
+            if status not in LIVE_STATUSES:
+                defects.append(
+                    f"scheduled run {row.get('databaseId')!r}: unknown in-window status {status!r}; "
+                    "not counted as in progress (#5400)"
+                )
+                continue
             skipped += 1
             continue
-        run_id = int(row.get("databaseId") or 0)
+        run_id = _validated_run_id(row.get("databaseId"))
+        if run_id is None:
+            defects.append(
+                f"scheduled run with invalid run id {row.get('databaseId')!r} (completed at {created}): "
+                f"no log fetched under a coerced id (#5400)"
+            )
+            continue
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
         ledger = parse_scan_ledger(log_text)
         refusal = parse_refusal(log_text)
@@ -589,13 +666,14 @@ def assess_window(
         )
     assessments.sort(key=lambda item: item.created_at)
     leading_anchor = max(prior_stamps) if prior_stamps else None
-    truncated = leading_anchor is None and len(rows) >= limit
+    truncated = leading_anchor is None and counted >= limit
     return WindowAssessment(
         assessments=assessments,
         skipped_in_progress=skipped,
         tick_stamps=tick_stamps,
         leading_anchor=leading_anchor,
         truncated=truncated,
+        defects=tuple(defects),
     )
 
 
@@ -640,7 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "failures": [f"checker error: {exc}"]}, indent=2, sort_keys=True))
         return 1
-    failures = (*verdict.failures, *gap_failures)
+    failures = (*window.defects, *verdict.failures, *gap_failures)
     effective_anchor = None if window.truncated else (window.leading_anchor or window_start)
     max_silence = (
         largest_silence_minutes(window.tick_stamps, window_end=moment, leading_anchor=effective_anchor)
