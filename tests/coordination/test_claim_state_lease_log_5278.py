@@ -16,6 +16,7 @@ import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from coordination import claim_state
@@ -402,7 +403,7 @@ def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
+def test_lineage_audit_reads_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A mint landing between the log scan and the live-row read is not a false violation.
 
     The rival mint runs when the live row is read (the old code read the log
@@ -412,30 +413,21 @@ def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
     store = _store(tmp_path)
     agent, session = CALLER
     store.try_acquire(REPO, ISSUE, agent=agent, session=session)
-    original_read = store.read
+    original_scan = store._claim_log_scan
     fired = False
 
-    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> claim_state.ClaimRow | None:
+    def rival_mint_between_reads(key: tuple[str, str, int], *, page: int) -> tuple[list[dict[str, Any]], bool]:
         nonlocal fired
-        if not fired:
-            fired = True
-            rival = claim_state.ClaimStateStore(store._path)
-            try:
-                rival._execute(
-                    "UPDATE issue_claims SET expires_at = 1 WHERE repo = ? AND kind = 'issue' AND issue = ?",
-                    (REPO.casefold(), ISSUE),
-                )
-                rival.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
-            finally:
-                rival.close()
-        return original_read(repo, issue, kind=kind)
+        result = original_scan(key, page=page)
+        with closing(claim_state.ClaimStateStore(store._path)) as rival:
+            _expire(rival)
+            assert rival.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1").token == 2
+        fired = True
+        return result
 
-    store.read = rival_mint_between_reads  # type: ignore[method-assign]
-    try:
-        audit = store.verify_claim_lineage(REPO, ISSUE)
-    finally:
-        del store.__dict__["read"]
-
+    monkeypatch.setattr(store, "_claim_log_scan", rival_mint_between_reads)
+    audit = store.verify_claim_lineage(REPO, ISSUE)
+    assert audit.minted_tokens == (1,)
     assert fired is True
     assert audit.consistent is True and audit.violations == ()
     store.close()
