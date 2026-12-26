@@ -526,6 +526,26 @@ jobs:
             echo "$OVER"
           fi
           echo "Per-file line advisory complete (non-blocking)."
+      - name: Unlinked HACK/WORKAROUND comment scan (report-only)
+        # #5387 burn-in: findings are warnings, never a merge gate. Drop
+        # continue-on-error and add --strict when the two-week burn-in ends.
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Not a pull request; no added lines to scan."
+            exit 0
+          fi
+          if [ -z "${BASE_SHA:-}" ]; then
+            echo "::error::pull_request event has no base SHA; cannot compute changed files."
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git diff -U0 "$BASE_SHA" HEAD -- '*.py' '*.pyi' \
+            | python3 scripts/ci/hack_comment_scanner.py --repo-root .
       - name: Bootstrap environment
         if: needs.changes.outputs.run_python_tests == 'true'
         run: |
