@@ -125,3 +125,48 @@ def test_unrelated_damaged_log_line_does_not_invalidate_scan() -> None:
 def test_misshapen_partial_ledger_cannot_be_hidden_by_a_complete_report() -> None:
     damaged = _workflow_log({"scan_ledger": {"repo": _REPO, "scan_complete": False}})
     assert checker.parse_scan_ledger(damaged + "\n" + _log("prefixed", True)).get(_REPO) is not True
+
+
+_SUMMARY_ROW = f"| {_REPO} | scanned | time | true | time | |"
+_QUEUE_TABLE = (
+    "| repo | outcome | scanned_at | queued | last_complete_pass_utc | reason |\n"
+    "| --- | --- | --- | --- | --- | --- |\n" + _SUMMARY_ROW
+)
+
+
+@pytest.mark.parametrize(
+    "log",
+    [
+        f"| {_REPO} | main | abc | true |",
+        _SUMMARY_ROW.split("true")[0] + "true |",
+        json.dumps({"message": _SUMMARY_ROW}),
+        f"debug: {_SUMMARY_ROW}",
+        _QUEUE_TABLE,
+        _SUMMARY_ROW.replace("scanned", "fetch_error"),
+        _SUMMARY_ROW.replace("scanned", "queued"),
+        _SUMMARY_ROW + " extra |",
+    ],
+)
+def test_non_scan_rows_cannot_certify_coverage(log: str) -> None:
+    ledger = checker.parse_scan_ledger(log)
+    run = checker.RunAssessment(1, "2026-12-26T00:00:00Z", ledger)
+    assert not checker.evaluate_runs([run]).ok
+
+
+def test_summary_fallback_respects_table_boundaries_and_workflow_prefixes() -> None:
+    from scripts.merge_shepherd_pass import _step_summary_markdown
+
+    rows = [
+        {"repo": _OTHER, "outcome": "retried_ok", "scanned_at": "time", "scan_complete": True},
+        {
+            "repo": "org/error",
+            "outcome": "fetch_error",
+            "scanned_at": "time",
+            "scan_complete": False,
+            "reason": "a | b",
+        },
+    ]
+    summary = _step_summary_markdown({"scan_ledger": rows}).split("```json")[0]
+    prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
+    log = "\n".join(prefix + line for line in (summary + "\n" + _QUEUE_TABLE).splitlines())
+    assert checker.parse_scan_ledger(log) == {_OTHER: True, "org/error": False}
