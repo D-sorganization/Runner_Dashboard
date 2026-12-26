@@ -1,0 +1,227 @@
+"""TDD contract tests: wire Cursor dispatch leases behind shared claim_state (#5278).
+
+Single-authority invariant (Panel th_9ebcc1173f3a / #5278): Cursor cloud
+dispatch (``coordination.cursor_dispatch_lease``) must contend on the same
+shared ``claim_state.issue_claims`` table as operator claims, job-board claims,
+and staff dispatch leases. ``PathLeaseStore`` stays a strict mirror (can make a
+claim stricter, never grants alone).
+"""
+
+from __future__ import annotations
+
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from coordination import claim_state as claim_state_mod
+from coordination import cursor_dispatch_lease as cursor_lease_mod
+from path_lease_store import PathLeaseStore, default_path_lease_db_path
+from staff.dispatch_self_claim import expected_staff_session
+from staff.plan import RunPlan
+from staff.store import RunRecord, RunStore
+
+pytestmark = pytest.mark.unit
+
+BARE_REPO = "Runner_Dashboard"
+FULL_REPO = f"D-sorganization/{BARE_REPO}"
+ITEM_NUM = 5278
+
+
+@pytest.fixture(autouse=True)
+def _isolated_lease_stores(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    claim_state_mod.reset_claim_state_store()
+    cursor_lease_mod._active_leases.clear()
+    try:
+        yield
+    finally:
+        cursor_lease_mod._active_leases.clear()
+        claim_state_mod.reset_claim_state_store()
+
+
+def _expire_claim_state(kind: str, number: int = ITEM_NUM) -> None:
+    store = claim_state_mod.get_store()
+    store._execute(
+        "UPDATE issue_claims SET expires_at = 1 WHERE repo = ? AND kind = ? AND issue = ?",
+        (BARE_REPO.casefold(), kind, number),
+    )
+
+
+@pytest.mark.parametrize(
+    ("kind", "issue_num", "pr_num"),
+    [("issue", ITEM_NUM, None), ("pr", None, ITEM_NUM)],
+)
+def test_cursor_pre_launch_blocked_when_claim_state_holds_issue_or_pr(
+    kind: str, issue_num: int | None, pr_num: int | None
+) -> None:
+    """A live claim_state holder (even via bare repo name) blocks Cursor pre-launch."""
+    store = claim_state_mod.get_store()
+    existing = store.try_acquire(BARE_REPO, ITEM_NUM, agent="claude", session="claude-1", kind=kind)
+    assert existing.acquired and existing.token == 1
+
+    lease = cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, issue_num, pr_num, "run-cursor-1", 3600.0)
+    assert lease is None
+
+    # Mirror was never acquired, and claim_state still belongs to the original holder.
+    path_store = PathLeaseStore(default_path_lease_db_path())
+    assert path_store.check(FULL_REPO, f"{kind}:{ITEM_NUM}") is None
+    row = store.read(BARE_REPO, ITEM_NUM, kind=kind)
+    assert row is not None and row.agent == "claude" and row.session == "claude-1" and row.token == 1
+    rejected = [e for e in store.claim_log(BARE_REPO, ITEM_NUM, kind=kind) if e["outcome"] == "rejected"]
+    assert [e["event"] for e in rejected] == ["held"]
+    assert store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind=kind).consistent is True
+
+
+@pytest.mark.parametrize(
+    ("kind", "issue_num", "pr_num"),
+    [("issue", ITEM_NUM, None), ("pr", None, ITEM_NUM)],
+)
+def test_cursor_pre_launch_fences_claim_state_against_other_lanes(
+    kind: str, issue_num: int | None, pr_num: int | None
+) -> None:
+    """Cursor's pre-launch lease occupies claim_state; release frees it without rewinding epoch."""
+    lease = cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, issue_num, pr_num, "run-cursor-1", 3600.0)
+    assert lease is not None
+
+    store = claim_state_mod.get_store()
+    rival = store.try_acquire(BARE_REPO, ITEM_NUM, agent="codex", session="codex-1", kind=kind)
+    assert rival.acquired is False
+    assert rival.holder_agent == "cursor-agent"
+
+    cursor_lease_mod.release_lease_quietly(lease)
+    assert store.read(BARE_REPO, ITEM_NUM, kind=kind) is None
+
+    after = store.try_acquire(BARE_REPO, ITEM_NUM, agent="codex", session="codex-1", kind=kind)
+    assert after.acquired is True and after.token == 2
+    audit = store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind=kind)
+    assert audit.consistent, audit.violations
+
+
+def test_expired_cursor_lease_reclaim_blocks_publish_and_stale_release_keeps_successor() -> None:
+    """After expiry + reclaim in claim_state, pre-publish fails and late release cannot free epoch 2."""
+    lease = cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, None, ITEM_NUM, "run-cursor-1", 60.0)
+    assert lease is not None
+
+    store = claim_state_mod.get_store()
+    _expire_claim_state("pr", ITEM_NUM)
+    successor = store.try_acquire(BARE_REPO, ITEM_NUM, agent="codex", session="codex-2", kind="pr")
+    assert successor.acquired is True and successor.token == 2
+
+    # Pre-publish check MUST notice the claim_state takeover even if PathLeaseStore wasn't touched.
+    assert cursor_lease_mod.pre_publish_lease_recheck(FULL_REPO, None, ITEM_NUM, "run-cursor-1") is False
+
+    # Late token-fenced release must NOT free codex-2's epoch 2.
+    cursor_lease_mod.release_lease_quietly(lease)
+    live = store.read(BARE_REPO, ITEM_NUM, kind="pr")
+    assert live is not None and live.agent == "codex" and live.session == "codex-2" and live.token == 2
+    audit = store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind="pr")
+    assert audit.consistent, audit.violations
+
+
+def test_path_lease_conflict_rolls_back_fresh_claim_state_epoch() -> None:
+    """When PathLeaseStore mirror rejects, the newly-minted claim_state epoch is rolled back cleanly."""
+    path_store = PathLeaseStore(default_path_lease_db_path())
+    path_store.acquire(FULL_REPO, f"issue:{ITEM_NUM}", "external-holder", 3600.0)
+
+    lease = cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "run-cursor-1", 3600.0)
+    assert lease is None
+
+    store = claim_state_mod.get_store()
+    assert store.read(BARE_REPO, ITEM_NUM, kind="issue") is None
+    audit = store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind="issue")
+    assert audit.consistent, audit.violations
+
+
+def test_concurrent_cursor_and_lane_race_for_same_pr_produces_one_winner() -> None:
+    """Two concurrent actors (Cursor dispatch vs claim_state lane) racing one PR yield one winner."""
+    barrier = threading.Barrier(2)
+    winners: list[str] = []
+    lock = threading.Lock()
+
+    def cursor_actor() -> None:
+        barrier.wait(timeout=5)
+        lease = cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, None, ITEM_NUM, "run-cursor-race", 3600.0)
+        if lease is not None:
+            with lock:
+                winners.append("cursor")
+
+    def lane_actor() -> None:
+        barrier.wait(timeout=5)
+        res = claim_state_mod.get_store().try_acquire(
+            BARE_REPO, ITEM_NUM, agent="claude", session="claude-race", kind="pr"
+        )
+        if res.acquired:
+            with lock:
+                winners.append("claude")
+
+    threads = [threading.Thread(target=cursor_actor), threading.Thread(target=lane_actor)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert len(winners) == 1
+    audit = claim_state_mod.get_store().verify_claim_lineage(BARE_REPO, ITEM_NUM, kind="pr")
+    assert audit.consistent, audit.violations
+
+
+def test_staff_lease_ritual_run_does_not_self_block_or_drop_ritual_lease_early(tmp_path: Path) -> None:
+    """A Cursor run whose staff lease_ritual already holds claim_state reuses it and leaves release to ritual."""
+    run_store = RunStore(tmp_path / "runs.db")
+    rec = RunRecord(
+        id="run-cursor-ritual",
+        role="maintenance",
+        provider="cursor-agent",
+        model="default",
+        machine="local",
+        repo=FULL_REPO,
+        target_kind="issue",
+        target_ref=f"#{ITEM_NUM}",
+        prompt="test",
+    )
+    run_store.create_run(rec)
+    plan = RunPlan(
+        role="maintenance",
+        provider="cursor-agent",
+        model="default",
+        repo=FULL_REPO,
+        target_kind="issue",
+        target_ref=f"#{ITEM_NUM}",
+        operator_prompt="",
+        prompt="test",
+        argv=[],
+        branch="",
+        lease_ritual=True,
+        execution_mode="cloud",
+    )
+
+    store = claim_state_mod.get_store()
+    ritual_session = expected_staff_session(rec.id)
+    ritual_cas = store.try_acquire(BARE_REPO, ITEM_NUM, agent="cursor-agent", session=ritual_session, kind="issue")
+    assert ritual_cas.acquired and ritual_cas.token == 1
+
+    assert cursor_lease_mod.cursor_pre_launch_or_block(run_store, plan, rec, 600.0) is True
+    row = store.read(BARE_REPO, ITEM_NUM, kind="issue")
+    assert row is not None and row.token == 1 and row.session == ritual_session
+
+    cursor_lease_mod.cursor_finalize_on_publish(run_store, rec.id)
+    # PathLeaseStore mirror is freed, while lease_ritual's claim_state epoch stays live for finally: release().
+    assert PathLeaseStore(default_path_lease_db_path()).check(FULL_REPO, f"issue:{ITEM_NUM}") is None
+    still_live = store.read(BARE_REPO, ITEM_NUM, kind="issue")
+    assert still_live is not None and still_live.token == 1 and still_live.session == ritual_session
+    assert store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind="issue").consistent is True
+
+
+def test_pre_launch_and_pre_publish_enforce_dbc_preconditions() -> None:
+    """Invalid repo, owner, or TTL fails fast with ValueError without writing either store."""
+    with pytest.raises(ValueError, match="repo"):
+        cursor_lease_mod.pre_launch_lease_recheck("   ", ITEM_NUM, None, "run-a", 60.0)
+    with pytest.raises(ValueError, match="owner"):
+        cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "   ", 60.0)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "run-a", 0.0)
+    with pytest.raises(ValueError, match="repo"):
+        cursor_lease_mod.pre_publish_lease_recheck("  ", ITEM_NUM, None, "run-a")
+    assert claim_state_mod.get_store().read(BARE_REPO, ITEM_NUM) is None

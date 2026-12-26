@@ -41,6 +41,8 @@ _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 BUCKETS: tuple[str, ...] = (*(name for name, _ in _BUCKET_RULES), UNCLASSIFIED)
 
+# Pytest appends a reason after the node ID. The same separator can occur inside a parameter ID.
+_PYTEST_SUMMARY = re.compile(r"\s*(?:FAILED|ERROR)\s+([^\s:]+\.py(?:::[^\s\[]+(?:\[.*?\])?)?)(?:\s+-\s+.*)?")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
 _VOLATILE = re.compile(r"\b0x[0-9a-f]+\b|\b[0-9a-f]{7,40}\b|\d+", re.IGNORECASE)
@@ -61,6 +63,17 @@ def _clean_lines(log_text: str) -> list[str]:
     return [_LOG_TIMESTAMP.sub("", _ANSI.sub("", line)).rstrip() for line in log_text.splitlines()]
 
 
+def _test_evidence(lines: list[str]) -> set[str]:
+    """Keep complete pytest IDs in shadow mode and reuse live extraction for other formats."""
+    names: set[str] = set()
+    for line in lines:
+        if match := _PYTEST_SUMMARY.fullmatch(line):
+            names.add(match[1])
+        else:
+            names.update(ci_fix_dispatch.extract_failing_test_names(line))
+    return names
+
+
 def _fingerprint(bucket: str, evidence: set[str]) -> str:
     return hashlib.sha256("\n".join([bucket, *sorted(evidence)]).encode()).hexdigest()[:16]
 
@@ -76,7 +89,7 @@ def bucket_ci_failure(workflow_name: str, log_text: str) -> FailureBucket:
         matched = [line for line in lines if rule.search(line)]
         if bucket == "test_failure":
             # Test ids are the cause; their digits are meaningful, so they are not masked.
-            evidence = set(ci_fix_dispatch.extract_failing_test_names("\n".join(matched)))
+            evidence = _test_evidence(matched)
         else:
             evidence = {_VOLATILE.sub("#", line.strip()) for line in matched}
         if evidence:

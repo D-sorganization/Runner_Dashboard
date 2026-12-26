@@ -5,14 +5,22 @@ Clean-room: built from public docs/behavior descriptions only.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
+from coordination import claim_state as claim_state_mod
 
 
 @pytest.fixture(autouse=True)
-def _isolated_lease_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _isolated_lease_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    claim_state_mod.reset_claim_state_store()
+    try:
+        yield
+    finally:
+        claim_state_mod.reset_claim_state_store()
 
 
 def test_cursor_dispatch_scope_prefers_issue_over_pr() -> None:
