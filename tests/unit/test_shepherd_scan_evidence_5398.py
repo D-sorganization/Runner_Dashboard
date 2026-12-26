@@ -120,3 +120,8 @@ def test_truncated_report_cannot_be_ignored_beside_complete_report(damaged_first
 def test_unrelated_damaged_log_line_does_not_invalidate_scan() -> None:
     log = "{unrelated output\n" + _log("prefixed", True) + "\n{trailing output"
     assert checker.parse_scan_ledger(log) == {_REPO: True, _OTHER: True}
+
+
+def test_misshapen_partial_ledger_cannot_be_hidden_by_a_complete_report() -> None:
+    damaged = _workflow_log({"scan_ledger": {"repo": _REPO, "scan_complete": False}})
+    assert checker.parse_scan_ledger(damaged + "\n" + _log("prefixed", True)).get(_REPO) is not True
