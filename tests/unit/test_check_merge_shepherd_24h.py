@@ -283,3 +283,37 @@ def test_streaks_follow_instants_across_utc_offsets(
         assert alarms == []
     assert result == int(bool(stale_ids or expected_alarm))
     assert [run["created_at"] for run in report["runs"]] == [row["createdAt"] for row in rows]
+
+
+@pytest.mark.parametrize("failed_read", ["nonzero", "timeout"])
+def test_log_read_failures_are_distinct_from_missing_scan_rows(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], complete_log: str, failed_read: str
+) -> None:
+    """Log loss must not erase the next tick or certify a failed read's partial output."""
+    rows = [
+        {"databaseId": i, "createdAt": f"2026-12-18T{hour}", "status": "completed", "event": "schedule"}
+        for i, hour in enumerate(("10:00:00Z", "10:20:00Z", "10:40:00Z", "11:00:00Z"), 1)
+    ]
+
+    def run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert cmd[1:3] == ["run", "view"]
+        if cmd[3] == "1":
+            if failed_read == "timeout":
+                raise subprocess.TimeoutExpired(cmd, 120, stderr="private error")
+            return subprocess.CompletedProcess(cmd, 1, complete_log, "private error")
+        logs = {"2": " \n\t", "3": '{"scan_ledger":[]}', "4": complete_log}
+        return subprocess.CompletedProcess(cmd, 0, logs[cmd[3]])
+
+    monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: rows)
+    monkeypatch.setattr(chk.subprocess, "run", run)
+    assert chk.main(["--now", "2026-12-18T11:00:00Z", "--hours", "1.25", "--cadence-minutes", "20"]) == 1
+    output = capsys.readouterr().out
+    assert "private error" not in output
+    report = json.loads(output)
+    assert report["failures"] == [
+        "run 1: UpstreamDrift scan_complete missing (log unavailable)",
+        "run 2: UpstreamDrift scan_complete missing (log empty)",
+        "run 3: UpstreamDrift scan_complete missing from log",
+    ]
+    assert [row["log_error"] for row in report["runs"]] == ["unavailable", "empty", "", ""]
+    assert [row["upstream_complete"] for row in report["runs"]] == [None, None, None, True]
