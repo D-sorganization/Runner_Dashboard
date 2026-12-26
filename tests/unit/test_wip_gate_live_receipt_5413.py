@@ -109,8 +109,8 @@ def test_cleanup_survives_timeout_during_ownership_read() -> None:
     server = _FakeGitHub()
     slot0, slot1 = slot_ref(RUN, 0), slot_ref(RUN, 1)
     gen0, gen1 = _gen_refs()
-    # GETs of slot-1: 1st is the pre-run existence check, 2nd is cleanup's ownership read.
-    runner, _ = _read_guard(server.runner, _get_path(slot1), nth=2)
+    # GETs of slot-1: preflight, interval observation, then cleanup's independent ownership read.
+    runner, _ = _read_guard(server.runner, _get_path(slot1), nth=3)
 
     receipt = _run(server, runner)
 
@@ -211,6 +211,8 @@ def test_interval_observes_base_and_vacancy_before_the_competing_create() -> Non
 
     receipt = _run(server, runner)
     assert receipt.ok, receipt.to_dict()
+    phases = [event["phase"] for event in receipt.events]
+    assert phases.index("interval_read") < phases.index("interval_create")
     assert operations[:5] == ["publish", "read base", "read vacancy", "create 0", "create 422"]
     assert not server.refs
 
