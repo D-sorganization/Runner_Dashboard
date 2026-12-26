@@ -105,16 +105,19 @@ def test_per_rule_toggle_precedence_and_contract_validation(tmp_path: Path, monk
             gen.validate_mode(bad)
     with pytest.raises(ValueError):
         gen.resolve_rule_mode(rules_path, rule_id="nonexistent_rule")
+    with pytest.raises(ValueError):
+        gen.splice_document("missing markers", "body")
 
 
 def test_live_repo_gate_status_doc_is_fresh_and_linked() -> None:
-    assert RULES_CONFIG_PATH.is_file() and gen.resolve_rule_mode(RULES_CONFIG_PATH) == "report-only"
-    assert GATE_STATUS_DOC.is_file()
+    assert RULES_CONFIG_PATH.is_file() and GATE_STATUS_DOC.is_file()
+    assert gen.resolve_rule_mode(RULES_CONFIG_PATH) == "report-only"
     result = gen.check_drift(REPO_ROOT)
     assert not result.drifted, f"docs/ci-gate-status.md is drifted:\n{result.diff}"
     bp = (REPO_ROOT / "docs" / "branch-protection.md").read_text(encoding="utf-8")
     assert "ci-gate-status.md" in bp and '"Require branches to be up to date before merging" must be enabled' not in bp
     assert "ci-gate-status.md" in (REPO_ROOT / "docs" / "agents" / "repository-guide.md").read_text(encoding="utf-8")
     assert "docs/ci-gate-status.md" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    ci = (REPO_ROOT / ".github" / "workflows" / "ci-standard.yml").read_text(encoding="utf-8")
-    assert "scripts/generate_ci_gate_status.py --check" in ci
+    assert "scripts/generate_ci_gate_status.py --check" in (
+        REPO_ROOT / ".github" / "workflows" / "ci-standard.yml"
+    ).read_text(encoding="utf-8")
