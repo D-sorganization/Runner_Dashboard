@@ -428,7 +428,8 @@ def _default_gh() -> str:
     override = os.environ.get("MERGE_SHEPHERD_GH", "").strip()
     if override:
         return override
-    fleet = Path.home() / ".claude" / "fleet-gh" / "bin" / "gh.cmd"
+    wrapper = "gh.cmd" if sys.platform == "win32" else "gh"
+    fleet = Path.home() / ".claude" / "fleet-gh" / "bin" / wrapper
     if fleet.is_file():
         return str(fleet)
     return shutil.which("gh") or "gh"
