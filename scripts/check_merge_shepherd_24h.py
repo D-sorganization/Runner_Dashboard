@@ -76,6 +76,11 @@ REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 LOG_UNAVAILABLE = "log_unavailable"
 LOG_EMPTY = "log_empty"
 LOG_DIAGNOSTICS = frozenset({LOG_UNAVAILABLE, LOG_EMPTY})
+LOG_ERROR_UNAVAILABLE = "unavailable"
+LOG_ERROR_EMPTY = "empty"
+LOG_ERRORS = frozenset({LOG_ERROR_UNAVAILABLE, LOG_ERROR_EMPTY})
+_LOG_DIAGNOSTIC_TO_ERROR = {LOG_UNAVAILABLE: LOG_ERROR_UNAVAILABLE, LOG_EMPTY: LOG_ERROR_EMPTY}
+_LOG_ERROR_TO_DIAGNOSTIC = {error: diagnostic for diagnostic, error in _LOG_DIAGNOSTIC_TO_ERROR.items()}
 
 #: Run statuses that are legitimately live while the window is open and may be
 #: skipped. Anything else (``null``, ``""``, unknown values) is unreadable
@@ -106,8 +111,10 @@ class RunAssessment:
 
     ``refusal`` names the run-age verdict that stopped the pass before scanning, or
     ``""`` if no refusal was recorded. Only confirmed zero-job cancellations count
-    as no work without a refusal. ``log_diagnostic`` is :data:`LOG_UNAVAILABLE` or
-    :data:`LOG_EMPTY` when the log itself could not be read (#5447), else ``""``.
+    as no work without a refusal. A missing log alone cannot prove starvation.
+    ``log_diagnostic`` is :data:`LOG_UNAVAILABLE` or :data:`LOG_EMPTY` when the
+    log itself could not be read (#5447), else ``""``; ``log_error`` is the same
+    distinction in short form (``"unavailable"`` / ``"empty"``) kept in sync.
     """
 
     run_id: int
@@ -116,12 +123,23 @@ class RunAssessment:
     refusal: str = ""
     cancelled_before_start: bool = False
     log_diagnostic: str = ""
+    log_error: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.log_diagnostic, str):
             raise TypeError(f"log_diagnostic must be a string, got {type(self.log_diagnostic).__name__}")
         if self.log_diagnostic not in LOG_DIAGNOSTICS | {""}:
             raise ValueError(f"log_diagnostic must be one of {sorted(LOG_DIAGNOSTICS)}, got {self.log_diagnostic!r}")
+        if not isinstance(self.log_error, str):
+            raise TypeError(f"log_error must be a string, got {type(self.log_error).__name__}")
+        if self.log_error not in LOG_ERRORS | {""}:
+            raise ValueError(f"log_error must be one of {sorted(LOG_ERRORS)}, got {self.log_error!r}")
+        derived_error = _LOG_DIAGNOSTIC_TO_ERROR.get(self.log_diagnostic, "")
+        derived_diagnostic = _LOG_ERROR_TO_DIAGNOSTIC.get(self.log_error, "")
+        if self.log_diagnostic and self.log_error and derived_error != self.log_error:
+            raise ValueError("log_diagnostic and log_error must describe the same log outcome")
+        object.__setattr__(self, "log_diagnostic", self.log_diagnostic or derived_diagnostic)
+        object.__setattr__(self, "log_error", self.log_error or derived_error)
 
     @property
     def no_work_reason(self) -> str:
@@ -594,9 +612,18 @@ def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | N
     return proc.stdout or ""
 
 
+def _read_run_output(args: list[str], *, runner: _Runner | None) -> str | None:
+    """Return successful stdout, even when empty. A failed read has no usable evidence."""
+    try:
+        proc = _run_gh(args, runner=runner)
+    except (OSError, UnicodeError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
+
+
 def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
     """Require explicit evidence across all attempts; an unreadable list proves nothing."""
-    proc = _run_gh(
+    output = _read_run_output(
         [
             "api",
             "--method",
@@ -609,10 +636,10 @@ def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
         ],
         runner=runner,
     )
-    if proc.returncode:
+    if not output:
         return False
     try:
-        data = json.loads(proc.stdout or "")
+        data = json.loads(output)
     except ValueError:
         return False
     if not isinstance(data, dict):
@@ -793,6 +820,7 @@ def assess_window(
                 # Verified zero-job cancellation is proven without the log and
                 # keeps its own state; the log diagnostic only stands alone.
                 log_diagnostic="" if cancelled_before_start else diagnostic,
+                log_error=("" if cancelled_before_start else _LOG_DIAGNOSTIC_TO_ERROR.get(diagnostic, "")),
             )
         )
     # Preserve fetch order and the reported timestamps. Only streaks need chronological order.
@@ -874,6 +902,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": item.created_at,
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
                 "refusal": item.refusal,
+                "log_error": item.log_error,
                 "cancelled_before_start": item.cancelled_before_start,
                 "log_diagnostic": item.log_diagnostic,
             }

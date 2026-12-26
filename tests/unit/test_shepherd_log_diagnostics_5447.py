@@ -140,3 +140,23 @@ def test_main_exposes_log_diagnostic_in_per_run_json(
 def test_run_assessment_rejects_invalid_log_diagnostic(bad: object) -> None:
     with pytest.raises((TypeError, ValueError)):
         checker.RunAssessment(run_id=1, created_at="2026-12-18T00:00:00Z", log_diagnostic=bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("bad", [True, 1, 1.5, float("nan"), float("inf"), None, "log_unavailable"])
+def test_run_assessment_rejects_invalid_log_error(bad: object) -> None:
+    with pytest.raises((TypeError, ValueError)):
+        checker.RunAssessment(run_id=1, created_at="2026-12-18T00:00:00Z", log_error=bad)  # type: ignore[arg-type]
+
+
+def test_run_assessment_keeps_log_diagnostic_and_log_error_in_sync() -> None:
+    by_diagnostic = checker.RunAssessment(run_id=1, created_at="2026-12-18T00:00:00Z", log_diagnostic=checker.LOG_EMPTY)
+    assert by_diagnostic.log_error == checker.LOG_ERROR_EMPTY
+    by_error = checker.RunAssessment(run_id=1, created_at="2026-12-18T00:00:00Z", log_error="unavailable")
+    assert by_error.log_diagnostic == checker.LOG_UNAVAILABLE
+    with pytest.raises(ValueError, match="same log outcome"):
+        checker.RunAssessment(
+            run_id=1,
+            created_at="2026-12-18T00:00:00Z",
+            log_diagnostic=checker.LOG_EMPTY,
+            log_error="unavailable",
+        )
