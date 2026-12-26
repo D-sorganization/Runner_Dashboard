@@ -246,16 +246,35 @@ class ClaimStateStore(JobBoardRows):
         self._db.row_factory = sqlite3.Row
         self._execute("PRAGMA busy_timeout=30000")
         self._execute("PRAGMA journal_mode=WAL")
-        self._execute(f"CREATE TABLE IF NOT EXISTS issue_claims ({self._ISSUE_CLAIMS_COLUMNS})")
-        columns = {str(row[1]) for row in self._execute("PRAGMA table_info(issue_claims)").fetchall()}
-        if "expires_at" not in columns:
-            self._execute("ALTER TABLE issue_claims ADD COLUMN expires_at REAL")
-        if "token" not in columns:
-            self._execute("ALTER TABLE issue_claims ADD COLUMN token INTEGER NOT NULL DEFAULT 1")
-        if "kind" not in columns:
-            self._migrate_issue_claims_key_space()
+        self._in_transaction(self._ensure_issue_claims)
         self._create_job_board_tables()
         self._ensure_claim_decisions()
+
+    def _ensure_issue_claims(self) -> None:
+        """Inspect and upgrade the schema under the same writer lock.
+
+        Another opener can migrate and mint a PR lease while we wait. Replaying
+        a stale migration would copy that lease into the issue key space.
+        """
+        self._db.execute(f"CREATE TABLE IF NOT EXISTS issue_claims ({self._ISSUE_CLAIMS_COLUMNS})")
+        columns = {str(row[1]) for row in self._db.execute("PRAGMA table_info(issue_claims)").fetchall()}
+        if "expires_at" not in columns:
+            self._db.execute("ALTER TABLE issue_claims ADD COLUMN expires_at REAL")
+        if "token" not in columns:
+            self._db.execute("ALTER TABLE issue_claims ADD COLUMN token INTEGER NOT NULL DEFAULT 1")
+        if "kind" in columns:
+            return
+
+        # Every row in the untyped table was an issue claim.
+        self._db.execute(f"CREATE TABLE issue_claims_typed ({self._ISSUE_CLAIMS_COLUMNS})")
+        self._db.execute(
+            "INSERT INTO issue_claims_typed"
+            " (repo, kind, issue, agent, session, state, updated_at, expires_at, token)"
+            " SELECT repo, 'issue', issue, agent, session, state, updated_at, expires_at, token"
+            " FROM issue_claims"
+        )
+        self._db.execute("DROP TABLE issue_claims")
+        self._db.execute("ALTER TABLE issue_claims_typed RENAME TO issue_claims")
 
     def _ensure_claim_decisions(self) -> None:
         """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278).
@@ -283,24 +302,6 @@ class ClaimStateStore(JobBoardRows):
                 raise
 
         self._retry(create_log)
-
-    def _migrate_issue_claims_key_space(self) -> None:
-        """Re-key a pre-#5301 table onto ``(repo, kind, issue)``; every legacy row was an issue lease."""
-        self._execute("BEGIN IMMEDIATE")
-        try:
-            self._execute(f"CREATE TABLE issue_claims_typed ({self._ISSUE_CLAIMS_COLUMNS})")
-            self._execute(
-                "INSERT INTO issue_claims_typed"
-                " (repo, kind, issue, agent, session, state, updated_at, expires_at, token)"
-                " SELECT repo, 'issue', issue, agent, session, state, updated_at, expires_at, token"
-                " FROM issue_claims"
-            )
-            self._execute("DROP TABLE issue_claims")
-            self._execute("ALTER TABLE issue_claims_typed RENAME TO issue_claims")
-            self._execute("COMMIT")
-        except Exception:
-            self._execute("ROLLBACK")
-            raise
 
     def _retry(self, operation: Any) -> Any:
         for attempt in range(_SQLITE_BUSY_RETRIES):
