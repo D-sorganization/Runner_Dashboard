@@ -4,8 +4,8 @@
 Lists the last 24h of *scheduled* Merge Shepherd workflow runs via the fleet
 ``gh`` wrapper, reads each run's log, and FAILS (exit 1) unless every scheduled
 run shows ``UpstreamDrift`` with ``scan_complete=True``. Also fails — as a
-repeated-partial-coverage alert — when any repo is incomplete in 2+ consecutive
-scanning runs, and escalates a starvation streak once 3+ consecutive scheduled
+repeated-partial-coverage alert — when any repo has 2+ consecutive
+incomplete scans, and escalates a starvation streak once 3+ consecutive scheduled
 runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
@@ -47,12 +47,12 @@ DEFAULT_WORKFLOW = "merge-shepherd.yml"
 
 _Runner = Callable[..., subprocess.CompletedProcess[str]]
 
-_LEDGER_AFTER_REPO = re.compile(
-    r'"repo"\s*:\s*"(?P<repo>[^"]+)"[^}]{0,600}?"scan_complete"\s*:\s*(?P<value>true|false)'
-)
-_SCAN_BEFORE_REPO = re.compile(r'"scan_complete"\s*:\s*(?P<value>true|false)[^}]{0,600}?"repo"\s*:\s*"(?P<repo>[^"]+)"')
+# gh run view --log adds job, step and timestamp columns to each line.
+_GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
+_REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
+_LEDGER_KEY = re.compile(r'"scan_ledger"\s*:')
 _TABLE_ROW = re.compile(
-    r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|]*\|[^|]*\|\s*(?P<value>true|false)\s*\|"
+    r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|\r\n]*\|[^|\r\n]*\|(?P<value>[^|\r\n]*)\|"
 )
 #: The run-age guard record printed in a refusal payload, e.g. ``"guard": "run_age_clock"``
 #: followed by ``"status": "clock_future"`` (payload keys are sorted).
@@ -84,14 +84,20 @@ class RunAssessment:
     """One scheduled run's parsed ledger: repo full name -> scan_complete.
 
     ``refusal`` names the run-age verdict that stopped the pass before scanning, or
-    ``""`` when the pass ran. A refused run has an empty ledger, and the two must never
-    be read the same way.
+    ``""`` if no refusal was recorded. Only confirmed zero-job cancellations count
+    as no work without a refusal.
     """
 
     run_id: int
     created_at: str
     scan_complete: dict[str, bool] = field(default_factory=dict)
     refusal: str = ""
+    cancelled_before_start: bool = False
+
+    @property
+    def no_work_reason(self) -> str:
+        """Keep cancellations separate from the pass's run-age verdicts."""
+        return "cancelled" if self.cancelled_before_start else self.refusal
 
 
 @dataclass(frozen=True)
@@ -113,51 +119,61 @@ class WindowAssessment:
     truncated: bool = False
 
 
-def _ledger_from_payload(payload: Any) -> dict[str, bool]:
-    """Extract repo -> scan_complete from a decoded payload mapping, else {}."""
-    if not isinstance(payload, Mapping):
-        return {}
-    ledger = payload.get("scan_ledger")
-    if not isinstance(ledger, list):
-        return {}
-    result: dict[str, bool] = {}
+def _record_scan(result: dict[str, bool], repo: str, complete: bool) -> None:
+    """A later row cannot erase a partial or invalid scan for this repository."""
+    result[repo] = result.get(repo, True) and complete
+
+
+def _read_ledger(ledger: list[object], result: dict[str, bool]) -> None:
+    """Only a JSON boolean true attests to completion, even for repeated rows."""
     for row in ledger:
-        if isinstance(row, Mapping) and isinstance(row.get("repo"), str) and "scan_complete" in row:
-            result[str(row["repo"])] = bool(row["scan_complete"])
-    return result
+        if isinstance(row, Mapping) and isinstance(row.get("repo"), str):
+            _record_scan(result, row["repo"], row.get("scan_complete") is True)
+
+
+def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate evidence keys before JSON decoding can overwrite them."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields and key in {"scan_ledger", "repo", "scan_complete"}:
+            raise ValueError(f"duplicate scan field: {key}")
+        fields[key] = value
+    return fields
 
 
 def parse_scan_ledger(log_text: str) -> dict[str, bool]:
-    """Parse repo -> scan_complete from a workflow-run log.
+    """Read complete JSON reports from workflow output, falling back to a summary table.
 
-    Tries, in order: fenced JSON blocks, the whole text as JSON, then
-    order-tolerant regexes over the raw log (``gh run view --log`` prefixes
-    lines, which breaks spanning JSON), then the step-summary table.
-    Pre: ``log_text`` is any string (possibly empty). Post: never raises.
+    Decode each report as a unit so only direct fields of scan_ledger rows count.
+    Prefix removal preserves the report's own indentation and JSON string contents.
     """
-    if not log_text:
-        return {}
-    for block in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", log_text, flags=re.DOTALL):
-        try:
-            parsed = _ledger_from_payload(json.loads(block))
-        except ValueError:
-            continue
-        if parsed:
-            return parsed
-    try:
-        parsed = _ledger_from_payload(json.loads(log_text))
-    except ValueError:
-        parsed = {}
-    if parsed:
-        return parsed
+    text = _GH_PREFIX.sub("", log_text)
     result: dict[str, bool] = {}
-    for pattern in (_LEDGER_AFTER_REPO, _SCAN_BEFORE_REPO):
-        for match in pattern.finditer(log_text):
-            result[match.group("repo")] = match.group("value") == "true"
-    if result:
-        return result
-    for match in _TABLE_ROW.finditer(log_text):
-        result[match.group("repo")] = match.group("value") == "true"
+    decoder = json.JSONDecoder(object_pairs_hook=_report_fields)
+    end = 0
+    for match in _REPORT_START.finditer(text):
+        if match.start() < end:
+            continue  # Inside a report already consumed, e.g. a nested result.
+        try:
+            payload, report_end = decoder.raw_decode(text, match.end() - 1)
+        except (ValueError, RecursionError):
+            continue
+        # Unparsed log noise is fine, but a ledger outside a decoded report
+        # may contain contradictory evidence. Never certify just the intact part.
+        if _LEDGER_KEY.search(text, end, match.start()):
+            return {}
+        end = report_end
+        if isinstance(payload, Mapping) and "scan_ledger" in payload:
+            ledger = payload["scan_ledger"]
+            if not isinstance(ledger, list):
+                return {}
+            _read_ledger(ledger, result)
+    if _LEDGER_KEY.search(text, end):
+        return {}
+    # A table is only an alternative when the log has no JSON ledger at all.
+    if not result and not _LEDGER_KEY.search(text):
+        for match in _TABLE_ROW.finditer(text):
+            _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
     return result
 
 
@@ -176,20 +192,20 @@ def parse_refusal(log_text: str) -> str:
     return ""
 
 
-def _worst_refusal_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
-    """Length of the longest consecutive no-work refusal streak and its statuses.
+def _worst_no_work_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
+    """Length of the longest consecutive no-work streak and its statuses.
 
     Pre: ``assessments`` chronological. Post: ``(0, frozenset())`` unless some run
-    refused; the returned statuses belong to that longest streak only.
+    did no work; the returned statuses belong to that longest streak only.
     """
     best = 0
     best_statuses: frozenset[str] = frozenset()
     streak = 0
     statuses: set[str] = set()
     for assessment in assessments:
-        if assessment.refusal:
+        if assessment.no_work_reason:
             streak += 1
-            statuses.add(assessment.refusal)
+            statuses.add(assessment.no_work_reason)
         else:
             streak = 0
             statuses = set()
@@ -202,13 +218,13 @@ def _worst_refusal_streak(assessments: Sequence[RunAssessment]) -> tuple[int, fr
 def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     """Judge chronological scheduled-run assessments.
 
-    Failures: no runs at all; any run refused by the run-age guard before scanning
+    Failures: no runs at all; any run cancelled before start or refused before scanning
     (reported as its own state, never as success or as partial coverage); one
     ``queue_stale_streak`` escalation once :data:`QUEUE_STALE_STREAK_ESCALATION`
     consecutive runs did no work; any run missing UpstreamDrift or with it
-    ``scan_complete=False``; any repo incomplete in
-    :data:`REPEATED_PARTIAL_THRESHOLD`+ *scanning* runs with no completed scan between
-    (repeated partial coverage alert). A no-work refusal is neither credit nor debit:
+    ``scan_complete=False``; any repo with
+    :data:`REPEATED_PARTIAL_THRESHOLD`+ partial scans without a completed scan of
+    that repo between them. An omitted row or a no-work tick is neither credit nor debit:
     it does not reset a partial streak, because the #5367 outage alternated
     partial/queue_stale and stayed unalarmed under the old reset-on-any-run rule.
     """
@@ -216,6 +232,9 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     if not assessments:
         return Verdict(ok=False, failures=("no scheduled Merge Shepherd runs in window",))
     for assessment in assessments:
+        if assessment.cancelled_before_start:
+            failures.append(f"run {assessment.run_id}: cancelled before starting (zero jobs); this run never scanned")
+            continue
         if assessment.refusal:
             failures.append(
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
@@ -231,15 +250,15 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
         streak = 0
         worst = 0
         for assessment in assessments:
-            if assessment.refusal:
+            if assessment.no_work_reason or repo not in assessment.scan_complete:
                 continue
-            streak = streak + 1 if assessment.scan_complete.get(repo) is False else 0
+            streak = streak + 1 if assessment.scan_complete[repo] is False else 0
             worst = max(worst, streak)
         if worst >= REPEATED_PARTIAL_THRESHOLD:
             failures.append(
-                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scanning runs"
+                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scans of this repository"
             )
-    streak, statuses = _worst_refusal_streak(assessments)
+    streak, statuses = _worst_no_work_streak(assessments)
     if streak >= QUEUE_STALE_STREAK_ESCALATION:
         failures.append(
             f"queue_stale_streak escalation: {streak} consecutive scheduled runs exited without scanning "
@@ -419,7 +438,8 @@ def _default_gh() -> str:
     override = os.environ.get("MERGE_SHEPHERD_GH", "").strip()
     if override:
         return override
-    fleet = Path.home() / ".claude" / "fleet-gh" / "bin" / "gh.cmd"
+    wrapper = "gh.cmd" if sys.platform == "win32" else "gh"
+    fleet = Path.home() / ".claude" / "fleet-gh" / "bin" / wrapper
     if fleet.is_file():
         return str(fleet)
     return shutil.which("gh") or "gh"
@@ -463,12 +483,19 @@ def _list_scheduled_runs(
     if proc.returncode != 0:
         raise OSError(f"gh run list failed ({proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[:400]}")
     try:
-        data = json.loads(proc.stdout or "[]")
+        data = json.loads(proc.stdout or "")
     except ValueError as exc:
         raise OSError(f"gh run list returned invalid JSON: {exc}") from exc
     if not isinstance(data, list):
-        return []
-    return [row for row in data if isinstance(row, dict) and row.get("event", "schedule") == "schedule"]
+        raise OSError("gh run list did not return an array")
+    for index, row in enumerate(data, start=1):
+        if not isinstance(row, dict):
+            raise OSError(f"gh run list row {index} is not an object")
+        event = row.get("event")
+        if not isinstance(event, str) or not event or event != event.strip():
+            raise OSError(f"gh run list row {index} has invalid event")
+    # Retain the raw page length for the truncation check, even if a different event slipped through.
+    return data
 
 
 def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
@@ -481,12 +508,60 @@ def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | N
     return proc.stdout or "" if proc.returncode == 0 else ""
 
 
-def _parse_ts(value: str) -> datetime | None:
+def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
+    """Require explicit evidence across all attempts; an unreadable list proves nothing."""
+    proc = _run_gh(
+        [
+            "api",
+            "--method",
+            "GET",
+            f"repos/{repo}/actions/runs/{run_id}/jobs",
+            "-f",
+            "filter=all",
+            "-F",
+            "per_page=1",
+        ],
+        runner=runner,
+    )
+    if proc.returncode:
+        return False
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    count = data.get("total_count")
+    return type(count) is int and count == 0 and data.get("jobs") == []
+
+
+def _parse_ts(value: object, *, assume_utc: bool = True) -> datetime | None:
+    """Allow naive --now values for compatibility. Run timestamps must identify an instant."""
+    if not isinstance(value, str):
+        return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC) if assume_utc else None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+# GitHub Actions nonterminal workflow run statuses. Unknown states cannot prove a run is still live.
+_LIVE_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+
+
+def _is_live(row: Mapping[str, Any], index: int) -> bool:
+    """Only skip a known nonterminal state with no terminal result."""
+    status = row.get("status")
+    if status == "completed":
+        return False
+    if not isinstance(status, str) or status not in _LIVE_STATUSES:
+        raise ValueError(f"gh run list row {index} has invalid status")
+    if row.get("conclusion") not in (None, ""):
+        raise ValueError(f"gh run list row {index} has a conclusion with live status")
+    return True
 
 
 def assess_window(
@@ -517,28 +592,40 @@ def assess_window(
     tick_stamps: list[datetime] = []
     prior_stamps: list[datetime] = []
     skipped = 0
-    for row in rows:
-        created = str(row.get("createdAt") or "")
-        stamp = _parse_ts(created)
-        if stamp is None:
+    for index, row in enumerate(rows, start=1):
+        if row.get("event") != "schedule":
             continue
+        stamp = _parse_ts(row.get("createdAt"), assume_utc=False)
+        if stamp is None:
+            raise ValueError(f"gh run list row {index} has invalid createdAt")
         if stamp <= earliest:
             prior_stamps.append(stamp)
             continue
         if stamp > moment:
             continue
         tick_stamps.append(stamp)
-        if str(row.get("status") or "") != "completed":
+        if _is_live(row, index):
             skipped += 1
             continue
-        run_id = int(row.get("databaseId") or 0)
+        run_id = row.get("databaseId")
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"gh run list row {index} has invalid databaseId")
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
+        ledger = parse_scan_ledger(log_text)
+        refusal = parse_refusal(log_text)
+        cancelled_before_start = (
+            row.get("conclusion") == "cancelled"
+            and not ledger
+            and not refusal
+            and _has_zero_jobs(run_id, repo=repo, runner=runner)
+        )
         assessments.append(
             RunAssessment(
                 run_id=run_id,
-                created_at=created,
-                scan_complete=parse_scan_ledger(log_text),
-                refusal=parse_refusal(log_text),
+                created_at=row["createdAt"],
+                scan_complete=ledger,
+                refusal=refusal,
+                cancelled_before_start=cancelled_before_start,
             )
         )
     assessments.sort(key=lambda item: item.created_at)
@@ -618,6 +705,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": item.created_at,
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
                 "refusal": item.refusal,
+                "cancelled_before_start": item.cancelled_before_start,
             }
             for item in window.assessments
         ],
