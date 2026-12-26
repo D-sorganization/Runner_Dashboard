@@ -414,6 +414,33 @@ def _probe(gh: str, run: Runner, env: Mapping[str, str], repo: str, ref: str) ->
         return _UNKNOWN
 
 
+def _reconcile_create(
+    gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    repo: str,
+    ref: str,
+    sha: str,
+    done: subprocess.CompletedProcess[str],
+    owned: dict[str, str],
+) -> bool:
+    """Record a create from the ref store; True only when the reply itself succeeded.
+
+    A create the server applied but the client could not confirm is never retried: one read
+    decides ownership, so cleanup can still delete a ref this run wrote, retain a newer
+    owner's ref, or name an unreadable one instead of certifying a leak (#5419).
+    """
+    if done.returncode == 0:
+        owned[ref] = sha
+        return True
+    current = _probe(gh, run, env, repo, ref)
+    if current is _UNKNOWN:
+        owned[ref] = sha  # unreadable: cleanup names it rather than assuming it is gone
+    elif current == sha:
+        owned[ref] = sha  # the server applied our create; only the reply was lost
+    return False
+
+
 def run_receipt(
     *,
     repo: str,
@@ -501,15 +528,13 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-a", at=at), tree=tree, parent=head
     )
     created = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={ref1}", f"sha={base}"])
-    if created.returncode == 0:
-        owned[ref1] = base
+    created_ok = _reconcile_create(gh, run, env, repo, ref1, base, created, owned)
     gen1 = generation_ref(ref1, base)
     interleaver = _commit(
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-b", at=at), tree=tree, parent=base
     )
     interleaved = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={interleaver}"])
-    if interleaved.returncode == 0:
-        owned[gen1] = interleaver
+    interleaved_ok = _reconcile_create(gh, run, env, repo, gen1, interleaver, interleaved, owned)
     stale = _commit(
         gh,
         run,
@@ -521,7 +546,7 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
     )
     refused = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={stale}"])
     status = _http_status(refused.returncode, refused.stderr)
-    interval_ok = created.returncode == 0 and status == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
+    interval_ok = created_ok and interleaved_ok and status == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
     receipt.event("interval_create", "refused_after_interleave" if interval_ok else "failed", rc=status)
     passed = passed and interval_ok
     # Reacquire: create the dead winner's slot-0 generation ref, parented on its commit.
@@ -536,9 +561,8 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         parent=winner.sha,
     )
     took = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen0}", f"sha={reacquire}"])
-    if took.returncode == 0:
-        owned[gen0] = reacquire
-    reacquire_ok = took.returncode == 0 and _ref_sha(gh, run, env, repo, gen0) == reacquire
+    took_ok = _reconcile_create(gh, run, env, repo, gen0, reacquire, took, owned)
+    reacquire_ok = took_ok and _ref_sha(gh, run, env, repo, gen0) == reacquire
     receipt.event("reacquire", "generation_create" if reacquire_ok else "failed", rc=took.returncode)
     passed = passed and reacquire_ok
     passed = _cleanup(gh, run, env, repo, receipt, owned) and passed

@@ -419,3 +419,101 @@ def test_main_refuses_without_env_flag(tmp_path: Path, monkeypatch: pytest.Monke
     code = main(["--repo", REPO, "--run-id", "receipt-test-1", "--receipt-out", str(out)])
     assert code == 2
     assert not out.exists()
+
+
+class _LostCreateReply(_FakeGitHub):
+    """Apply the create, then lose the reply (#5419).
+
+    The ref store holds a ref the client cannot confirm: exactly the window where ownership
+    used to be recorded only on a successful response, so cleanup certified a leak. The first
+    matching create is lost; later posts to the same name (the interval's stale CAS probe) run
+    normally, and every post is kept so a test can prove nothing is blindly retried.
+    """
+
+    def __init__(self, marker: str) -> None:
+        super().__init__()
+        self.marker = marker
+        self.posts: list[tuple[str, str]] = []
+        self.lost: list[str] = []
+
+    def runner(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        ref = next((a.partition("=")[2] for a in cmd if a.startswith("ref=")), "")
+        sha = next((a.partition("=")[2] for a in cmd if a.startswith("sha=")), "")
+        result = super().runner(cmd, **kwargs)
+        if ref and self.marker in ref:
+            self.posts.append((ref, sha))
+            if not self.lost:
+                self.lost.append(ref)
+                return subprocess.CompletedProcess(cmd, 1, "", "gh: request 5419 timed out")
+        return result
+
+
+def _assert_no_blind_retry(server: _LostCreateReply) -> None:
+    assert len(server.posts) == len(set(server.posts)), f"a create was retried with the same payload: {server.posts}"
+
+
+def test_lost_reply_on_interval_base_create_fails_and_cleans_the_ref() -> None:
+    """The slot-1 base create applied but unconfirmed: fail the receipt, still delete the ref."""
+    server = _LostCreateReply("/slot-1")
+    receipt = _run(server)
+    assert not receipt.ok, receipt.to_dict()
+    assert server.lost == [slot_ref("receipt-test-1", 1)]
+    _assert_no_blind_retry(server)
+    assert slot_ref("receipt-test-1", 1) in server.deletes, f"leaked the interval base ref: {receipt.to_dict()}"
+    assert slot_ref("receipt-test-1", 1) not in server.refs
+
+
+def test_lost_reply_on_interleaver_create_never_certifies_the_interval() -> None:
+    """A lost interleaver reply must not pass the interval check on the ref's sha alone."""
+    server = _LostCreateReply("slot-1-g-")
+    receipt = _run(server)
+    assert not receipt.ok, receipt.to_dict()
+    gen1 = server.lost[0]
+    _assert_no_blind_retry(server)
+    assert gen1 in server.deletes, f"leaked the interleaver generation ref: {receipt.to_dict()}"
+    assert gen1 not in server.refs
+
+
+def test_lost_reply_on_reacquire_create_fails_and_cleans_the_ref() -> None:
+    """The generation reacquire applied but unconfirmed: fail the receipt, still delete it."""
+    server = _LostCreateReply("slot-0-g-")
+    receipt = _run(server)
+    assert not receipt.ok, receipt.to_dict()
+    gen0 = server.lost[0]
+    _assert_no_blind_retry(server)
+    assert gen0 in server.deletes, f"leaked the reacquired generation ref: {receipt.to_dict()}"
+    assert gen0 not in server.refs
+
+
+def test_lost_reply_never_deletes_a_ref_another_host_owns() -> None:
+    """Reconciliation is scoped: an unconfirmed create whose ref is another owner's stays."""
+    server = _LostCreateReply("slot-0-g-")
+    planted: list[str] = []
+
+    def host_b_owns(ref: str) -> None:
+        if "slot-0-g-" in ref and ref not in server.refs:
+            server.refs[ref] = "newer-owner"
+            planted.append(ref)
+
+    server.on_create = host_b_owns
+    receipt = _run(server)
+    assert not receipt.ok
+    assert planted, "the newer host never took the generation ref"
+    assert server.refs.get(planted[0]) == "newer-owner", f"deleted another owner's ref: {server.deletes}"
+    assert planted[0] not in server.deletes
+
+
+def test_lost_reply_with_unreadable_ref_names_it_instead_of_certifying() -> None:
+    """When the ref cannot be read after a lost reply, the receipt names it: never a success."""
+
+    class _Unreadable(_LostCreateReply):
+        def runner(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "/git/ref/" in cmd[2] and "slot-0-g-" in cmd[2]:
+                return subprocess.CompletedProcess(cmd, 1, "", "gh: request 5419 timed out")
+            return super().runner(cmd, **kwargs)
+
+    server = _Unreadable("slot-0-g-")
+    receipt = _run(server)
+    assert not receipt.ok
+    assert receipt.events[-1]["result"] == "unverified_refs", receipt.to_dict()
+    assert server.lost[0] in receipt.events[-1]["detail"]["unverified"]
