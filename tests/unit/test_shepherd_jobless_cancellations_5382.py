@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -99,3 +100,17 @@ def test_existing_evidence_and_uncancelled_log_gaps_need_no_jobs_lookup() -> Non
     assert runs[0].scan_complete[checker.UPSTREAMDRIFT]
     assert runs[1].refusal == "queue_stale"
     assert any("run 3: UpstreamDrift scan_complete missing" in line for line in checker.evaluate_runs(runs).failures)
+
+
+@pytest.mark.parametrize(("platform", "wrapper"), [("linux", "gh"), ("win32", "gh.cmd")])
+def test_jobs_lookup_uses_native_fleet_wrapper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str, wrapper: str
+) -> None:
+    fleet = tmp_path / ".claude" / "fleet-gh" / "bin"
+    fleet.mkdir(parents=True)
+    for name in ("gh", "gh.cmd"):
+        (fleet / name).touch()
+    monkeypatch.delenv("MERGE_SHEPHERD_GH", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(checker.sys, "platform", platform)
+    assert checker._default_gh() == str(fleet / wrapper)
