@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import ci_fix_dispatch
 from time_utils import utc_now_iso
@@ -104,6 +105,18 @@ def _connect() -> sqlite3.Connection:
     return db
 
 
+def _reader_uri(path: Path) -> str:
+    """SQLite URI for ``path``; percent-encoding keeps #, ? and % out of the URI grammar."""
+    return "file:///" + quote(path.resolve().as_posix().lstrip("/"), safe="/:")
+
+
+def _connect_reader() -> sqlite3.Connection:
+    """Open the sample store read-only (#5403): this never creates or mutates any file."""
+    return sqlite3.connect(
+        _reader_uri(shadow_db_path()) + "?mode=ro", uri=True, timeout=_DB_TIMEOUT_SECONDS, isolation_level=None
+    )
+
+
 def record_shadow_sample(
     *,
     repo: str,
@@ -150,25 +163,19 @@ def submit_shadow_sample(**sample: Any) -> None:
         log.warning("ci-fix shadow sample not submitted: %s", type(exc).__name__)
 
 
-def shadow_summary() -> dict[str, Any]:
-    """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
-
-    Post: every bucket is present in ``by_bucket`` (zero-filled); ``by_bucket_and_live_type``
-    holds only observed pairs and its cells sum to ``samples``; the ``*_recorded_at`` span is
-    ``None`` for an empty store.
-    Raises: :class:`sqlite3.Error` when the store cannot be read.
-    """
+def _summary_from_groups(rows: list[tuple[Any, Any, Any, Any, Any]]) -> dict[str, Any]:
+    """Fold (bucket, live type, count, min, max) rows into the #5305 evidence shape."""
     by_bucket = dict.fromkeys(BUCKETS, 0)
     cross_tab: dict[str, dict[str, int]] = {}
-    with closing(_connect()) as db:
-        pairs = db.execute(
-            "SELECT bucket, live_failure_type, COUNT(*) FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
-        ).fetchall()
-        first, last = db.execute("SELECT MIN(recorded_at), MAX(recorded_at) FROM ci_fix_shadow_buckets").fetchone()
-    for bucket, live_type, count in pairs:
+    samples = 0
+    first: str | None = None
+    last: str | None = None
+    for bucket, live_type, count, row_first, row_last in rows:
         by_bucket[bucket] = by_bucket.get(bucket, 0) + count
         cross_tab.setdefault(bucket, {})[live_type] = count
-    samples = sum(by_bucket.values())
+        samples += count
+        first = row_first if first is None else min(first, row_first)
+        last = row_last if last is None else max(last, row_last)
     return {
         "samples": samples,
         "classified": samples - by_bucket[UNCLASSIFIED],
@@ -177,3 +184,25 @@ def shadow_summary() -> dict[str, Any]:
         "first_recorded_at": first,
         "last_recorded_at": last,
     }
+
+
+def shadow_summary() -> dict[str, Any]:
+    """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
+
+    Pre: none. A missing store reads as empty without creating files or directories, and an
+    existing store opens read-only (#5403).
+    Post: counts, cross-tab and the recording span come from one snapshot, so concurrent
+    recording cannot mix them; every bucket is present in ``by_bucket`` (zero-filled);
+    ``by_bucket_and_live_type`` holds only observed pairs and its cells sum to ``samples``;
+    the ``*_recorded_at`` span is ``None`` for an empty store.
+    Raises: :class:`sqlite3.Error` when the store cannot be read or holds no sample table,
+    which is how unrelated and corrupt databases surface as the endpoint's 503.
+    """
+    if not shadow_db_path().exists():
+        return _summary_from_groups([])
+    with closing(_connect_reader()) as db:
+        rows = db.execute(
+            "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
+            "FROM ci_fix_shadow_buckets GROUP BY bucket, live_failure_type ORDER BY bucket, live_failure_type"
+        ).fetchall()
+    return _summary_from_groups(rows)
