@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 
 import pytest
 
@@ -12,7 +13,7 @@ _REPO = checker.UPSTREAMDRIFT
 _OTHER = "example/other"
 
 
-def _workflow_log(payload: dict[str, object]) -> str:
+def _workflow_log(payload: Mapping[str, object]) -> str:
     prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
     return "\n".join(prefix + line for line in json.dumps(payload, indent=2).splitlines())
 

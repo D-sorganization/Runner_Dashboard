@@ -47,12 +47,9 @@ DEFAULT_WORKFLOW = "merge-shepherd.yml"
 
 _Runner = Callable[..., subprocess.CompletedProcess[str]]
 
-_REPO_FIELD = r'"repo"\s*:\s*"(?P<repo>[^"]+)"'
-# Capture the entire field, so a malformed token starting with "true" cannot pass.
-_SCAN_FIELD = r'"scan_complete"\s*:\s*(?P<value>[^,}\r\n]++)'
-_ROW_GAP = r"[^}]{0,600}?"
-_LEDGER_AFTER_REPO = re.compile(_REPO_FIELD + _ROW_GAP + _SCAN_FIELD)
-_SCAN_BEFORE_REPO = re.compile(_SCAN_FIELD + _ROW_GAP + _REPO_FIELD)
+# gh run view --log adds job, step and timestamp columns to each line.
+_GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
+_REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
 _TABLE_ROW = re.compile(
     r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|\r\n]*\|[^|\r\n]*\|(?P<value>[^|\r\n]*)\|"
 )
@@ -120,11 +117,8 @@ def _record_scan(result: dict[str, bool], repo: str, complete: bool) -> None:
     result[repo] = result.get(repo, True) and complete
 
 
-def _read_ledger(payload: Any, result: dict[str, bool]) -> None:
+def _read_ledger(ledger: object, result: dict[str, bool]) -> None:
     """Only a JSON boolean true attests to completion, even for repeated rows."""
-    if not isinstance(payload, Mapping):
-        return
-    ledger = payload.get("scan_ledger")
     if not isinstance(ledger, list):
         return
     for row in ledger:
@@ -132,39 +126,29 @@ def _read_ledger(payload: Any, result: dict[str, bool]) -> None:
             _record_scan(result, row["repo"], row.get("scan_complete") is True)
 
 
-def _log_rows(log_text: str, *patterns: re.Pattern[str]) -> dict[str, bool]:
-    """Combine all observations from one log format, regardless of field order."""
-    result: dict[str, bool] = {}
-    for pattern in patterns:
-        for match in pattern.finditer(log_text):
-            _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
-    return result
-
-
 def parse_scan_ledger(log_text: str) -> dict[str, bool]:
-    """Parse repo -> scan_complete from a workflow-run log.
+    """Read complete JSON reports from workflow output, falling back to a summary table.
 
-    Tries, in order: fenced JSON blocks, the whole text as JSON, then
-    order-tolerant regexes over the raw log (``gh run view --log`` prefixes
-    lines, which breaks spanning JSON), then the step-summary table.
-    Pre: ``log_text`` is any string (possibly empty). Post: never raises.
+    Decode each report as a unit so only direct fields of scan_ledger rows count.
+    Prefix removal preserves the report's own indentation and JSON string contents.
     """
-    if not log_text:
-        return {}
+    text = _GH_PREFIX.sub("", log_text)
     result: dict[str, bool] = {}
-    for block in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", log_text, flags=re.DOTALL):
+    decoder = json.JSONDecoder()
+    end = 0
+    for match in _REPORT_START.finditer(text):
+        if match.start() < end:
+            continue  # Inside a report already consumed, e.g. a nested result.
         try:
-            _read_ledger(json.loads(block), result)
-        except ValueError:
+            payload, end = decoder.raw_decode(text, match.end() - 1)
+        except (ValueError, RecursionError):
             continue
-    if result:
-        return result
-    try:
-        payload = json.loads(log_text)
-    except ValueError:
-        # The gh log prefixes break spanning JSON. Read the individual rows.
-        return _log_rows(log_text, _LEDGER_AFTER_REPO, _SCAN_BEFORE_REPO) or _log_rows(log_text, _TABLE_ROW)
-    _read_ledger(payload, result)
+        if isinstance(payload, Mapping) and "scan_ledger" in payload:
+            _read_ledger(payload["scan_ledger"], result)
+    # A table is only an alternative when the log has no JSON ledger at all.
+    if not result and not re.search(r'"scan_ledger"\s*:', text):
+        for match in _TABLE_ROW.finditer(text):
+            _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
     return result
 
 
