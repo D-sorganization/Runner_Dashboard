@@ -109,8 +109,8 @@ def test_cleanup_survives_timeout_during_ownership_read() -> None:
     server = _FakeGitHub()
     slot0, slot1 = slot_ref(RUN, 0), slot_ref(RUN, 1)
     gen0, gen1 = _gen_refs()
-    # GETs of slot-1: 1st is the pre-run existence check, 2nd is cleanup's ownership read.
-    runner, _ = _read_guard(server.runner, _get_path(slot1), nth=2)
+    # GETs of slot-1: preflight, interval observation, then cleanup's independent ownership read.
+    runner, _ = _read_guard(server.runner, _get_path(slot1), nth=3)
 
     receipt = _run(server, runner)
 
@@ -189,3 +189,58 @@ def test_receipt_survives_cleanup_timeout_after_earlier_phase_failure() -> None:
     assert receipt.error.startswith("TimeoutExpired"), f"phase failure lost: {receipt.error!r}"
     assert _cleanup_detail(receipt, "unverified_refs")["unverified"] == [slot0]
     assert slot0 in server.refs  # unknown state -> retained as evidence, never retried
+
+
+def test_interval_observes_base_and_vacancy_before_the_competing_create() -> None:
+    server = _FakeGitHub()
+    base = slot_ref(RUN, 1)
+    _, successor = _gen_refs()
+    operations: list[str] = []
+
+    def runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        done = server.runner(cmd, **kwargs)
+        if f"ref={base}" in cmd:
+            operations.append("publish")
+        elif cmd[2] == _get_path(base) and done.returncode == 0:
+            operations.append("read base")
+        elif cmd[2] == _get_path(successor) and done.returncode == 404:
+            operations.append("read vacancy")
+        elif f"ref={successor}" in cmd:
+            operations.append(f"create {done.returncode}")
+        return done
+
+    receipt = _run(server, runner)
+    assert receipt.ok, receipt.to_dict()
+    phases = [event["phase"] for event in receipt.events]
+    assert phases.index("interval_read") < phases.index("interval_create")
+    assert operations[:5] == ["publish", "read base", "read vacancy", "create 0", "create 422"]
+    assert not server.refs
+
+
+@pytest.mark.parametrize("fault", ["missing", "moved", "occupied", "unreadable"])
+def test_interval_refuses_unconfirmed_vacancy_before_generation_writes(fault: str) -> None:
+    server = _FakeGitHub()
+    base = slot_ref(RUN, 1)
+    _, successor = _gen_refs()
+    writes: list[str] = []
+
+    def runner(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        writes.extend(arg for arg in cmd if arg.startswith("ref=") and "-g-" in arg)
+        done = server.runner(cmd, **kwargs)
+        if f"ref={base}" in cmd:
+            if fault == "missing":
+                del server.refs[base]
+            elif fault == "moved":
+                server.refs[base] = "other-owner"
+            elif fault == "occupied":
+                server.refs[successor] = "other-owner"
+        if fault == "unreadable" and cmd[2] == _get_path(successor):
+            return subprocess.CompletedProcess(cmd, 1, "", "HTTP 503")
+        return done
+
+    receipt = _run(server, runner)
+    assert not receipt.ok, receipt.to_dict()
+    assert not writes, "the interval never started, so no generation ref should be posted"
+    assert not any(event["phase"] == "interval_create" for event in receipt.events)
+    retained = {"moved": base, "occupied": successor}.get(fault)
+    assert server.refs == ({retained: "other-owner"} if retained else {})
