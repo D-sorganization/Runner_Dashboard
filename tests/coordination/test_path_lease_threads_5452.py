@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sqlite3
-
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path

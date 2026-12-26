@@ -23,6 +23,7 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -119,6 +120,9 @@ class PathLeaseStore:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # BEGIN IMMEDIATE fences other connections. Threads on this connection
+        # share transaction state, so reads and writes must take the same lock.
+        self._lock = threading.Lock()
         self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False, timeout=30.0)
         self._execute("PRAGMA busy_timeout=30000")
         self._execute("PRAGMA journal_mode=WAL")
@@ -166,13 +170,15 @@ class PathLeaseStore:
             self._db.execute("BEGIN IMMEDIATE")
             try:
                 result = body()
-            except Exception:
-                self._db.execute("ROLLBACK")
+                self._db.execute("COMMIT")
+                return result
+            except BaseException:
+                if self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
-            return result
 
-        return self._retry_sqlite_busy(_mutate)
+        with self._lock:
+            return self._retry_sqlite_busy(_mutate)
 
     @staticmethod
     def _row_to_record(row: tuple[Any, ...]) -> PathLeaseRecord:
@@ -225,7 +231,8 @@ class PathLeaseStore:
 
     def read_all(self) -> list[PathLeaseRecord]:
         """Active (unexpired, unreleased) leases; history stays in the row and the log."""
-        rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
+        with self._lock:
+            rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
         now = time.time()
         return [self._row_to_record(row) for row in rows if not is_expired(row[5], now=now)]
 
@@ -233,9 +240,10 @@ class PathLeaseStore:
         """The active lease on ``(repo, scope)``, or ``None`` if free/expired/released."""
         _require_text("repo", repo)
         _require_text("scope", scope)
-        raw = self._execute(
-            f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
-        ).fetchone()
+        with self._lock:
+            raw = self._execute(
+                f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
+            ).fetchone()
         if raw is None or raw[8] != "held" or is_expired(raw[5], now=time.time()):
             return None
         return self._row_to_record(raw[:8])
@@ -245,10 +253,11 @@ class PathLeaseStore:
         _require_text("repo", repo)
         _require_text("scope", scope)
         _require_claim_log_limit(limit)
-        rows = self._execute(
-            f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
-            (repo, scope, limit),
-        ).fetchall()
+        with self._lock:
+            rows = self._execute(
+                f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
+                (repo, scope, limit),
+            ).fetchall()
         keys = [name.strip() for name in _LOG_COLUMNS.split(",")]
         return [dict(zip(keys, row, strict=True)) for row in reversed(rows)]
 
@@ -399,4 +408,5 @@ class PathLeaseStore:
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
-        self._db.close()
+        with self._lock:
+            self._db.close()
