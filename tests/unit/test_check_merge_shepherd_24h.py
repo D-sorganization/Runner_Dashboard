@@ -242,3 +242,44 @@ def test_main_reports_a_timed_out_gh_as_a_json_checker_error(
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is False
     assert "timed out" in payload["failures"][0]
+
+
+@pytest.mark.parametrize(
+    ("partial_ids", "stale_ids", "expected_alarm"),
+    [
+        ({1, 2}, set(), "repeated partial coverage"),
+        ({1, 3}, set(), None),
+        (set(), {1, 2, 3}, "queue_stale_streak"),
+        (set(), {1, 3, 4}, None),
+    ],
+)
+def test_streaks_follow_instants_across_utc_offsets(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    partial_ids: set[int],
+    stale_ids: set[int],
+    expected_alarm: str | None,
+) -> None:
+    """Run 2 is 10:20 UTC. Sorting the raw strings moves it after the recovery at 11:00."""
+    times = ("10:00:00Z", "13:20:00+03:00", "10:40:00Z", "11:00:00Z")
+    rows = [
+        {"databaseId": i, "createdAt": f"2026-12-18T{stamp}", "status": "completed", "event": "schedule"}
+        for i, stamp in enumerate(times, 1)
+    ]
+
+    def log(run_id: int, **kwargs: object) -> str:
+        if run_id in stale_ids:
+            return _refusal_log("queue_stale")
+        return _ledger_log(upstream_complete=True, affine_complete=run_id not in partial_ids)
+
+    monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: rows[::-1])
+    monkeypatch.setattr(chk, "_fetch_run_log", log)
+    result = chk.main(["--now", "2026-12-18T11:00:00Z", "--hours", "1.25", "--cadence-minutes", "20"])
+    report = json.loads(capsys.readouterr().out)
+    alarms = [f for f in report["failures"] if not f.startswith("run ")]
+    if expected_alarm:
+        assert len(alarms) == 1 and expected_alarm in alarms[0]
+    else:
+        assert alarms == []
+    assert result == int(bool(stale_ids or expected_alarm))
+    assert [run["created_at"] for run in report["runs"]] == [row["createdAt"] for row in rows]

@@ -617,6 +617,7 @@ def assess_window(
     assessments: list[RunAssessment] = []
     tick_stamps: list[datetime] = []
     prior_stamps: list[datetime] = []
+    instants: dict[str, datetime] = {}
     defects: list[str] = []
     skipped = 0
     # Phase 1 classifies every row and collects defects (#5400/#5401); phase 2
@@ -655,6 +656,7 @@ def assess_window(
         if stamp > moment:
             continue
         tick_stamps.append(stamp)
+        instants[row["createdAt"]] = stamp
         try:
             live = _is_live(row, index)
         except ValueError as exc:
@@ -707,7 +709,8 @@ def assess_window(
                 cancelled_before_start=cancelled_before_start,
             )
         )
-    assessments.sort(key=lambda item: item.created_at)
+    # Preserve fetch order and the reported timestamps. Only streaks need chronological order.
+    assessments.sort(key=lambda item: instants[item.created_at])
     leading_anchor = max(prior_stamps) if prior_stamps else None
     truncated = leading_anchor is None and len(rows) >= limit
     return WindowAssessment(
