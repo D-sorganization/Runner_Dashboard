@@ -80,6 +80,14 @@ def _require_positive_ttl(ttl_seconds: float) -> None:
         raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
 
 
+def _lease_deadline(now: float, ttl_seconds: float) -> float:
+    """A positive TTL must advance the transaction clock even after float rounding."""
+    deadline = now + ttl_seconds
+    if not math.isfinite(deadline) or deadline <= now:
+        raise ValueError("ttl_seconds must produce a finite deadline after the current time")
+    return deadline
+
+
 def _require_expect_epoch(expect_epoch: int | None) -> None:
     """A compare-and-set epoch is ``None`` (no CAS) or a non-negative ``int``."""
     if expect_epoch is None:
@@ -198,7 +206,7 @@ class PathLeaseStore:
             (repo, scope, event, outcome, owner, lease_id, epoch, reason, abandoned_lease_id, time.time()),
         )
 
-    def _locked_lease(self, lease_id: str, owner: str, *, require_active: bool) -> PathLeaseRecord:
+    def _locked_lease(self, lease_id: str, owner: str, *, active_at: float | None) -> PathLeaseRecord:
         """SELECT a lease by id (inside the caller's open transaction), validating ownership and liveness.
 
         #5278: only the row's current generation of a still-held lease can be
@@ -209,7 +217,11 @@ class PathLeaseStore:
         if raw is None:
             raise LeaseConflictError(f"no lease with id {lease_id!r}")
         rec = self._row_to_record(raw[:8])
-        if rec.owner != owner or raw[8] != "held" or (require_active and is_expired(rec.expires_at, now=time.time())):
+        if (
+            rec.owner != owner
+            or raw[8] != "held"
+            or (active_at is not None and is_expired(rec.expires_at, now=active_at))
+        ):
             raise LeaseConflictError(f"lease {lease_id!r} is not held by {owner!r}")
         return rec
 
@@ -277,7 +289,7 @@ class PathLeaseStore:
         rejections change no lease state.
 
         Raises ``ValueError``, writing nothing, unless *repo*/*scope*/*owner*
-        are non-blank strings, *ttl_seconds* is finite and > 0, and
+        are non-blank strings, *ttl_seconds* yields a finite future deadline, and
         *run_id*/*expect_epoch* satisfy their contracts.
         """
         _require_text("repo", repo)
@@ -289,6 +301,7 @@ class PathLeaseStore:
 
         def _body() -> tuple[str, PathLeaseRecord | None]:
             now = time.time()
+            expires_at = _lease_deadline(now, ttl_seconds)
             raw = self._db.execute(
                 f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
             ).fetchone()
@@ -317,7 +330,6 @@ class PathLeaseStore:
                         f"live lease is run {held_run!r}, not {run_id!r}",
                     )
                     return (f"{repo}:{scope} is already leased by {owner!r} under a different live run (held)", None)
-                expires_at = now + ttl_seconds
                 self._db.execute(
                     "UPDATE path_leases SET expires_at = ? WHERE lease_id = ?",
                     (expires_at, raw[0]),
@@ -327,7 +339,7 @@ class PathLeaseStore:
 
             event = "minted" if raw is None else "reclaimed"
             reason = None if raw is None else ("released" if raw[8] == "released" else "expired")
-            lease_id, new_epoch, expires_at = str(uuid.uuid4()), epoch + 1, now + ttl_seconds
+            lease_id, new_epoch = str(uuid.uuid4()), epoch + 1
             if raw is None:
                 self._db.execute(
                     "INSERT INTO path_leases (lease_id, repo, scope, owner, acquired_at, expires_at, epoch,"
@@ -363,15 +375,16 @@ class PathLeaseStore:
 
         Raises ``LeaseConflictError`` if the lease id is missing, expired,
         released, superseded, or held by a different owner, and ``ValueError``
-        unless *ttl_seconds* is finite and > 0.
+        unless *ttl_seconds* yields a finite future deadline.
         """
         _require_text("lease_id", lease_id)
         _require_text("owner", owner)
         _require_positive_ttl(ttl_seconds)
 
         def _body() -> PathLeaseRecord:
-            rec = self._locked_lease(lease_id, owner, require_active=True)
-            expires_at = time.time() + ttl_seconds
+            now = time.time()
+            expires_at = _lease_deadline(now, ttl_seconds)
+            rec = self._locked_lease(lease_id, owner, active_at=now)
             self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (expires_at, lease_id))
             self._log(rec.repo, rec.scope, "renewed", "accepted", owner, lease_id, rec.epoch)
             return PathLeaseRecord(
@@ -391,7 +404,7 @@ class PathLeaseStore:
         _require_text("owner", owner)
 
         def _body() -> None:
-            rec = self._locked_lease(lease_id, owner, require_active=False)
+            rec = self._locked_lease(lease_id, owner, active_at=None)
             self._db.execute("UPDATE path_leases SET state = 'released' WHERE lease_id = ?", (lease_id,))
             self._log(rec.repo, rec.scope, "released", "accepted", owner, lease_id, rec.epoch)
 
