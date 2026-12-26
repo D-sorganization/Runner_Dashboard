@@ -794,7 +794,7 @@ def assess_window(
         # never stops the remaining ticks from being evaluated (#5447).
         try:
             fetched = _fetch_run_log(run_id, repo=repo, runner=runner)
-        except OSError:
+        except (OSError, UnicodeError):  # undecodable stdout raises a ValueError, not an OSError
             fetched, diagnostic = "", LOG_UNAVAILABLE
         else:
             if not isinstance(fetched, str):
