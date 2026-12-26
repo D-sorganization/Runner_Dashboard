@@ -1,0 +1,55 @@
+"""A scheduled scan needs explicit, consistent completion evidence (#5398)."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from scripts import check_merge_shepherd_24h as checker
+
+_REPO = checker.UPSTREAMDRIFT
+_OTHER = "example/other"
+
+
+def _log(kind: str, *values: object) -> str:
+    rows = [{"repo": _REPO, "scan_complete": value} for value in values]
+    rows.append({"repo": _OTHER, "scan_complete": True})
+    payload = json.dumps({"scan_ledger": rows}, indent=2)
+    if kind == "json":
+        return payload
+    if kind == "fenced":
+        return f"workflow output\n```json\n{payload}\n```"
+    if kind == "summary":
+        return "\n".join(
+            f"| {row['repo']} | scanned | time | {json.dumps(row['scan_complete'])} | time | |" for row in rows
+        )
+    if kind == "reverse":
+        payload = json.dumps({"scan_ledger": [dict(reversed(row.items())) for row in rows]}, indent=2)
+    return "\n".join(f"shepherd\tpass\t2026-12-24T00:00:00Z {line}" for line in payload.splitlines())
+
+
+@pytest.mark.parametrize("kind", ["json", "fenced", "prefixed", "reverse", "summary"])
+@pytest.mark.parametrize("value", ["false", "true", 1, None, False, True])
+def test_only_explicit_consistent_completion_passes(kind: str, value: object) -> None:
+    ledger = checker.parse_scan_ledger(_log(kind, value, True))
+    assert ledger == {_REPO: value is True, _OTHER: True}
+    run = checker.RunAssessment(1, "2026-12-24T00:00:00Z", ledger)
+    assert checker.evaluate_runs([run]).ok is (value is True)
+
+
+@pytest.mark.parametrize("kind", ["json", "fenced"])
+@pytest.mark.parametrize("value", ["false", "true", 1, 1.0, ["true"], {"complete": True}])
+def test_truthy_json_is_not_a_completed_scan(kind: str, value: object) -> None:
+    assert checker.parse_scan_ledger(_log(kind, value))[_REPO] is False
+
+
+def test_another_fenced_block_cannot_hide_a_partial_scan() -> None:
+    log = _log("fenced", True) + "\n" + _log("fenced", False)
+    assert checker.parse_scan_ledger(log) == {_REPO: False, _OTHER: True}
+
+
+@pytest.mark.parametrize("kind", ["prefixed", "reverse"])
+def test_truncated_boolean_prefix_is_not_evidence(kind: str) -> None:
+    log = _log(kind, True).replace("true", "trueish", 1)
+    assert checker.parse_scan_ledger(log).get(_REPO) is not True
