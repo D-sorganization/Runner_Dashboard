@@ -10,11 +10,9 @@ runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
 
-Unreadable scheduled-run metadata fails the coverage check closed (#5400): a
-non-object listing row, an invalid timestamp, a null or unknown in-window
-status, or an invalid completed-run id produces a diagnostic failure instead of
-being dropped or counted as in progress, and no log is fetched under a coerced
-run id.
+The checker rejects unreadable scheduled-run metadata before fetching logs
+(#5400). Every scheduled run in the window needs a valid, unique databaseId,
+including live runs (#5415). A single log cannot certify two ticks.
 
 Run-level judging is blind to a silent schedule (#5367): this checker projects
 the shepherd's cron cadence onto the window and fails with ``schedule_gap`` when
@@ -603,11 +601,9 @@ def assess_window(
     Captures ``tick_stamps`` for every scheduled run in the window (including in-progress),
     ``leading_anchor`` as the newest scheduled row at or before ``window_start``, and
     ``truncated=True`` only when the listing reached ``limit`` without a row at or before
-    ``window_start``. Rows whose metadata cannot be read (non-object listings, blank or
-    padded events, invalid timestamps, null or unknown in-window status, invalid
-    completed-run ids) are reported
-    in ``defects`` and count toward truncation; they are never dropped or counted as
-    in progress (#5400).
+    ``window_start``. Unreadable rows and duplicate in-window run IDs
+    produce diagnostics in ``defects`` and count toward truncation. Any defect
+    prevents all log fetches (#5400, #5415).
     """
     if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
         raise ValueError(f"hours must be a finite number > 0, got {hours!r}")
@@ -626,6 +622,7 @@ def assess_window(
     # Phase 1 classifies every row and collects defects (#5400/#5401); phase 2
     # fetches logs only for a clean listing, so no log is ever fetched under a
     # coerced id and an unreadable row cannot hide behind fetched neighbours.
+    seen_ids: set[int] = set()
     pending: list[tuple[int, Mapping[str, Any]]] = []
     for index, row in enumerate(rows, start=1):
         if not isinstance(row, Mapping):
@@ -663,15 +660,21 @@ def assess_window(
         except ValueError as exc:
             defects.append(f"scheduled run {row.get('databaseId')!r}: {exc} (#5400)")
             continue
-        if live:
-            skipped += 1
-            continue
         run_id = _validated_run_id(row.get("databaseId"))
         if run_id is None:
             defects.append(
                 f"scheduled run with invalid run id (databaseId={row.get('databaseId')!r}): "
                 "no log fetched under a coerced id (#5400)"
             )
+            continue
+        # A live row and a completed row cannot attest to separate ticks
+        # with the same identity, regardless of which appears first (#5415).
+        if run_id in seen_ids:
+            defects.append(f"scheduled run listing row {index} has duplicate databaseId={run_id} (#5415)")
+            continue
+        seen_ids.add(run_id)
+        if live:
+            skipped += 1
             continue
         pending.append((run_id, row))
     if defects:

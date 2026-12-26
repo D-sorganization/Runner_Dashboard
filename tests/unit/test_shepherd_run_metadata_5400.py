@@ -106,3 +106,32 @@ def test_filtered_event_still_counts_towards_history_limit(
     code, report, _ = _check(monkeypatch, capsys, {"event": "workflow_dispatch"}, limit=24)
     assert code == 1 and report["history_truncated"] is True
     assert any(reason.startswith("history_truncated") for reason in report["failures"])
+
+
+@pytest.mark.parametrize("run_id", [12, 14])
+@pytest.mark.parametrize("status", ["completed", "in_progress"])
+def test_reused_run_id_cannot_cover_two_ticks(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], run_id: int, status: str
+) -> None:
+    # The listing is newest first. Exercise both orders of the conflicting rows.
+    code, report, fetched = _check(monkeypatch, capsys, dict(_TICK, databaseId=run_id, status=status))
+    assert code == 1 and report["ok"] is False
+    assert f"duplicate databaseId={run_id}" in report["failures"][0]
+    assert fetched == [] and report["runs"] == []
+
+
+def test_live_tick_needs_a_valid_id_to_establish_uniqueness(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, report, fetched = _check(monkeypatch, capsys, dict(_TICK, databaseId=None, status="queued"))
+    assert code == 1 and "databaseId" in report["failures"][0]
+    assert fetched == []
+
+
+@pytest.mark.parametrize("stamp", ["2026-12-24T23:30:00Z", "2026-12-25T23:31:00Z"])
+def test_outside_window_id_does_not_conflict_with_in_window_tick(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], stamp: str
+) -> None:
+    code, report, fetched = _check(monkeypatch, capsys, dict(_TICK, databaseId=12, createdAt=stamp))
+    assert code == 0 and report["ok"] is True
+    assert fetched.count("12") == 1
