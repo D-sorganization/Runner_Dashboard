@@ -492,8 +492,19 @@ def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | N
 
 def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
     """Require explicit evidence across all attempts; an unreadable list proves nothing."""
-    path = f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=1"
-    proc = _run_gh(["api", path], runner=runner)
+    proc = _run_gh(
+        [
+            "api",
+            "--method",
+            "GET",
+            f"repos/{repo}/actions/runs/{run_id}/jobs",
+            "-f",
+            "filter=all",
+            "-F",
+            "per_page=1",
+        ],
+        runner=runner,
+    )
     if proc.returncode:
         return False
     try:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -42,9 +41,12 @@ def _window(
             log = ticks[int(cmd[3]) - 1][1]
             return subprocess.CompletedProcess(cmd, 0 if log else 1, log)
         assert cmd[1] == "api"
-        url = urlsplit(cmd[2])
-        assert parse_qs(url.query).get("filter") == ["all"]
-        path = url.path
+        assert not any("&" in arg for arg in cmd), "no gh arg may contain & (Windows .cmd splitting)"
+        assert cmd[2:4] == ["--method", "GET"]
+        assert "-f" in cmd and "filter=all" in cmd
+        assert "-F" in cmd and "per_page=1" in cmd
+        path = cmd[4]
+        assert "?" not in path
         assert path.startswith("repos/org/project/actions/runs/") and path.endswith("/jobs")
         lookups.append(int(path.split("/")[-2]))
         return subprocess.CompletedProcess(cmd, api_exit, jobs)
