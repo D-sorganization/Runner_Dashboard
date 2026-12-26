@@ -270,16 +270,14 @@ mypy backend/ --ignore-missing-imports
 pytest tests/ -q
 ```
 
-CI runs automatically on every PR via the `quality-gate` and `Verify SPEC.md
-freshness` checks. The d-sorg-fleet self-hosted runners execute CI jobs.
+CI runs automatically on every PR and in the merge queue. See the generated
+[CI Gate Status](docs/ci-gate-status.md) table for the current blocking vs.
+report-only checks and merge-queue policy.
 
 ## Contributing
 
 1. Read [CLAUDE.md](CLAUDE.md) for agent coordination and coding conventions.
 2. Post a coordination lease on the issue before starting work.
 3. Open a PR targeting `main`.
-4. Update `SPEC.md` if your PR changes documented behavior.
-5. Ensure CI passes before requesting review.
-
-Branch protection requires the `quality-gate` check to pass. PRs do not
-require human review (review count = 0) but all automated checks must be green.
+4. Add a change fragment (`changes/<issue>-<slug>.md`) if your PR changes documented behavior.
+5. Ensure all required checks listed in [docs/ci-gate-status.md](docs/ci-gate-status.md) are green.

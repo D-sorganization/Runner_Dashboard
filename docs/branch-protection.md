@@ -5,21 +5,17 @@ of `runner-dashboard`. It is the policy companion to
 [`.github/CODEOWNERS`](../.github/CODEOWNERS) and satisfies acceptance
 criterion #2 of issue [#399](https://github.com/D-sorganization/Runner_Dashboard/issues/399).
 
-## Required status checks (all must pass before merge)
+## Required status checks and merge queue
 
-The following checks must complete successfully on every pull request
-targeting `main`:
+The canonical list of blocking required status checks, non-blocking/report-only
+PR workflows, and merge-queue settings (including `require_branches_up_to_date`)
+is generated directly from `.github/workflows/*.yml`,
+`config/required_status_checks_policy.json`, and
+`config/repository_rulesets/required-status-checks-supplement.json` in
+[`docs/ci-gate-status.md`](ci-gate-status.md).
 
-- `quality-gate` — ruff lint, ruff format, mypy, no-placeholders, CODEOWNERS
-  validity assertion, pip-audit (from `ci-standard.yml`).
-- `security-scan` — pip-audit on an exact `uv export --frozen` of `uv.lock`
-  (from `ci-standard.yml`; `requirements.txt` only as the no-lock fallback).
-- `tests` — pytest suite (from `ci-standard.yml`).
-- `Spec Check` — SPEC.md updated when backend source files change
-  (from `ci-spec-check.yml`); bypassable only via the `spec-exempt` label.
-
-"Require branches to be up to date before merging" must be enabled so the
-required checks always run against the merge target.
+Do not duplicate required-check names here; regenerate `docs/ci-gate-status.md`
+with `python scripts/generate_ci_gate_status.py --write`.
 
 ## Required reviewers (CODEOWNERS enforcement)
 

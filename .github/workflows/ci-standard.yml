@@ -662,6 +662,8 @@ jobs:
         run: >
           python -m scripts.export_grok_role_bundles --check
           --roles-dir tests/fixtures/grok_role_sync/roles
+      - name: CI gate-status docs drift check (report-only toggle)
+        run: python scripts/generate_ci_gate_status.py --check
       - name: Run bandit security scan
         # pull_request (in scope), schedule, or workflow_dispatch — not merge_group.
         if: >-
