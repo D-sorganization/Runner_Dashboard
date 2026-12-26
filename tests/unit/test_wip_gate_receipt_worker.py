@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 from unittest.mock import Mock
@@ -67,6 +68,51 @@ def test_worker_refuses_before_any_side_effect(
     wait.assert_not_called()
     api.assert_not_called()
     assert not list(worker_dir.iterdir())
+
+
+def test_truncated_worker_diagnostic_keeps_http_status_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A conflict status beyond the 200-char diagnostic cut must survive into the report (#5410)."""
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    monkeypatch.setattr(receipt, "_wait_for", lambda *args, **kwargs: True)
+    noise = "x" * 300
+    done = subprocess.CompletedProcess(["gh"], 1, "", f"{noise} gh: Reference already exists (HTTP 409)")
+    monkeypatch.setattr(receipt, "_api", lambda *args, **kwargs: done)
+    out = tmp_path / "result.json"
+    code = receipt.main(
+        [
+            "--worker-create",
+            "--run-id",
+            _RUN,
+            "--repo",
+            _REPO,
+            "--worker",
+            "host-a",
+            "--sha",
+            _SHA,
+            "--ref",
+            receipt.slot_ref(_RUN, 0),
+            "--barrier",
+            str(tmp_path / "go"),
+            "--release",
+            str(tmp_path / "release"),
+            "--out",
+            str(out),
+        ]
+    )
+    assert code == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["rc"] == 1
+    loser = receipt.CreateOutcome(
+        worker="host-a",
+        hostname=report["hostname"],
+        pid=report["pid"],
+        rc=report["rc"],
+        sha="",
+        detail=report["detail"],
+    )
+    assert receipt._is_ref_race(loser), f"truncation destroyed the conflict evidence: {report['detail']!r}"
 
 
 def test_coordinator_passes_scoped_arguments_to_both_workers(monkeypatch: pytest.MonkeyPatch) -> None:

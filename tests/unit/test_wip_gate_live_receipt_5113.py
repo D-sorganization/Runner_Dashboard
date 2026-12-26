@@ -356,3 +356,160 @@ def test_main_refuses_without_env_flag(tmp_path: Path, monkeypatch: pytest.Monke
     code = main(["--repo", REPO, "--run-id", "receipt-test-1", "--receipt-out", str(out)])
     assert code == 2
     assert not out.exists()
+
+
+# --- #5410: HTTP status evidence must be explicit, never an incidental substring ---
+
+# A failed request whose request ID happens to contain "404" without any HTTP status
+# marker. Substring matching would read this as "ref absent" (fail-open).
+_INCIDENTAL_404 = "gh: error dialing api.github.com request-id 1a2b-4041-3c4d: connection reset"
+
+
+def _read_poisoned_runner(server: _FakeGitHub, ref: str, *, after: int = 0, stderr: str = _INCIDENTAL_404):  # type: ignore[no-untyped-def]
+    """Runner where GET reads of ``ref`` fail with an incidental-404 stderr after ``after`` reads."""
+    reads = {"n": 0}
+    needle = f"/git/ref/{ref.removeprefix('refs/')}"
+
+    def runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        if len(cmd) > 2 and needle in cmd[2] and "GET" in cmd:
+            reads["n"] += 1
+            if reads["n"] > after:
+                return subprocess.CompletedProcess(cmd, 1, "", stderr)
+        return server.runner(cmd, **kw)  # type: ignore[arg-type]
+
+    return runner
+
+
+def _receipt_with(server: _FakeGitHub, **overrides: object):  # type: ignore[no-untyped-def]
+    """run_receipt against the fake server with keyword overrides (run, contention, ...)."""
+    kwargs: dict[str, object] = {
+        "repo": REPO,
+        "run_id": "receipt-test-1",
+        "gh": "gh",
+        "env": {},
+        "run": server.runner,
+        "contention": _fake_contention(server),
+        "now": T0,
+        "enable_live": True,
+    }
+    kwargs.update(overrides)
+    return run_receipt(**kwargs)  # type: ignore[arg-type]
+
+
+def test_unreadable_preflight_with_404_like_request_id_refuses_before_writes() -> None:
+    """A failed ref read is NOT proof of absence: the run must refuse with zero writes (#5410)."""
+    server = _FakeGitHub()
+    runner = _read_poisoned_runner(server, slot_ref("receipt-test-1", 0))
+    with pytest.raises(LiveReceiptRefused, match="cannot read ref"):
+        _receipt_with(server, run=runner)
+    assert server.commits == {} and server.refs == {} and server.deletes == []
+
+
+def test_unverifiable_cleanup_read_fails_instead_of_passing() -> None:
+    """Cleanup cannot certify deletion over an unverifiable re-read (#5410).
+
+    The post-delete verification of slot-1 fails with a request ID containing "404".
+    Substring matching would treat the ref as already gone and report success; the
+    receipt must instead fail closed with a failed cleanup event.
+    """
+    server = _FakeGitHub()
+    ref1 = slot_ref("receipt-test-1", 1)
+    runner = _read_poisoned_runner(server, ref1, after=1)  # preflight stays honest
+    receipt = _receipt_with(server, run=runner)
+    phases = {e["phase"]: e["result"] for e in receipt.events}
+    assert not receipt.ok, receipt.to_dict()
+    assert phases["cleanup"] == "failed"
+
+
+def _contend_with_loser_detail(loser_rc: int, loser_detail: str):  # type: ignore[no-untyped-def]
+    """Contention where host-a really wins and host-b reports the given rc/detail."""
+
+    def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
+        run(
+            ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas['host-a']}"],
+            capture_output=True,
+            text=True,
+            env=dict(env),
+        )
+        return [
+            CreateOutcome(worker="host-a", hostname="h", pid=1, rc=0, sha=shas["host-a"], killed=True),
+            CreateOutcome(worker="host-b", hostname="h", pid=2, rc=loser_rc, sha="", detail=loser_detail),
+        ]
+
+    return contend
+
+
+def test_incidental_status_digits_do_not_certify_contention() -> None:
+    """A loser report whose "422" is an incidental substring proves nothing (#5410).
+
+    The worker create did not lose a server-side race; its detail merely mentions 422
+    outside any HTTP status marker. That must not certify atomicity, and the slot this
+    run created still has to be cleaned up.
+    """
+    server = _FakeGitHub()
+    receipt = _receipt_with(
+        server,
+        contention=_contend_with_loser_detail(1, "retry 422 ms budget exceeded, request-id 9f40-4041"),
+    )
+    phases = {e["phase"]: e["result"] for e in receipt.events}
+    assert phases["contention"] == "failed"
+    assert not receipt.ok
+    slot0 = slot_ref("receipt-test-1", 0)
+    assert slot0 not in server.refs, f"leaked the slot: {receipt.to_dict()}"
+
+
+def test_conflicting_direct_and_wrapped_receipt_statuses_are_not_evidence() -> None:
+    """Direct rc 409 with a wrapped "HTTP 422" is contradictory: ambiguous evidence fails closed (#5410)."""
+    server = _FakeGitHub()
+    receipt = _receipt_with(
+        server,
+        contention=_contend_with_loser_detail(409, "gh: Reference already exists (HTTP 422)"),
+    )
+    assert {e["phase"]: e["result"] for e in receipt.events}["contention"] == "failed"
+    assert not receipt.ok
+
+
+def test_unrelated_digits_before_the_real_status_still_certify_the_interval_refusal() -> None:
+    """The interval check must anchor on the HTTP marker, not the first 3-digit token (#5410).
+
+    Conflict responses are reported as gh-style failures: rc 1 with a noise "429" ahead of
+    the real ``(HTTP 422)``. Bare-substring matching reads 429, misses the refusal, and
+    fails an honest run; explicit-marker matching must certify the full receipt.
+    """
+    server = _FakeGitHub()
+    real = server.runner
+
+    def runner(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+        done = real(cmd, **kw)
+        if done.returncode == 422:
+            return subprocess.CompletedProcess(
+                cmd, 1, "", "upstream hint 429 while retrying; gh: Reference already exists (HTTP 422)"
+            )
+        return done
+
+    def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
+        outcomes = []
+        for worker in ("host-a", "host-b"):
+            done = run(
+                ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas[worker]}"],
+                capture_output=True,
+                text=True,
+                env=dict(env),
+            )
+            outcomes.append(
+                CreateOutcome(
+                    worker=worker,
+                    hostname=worker,
+                    pid=100 + len(outcomes),
+                    rc=done.returncode,
+                    sha=shas[worker] if done.returncode == 0 else "",
+                    killed=worker == "host-a",
+                    detail=(done.stderr or "").strip(),
+                )
+            )
+        return outcomes
+
+    receipt = _receipt_with(server, run=runner, contention=contend)
+    assert receipt.ok, receipt.to_dict()
+    phases = {e["phase"]: e["result"] for e in receipt.events}
+    assert phases["interval_create"] == "refused_after_interleave"

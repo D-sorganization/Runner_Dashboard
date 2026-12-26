@@ -52,6 +52,9 @@ _WORKERS = ("host-a", "host-b")
 _RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{2,63}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _TIMEOUT = 120
+# An explicit HTTP status as ``gh api`` reports it on stderr (e.g. "… (HTTP 422)"); digits
+# inside request IDs or timing lines are deliberately not evidence (#5410).
+_HTTP_MARKER = re.compile(r"\bHTTP[ \t]+([1-5][0-9]{2})\b")
 
 
 class LiveReceiptRefused(RuntimeError):
@@ -141,10 +144,10 @@ def _api(
 
 
 def _ref_sha(gh: str, run: Runner, env: Mapping[str, str], repo: str, ref: str) -> str | None:
-    """Current sha for ``ref``; ``None`` on 404; any other failure refuses (fail closed)."""
+    """Current sha for ``ref``; ``None`` only on an explicit 404; any other failure refuses (fail closed)."""
     short = ref.removeprefix("refs/")
     done = _api(gh, run, env, repo, f"git/ref/{short}", method="GET", jq=".object.sha")
-    if done.returncode == 404 or "404" in (done.stderr or ""):
+    if _http_status(done.returncode, done.stderr) == 404:
         return None
     if done.returncode != 0:
         raise LiveReceiptRefused(f"cannot read ref {ref} (rc={done.returncode})")
@@ -200,18 +203,28 @@ def _commit(
     return done.stdout.strip()
 
 
-def _http_status(done: subprocess.CompletedProcess[str]) -> int:
-    """HTTP status a ``gh api`` call reports: its exit code, else the status in stderr."""
-    if done.returncode == 0:
+def _http_status(rc: int, detail: str | None) -> int:
+    """Explicit HTTP evidence for one call, shared by every status-sensitive check (#5410).
+
+    Evidence is a direct status code (injected transports) or an ``HTTP <code>`` marker
+    (real ``gh api`` stderr). A success is 0; contradictory sources collapse to -1 so an
+    ambiguous report proves nothing; anything else falls back to the raw exit code.
+    """
+    if rc == 0:
         return 0
-    match = re.search(r"\b(4\d\d|5\d\d)\b", done.stderr or "")
-    return int(match.group(1)) if match else done.returncode
+    statuses = {int(code) for code in _HTTP_MARKER.findall(detail or "")}
+    if 400 <= rc < 600:
+        statuses.add(rc)
+    if len(statuses) > 1:
+        return -1
+    if statuses:
+        return statuses.pop()
+    return rc
 
 
 def _is_ref_race(outcome: CreateOutcome) -> bool:
-    """True when a create lost the server-side race (real ``gh`` exits 1, stderr carries 422)."""
-    detail = (outcome.detail or "").lower()
-    return outcome.rc in (409, 422) or "409" in detail or "422" in detail or "already exists" in detail
+    """True only when the loser's report carries explicit 409/422 conflict evidence."""
+    return _http_status(outcome.rc, outcome.detail) in (409, 422)
 
 
 def _wait_for(path: Path, *, timeout: float = 120.0) -> bool:
@@ -244,13 +257,19 @@ def _worker_create(args: argparse.Namespace) -> int:
         method="POST",
         fields=[f"ref={args.ref}", f"sha={args.sha}"],
     )
+    detail = (done.stderr or "").strip()
+    if len(detail) > 200:
+        # The diagnostic cut must neither destroy nor invent status evidence (#5410):
+        # keep only the explicit markers, which also exposes contradictory ones.
+        codes = sorted(set(_HTTP_MARKER.findall(detail)))
+        detail = " ".join(f"HTTP {code}" for code in codes[:2])
     outcome = {
         "worker": args.worker,
         "hostname": socket.gethostname(),
         "pid": os.getpid(),
         "rc": done.returncode,
         "sha": args.sha if done.returncode == 0 else "",
-        "detail": (done.stderr or "").strip()[:200],
+        "detail": detail,
     }
     Path(args.out).write_text(json.dumps(outcome), encoding="utf-8")
     if done.returncode == 0:  # winner holds (so the parent can kill it) until released
@@ -345,20 +364,24 @@ def _cleanup(
     """
     ok = True
     retained: list[str] = []
+    unverified: list[str] = []
     for ref, sha in owned.items():
-        current = _ref_sha(gh, run, env, repo, ref)
-        if current is None:
-            continue
-        if current != sha:
-            retained.append(ref)
-            continue
-        done = _api(gh, run, env, repo, f"git/refs/{ref.removeprefix('refs/')}", method="DELETE")
-        if done.returncode != 0:
-            ok = False
-        elif _ref_sha(gh, run, env, repo, ref) is not None:
-            ok = False
+        try:
+            current = _ref_sha(gh, run, env, repo, ref)
+            if current is None:
+                continue
+            if current != sha:
+                retained.append(ref)
+                continue
+            done = _api(gh, run, env, repo, f"git/refs/{ref.removeprefix('refs/')}", method="DELETE")
+            if done.returncode != 0 or _ref_sha(gh, run, env, repo, ref) is not None:
+                unverified.append(ref)
+        except LiveReceiptRefused:
+            # An unreadable verification is not proof of deletion: fail closed, never guess (#5410).
+            unverified.append(ref)
+    ok = not unverified
     result = "failed" if not ok else "newer_owner_retained" if retained else "own_refs_deleted"
-    receipt.event("cleanup", result, refs=sorted(owned), retained=retained)
+    receipt.event("cleanup", result, refs=sorted(owned), retained=retained, unverified=unverified)
     return ok and not retained
 
 
@@ -458,10 +481,9 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         parent=base,
     )
     refused = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={stale}"])
-    interval_ok = (
-        created.returncode == 0 and _http_status(refused) == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
-    )
-    receipt.event("interval_create", "refused_after_interleave" if interval_ok else "failed", rc=_http_status(refused))
+    status = _http_status(refused.returncode, refused.stderr)
+    interval_ok = created.returncode == 0 and status == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
+    receipt.event("interval_create", "refused_after_interleave" if interval_ok else "failed", rc=status)
     passed = passed and interval_ok
     # Reacquire: create the dead winner's slot-0 generation ref, parented on its commit.
     gen0 = generation_ref(ref0, winner.sha)
