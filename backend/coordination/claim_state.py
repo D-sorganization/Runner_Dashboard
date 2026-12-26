@@ -429,7 +429,9 @@ class ClaimStateStore(JobBoardRows):
         agent+session; a released or expired generation is reclaimed only by
         minting ``token + 1``; a live lease of anyone else is refused unchanged.
         Every outcome appends one claim-log entry (#5278). Raises ``ValueError``
-        before any write unless *issue* is a positive ``int`` and *kind* is valid.
+        before any write unless *issue* is a positive ``int``, *kind* is valid
+        and an explicit TTL yields a finite future deadline at writer admission.
+        An unusable environment default falls back to 300 seconds.
         """
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
@@ -446,6 +448,11 @@ class ClaimStateStore(JobBoardRows):
                     # A lock wait or busy retry can outlive the previous epoch.
                     now = time.time()
                     expires = now + ttl
+                    # A positive duration can round away at Unix-clock precision.
+                    if reserve_ttl_s is None and expires <= now:
+                        expires = now + _FALLBACK_CAS_RESERVE_TTL_S
+                    if not math.isfinite(expires) or expires <= now:
+                        raise ValueError("reserve_ttl_s must yield a finite deadline after the claim time")
                     row = self._db.execute(
                         "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
