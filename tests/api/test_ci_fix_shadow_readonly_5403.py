@@ -123,6 +123,23 @@ def test_corrupt_store_raises_and_its_bytes_stay_untouched(store: Path) -> None:
     assert store.read_bytes() == blob
 
 
+def test_store_deleted_between_stat_and_connect_reads_as_empty(store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _record(1)
+    real_connect_reader = shadow._connect_reader
+
+    def deleting_connect_reader() -> sqlite3.Connection:
+        store.unlink()
+        return real_connect_reader()
+
+    monkeypatch.setattr(shadow, "_connect_reader", deleting_connect_reader)
+
+    summary = shadow.shadow_summary()
+
+    assert summary["samples"] == 0
+    assert summary["first_recorded_at"] is None
+    assert not store.exists()
+
+
 def test_first_write_still_initialises_directories_schema_and_rows(store: Path) -> None:
     _record(1)
 

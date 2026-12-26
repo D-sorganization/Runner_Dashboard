@@ -195,7 +195,16 @@ def _sample_groups() -> list[tuple[Any, Any, Any, Any, Any]]:
         return []
     except OSError as exc:
         raise sqlite3.OperationalError("cannot inspect shadow sample store") from exc
-    with closing(_connect_reader()) as db:
+    try:
+        reader = _connect_reader()
+    except sqlite3.OperationalError:
+        # The store may have been deleted between the stat above and the open; a store
+        # that is now missing still reads as empty. Anything still present (a directory,
+        # an unreadable file) keeps surfacing as the endpoint's 503.
+        if not path.exists():
+            return []
+        raise
+    with closing(reader) as db:
         return db.execute(
             "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
             "FROM ci_fix_shadow_buckets GROUP BY bucket, live_failure_type ORDER BY bucket, live_failure_type"
