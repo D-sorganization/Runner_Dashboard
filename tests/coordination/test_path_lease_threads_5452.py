@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
 from pathlib import Path
@@ -66,3 +68,22 @@ def test_shared_store_isolates_pending_mint(tmp_path: Path, monkeypatch: pytest.
             assert second.result(timeout=5) == (None if operation == "check" else [])
             assert store.check(*key) is None
             assert store.claim_log(*key) == []
+
+
+def test_failed_commit_does_not_leak_a_pending_lease(tmp_path: Path) -> None:
+    """Even when SQLite refuses COMMIT, the next caller gets a clean connection."""
+    key = ("repo", "pr:42")
+
+    def refuse_commit(action: int, arg: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with closing(PathLeaseStore(tmp_path / "leases.db")) as store:
+        store._db.set_authorizer(refuse_commit)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            store.acquire(*key, "first", 600)
+        store._db.set_authorizer(None)
+        assert store.check(*key) is None
+        assert store.claim_log(*key) == []
+        assert store.acquire(*key, "other", 600).epoch == 1
