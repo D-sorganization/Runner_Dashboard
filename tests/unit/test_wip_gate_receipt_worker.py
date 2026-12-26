@@ -17,6 +17,7 @@ pytestmark = pytest.mark.unit
 _REPO = "example/project"
 _RUN = "receipt-test-1"
 _SHA = "a" * 40
+_SHAS = {"host-a": _SHA, "host-b": "b" * 40}
 _TERMINATED = 1 if sys.platform == "win32" else -signal.SIGTERM
 
 
@@ -96,12 +97,11 @@ def test_coordinator_passes_scoped_arguments_to_both_workers(
         return Mock(**{"poll.return_value": None, "wait.return_value": _TERMINATED})
 
     monkeypatch.setattr(subprocess, "Popen", launch)
-    shas = {"host-a": _SHA, "host-b": "b" * 40}
     ref = receipt.slot_ref(_RUN, 0)
-    outcomes = receipt._process_contention(repo=_REPO, run_id=_RUN, ref=ref, shas=shas, run=subprocess.run, env={})
+    outcomes = _race()
     assert [(o.worker, o.rc, o.killed) for o in outcomes] == [("host-a", 0, True), ("host-b", rc, False)]
     assert receipt._is_ref_race(outcomes[1]) is conflict
-    assert [c.kwargs["fields"] for c in api.call_args_list] == [[f"ref={ref}", f"sha={sha}"] for sha in shas.values()]
+    assert [c.kwargs["fields"] for c in api.call_args_list] == [[f"ref={ref}", f"sha={sha}"] for sha in _SHAS.values()]
 
 
 def _race() -> list[receipt.CreateOutcome]:
@@ -109,7 +109,7 @@ def _race() -> list[receipt.CreateOutcome]:
         repo=_REPO,
         run_id=_RUN,
         ref=receipt.slot_ref(_RUN, 0),
-        shas={"host-a": _SHA, "host-b": "b" * 40},
+        shas=_SHAS,
         run=subprocess.run,
         env={},
     )
