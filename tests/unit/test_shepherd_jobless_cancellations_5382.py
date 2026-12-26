@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -41,7 +42,9 @@ def _window(
             log = ticks[int(cmd[3]) - 1][1]
             return subprocess.CompletedProcess(cmd, 0 if log else 1, log)
         assert cmd[1] == "api"
-        path = cmd[2].split("?")[0]
+        url = urlsplit(cmd[2])
+        assert parse_qs(url.query).get("filter") == ["all"]
+        path = url.path
         assert path.startswith("repos/org/project/actions/runs/") and path.endswith("/jobs")
         lookups.append(int(path.split("/")[-2]))
         return subprocess.CompletedProcess(cmd, api_exit, jobs)
@@ -74,6 +77,8 @@ def test_jobless_tick_does_not_erase_partial_history() -> None:
         ('{"total_count": 0, "jobs": [{}]}', 0),
         ('{"total_count": false, "jobs": []}', 0),
         ('{"jobs": []}', 0),
+        ('{"total_count": 0}', 0),
+        ("null", 0),
         ("invalid", 0),
         (_ZERO, 1),
     ],

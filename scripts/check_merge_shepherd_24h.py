@@ -84,14 +84,20 @@ class RunAssessment:
     """One scheduled run's parsed ledger: repo full name -> scan_complete.
 
     ``refusal`` names the run-age verdict that stopped the pass before scanning, or
-    ``""`` when the pass ran. A refused run has an empty ledger, and the two must never
-    be read the same way.
+    ``""`` if no refusal was recorded. Only confirmed zero-job cancellations count
+    as no work without a refusal.
     """
 
     run_id: int
     created_at: str
     scan_complete: dict[str, bool] = field(default_factory=dict)
     refusal: str = ""
+    cancelled_before_start: bool = False
+
+    @property
+    def no_work_reason(self) -> str:
+        """Keep cancellations separate from the pass's run-age verdicts."""
+        return "cancelled" if self.cancelled_before_start else self.refusal
 
 
 @dataclass(frozen=True)
@@ -176,20 +182,20 @@ def parse_refusal(log_text: str) -> str:
     return ""
 
 
-def _worst_refusal_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
-    """Length of the longest consecutive no-work refusal streak and its statuses.
+def _worst_no_work_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
+    """Length of the longest consecutive no-work streak and its statuses.
 
     Pre: ``assessments`` chronological. Post: ``(0, frozenset())`` unless some run
-    refused; the returned statuses belong to that longest streak only.
+    did no work; the returned statuses belong to that longest streak only.
     """
     best = 0
     best_statuses: frozenset[str] = frozenset()
     streak = 0
     statuses: set[str] = set()
     for assessment in assessments:
-        if assessment.refusal:
+        if assessment.no_work_reason:
             streak += 1
-            statuses.add(assessment.refusal)
+            statuses.add(assessment.no_work_reason)
         else:
             streak = 0
             statuses = set()
@@ -202,13 +208,13 @@ def _worst_refusal_streak(assessments: Sequence[RunAssessment]) -> tuple[int, fr
 def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     """Judge chronological scheduled-run assessments.
 
-    Failures: no runs at all; any run refused by the run-age guard before scanning
+    Failures: no runs at all; any run cancelled before start or refused before scanning
     (reported as its own state, never as success or as partial coverage); one
     ``queue_stale_streak`` escalation once :data:`QUEUE_STALE_STREAK_ESCALATION`
     consecutive runs did no work; any run missing UpstreamDrift or with it
     ``scan_complete=False``; any repo incomplete in
     :data:`REPEATED_PARTIAL_THRESHOLD`+ *scanning* runs with no completed scan between
-    (repeated partial coverage alert). A no-work refusal is neither credit nor debit:
+    (repeated partial coverage alert). A no-work tick is neither credit nor debit:
     it does not reset a partial streak, because the #5367 outage alternated
     partial/queue_stale and stayed unalarmed under the old reset-on-any-run rule.
     """
@@ -216,6 +222,9 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     if not assessments:
         return Verdict(ok=False, failures=("no scheduled Merge Shepherd runs in window",))
     for assessment in assessments:
+        if assessment.cancelled_before_start:
+            failures.append(f"run {assessment.run_id}: cancelled before starting (zero jobs); this run never scanned")
+            continue
         if assessment.refusal:
             failures.append(
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
@@ -231,7 +240,7 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
         streak = 0
         worst = 0
         for assessment in assessments:
-            if assessment.refusal:
+            if assessment.no_work_reason:
                 continue
             streak = streak + 1 if assessment.scan_complete.get(repo) is False else 0
             worst = max(worst, streak)
@@ -239,7 +248,7 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
             failures.append(
                 f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scanning runs"
             )
-    streak, statuses = _worst_refusal_streak(assessments)
+    streak, statuses = _worst_no_work_streak(assessments)
     if streak >= QUEUE_STALE_STREAK_ESCALATION:
         failures.append(
             f"queue_stale_streak escalation: {streak} consecutive scheduled runs exited without scanning "
@@ -481,6 +490,22 @@ def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | N
     return proc.stdout or "" if proc.returncode == 0 else ""
 
 
+def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
+    """Require explicit evidence across all attempts; an unreadable list proves nothing."""
+    path = f"repos/{repo}/actions/runs/{run_id}/jobs?filter=all&per_page=1"
+    proc = _run_gh(["api", path], runner=runner)
+    if proc.returncode:
+        return False
+    try:
+        data = json.loads(proc.stdout or "")
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    count = data.get("total_count")
+    return type(count) is int and count == 0 and data.get("jobs") == []
+
+
 def _parse_ts(value: str) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -533,12 +558,21 @@ def assess_window(
             continue
         run_id = int(row.get("databaseId") or 0)
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
+        ledger = parse_scan_ledger(log_text)
+        refusal = parse_refusal(log_text)
+        cancelled_before_start = (
+            row.get("conclusion") == "cancelled"
+            and not ledger
+            and not refusal
+            and _has_zero_jobs(run_id, repo=repo, runner=runner)
+        )
         assessments.append(
             RunAssessment(
                 run_id=run_id,
                 created_at=created,
-                scan_complete=parse_scan_ledger(log_text),
-                refusal=parse_refusal(log_text),
+                scan_complete=ledger,
+                refusal=refusal,
+                cancelled_before_start=cancelled_before_start,
             )
         )
     assessments.sort(key=lambda item: item.created_at)
@@ -618,6 +652,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": item.created_at,
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
                 "refusal": item.refusal,
+                "cancelled_before_start": item.cancelled_before_start,
             }
             for item in window.assessments
         ],
