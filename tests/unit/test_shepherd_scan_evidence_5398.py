@@ -63,3 +63,23 @@ def test_unrelated_table_cannot_override_workflow_ledger() -> None:
 def test_unrelated_json_row_outside_scan_ledger_does_not_certify_coverage() -> None:
     payload = {"results": [{"repo": _REPO, "scan_complete": True}], "scan_ledger": []}
     assert checker.parse_scan_ledger(json.dumps(payload)) == {}
+
+
+def _workflow_log(payload: dict) -> str:
+    prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
+    return "\n".join(prefix + line for line in json.dumps(payload, indent=2).splitlines())
+
+
+def test_workflow_result_outside_empty_ledger_is_not_evidence() -> None:
+    payload = {"results": [{"repo": _REPO, "scan_complete": True}], "scan_ledger": []}
+    assert checker.parse_scan_ledger(_workflow_log(payload)) == {}
+
+
+def test_missing_workflow_flag_cannot_be_hidden_by_a_later_success() -> None:
+    rows = [{"repo": _REPO}, {"repo": _REPO, "scan_complete": True}]
+    assert checker.parse_scan_ledger(_workflow_log({"scan_ledger": rows})) == {_REPO: False}
+
+
+def test_workflow_scan_evidence_cannot_cross_nested_object_boundaries() -> None:
+    rows = [{"repo": _REPO, "detail": {"scan_complete": True}, "scan_complete": False}]
+    assert checker.parse_scan_ledger(_workflow_log({"scan_ledger": rows})) == {_REPO: False}
