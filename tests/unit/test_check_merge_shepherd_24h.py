@@ -311,8 +311,10 @@ def test_log_read_failures_are_distinct_from_missing_scan_rows(
     assert "private error" not in output
     report = json.loads(output)
     assert report["failures"] == [
-        "run 1: UpstreamDrift scan_complete missing (log unavailable)",
-        "run 2: UpstreamDrift scan_complete missing (log empty)",
+        "run 1: UpstreamDrift scan_complete missing from log "
+        "(log_unavailable: the log fetch failed, so this tick's coverage is unverified) (#5447)",
+        "run 2: UpstreamDrift scan_complete missing from log "
+        "(log_empty: the fetched log was blank, so this tick's coverage is unverified) (#5447)",
         "run 3: UpstreamDrift scan_complete missing from log",
     ]
     assert [row["log_error"] for row in report["runs"]] == ["unavailable", "empty", "", ""]

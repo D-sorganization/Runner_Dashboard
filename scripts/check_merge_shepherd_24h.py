@@ -12,7 +12,11 @@ vacuously.
 
 The checker rejects unreadable scheduled-run metadata before fetching logs
 (#5400). Every scheduled run in the window needs a valid, unique databaseId,
-including live runs (#5415). A single log cannot certify two ticks.
+including live runs (#5415). A single log cannot certify two ticks. A failed
+log fetch (``log_unavailable``) and a blank log (``log_empty``) fail their tick
+under their own diagnostic, tied to the run ID and exposed in the per-run
+JSON, without stopping the other ticks and without accepting partial stdout
+or echoing arbitrary CLI output (#5447).
 
 Run-level judging is blind to a silent schedule (#5367): this checker projects
 the shepherd's cron cadence onto the window and fails with ``schedule_gap`` when
@@ -65,6 +69,19 @@ _RUN_AGE_GUARD = re.compile(r'"guard"\s*:\s*"run_age_clock"[^}]{0,400}?"status"\
 #: must not be judged as partial coverage: it is its own state (exit 4/5/6 in the pass).
 REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 
+#: Per-run log-read diagnostics (#5447). A failed fetch and a blank log both
+#: fail the tick, but neither may be reported as a readable report that is
+#: simply missing its UpstreamDrift row; the three outcomes need different
+#: follow-up, so each carries its own token tied to the run ID.
+LOG_UNAVAILABLE = "log_unavailable"
+LOG_EMPTY = "log_empty"
+LOG_DIAGNOSTICS = frozenset({LOG_UNAVAILABLE, LOG_EMPTY})
+LOG_ERROR_UNAVAILABLE = "unavailable"
+LOG_ERROR_EMPTY = "empty"
+LOG_ERRORS = frozenset({LOG_ERROR_UNAVAILABLE, LOG_ERROR_EMPTY})
+_LOG_DIAGNOSTIC_TO_ERROR = {LOG_UNAVAILABLE: LOG_ERROR_UNAVAILABLE, LOG_EMPTY: LOG_ERROR_EMPTY}
+_LOG_ERROR_TO_DIAGNOSTIC = {error: diagnostic for diagnostic, error in _LOG_DIAGNOSTIC_TO_ERROR.items()}
+
 #: Run statuses that are legitimately live while the window is open and may be
 #: skipped. Anything else (``null``, ``""``, unknown values) is unreadable
 #: history, not progress, and must fail the check (#5400).
@@ -95,7 +112,9 @@ class RunAssessment:
     ``refusal`` names the run-age verdict that stopped the pass before scanning, or
     ``""`` if no refusal was recorded. Only confirmed zero-job cancellations count
     as no work without a refusal. A missing log alone cannot prove starvation.
-    ``log_error`` distinguishes an unsuccessful read from an empty log (#5447).
+    ``log_diagnostic`` is :data:`LOG_UNAVAILABLE` or :data:`LOG_EMPTY` when the
+    log itself could not be read (#5447), else ``""``; ``log_error`` is the same
+    distinction in short form (``"unavailable"`` / ``"empty"``) kept in sync.
     """
 
     run_id: int
@@ -103,7 +122,24 @@ class RunAssessment:
     scan_complete: dict[str, bool] = field(default_factory=dict)
     refusal: str = ""
     cancelled_before_start: bool = False
+    log_diagnostic: str = ""
     log_error: str = ""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.log_diagnostic, str):
+            raise TypeError(f"log_diagnostic must be a string, got {type(self.log_diagnostic).__name__}")
+        if self.log_diagnostic not in LOG_DIAGNOSTICS | {""}:
+            raise ValueError(f"log_diagnostic must be one of {sorted(LOG_DIAGNOSTICS)}, got {self.log_diagnostic!r}")
+        if not isinstance(self.log_error, str):
+            raise TypeError(f"log_error must be a string, got {type(self.log_error).__name__}")
+        if self.log_error not in LOG_ERRORS | {""}:
+            raise ValueError(f"log_error must be one of {sorted(LOG_ERRORS)}, got {self.log_error!r}")
+        derived_error = _LOG_DIAGNOSTIC_TO_ERROR.get(self.log_diagnostic, "")
+        derived_diagnostic = _LOG_ERROR_TO_DIAGNOSTIC.get(self.log_error, "")
+        if self.log_diagnostic and self.log_error and derived_error != self.log_error:
+            raise ValueError("log_diagnostic and log_error must describe the same log outcome")
+        object.__setattr__(self, "log_diagnostic", self.log_diagnostic or derived_diagnostic)
+        object.__setattr__(self, "log_error", self.log_error or derived_error)
 
     @property
     def no_work_reason(self) -> str:
@@ -285,9 +321,15 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
             )
             continue
-        if assessment.log_error:
+        if assessment.log_diagnostic:
+            detail = (
+                "the log fetch failed, so this tick's coverage is unverified"
+                if assessment.log_diagnostic == LOG_UNAVAILABLE
+                else "the fetched log was blank, so this tick's coverage is unverified"
+            )
             failures.append(
-                f"run {assessment.run_id}: UpstreamDrift scan_complete missing (log {assessment.log_error})"
+                f"run {assessment.run_id}: UpstreamDrift scan_complete missing from log "
+                f"({assessment.log_diagnostic}: {detail}) (#5447)"
             )
             continue
         upstream = assessment.scan_complete.get(UPSTREAMDRIFT)
@@ -548,6 +590,28 @@ def _list_scheduled_runs(
     return list(data)
 
 
+class LogUnavailableError(OSError):
+    """One run's log could not be fetched (#5447).
+
+    Carries no CLI output: a failed read's stdout/stderr is arbitrary text and
+    must never be echoed into the report or accepted as partial evidence.
+    """
+
+
+def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
+    """Fetch one run's log text via ``gh run view --log``.
+
+    Raises :class:`LogUnavailableError` when gh exits nonzero — partial stdout
+    from a failed read is discarded, never parsed — and the :class:`OSError`
+    :func:`_run_gh` documents on a stall. Callers turn either into the
+    per-run ``log_unavailable`` diagnostic and keep evaluating other ticks.
+    """
+    proc = _run_gh(["run", "view", str(run_id), "--repo", repo, "--log"], runner=runner)
+    if proc.returncode != 0:
+        raise LogUnavailableError(f"gh run view --log failed for run {run_id} ({proc.returncode})")
+    return proc.stdout or ""
+
+
 def _read_run_output(args: list[str], *, runner: _Runner | None) -> str | None:
     """Return successful stdout, even when empty. A failed read has no usable evidence."""
     try:
@@ -555,11 +619,6 @@ def _read_run_output(args: list[str], *, runner: _Runner | None) -> str | None:
     except (OSError, UnicodeError):
         return None
     return proc.stdout if proc.returncode == 0 else None
-
-
-def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str | None:
-    """Keep an empty log distinct from a failed read."""
-    return _read_run_output(["run", "view", str(run_id), "--repo", repo, "--log"], runner=runner)
 
 
 def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
@@ -731,14 +790,20 @@ def assess_window(
             defects=tuple(defects),
         )
     for run_id, row in pending:
-        log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
-        log_error = ""
-        if log_text is None:
-            log_error = "unavailable"
-        elif not log_text.strip():
-            log_error = "empty"
-        ledger = parse_scan_ledger(log_text or "")
-        refusal = parse_refusal(log_text or "")
+        # A failed or blank log fails this tick under its own diagnostic but
+        # never stops the remaining ticks from being evaluated (#5447).
+        try:
+            fetched = _fetch_run_log(run_id, repo=repo, runner=runner)
+        except OSError:
+            fetched, diagnostic = "", LOG_UNAVAILABLE
+        else:
+            if not isinstance(fetched, str):
+                fetched, diagnostic = "", LOG_UNAVAILABLE
+            else:
+                diagnostic = LOG_EMPTY if not fetched.strip() else ""
+        log_text = fetched if diagnostic == "" else ""
+        ledger = parse_scan_ledger(log_text)
+        refusal = parse_refusal(log_text)
         cancelled_before_start = (
             row.get("conclusion") == "cancelled"
             and not ledger
@@ -752,7 +817,10 @@ def assess_window(
                 scan_complete=ledger,
                 refusal=refusal,
                 cancelled_before_start=cancelled_before_start,
-                log_error="" if cancelled_before_start else log_error,
+                # Verified zero-job cancellation is proven without the log and
+                # keeps its own state; the log diagnostic only stands alone.
+                log_diagnostic="" if cancelled_before_start else diagnostic,
+                log_error=("" if cancelled_before_start else _LOG_DIAGNOSTIC_TO_ERROR.get(diagnostic, "")),
             )
         )
     # Preserve fetch order and the reported timestamps. Only streaks need chronological order.
@@ -836,6 +904,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "refusal": item.refusal,
                 "log_error": item.log_error,
                 "cancelled_before_start": item.cancelled_before_start,
+                "log_diagnostic": item.log_diagnostic,
             }
             for item in window.assessments
         ],
