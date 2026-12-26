@@ -12,6 +12,11 @@ _REPO = checker.UPSTREAMDRIFT
 _OTHER = "example/other"
 
 
+def _workflow_log(payload: dict[str, object]) -> str:
+    prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
+    return "\n".join(prefix + line for line in json.dumps(payload, indent=2).splitlines())
+
+
 def _log(kind: str, *values: object) -> str:
     rows = [{"repo": _REPO, "scan_complete": value} for value in values]
     rows.append({"repo": _OTHER, "scan_complete": True})
@@ -25,8 +30,8 @@ def _log(kind: str, *values: object) -> str:
             f"| {row['repo']} | scanned | time | {json.dumps(row['scan_complete'])} | time | |" for row in rows
         )
     if kind == "reverse":
-        payload = json.dumps({"scan_ledger": [dict(reversed(row.items())) for row in rows]}, indent=2)
-    return "\n".join(f"shepherd\tpass\t2026-12-24T00:00:00Z {line}" for line in payload.splitlines())
+        rows = [dict(reversed(row.items())) for row in rows]
+    return _workflow_log({"scan_ledger": rows})
 
 
 @pytest.mark.parametrize("kind", ["json", "fenced", "prefixed", "reverse", "summary"])
@@ -65,11 +70,6 @@ def test_unrelated_json_row_outside_scan_ledger_does_not_certify_coverage() -> N
     assert checker.parse_scan_ledger(json.dumps(payload)) == {}
 
 
-def _workflow_log(payload: dict) -> str:
-    prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
-    return "\n".join(prefix + line for line in json.dumps(payload, indent=2).splitlines())
-
-
 def test_workflow_result_outside_empty_ledger_is_not_evidence() -> None:
     payload = {"results": [{"repo": _REPO, "scan_complete": True}], "scan_ledger": []}
     assert checker.parse_scan_ledger(_workflow_log(payload)) == {}
@@ -83,3 +83,8 @@ def test_missing_workflow_flag_cannot_be_hidden_by_a_later_success() -> None:
 def test_workflow_scan_evidence_cannot_cross_nested_object_boundaries() -> None:
     rows = [{"repo": _REPO, "detail": {"scan_complete": True}, "scan_complete": False}]
     assert checker.parse_scan_ledger(_workflow_log({"scan_ledger": rows})) == {_REPO: False}
+
+
+def test_damaged_workflow_ledger_does_not_fall_back_to_unrelated_table() -> None:
+    damaged = _log("prefixed", False).replace("false", "falseish", 1)
+    assert checker.parse_scan_ledger(damaged + "\n" + _log("summary", True)).get(_REPO) is not True
