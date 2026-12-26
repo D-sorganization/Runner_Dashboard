@@ -7,19 +7,42 @@ criterion #2 of issue [#399](https://github.com/D-sorganization/Runner_Dashboard
 
 ## Required status checks (all must pass before merge)
 
-The following checks must complete successfully on every pull request
-targeting `main`:
+This table is generated, not hand-maintained: it joins
+[`config/required_status_checks_policy.json`](../config/required_status_checks_policy.json)
+(the declared source of truth for merge protection) to the workflow files under
+[`.github/workflows/`](../.github/workflows/). Every row reports a status on a pull
+request targeting `main`.
 
-- `quality-gate` — ruff lint, ruff format, mypy, no-placeholders, CODEOWNERS
-  validity assertion, pip-audit (from `ci-standard.yml`).
-- `security-scan` — pip-audit on an exact `uv export --frozen` of `uv.lock`
-  (from `ci-standard.yml`; `requirements.txt` only as the no-lock fallback).
-- `tests` — pytest suite (from `ci-standard.yml`).
-- `Spec Check` — SPEC.md updated when backend source files change
-  (from `ci-spec-check.yml`); bypassable only via the `spec-exempt` label.
+- `blocking` — required by branch protection or the merge-queue ruleset; a
+  failed or missing result blocks the merge.
+- `report-only` — an advisory job that can never fail the run, so it never
+  blocks a merge.
 
-"Require branches to be up to date before merging" must be enabled so the
-required checks always run against the merge target.
+<!-- BEGIN GENERATED: gate-status -->
+
+| Gate                                  | Source workflow                       | Job                         | Kind        |
+| ------------------------------------- | ------------------------------------- | --------------------------- | ----------- |
+| `frontend-required`                   | `frontend-tests.yml`                  | `frontend-required`         | blocking    |
+| `quality-gate`                        | `ci-standard.yml`                     | `quality-gate`              | blocking    |
+| `tests`                               | `ci-standard.yml`                     | `tests-required`            | blocking    |
+| `guard`                               | `anti-phantom-merge.yml`              | `guard`                     | blocking    |
+| `TypeScript typecheck (tsc)`          | `frontend-tests.yml`                  | `typecheck`                 | blocking    |
+| `detect-secrets (baseline diff)`      | `ci-secrets.yml`                      | `detect-secrets`            | blocking    |
+| `api-contract-regeneration`           | `api-contract-regeneration.yml`       | `api-contract-regeneration` | blocking    |
+| `Adversarial redaction gate fixtures` | `ci-private-roles-redaction-gate.yml` | `redaction-gate`            | blocking    |
+| `comment`                             | `reusable-pr-cap.yml`                 | `comment`                   | report-only |
+
+<!-- END GENERATED: gate-status -->
+
+Regenerate with `python -m scripts.render_gate_status_table --write`;
+`python -m scripts.render_gate_status_table --check` fails when this block drifts
+from the policy or the workflows. Do not edit the table by hand (issue #5388:
+the hand-maintained list here had drifted to four of the policy's eight checks).
+
+Branches are **not** required to be up to date before merging: the merge queue
+re-tests every queued pull request against the latest `main`, so
+`config/required_status_checks_policy.json` sets
+`require_branches_up_to_date: false` with `merge_queue.required: true`.
 
 ## Required reviewers (CODEOWNERS enforcement)
 

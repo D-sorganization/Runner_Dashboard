@@ -657,6 +657,12 @@ jobs:
           mypy clients/fleet/ --ignore-missing-imports --no-implicit-optional
       - name: Runner disk guard vendored manifest
         run: python scripts/check_runner_disk_guard_drift.py --manifest-only --repo-root .
+      - name: Gate status docs drift (report-only)
+        # #5388: the merge-gate table in docs/branch-protection.md is generated
+        # from config/required_status_checks_policy.json plus .github/workflows/.
+        # Report-only until a lane promotes a rule with --enforce; the pytest
+        # gate tests/docs/test_gate_status_doc.py is the enforcing check today.
+        run: python -m scripts.render_gate_status_table --check --report-only
       - name: Grok role bundle drift (fixture canary)
         if: needs.changes.outputs.run_python_tests == 'true'
         run: >
