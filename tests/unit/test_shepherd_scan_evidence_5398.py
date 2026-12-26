@@ -95,6 +95,7 @@ def test_damaged_workflow_ledger_does_not_fall_back_to_unrelated_table() -> None
     "fields",
     [
         '"scan_complete": false, "scan_complete": true',
+        '"outcome": "fetch_error", "outcome": "scanned", "scan_complete": true',
         r'"scan_complete": "false", "scan_\u0063omplete": true',
         '"repo": "example/other", "scan_complete": true',
     ],
@@ -170,3 +171,35 @@ def test_summary_fallback_respects_table_boundaries_and_workflow_prefixes() -> N
     prefix = "shepherd\tMerge shepherd pass\t2026-12-26T07:16:59.3211915Z "
     log = "\n".join(prefix + line for line in (summary + "\n" + _QUEUE_TABLE).splitlines())
     assert checker.parse_scan_ledger(log) == {_OTHER: True, "org/error": False}
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    ["fetch_error", "unreadable_access", "scan_budget_exhausted", "unknown", None, True, [], {}],
+)
+def test_contradictory_json_outcome_cannot_certify_a_scan(outcome: object) -> None:
+    rows = [
+        {"repo": _REPO, "outcome": outcome, "scan_complete": True},
+        {"repo": _REPO, "outcome": "retried_ok", "scan_complete": True},
+    ]
+    ledger = checker.parse_scan_ledger(_workflow_log({"scan_ledger": rows}))
+    assert ledger == {_REPO: False}
+    assert not checker.evaluate_runs([checker.RunAssessment(1, "time", ledger)]).ok
+
+
+@pytest.mark.parametrize("outcome", ["scanned", "retried_ok"])
+@pytest.mark.parametrize("complete", [False, True])
+def test_successful_json_outcome_still_requires_true(outcome: str, complete: bool) -> None:
+    row = {"repo": _REPO, "outcome": outcome, "scan_complete": complete}
+    assert checker.parse_scan_ledger(_workflow_log({"scan_ledger": [row]})) == {_REPO: complete}
+
+
+def test_conflicting_outcome_counts_toward_partial_streak() -> None:
+    rows = [
+        {"repo": _REPO, "scan_complete": True},
+        {"repo": _OTHER, "outcome": "fetch_error", "scan_complete": True},
+    ]
+    ledger = checker.parse_scan_ledger(_workflow_log({"scan_ledger": rows}))
+    runs = [checker.RunAssessment(i, "time", ledger) for i in (1, 2)]
+    assert checker.evaluate_runs(runs[:1]).ok
+    assert any(f"repeated partial coverage: {_OTHER}" in msg for msg in checker.evaluate_runs(runs).failures)
