@@ -55,6 +55,7 @@ _Runner = Callable[..., subprocess.CompletedProcess[str]]
 _GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
 _REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
 _LEDGER_KEY = re.compile(r'"scan_ledger"\s*:')
+_COMPLETE_OUTCOMES = ("scanned", "retried_ok")
 _SUMMARY_COLUMNS = ("repo", "outcome", "scanned_at", "scan_complete", "last_complete_pass_utc", "reason")
 _REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 #: The run-age guard record printed in a refusal payload, e.g. ``"guard": "run_age_clock"``
@@ -138,10 +139,11 @@ def _record_scan(result: dict[str, bool], repo: str, complete: bool) -> None:
 
 
 def _read_ledger(ledger: list[object], result: dict[str, bool]) -> None:
-    """Only a JSON boolean true attests to completion, even for repeated rows."""
+    """Require true and a successful outcome when present. Older rows omit the outcome."""
     for row in ledger:
         if isinstance(row, Mapping) and isinstance(row.get("repo"), str):
-            _record_scan(result, row["repo"], row.get("scan_complete") is True)
+            consistent = "outcome" not in row or row["outcome"] in _COMPLETE_OUTCOMES
+            _record_scan(result, row["repo"], consistent and row.get("scan_complete") is True)
 
 
 def _read_summary(text: str) -> dict[str, bool]:
@@ -166,7 +168,7 @@ def _read_summary(text: str) -> dict[str, bool]:
             complete = (
                 line.endswith("|")
                 and len(cells) == len(_SUMMARY_COLUMNS)
-                and cells[1] in {"scanned", "retried_ok"}
+                and cells[1] in _COMPLETE_OUTCOMES
                 and cells[3] == "true"
             )
             _record_scan(result, repo, complete)
@@ -177,7 +179,7 @@ def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     """Reject duplicate evidence keys before JSON decoding can overwrite them."""
     fields: dict[str, object] = {}
     for key, value in pairs:
-        if key in fields and key in {"scan_ledger", "repo", "scan_complete"}:
+        if key in fields and key in {"scan_ledger", "repo", "scan_complete", "outcome"}:
             raise ValueError(f"duplicate scan field: {key}")
         fields[key] = value
     return fields
