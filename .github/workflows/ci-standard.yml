@@ -560,6 +560,32 @@ jobs:
             echo "No tests directory - skipping collect check"
           fi
 
+  # #5385: independent of the required aggregates during the two-week burn-in.
+  # Set the repository variable ERA001_MODE to block to fail this check on findings.
+  era001:
+    name: Ruff ERA001 on added Python lines
+    if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+    needs: [pick-runner]
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.11"
+      - name: Install the project Ruff pin
+        run: python -m pip install "$(grep -oE 'ruff==[0-9.]+' pyproject.toml)"
+      - name: Check added lines against the event base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
+          ERA001_MODE: ${{ vars.ERA001_MODE || 'report' }}
+        run: python scripts/ci/era001_diff.py --base "$BASE_SHA"
+
   lint:
     needs: [pick-runner, changes, ci-health-check, pr-guard, push-hygiene]
     if: >-

@@ -86,7 +86,7 @@ def test_renamed_file_reports_only_new_hunks(repo: Path) -> None:
 
 def test_queue_base_covers_multiple_commits_and_ignores_deleted_files(repo: Path) -> None:
     base = git(repo, "rev-parse", "HEAD")
-    (repo / "module.pyi").write_text(VIOLATION, encoding="utf-8")
+    (repo / "module.pyi").write_text("# calculate_balance()\n", encoding="utf-8")
     commit(repo)
     (repo / "old.py").unlink()
     commit(repo)
