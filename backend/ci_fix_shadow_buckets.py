@@ -186,6 +186,22 @@ def _summary_from_groups(rows: list[tuple[Any, Any, Any, Any, Any]]) -> dict[str
     }
 
 
+def _sample_groups() -> list[tuple[Any, Any, Any, Any, Any]]:
+    """Read counts and recording bounds in one SQLite snapshot. Only writers initialize storage."""
+    path = shadow_db_path()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise sqlite3.OperationalError("cannot inspect shadow sample store") from exc
+    with closing(_connect_reader()) as db:
+        return db.execute(
+            "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
+            "FROM ci_fix_shadow_buckets GROUP BY bucket, live_failure_type ORDER BY bucket, live_failure_type"
+        ).fetchall()
+
+
 def shadow_summary() -> dict[str, Any]:
     """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
 
@@ -198,11 +214,4 @@ def shadow_summary() -> dict[str, Any]:
     Raises: :class:`sqlite3.Error` when the store cannot be read or holds no sample table,
     which is how unrelated and corrupt databases surface as the endpoint's 503.
     """
-    if not shadow_db_path().exists():
-        return _summary_from_groups([])
-    with closing(_connect_reader()) as db:
-        rows = db.execute(
-            "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
-            "FROM ci_fix_shadow_buckets GROUP BY bucket, live_failure_type ORDER BY bucket, live_failure_type"
-        ).fetchall()
-    return _summary_from_groups(rows)
+    return _summary_from_groups(_sample_groups())

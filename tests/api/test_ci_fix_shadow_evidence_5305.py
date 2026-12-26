@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -104,3 +105,74 @@ def test_endpoint_reports_an_unreadable_store_as_unavailable(store: Path, client
     assert "shadow" in resp.json()["detail"].lower()
     with pytest.raises(sqlite3.DatabaseError):
         shadow.shadow_summary()
+
+
+def test_first_read_does_not_initialize_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, client: TestClient
+) -> None:
+    path = tmp_path / "missing" / "shadow #1%.db"
+    monkeypatch.setenv("CI_FIX_SHADOW_BUCKET_DB", str(path))
+    response = client.get(URL)
+    assert response.status_code == 200
+    assert response.json()["by_bucket"] == dict.fromkeys(shadow.BUCKETS, 0)
+    assert not path.parent.exists()
+
+    _sample(1, "test", TEST_LOG)
+    assert path.is_file()
+    assert client.get(URL).json()["samples"] == 1
+
+
+def test_unrelated_store_is_unavailable_and_unchanged(store: Path, client: TestClient) -> None:
+    with closing(sqlite3.connect(store)) as db:
+        db.execute("CREATE TABLE other (id INTEGER)")
+    before = store.read_bytes()
+    assert client.get(URL).status_code == 503
+    assert store.read_bytes() == before
+
+
+def test_count_and_span_share_one_snapshot(store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Commit another sample after the reader has acquired its first row."""
+    _sample(1, "test", TEST_LOG)
+    before = shadow.shadow_summary()
+    connect = sqlite3.connect
+    with closing(connect(store)) as writer:
+        assert writer.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        inserted = False
+
+        def insert_during_read(cursor: sqlite3.Cursor, row: tuple[Any, ...]) -> tuple[Any, ...]:
+            nonlocal inserted
+            if not inserted:
+                writer.execute(
+                    "INSERT INTO ci_fix_shadow_buckets SELECT repo, pr_number, head_sha, 2, workflow_name, "
+                    "live_failure_type, bucket, fingerprint, '2099-01-01T00:00:00Z' FROM ci_fix_shadow_buckets"
+                )
+                writer.commit()
+                inserted = True
+            return row
+
+        def reader_connection(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+            reader = connect(*args, **kwargs)
+            reader.row_factory = insert_during_read
+            return reader
+
+        with monkeypatch.context() as patch:
+            patch.setattr(sqlite3, "connect", reader_connection)
+            assert shadow.shadow_summary() == before
+        assert inserted
+    after = shadow.shadow_summary()
+    assert after["samples"] == 2
+    assert after["last_recorded_at"] == "2099-01-01T00:00:00Z"
+
+
+def test_summary_connection_refuses_writes(store: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _sample(1, "test", TEST_LOG)
+    connect = sqlite3.connect
+
+    def probe_access(*args: Any, **kwargs: Any) -> sqlite3.Connection:
+        reader = connect(*args, **kwargs)
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            reader.execute("DELETE FROM ci_fix_shadow_buckets WHERE 0")
+        return reader
+
+    monkeypatch.setattr(sqlite3, "connect", probe_access)
+    assert shadow.shadow_summary()["samples"] == 1
