@@ -97,11 +97,12 @@ def test_main_fails_with_fixture_runner(partial_log: str, monkeypatch: pytest.Mo
 
 def test_main_passes_with_complete_fixture_runner(complete_log: str, monkeypatch: pytest.MonkeyPatch) -> None:
     runs = "2026-12-18T00:00:00Z"
-    monkeypatch.setattr(
-        chk,
-        "_list_scheduled_runs",
-        lambda **kw: [{"databaseId": 7, "createdAt": runs, "status": "completed", "event": "schedule"}],
-    )
+    rows = [
+        {"databaseId": 7 + h, "createdAt": f"2026-12-17T{h:02d}:00:00Z", "status": "completed", "event": "schedule"}
+        for h in range(24)
+    ]
+    rows.append({"databaseId": 99, "createdAt": runs, "status": "completed", "event": "schedule"})
+    monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: rows)
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: complete_log)
     assert chk.main(["--now", runs]) == 0
 
