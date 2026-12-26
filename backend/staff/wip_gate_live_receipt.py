@@ -16,7 +16,8 @@ even with ``force=false`` -- an in-place PATCH is not a compare-and-swap:
 3. interval -- an interleaver creates the generation ref between our read and our
    create; the stale create must be refused instead of overwriting its commit;
 4. cleanup -- only refs this run created are deleted, each re-verified as still ours, and
-   deletion is verified; a ref a newer owner holds is retained, never removed.
+   deletion is verified; a ref a newer host owns is retained, never removed, and a ref whose
+   state a transport timeout leaves unverifiable is named in the failed receipt, not retried.
 
 Fail-closed by design: without ``WIP_GATE_LIVE_RECEIPT=1`` the CLI refuses to run and
 writes nothing; a pre-existing run ref aborts before any write; any unexpected error
@@ -56,6 +57,16 @@ _TIMEOUT = 120
 
 class LiveReceiptRefused(RuntimeError):
     """Precondition refusal raised before any live write."""
+
+
+class _Unknown:
+    """Sentinel type: the transport could not report this ref's state (#5413)."""
+
+
+_UNKNOWN = _Unknown()
+# Transport failures cleanup must tolerate without aborting the whole pass (#5413):
+# subprocess.TimeoutExpired is a SubprocessError; gh.exe launch failures are OSError.
+_TRANSPORT_ERRORS = (subprocess.SubprocessError, OSError, LiveReceiptRefused)
 
 
 @dataclass(frozen=True)
@@ -342,24 +353,56 @@ def _cleanup(
     re-owned while it exists. Ownership is recorded only after our create succeeded and is
     re-verified before each delete, so a ref a newer host owns -- because our create lost, or
     because the ref moved in the interval -- is retained, never removed.
+
+    A transport failure on any single ref operation (#5413) never aborts the pass: the ref is
+    reported unverified and the remaining owned refs are still checked. A timed-out or failed
+    delete is resolved by one verification read -- never assumed gone, never blindly retried --
+    because a second DELETE could act on a state the first request already changed.
     """
-    ok = True
     retained: list[str] = []
+    unverified: list[str] = []
     for ref, sha in owned.items():
-        current = _ref_sha(gh, run, env, repo, ref)
+        current = _probe(gh, run, env, repo, ref)
+        if current is _UNKNOWN:
+            unverified.append(ref)  # ownership unknown: a blind DELETE could hit a newer owner's ref
+            continue
         if current is None:
             continue
         if current != sha:
             retained.append(ref)
             continue
-        done = _api(gh, run, env, repo, f"git/refs/{ref.removeprefix('refs/')}", method="DELETE")
-        if done.returncode != 0:
-            ok = False
-        elif _ref_sha(gh, run, env, repo, ref) is not None:
-            ok = False
-    result = "failed" if not ok else "newer_owner_retained" if retained else "own_refs_deleted"
-    receipt.event("cleanup", result, refs=sorted(owned), retained=retained)
-    return ok and not retained
+        done: subprocess.CompletedProcess[str] | None = None
+        try:
+            done = _api(gh, run, env, repo, f"git/refs/{ref.removeprefix('refs/')}", method="DELETE")
+        except _TRANSPORT_ERRORS:
+            pass
+        if done is None or done.returncode != 0:
+            after = _probe(gh, run, env, repo, ref)
+            if after is None:
+                continue  # the delete landed despite the error -- verified, not assumed
+            if isinstance(after, str) and after != sha:
+                retained.append(ref)  # moved to a different owner while our request hung
+            else:
+                unverified.append(ref)  # still ours, or unreadable: no blind retry
+            continue
+        if _probe(gh, run, env, repo, ref) is not None:  # still present, or verification hung
+            unverified.append(ref)
+    if unverified:
+        result = "unverified_refs"
+    elif retained:
+        result = "newer_owner_retained"
+    else:
+        result = "own_refs_deleted"
+    receipt.event("cleanup", result, refs=sorted(owned), retained=retained, unverified=unverified)
+    return not unverified and not retained
+
+
+def _probe(gh: str, run: Runner, env: Mapping[str, str], repo: str, ref: str) -> str | None | _Unknown:
+    """``_ref_sha`` made transport-failure tolerant: sha, ``None`` (gone) or ``_UNKNOWN`` (#5413)."""
+    try:
+        return _ref_sha(gh, run, env, repo, ref)
+    except _TRANSPORT_ERRORS:
+        return _UNKNOWN
 
 
 def run_receipt(
@@ -393,7 +436,17 @@ def run_receipt(
     except Exception as exc:  # fail closed: report, attempt scoped cleanup, never raise mid-run
         receipt.error = f"{type(exc).__name__}: {exc}"
         receipt.event("error", "failed", error=receipt.error)
-        _cleanup(gh, run, call_env, repo, receipt, owned_refs)
+        try:
+            _cleanup(gh, run, call_env, repo, receipt, owned_refs)
+        except Exception as cleanup_exc:  # a receipt is always returned (#5413); every owned ref stays suspect
+            receipt.event(
+                "cleanup",
+                "unverified_refs",
+                refs=sorted(owned_refs),
+                retained=[],
+                unverified=sorted(owned_refs),
+                error=f"{type(cleanup_exc).__name__}: {cleanup_exc}",
+            )
         receipt.ok = False
     return receipt
 
