@@ -214,3 +214,24 @@ def test_pytest_parameter_separator_is_part_of_the_id() -> None:
     first = "FAILED tests/test_a.py::test_value[1 - 2] - assert 0"
     second = first.replace("2]", "3]")
     assert shadow.bucket_ci_failure("CI", first) != shadow.bucket_ci_failure("CI", second)
+
+
+@pytest.mark.parametrize(
+    ("log_text", "bucket"),
+    [
+        ("FAILED tests/test_merge.py::test_resolves_conflict - assert False", "test_failure"),
+        ("Checking for conflicts completed", shadow.UNCLASSIFIED),
+        ("CONFLICT (content): Merge conflict in SPEC.md", "merge_conflict"),
+    ],
+)
+def test_live_conflict_guess_does_not_decide_the_shadow_bucket(dispatch: Any, log_text: str, bucket: str) -> None:
+    assert ci_fix_dispatch.classify_failure_type("CI Standard", log_text) == "conflict"
+    _, commands = dispatch(log_tail=log_text)
+    assert len(commands) == 1
+    assert shadow.shadow_summary()["by_bucket_and_live_type"] == {bucket: {"conflict": 1}}
+
+
+def test_distinct_failed_conflict_tests_keep_their_own_fingerprints(dispatch: Any) -> None:
+    for name in ("test_conflict", "test_conflict_retry"):
+        dispatch(log_tail=f"FAILED tests/test_merge.py::{name}")
+    assert shadow.shadow_summary()["by_bucket_and_live_type"] == {"test_failure": {"conflict": 2}}
