@@ -8,7 +8,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any
 
 import pytest
 from coordination import claim_state as claim_state_mod
@@ -126,17 +129,7 @@ def test_legacy_database_rows_become_issue_claims(tmp_path: Path) -> None:
     """Pre-#5301 rows (PK repo,issue, no kind column) migrate to the issue key space only."""
     kinds = (claim_state_mod.normalize_kind("PR"), claim_state_mod.normalize_kind(" issue "))
     assert kinds == ("pr", "issue")  # the wire accepts case-folded spellings
-    path = tmp_path / "claims.sqlite3"
-    with sqlite3.connect(path) as db:
-        db.execute(
-            "CREATE TABLE issue_claims (repo TEXT NOT NULL, issue INTEGER NOT NULL, agent TEXT NOT NULL,"
-            " session TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL, expires_at REAL,"
-            " token INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (repo, issue))"
-        )
-        db.execute(
-            "INSERT INTO issue_claims VALUES (?, ?, ?, ?, 'held', 1, 9999999999, 4)",
-            (REPO.casefold(), ISSUE, AGENT, SESSION),
-        )
+    path = _legacy_database(tmp_path, with_token=True)
     store = claim_state_mod.ClaimStateStore(path)
     assert store.read(REPO, ISSUE).token == 4
     assert store.read(REPO, ISSUE, kind="pr") is None
@@ -149,3 +142,53 @@ def test_legacy_database_rows_become_issue_claims(tmp_path: Path) -> None:
     assert reopened.read(REPO, ISSUE, kind="pr").token == 1
     assert reopened.read(REPO, ISSUE, kind="issue").agent == AGENT
     reopened.close()
+
+
+def _legacy_database(tmp_path: Path, *, with_token: bool) -> Path:
+    path = tmp_path / "claims.sqlite3"
+    columns = ", expires_at REAL, token INTEGER NOT NULL DEFAULT 1" if with_token else ""
+    values = ", 9999999999, 4" if with_token else ""
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute(
+            "CREATE TABLE issue_claims (repo TEXT NOT NULL, issue INTEGER NOT NULL, agent TEXT NOT NULL,"
+            f" session TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL{columns}, PRIMARY KEY (repo, issue))"
+        )
+        db.execute(
+            f"INSERT INTO issue_claims VALUES (?, ?, ?, ?, 'held', 1{values})",
+            (REPO.casefold(), ISSUE, AGENT, SESSION),
+        )
+    return path
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("with_token", "pr_number"), [(True, ISSUE + 1), (True, ISSUE), (False, ISSUE)])
+def test_competing_legacy_upgrade_preserves_pr_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_token: bool, pr_number: int
+) -> None:
+    """Let a rival finish upgrading and claim a PR just before our first migration write."""
+    path = _legacy_database(tmp_path, with_token=with_token)
+    raced = False
+
+    class DelayedConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: Any = (), /) -> sqlite3.Cursor:
+            nonlocal raced
+            if not raced and sql.startswith(("BEGIN IMMEDIATE", "ALTER TABLE issue_claims")):
+                raced = True
+                with closing(claim_state_mod.ClaimStateStore(path)) as rival:
+                    grant = rival.try_acquire(REPO, pr_number, kind="pr", agent="cursor", session="cursor-1")
+                    assert grant.acquired and grant.token == 1
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(sqlite3, "connect", partial(sqlite3.connect, factory=DelayedConnection))
+    with closing(claim_state_mod.ClaimStateStore(path)) as store:
+        assert raced
+        pr = store.read(REPO, pr_number, kind="pr")
+        assert pr is not None and (pr.session, pr.token) == ("cursor-1", 1)
+        issue = store.read(REPO, ISSUE)
+        assert issue is not None and (issue.session, issue.token) == (SESSION, 4 if with_token else 1)
+        if pr_number != ISSUE:
+            assert store.read(REPO, pr_number) is None
+        assert not store.try_acquire(REPO, pr_number, kind="pr", agent=AGENT, session=SESSION).acquired
+        assert [entry["event"] for entry in store.claim_log(REPO, ISSUE)] == ["baseline"]
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        assert store.verify_claim_lineage(REPO, pr_number, kind="pr").consistent
