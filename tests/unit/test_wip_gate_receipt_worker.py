@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
+
 from staff import wip_gate_live_receipt as receipt
 
 pytestmark = pytest.mark.unit
@@ -33,6 +34,8 @@ _SHA = "a" * 40
         ("1", {"--sha": _SHA[:7]}),
         ("1", {"--sha": "z" * 40}),
         ("1", {"--out": ""}),
+        ("1", {"--barrier": ""}),
+        ("1", {"--release": ""}),
     ],
 )
 def test_worker_refuses_before_any_side_effect(
@@ -42,15 +45,17 @@ def test_worker_refuses_before_any_side_effect(
         monkeypatch.delenv(receipt.LIVE_ENV, raising=False)
     else:
         monkeypatch.setenv(receipt.LIVE_ENV, flag)
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
     options = {
         "--run-id": _RUN,
         "--repo": _REPO,
         "--worker": "host-a",
         "--sha": _SHA,
         "--ref": receipt.slot_ref(_RUN, 0),
-        "--barrier": str(tmp_path / "go"),
-        "--release": str(tmp_path / "release"),
-        "--out": str(tmp_path / "result.json"),
+        "--barrier": str(worker_dir / "go"),
+        "--release": str(worker_dir / "release"),
+        "--out": str(worker_dir / "result.json"),
         **override,
     }
     wait = Mock(return_value=False)
@@ -61,7 +66,7 @@ def test_worker_refuses_before_any_side_effect(
     assert receipt.main(argv) == 2
     wait.assert_not_called()
     api.assert_not_called()
-    assert not list(tmp_path.iterdir())
+    assert not list(worker_dir.iterdir())
 
 
 def test_coordinator_passes_scoped_arguments_to_both_workers(monkeypatch: pytest.MonkeyPatch) -> None:
