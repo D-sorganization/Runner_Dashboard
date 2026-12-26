@@ -7,45 +7,15 @@ criterion #2 of issue [#399](https://github.com/D-sorganization/Runner_Dashboard
 
 ## Required status checks and merge queue
 
-This table is generated, not hand-maintained: it joins
-[`config/required_status_checks_policy.json`](../config/required_status_checks_policy.json)
-(the declared source of truth for merge protection) to the workflow files under
-[`.github/workflows/`](../.github/workflows/). Every row reports a status on a pull
-request targeting `main`.
+The canonical list of blocking required status checks, non-blocking/report-only
+PR workflows, and merge-queue settings (including `require_branches_up_to_date`)
+is generated directly from `.github/workflows/*.yml`,
+`config/required_status_checks_policy.json`, and
+`config/repository_rulesets/required-status-checks-supplement.json` in
+[`docs/ci-gate-status.md`](ci-gate-status.md).
 
-- `blocking` — required by branch protection or the merge-queue ruleset; a
-  failed or missing result blocks the merge.
-- `report-only` — an advisory job that can never fail the run, so it never
-  blocks a merge.
-
-<!-- BEGIN GENERATED: gate-status -->
-
-| Gate                                  | Source workflow                       | Job                         | Kind        |
-| ------------------------------------- | ------------------------------------- | --------------------------- | ----------- |
-| `frontend-required`                   | `frontend-tests.yml`                  | `frontend-required`         | blocking    |
-| `quality-gate`                        | `ci-standard.yml`                     | `quality-gate`              | blocking    |
-| `tests`                               | `ci-standard.yml`                     | `tests-required`            | blocking    |
-| `guard`                               | `anti-phantom-merge.yml`              | `guard`                     | blocking    |
-| `TypeScript typecheck (tsc)`          | `frontend-tests.yml`                  | `typecheck`                 | blocking    |
-| `detect-secrets (baseline diff)`      | `ci-secrets.yml`                      | `detect-secrets`            | blocking    |
-| `api-contract-regeneration`           | `api-contract-regeneration.yml`       | `api-contract-regeneration` | blocking    |
-| `Adversarial redaction gate fixtures` | `ci-private-roles-redaction-gate.yml` | `redaction-gate`            | blocking    |
-| `comment`                             | `reusable-pr-cap.yml`                 | `comment`                   | report-only |
-
-<!-- END GENERATED: gate-status -->
-
-Regenerate with `python -m scripts.render_gate_status_table --write`;
-`python -m scripts.render_gate_status_table --check` fails when this block drifts
-from the policy or the workflows. Do not edit the table by hand (issue #5388:
-the hand-maintained list here had drifted to four of the policy's eight checks).
-The full generated gate-status view (blocking, intended-not-enforced, and
-report-only workflows) lives in [`docs/ci-gate-status.md`](ci-gate-status.md);
-regenerate it with `python scripts/ci/generate_ci_gate_status.py --write`.
-
-Branches are **not** required to be up to date before merging: the merge queue
-re-tests every queued pull request against the latest `main`, so
-`config/required_status_checks_policy.json` sets
-`require_branches_up_to_date: false` with `merge_queue.required: true`.
+Do not duplicate required-check names here; regenerate `docs/ci-gate-status.md`
+with `python scripts/ci/generate_ci_gate_status.py --write`.
 
 ## Required reviewers (CODEOWNERS enforcement)
 
