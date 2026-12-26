@@ -9,7 +9,7 @@ import pytest
 from staff.wip_gate_live_receipt import run_receipt, slot_ref
 
 from tests.unit.test_wip_gate_live_receipt_5113 import _FakeGitHub
-from tests.unit.test_wip_gate_live_receipt_5413 import REPO, RUN, _gen_refs, _get_path, _run
+from tests.unit.test_wip_gate_live_receipt_5413 import REPO, RUN, _cleanup_detail, _gen_refs, _get_path, _run
 
 pytestmark = pytest.mark.unit
 
@@ -58,10 +58,10 @@ def test_ambiguous_create_never_authorizes_a_blind_delete(state: str) -> None:
     assert not receipt.ok
     assert REACQUIRE not in server.deletes
     assert server.refs == ({REACQUIRE: "another-owner"} if state == "other_owner" else {})
-    cleanup = receipt.events[-1]
-    assert cleanup["phase"] == "cleanup"
-    assert cleanup["detail"]["unverified"] == ([REACQUIRE] if state == "unreadable" else [])
-    assert cleanup["detail"]["retained"] == ([REACQUIRE] if state == "other_owner" else [])
+    expected = {"other_owner": "newer_owner_retained", "unreadable": "unverified_refs", "absent": "own_refs_deleted"}
+    detail = _cleanup_detail(receipt, expected[state])
+    assert detail["unverified"] == ([REACQUIRE] if state == "unreadable" else [])
+    assert detail["retained"] == ([REACQUIRE] if state == "other_owner" else [])
 
 
 def test_lost_reply_when_stale_create_unexpectedly_wins() -> None:

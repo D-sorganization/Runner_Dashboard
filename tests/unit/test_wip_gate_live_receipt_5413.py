@@ -73,10 +73,13 @@ def _delete_path(ref: str) -> str:
     return f"repos/{REPO}/git/refs/{ref.removeprefix('refs/')}"
 
 
-def _cleanup_event(receipt: Receipt) -> dict[str, object]:
+def _cleanup_detail(receipt: Receipt, expected: str) -> dict[str, object]:
     events = [e for e in receipt.events if e["phase"] == "cleanup"]
     assert events, f"no cleanup event recorded: {receipt.to_dict()}"
-    return events[-1]
+    assert events[-1]["result"] == expected
+    detail = events[-1]["detail"]
+    assert isinstance(detail, dict)
+    return detail
 
 
 def _gen_refs() -> tuple[str, str]:
@@ -112,9 +115,7 @@ def test_cleanup_survives_timeout_during_ownership_read() -> None:
     receipt = _run(server, runner)
 
     assert not receipt.ok
-    event = _cleanup_event(receipt)
-    assert event["result"] == "unverified_refs"
-    assert event["detail"]["unverified"] == [slot1]
+    assert _cleanup_detail(receipt, "unverified_refs")["unverified"] == [slot1]
     assert slot1 not in server.deletes, "cleanup blindly deleted a ref it could not verify"
     assert slot1 in server.refs
     # the remaining owned refs are still processed after the timed-out one
@@ -136,9 +137,7 @@ def test_cleanup_returns_failed_receipt_when_delete_times_out() -> None:
     receipt = _run(server, runner)
 
     assert not receipt.ok
-    event = _cleanup_event(receipt)
-    assert event["result"] == "unverified_refs"
-    assert event["detail"]["unverified"] == [slot0]
+    assert _cleanup_detail(receipt, "unverified_refs")["unverified"] == [slot0]
     assert delete_attempts() == 1, "a timed-out delete was blindly retried"
     assert slot0 in server.refs, "cleanup assumed the timed-out delete succeeded"
     assert server.refs.keys().isdisjoint({slot1, gen0, gen1})
@@ -157,9 +156,7 @@ def test_cleanup_reports_unverified_when_verification_read_times_out() -> None:
     receipt = _run(server, runner)
 
     assert not receipt.ok
-    event = _cleanup_event(receipt)
-    assert event["result"] == "unverified_refs"
-    assert event["detail"]["unverified"] == [slot0]
+    assert _cleanup_detail(receipt, "unverified_refs")["unverified"] == [slot0]
     assert slot0 not in server.refs  # the delete itself landed
     assert slot0 not in server.deletes[1:], "verification gap triggered a repeat delete"
 
@@ -190,7 +187,5 @@ def test_receipt_survives_cleanup_timeout_after_earlier_phase_failure() -> None:
 
     assert not receipt.ok
     assert receipt.error.startswith("TimeoutExpired"), f"phase failure lost: {receipt.error!r}"
-    event = _cleanup_event(receipt)
-    assert event["result"] == "unverified_refs"
-    assert event["detail"]["unverified"] == [slot0]
+    assert _cleanup_detail(receipt, "unverified_refs")["unverified"] == [slot0]
     assert slot0 in server.refs  # unknown state -> retained as evidence, never retried
