@@ -1115,7 +1115,7 @@ def test_main_run_age_over_threshold_returns_queue_stale_without_arming(
     monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
     monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.example")
     monkeypatch.setenv("HUB_FLEET_TOKEN", "tok")
-    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:40:00Z")
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:00:00Z")
     monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC))
 
     def _must_not_run(*_a: object, **_k: object) -> object:
@@ -1136,12 +1136,12 @@ def test_main_run_age_over_threshold_returns_queue_stale_without_arming(
     assert payload["executed"] == []
     assert payload["executed_disarms"] == []
     assert payload["run_age"]["eligible"] is False
-    assert payload["run_age"]["minutes"] == pytest.approx(20.0)
+    assert payload["run_age"]["minutes"] == pytest.approx(60.0)
     assert payload["run_age"]["source"] == "env"
     assert payload["run_age"]["queue_wait_is_upper_bound"] is True
     guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
     assert guard["status"] == "queue_stale"
-    assert guard["age_minutes"] == pytest.approx(20.0)
+    assert guard["age_minutes"] == pytest.approx(60.0)
     actions = next(record for record in payload["guards"] if record["guard"] == "actions")
     assert actions["status"] == "zero"
     assert actions["armed"] == 0
@@ -1864,7 +1864,7 @@ _BOUNDARY_NOW = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
     [
         (None, "clock_unknown", 5),
         (_BOUNDARY_NOW + timedelta(minutes=5), "clock_future", 6),
-        (_BOUNDARY_NOW - timedelta(minutes=20), "queue_stale", 4),
+        (_BOUNDARY_NOW - timedelta(minutes=60), "queue_stale", 4),  # > two-interval threshold (#5367)
     ],
     ids=["unknown", "future", "stale"],
 )

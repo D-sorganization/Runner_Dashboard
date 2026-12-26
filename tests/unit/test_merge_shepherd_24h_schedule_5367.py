@@ -112,3 +112,38 @@ def test_a_run_older_than_one_cron_interval_still_refuses() -> None:
     verdict = judge_run_age_clock(enqueued_at=_NOW - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=_NOW)
     assert verdict.status == "queue_stale"
     assert verdict.eligible is False
+
+
+def test_run_age_threshold_covers_two_cron_intervals() -> None:
+    """Live queue waits on the bulk lane exceeded one interval (#5367 follow-up).
+
+    Measured 2026-12-25: runs 51850083019 / 51856948866 / 51859096366 waited
+    21.3m / 26.9m / 28.4m from creation to job start, so a one-interval
+    (20m) threshold still refused them as ``queue_stale`` before scanning,
+    while successful runs waited 0.9-8.6m. Two intervals absorbs the
+    observed waits; decisions are still made fresh at execution.
+    """
+    interval = _cron_interval_minutes(SHEPHERD_WORKFLOW)
+    assert RUN_AGE_MAX_MINUTES >= 2 * interval, (
+        f"threshold {RUN_AGE_MAX_MINUTES}m < two cron intervals ({2 * interval}m): "
+        "measured 28.4m bulk-lane queue waits still refuse before scanning (#5367)"
+    )
+
+
+def test_the_measured_28_minute_queue_wait_is_now_eligible() -> None:
+    verdict = judge_run_age_clock(enqueued_at=_NOW - timedelta(minutes=28.4), now=_NOW)
+    assert verdict.eligible is True
+
+
+def test_judge_run_age_clock_rejects_invalid_max_age() -> None:
+    """Design by Contract: bool/NaN/inf/wrong-type/out-of-range must fail closed.
+
+    NaN currently compares False against every bound (fail-open eligible)
+    and ``inf`` disables the guard entirely, so both must raise like the
+    existing negative-value check instead of silently passing a stale run.
+    """
+    import pytest
+
+    for bad in (True, float("nan"), float("inf"), "20", -1.0, 1441.0):
+        with pytest.raises((TypeError, ValueError)):
+            judge_run_age_clock(enqueued_at=_NOW, now=_NOW, max_age_minutes=bad)  # type: ignore[arg-type]
