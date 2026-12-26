@@ -160,7 +160,9 @@ def test_shepherd_cadence_uses_stdlib_only_and_matches_live_workflow(tmp_path: P
         chk.shepherd_cadence_minutes(missing)
 
 
-def test_main_fails_on_interior_leading_and_straddling_outages(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_main_fails_on_interior_leading_and_straddling_outages(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     now_arg = _END.strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: _complete_log())
     monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: _rows(0, *range(272, 24 * 60, _CADENCE)))
@@ -178,7 +180,9 @@ def test_main_fails_on_interior_leading_and_straddling_outages(monkeypatch: pyte
     )
 
 
-def test_main_handles_truncation_and_healthy_anchors(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_main_handles_truncation_and_healthy_anchors(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     now_arg = _END.strftime("%Y-%m-%dT%H:%M:%SZ")
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: _complete_log())
     monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: _rows(*range(0, 40 * _CADENCE, _CADENCE)))

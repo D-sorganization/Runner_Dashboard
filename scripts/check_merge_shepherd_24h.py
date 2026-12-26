@@ -473,12 +473,19 @@ def _list_scheduled_runs(
     if proc.returncode != 0:
         raise OSError(f"gh run list failed ({proc.returncode}): {(proc.stderr or proc.stdout or '').strip()[:400]}")
     try:
-        data = json.loads(proc.stdout or "[]")
+        data = json.loads(proc.stdout or "")
     except ValueError as exc:
         raise OSError(f"gh run list returned invalid JSON: {exc}") from exc
     if not isinstance(data, list):
-        return []
-    return [row for row in data if isinstance(row, dict) and row.get("event", "schedule") == "schedule"]
+        raise OSError("gh run list did not return an array")
+    for index, row in enumerate(data, start=1):
+        if not isinstance(row, dict):
+            raise OSError(f"gh run list row {index} is not an object")
+        event = row.get("event")
+        if not isinstance(event, str) or not event or event != event.strip():
+            raise OSError(f"gh run list row {index} has invalid event")
+    # Retain the raw page length for the truncation check, even if a different event slipped through.
+    return data
 
 
 def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
@@ -518,12 +525,33 @@ def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
     return type(count) is int and count == 0 and data.get("jobs") == []
 
 
-def _parse_ts(value: str) -> datetime | None:
+def _parse_ts(value: object, *, assume_utc: bool = True) -> datetime | None:
+    """Allow naive --now values for compatibility. Run timestamps must identify an instant."""
+    if not isinstance(value, str):
+        return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=UTC) if assume_utc else None
+        return parsed.astimezone(UTC)
+    except (ValueError, OverflowError):
         return None
-    return parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+
+
+# GitHub Actions nonterminal workflow run statuses. Unknown states cannot prove a run is still live.
+_LIVE_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
+
+
+def _is_live(row: Mapping[str, Any], index: int) -> bool:
+    """Only skip a known nonterminal state with no terminal result."""
+    status = row.get("status")
+    if status == "completed":
+        return False
+    if not isinstance(status, str) or status not in _LIVE_STATUSES:
+        raise ValueError(f"gh run list row {index} has invalid status")
+    if row.get("conclusion") not in (None, ""):
+        raise ValueError(f"gh run list row {index} has a conclusion with live status")
+    return True
 
 
 def assess_window(
@@ -554,21 +582,24 @@ def assess_window(
     tick_stamps: list[datetime] = []
     prior_stamps: list[datetime] = []
     skipped = 0
-    for row in rows:
-        created = str(row.get("createdAt") or "")
-        stamp = _parse_ts(created)
-        if stamp is None:
+    for index, row in enumerate(rows, start=1):
+        if row.get("event") != "schedule":
             continue
+        stamp = _parse_ts(row.get("createdAt"), assume_utc=False)
+        if stamp is None:
+            raise ValueError(f"gh run list row {index} has invalid createdAt")
         if stamp <= earliest:
             prior_stamps.append(stamp)
             continue
         if stamp > moment:
             continue
         tick_stamps.append(stamp)
-        if str(row.get("status") or "") != "completed":
+        if _is_live(row, index):
             skipped += 1
             continue
-        run_id = int(row.get("databaseId") or 0)
+        run_id = row.get("databaseId")
+        if type(run_id) is not int or run_id <= 0:
+            raise ValueError(f"gh run list row {index} has invalid databaseId")
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
         ledger = parse_scan_ledger(log_text)
         refusal = parse_refusal(log_text)
@@ -581,7 +612,7 @@ def assess_window(
         assessments.append(
             RunAssessment(
                 run_id=run_id,
-                created_at=created,
+                created_at=row["createdAt"],
                 scan_complete=ledger,
                 refusal=refusal,
                 cancelled_before_start=cancelled_before_start,
