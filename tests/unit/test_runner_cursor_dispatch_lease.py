@@ -178,9 +178,7 @@ def test_pre_launch_passes_through_and_releases_lease_after_publish_recheck(
     assert store2.check("D-sorganization/Runner_Dashboard", "issue:101") is None
 
 
-def test_local_cursor_pr_run_releases_shared_claim_state_epoch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_local_cursor_pr_run_releases_shared_claim_state_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Blocking 1: local cursor-agent runs on PR targets must release their claim_state epoch."""
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
     store = RunStore(tmp_path / "runs.db")
