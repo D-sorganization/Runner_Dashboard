@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "Runner_Dashboard",
-  "updated": "2026-12-20",
+  "updated": "2026-12-25",
   "records": [
     {
       "id": "DV-#2613",
@@ -150,6 +150,46 @@
       "reviewed_on": null,
       "record_url": null,
       "notes": "Spec: RM#2818 / ADR 0008. Manual-only, no auto-promotion. Synthetic test fixtures prove only the recording/verification arithmetic, never a physical drill."
+    },
+    {
+      "id": "DV-#3249",
+      "title": "RD Private Mode: private CI pool provisioning, supervised Example Corp dry run, and owner sign-off",
+      "origin_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/3249",
+      "origin_state": "open",
+      "disposition": "migrate",
+      "retained_issue_url": null,
+      "blocked_on": ["specialized_hardware", "human_trial"],
+      "validation_state": "blocked_external",
+      "justification": "All 23 implementation slices of epic #3249 (PM-0 through PM-21 and OSS-1) are merged and closed on main, with unit, canary, chaos, and fixture dry-run suites passing while private_mode stays off by default. Remaining acceptance requires an owner-provisioned private CI sandbox pool (hosted GitHub runners are forbidden for SENSITIVE repos, and no coding agent may provision or reconfigure runners), a supervised live dry run on a placeholder Example Corp repository, a pre-enable review confirming no overlay-class data sits in the public repository, and explicit owner sign-off before enabling private_mode anywhere.",
+      "evidence": [
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/3249",
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/3272",
+        "backend/private_mode_dry_run.py",
+        "backend/ci/private_ci_controller.py",
+        "backend/ci/private_required_check.py",
+        "docs/adr/0009-private-mode-classification-levels.md",
+        "docs/architecture/private-mode-policy-schema.md",
+        "docs/architecture/private-mode-threat-model.md"
+      ],
+      "resource_prerequisites": [
+        "Owner-approved and provisioned private CI sandbox pool on an RD-owned private host (no hosted GitHub runners for SENSITIVE repos)",
+        "Private overlay configured outside the public repository with repo classification maps, approved provider allowlists, and vault-wrapped keys",
+        "Placeholder Example Corp fixture repository for the supervised end-to-end dry run",
+        "Owner availability to supervise the dry run, review public-tree hygiene, and record explicit sign-off"
+      ],
+      "acceptance_criteria": [
+        "SENSITIVE runs complete end to end on the private CI pool with only state plus an opaque id on GitHub, and local artifacts expire by TTL.",
+        "A supervised dry run on a placeholder \"Example Corp\" repo passes (covering backend/private_mode_dry_run.py checklist steps including rollback to flag-off), and the owner signs off before the private_mode flag goes on anywhere.",
+        "Pre-enable review confirms no overlay-class policy, repo maps, allowlists, keys, or private evidence reside in the public Runner_Dashboard repository tree or fixtures."
+      ],
+      "reopen_criteria": [
+        "The owner provisions the private CI sandbox pool and private overlay, schedules the supervised Example Corp dry run, and records explicit sign-off on #3249 before enabling private_mode."
+      ],
+      "discovery": "manual_review",
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "record_url": null,
+      "notes": "All 23 sub-issues (#3250-#3257, #3259-#3273) and #3545 privacy marker hardening are closed and merged on main. Synthetic fixture tests in tests/test_private_mode_dry_run.py and tests/test_private_required_check.py do not substitute for live private-pool provisioning, the supervised dry run, or owner sign-off. Follow publish-verify-review before closing #3249."
     }
   ]
 }
