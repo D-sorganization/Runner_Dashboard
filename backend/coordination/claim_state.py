@@ -389,17 +389,18 @@ class ClaimStateStore(JobBoardRows):
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
         caller = (agent, session)
-        now = time.time()
         ttl = cas_reserve_ttl_seconds() if reserve_ttl_s is None else float(reserve_ttl_s)
         if not math.isfinite(ttl) or ttl <= 0:
             raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
-        expires = now + ttl
 
         with self._lock:
 
             def _mutate() -> AcquireResult:
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
+                    # A lock wait or busy retry can outlive the previous epoch.
+                    now = time.time()
+                    expires = now + ttl
                     row = self._db.execute(
                         "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",

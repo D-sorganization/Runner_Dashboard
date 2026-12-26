@@ -12,7 +12,10 @@ verifier that recomputes its verdict; holder-visible results are unchanged.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from coordination import claim_state
@@ -373,7 +376,7 @@ def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> N
     original_execute = store._execute
     fired = False
 
-    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> object:
+    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
         nonlocal fired
         if "sqlite_master" in sql and not fired and not store._db.in_transaction:
             fired = True
@@ -412,7 +415,7 @@ def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
     original_read = store.read
     fired = False
 
-    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> object:
+    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> claim_state.ClaimRow | None:
         nonlocal fired
         if not fired:
             fired = True
@@ -452,3 +455,45 @@ def test_deleting_the_log_does_not_re_seed_a_clean_baseline(tmp_path: Path) -> N
     audit = reopened.verify_claim_lineage(REPO, ISSUE)
     assert audit.consistent is False
     assert any("never minted" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("holder", [CALLER, ("cursor", "cursor-1"), None], ids=["same", "other", "fresh"])
+def test_claim_clock_starts_after_writer_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: tuple[str, str] | None
+) -> None:
+    """A writer waiting across expiry cannot renew a dead token or spend its new TTL in the queue."""
+    with closing(_store(tmp_path)) as blocker, closing(_store(tmp_path)) as store:
+        now = 100.0
+
+        def unblock_writer(delay: float) -> None:
+            nonlocal now
+            assert delay > 0 and blocker._db.in_transaction
+            blocker._execute("COMMIT")
+            now = 109.0
+
+        def trace(sql: str) -> None:
+            nonlocal now
+            if sql == "BEGIN IMMEDIATE" and now == 109.0:
+                now = 110.0  # the successful attempt reaches the exact deadline during BEGIN
+
+        monkeypatch.setattr(claim_state, "time", SimpleNamespace(time=lambda: now, sleep=unblock_writer))
+        if holder:
+            first = blocker.try_acquire(REPO, ISSUE, agent=holder[0], session=holder[1], reserve_ttl_s=10)
+            assert first.token == 1
+        now = 105.0
+        blocker._execute("BEGIN IMMEDIATE")
+        store._execute("PRAGMA busy_timeout=0")  # force an actual SQLite busy retry without sleeping
+        store._db.set_trace_callback(trace)
+        agent, session = CALLER
+        result = store.try_acquire(REPO, ISSUE, agent=agent, session=session, reserve_ttl_s=3)
+        assert now == 110.0
+        assert result.acquired and not result.renewed
+        assert result.token == (2 if holder else 1)
+        row = blocker.read(REPO, ISSUE)
+        assert row is not None and row.expires_at == 113.0
+        assert [e["event"] for e in _entries(store)] == (["minted", "reclaimed"] if holder else ["minted"])
+        if holder:
+            assert not store.release(REPO, ISSUE, agent=holder[0], session=holder[1], token=1)
+            assert blocker.read(REPO, ISSUE) == row
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
