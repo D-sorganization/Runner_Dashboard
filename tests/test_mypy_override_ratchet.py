@@ -9,6 +9,10 @@ These tests keep the in-repo baseline honest:
 - the baseline must not be set wastefully high above the actual count (so the
   ratchet stays meaningful), and
 - the count-extraction logic matches what the workflow runs.
+
+Suppression comments (``# noqa`` / ``# type: ignore``) are not guarded here:
+the equality-only baseline above would let count and allowance rise together,
+so ``scripts/suppression_freeze.py`` (#5386) compares them base-commit-wise.
 """
 
 from __future__ import annotations
