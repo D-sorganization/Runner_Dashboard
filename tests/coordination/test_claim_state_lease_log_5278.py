@@ -362,6 +362,36 @@ def test_lineage_scan_reads_past_one_page_of_entries(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_capped_lineage_scan_fail_closes_without_a_fabricated_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5444: a scan stopped by the hard entry cap is incomplete, never a clean verdict.
+
+    The history is legitimate and, once scanned, fully settled (the lease was
+    released, so there is no live row), so the truncated prefix itself has
+    nothing wrong with it. The only sound verdict is the incomplete-scan
+    violation naming the cap -- not `consistent`, and not a token mismatch
+    fabricated from entries the scan never reached.
+    """
+    store = _store(tmp_path)
+    agent, session = CALLER
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+    assert store.release(REPO, ISSUE, agent=agent, session=session) is True
+    assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+    cap = 2
+    monkeypatch.setattr(claim_state, "_LINEAGE_MAX_ENTRIES", cap)
+    audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+
+    assert audit.consistent is False
+    assert audit.violations == (f"claim log scan stopped at {cap} entries; the verdict is incomplete",)
+    assert audit.entry_count == cap + 1
+    assert audit.minted_tokens == (1,)
+
+
+@pytest.mark.unit
 def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> None:
     """Two processes upgrading one pre-#5278 database seed exactly one baseline per row.
 
