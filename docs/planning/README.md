@@ -14,6 +14,7 @@ reports validation as done and never contains a measurement that was not taken.
 | Id       | Scope                                                       | Blocked on                                  |
 | -------- | ----------------------------------------------------------- | ------------------------------------------- |
 | DV-#2613 | Security scanner end-to-end acceptance on a real scan VM    | Owner-provisioned scan VM                   |
+| DV-#3249 | RD Private Mode live private CI pool, dry run, and sign-off | Owner-provisioned sandbox pool and sign-off |
 | DV-#4312 | Per-runner resource shaping live go/no-go on one trial host | Owner-run 7-day + 7-day measurement windows |
 
 ## Who reviews it
