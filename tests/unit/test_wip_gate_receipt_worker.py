@@ -73,6 +73,7 @@ def test_worker_refuses_before_any_side_effect(
     ("rc", "stderr", "conflict"),
     [
         (422, "", True),
+        (422, "x" * 210 + " (HTTP 503)", False),
         (1, "x" * 210 + " (HTTP 422)", True),
         (1, "HTTP 422 " + "x" * 210 + " (HTTP 503)", False),
     ],
