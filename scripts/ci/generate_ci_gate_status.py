@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY_REL = Path("config/required_status_checks_policy.json")
 SUPPLEMENT_REL = Path("config/repository_rulesets/required-status-checks-supplement.json")
 RULES_CONFIG_REL = Path("config/ci_gate_rules.json")
@@ -29,7 +29,7 @@ DOC_HEADER = (
     "# CI Gate Status\n\n"
     "Generated from `.github/workflows/*.yml`, `config/required_status_checks_policy.json`, "
     "`config/repository_rulesets/required-status-checks-supplement.json`, and `config/ci_gate_rules.json`.\n\n"
-    "Regenerate with: `python scripts/generate_ci_gate_status.py --write`\n\n"
+    "Regenerate with: `python scripts/ci/generate_ci_gate_status.py --write`\n\n"
 )
 
 

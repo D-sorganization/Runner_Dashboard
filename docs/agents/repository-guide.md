@@ -232,7 +232,7 @@ pre-commit run --all-files
 The authoritative table of blocking required checks, non-blocking/report-only
 PR workflows, and merge-queue settings is generated from executable workflow and
 ruleset config in [`docs/ci-gate-status.md`](../ci-gate-status.md) (regenerate
-with `python scripts/generate_ci_gate_status.py --write`).
+with `python scripts/ci/generate_ci_gate_status.py --write`).
 
 Agent workflows (the `Jules-*` suite was retired fleet-wide by RM#1483 —
 CI remediation now runs through the Claude/Codex providers in

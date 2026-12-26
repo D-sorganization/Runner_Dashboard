@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts import generate_ci_gate_status as gen
+from scripts.ci import generate_ci_gate_status as gen
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RULES_CONFIG_PATH = REPO_ROOT / "config" / "ci_gate_rules.json"
@@ -110,7 +110,7 @@ def test_per_rule_toggle_precedence_and_contract_validation(tmp_path: Path, monk
 
 
 def test_live_repo_gate_status_doc_is_fresh_and_linked() -> None:
-    assert RULES_CONFIG_PATH.is_file() and GATE_STATUS_DOC.is_file()
+    assert gen.REPO_ROOT == REPO_ROOT and RULES_CONFIG_PATH.is_file() and GATE_STATUS_DOC.is_file()
     assert gen.resolve_rule_mode(RULES_CONFIG_PATH) == "report-only"
     res = gen.check_drift(REPO_ROOT)
     assert not res.drifted, f"docs/ci-gate-status.md is drifted:\n{res.diff}"
@@ -118,4 +118,5 @@ def test_live_repo_gate_status_doc_is_fresh_and_linked() -> None:
     assert "ci-gate-status.md" in bp and '"Require branches to be up to date before merging" must be enabled' not in bp
     assert "ci-gate-status.md" in (REPO_ROOT / "docs/agents/repository-guide.md").read_text(encoding="utf-8")
     assert "docs/ci-gate-status.md" in (REPO_ROOT / "README.md").read_text(encoding="utf-8")
-    assert "generate_ci_gate_status.py --check" in (REPO_ROOT / ".github/workflows/ci-standard.yml").read_text("utf-8")
+    ci_wf = (REPO_ROOT / ".github/workflows/ci-standard.yml").read_text("utf-8")
+    assert "scripts/ci/generate_ci_gate_status.py --check" in ci_wf

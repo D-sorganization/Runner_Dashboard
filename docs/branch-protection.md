@@ -15,7 +15,7 @@ is generated directly from `.github/workflows/*.yml`,
 [`docs/ci-gate-status.md`](ci-gate-status.md).
 
 Do not duplicate required-check names here; regenerate `docs/ci-gate-status.md`
-with `python scripts/generate_ci_gate_status.py --write`.
+with `python scripts/ci/generate_ci_gate_status.py --write`.
 
 ## Required reviewers (CODEOWNERS enforcement)
 

@@ -5,7 +5,7 @@ Generated from executable workflow and ruleset configuration (`.github/workflows
 Do not edit between the generated markers by hand. Regenerate with:
 
 ```bash
-python scripts/generate_ci_gate_status.py --write
+python scripts/ci/generate_ci_gate_status.py --write
 ```
 
 <!-- BEGIN GENERATED: ci-gate-status -->
