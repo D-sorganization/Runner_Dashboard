@@ -313,9 +313,9 @@ class StaffRunner:
         )
         if env is None:
             return
-        if not cursor_pre_launch_or_block(store, plan, rec, wall_clock_timeout):
-            return
         try:
+            if not cursor_pre_launch_or_block(store, plan, rec, wall_clock_timeout):
+                return
             proc = subprocess.Popen(  # noqa: S603
                 launch_argv,
                 cwd=str(workdir),
