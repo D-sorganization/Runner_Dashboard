@@ -554,17 +554,12 @@ def _parse_ts(value: object, *, assume_utc: bool = True) -> datetime | None:
         return None
 
 
-# GitHub Actions nonterminal workflow run statuses. Unknown states cannot prove a run is still live.
-_LIVE_STATUSES = frozenset({"queued", "in_progress", "pending", "waiting", "requested"})
-LIVE_STATUSES = _LIVE_STATUSES
-
-
 def _is_live(row: Mapping[str, Any], index: int) -> bool:
     """Only skip a known nonterminal state with no terminal result."""
     status = row.get("status")
     if status == "completed":
         return False
-    if not isinstance(status, str) or status not in _LIVE_STATUSES:
+    if not isinstance(status, str) or status not in LIVE_STATUSES:
         raise ValueError(f"gh run list row {index} has invalid status")
     if row.get("conclusion") not in (None, ""):
         raise ValueError(f"gh run list row {index} has a conclusion with live status")
@@ -598,8 +593,9 @@ def assess_window(
     Captures ``tick_stamps`` for every scheduled run in the window (including in-progress),
     ``leading_anchor`` as the newest scheduled row at or before ``window_start``, and
     ``truncated=True`` only when the listing reached ``limit`` without a row at or before
-    ``window_start``. Rows whose metadata cannot be read (non-object listings, invalid
-    timestamps, null or unknown in-window status, invalid completed-run ids) are reported
+    ``window_start``. Rows whose metadata cannot be read (non-object listings, blank or
+    padded events, invalid timestamps, null or unknown in-window status, invalid
+    completed-run ids) are reported
     in ``defects`` and count toward truncation; they are never dropped or counted as
     in progress (#5400).
     """
@@ -629,7 +625,10 @@ def assess_window(
             )
             continue
         event = row.get("event")
-        if not isinstance(event, str) or not event.strip():
+        # Padded values are as unreadable as blank ones (#5401): without this a
+        # ``"schedule "`` row falls through to the event != "schedule" skip and
+        # hides an incomplete run instead of recording a defect.
+        if not isinstance(event, str) or not event.strip() or event != event.strip():
             defects.append(
                 f"scheduled run listing row {index} has invalid event {event!r}: unreadable scheduled history (#5400)"
             )

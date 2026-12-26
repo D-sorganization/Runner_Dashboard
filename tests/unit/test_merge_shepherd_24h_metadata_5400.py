@@ -104,6 +104,20 @@ def test_null_or_unknown_in_window_status_fails_closed(mutate: dict[str, object]
     assert any(f"run {_BAD_RUN}" in line and "status" in line and "#5400" in line for line in window.defects)
 
 
+@pytest.mark.parametrize(
+    "mutate",
+    [{"event": "schedule "}, {"event": " schedule"}, {"event": "schedule\n"}, {"event": ""}, {"event": None}],
+)
+def test_padded_or_blank_event_fails_closed(mutate: dict[str, object]) -> None:
+    # #5401 / #5399 on main reject ``event != event.strip()``; a padded value must
+    # not slip past the blank test into the ``event != "schedule"`` skip and hide
+    # the run.
+    window = _assess(_rows(mutate=mutate))
+    assert window.assessments == []
+    assert window.skipped_in_progress == 0
+    assert any("invalid event" in line and "#5400" in line for line in window.defects)
+
+
 @pytest.mark.parametrize("mutate", [{"createdAt": None}, {"createdAt": ...}, {"createdAt": ""}, {"createdAt": "soon"}])
 def test_unreadable_created_at_fails_closed(mutate: dict[str, object]) -> None:
     window = _assess(_rows(mutate=mutate))
