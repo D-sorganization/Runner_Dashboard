@@ -4,8 +4,8 @@
 Lists the last 24h of *scheduled* Merge Shepherd workflow runs via the fleet
 ``gh`` wrapper, reads each run's log, and FAILS (exit 1) unless every scheduled
 run shows ``UpstreamDrift`` with ``scan_complete=True``. Also fails — as a
-repeated-partial-coverage alert — when any repo is incomplete in 2+ consecutive
-scanning runs, and escalates a starvation streak once 3+ consecutive scheduled
+repeated-partial-coverage alert — when any repo has 2+ consecutive
+incomplete scans, and escalates a starvation streak once 3+ consecutive scheduled
 runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
@@ -222,9 +222,9 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     (reported as its own state, never as success or as partial coverage); one
     ``queue_stale_streak`` escalation once :data:`QUEUE_STALE_STREAK_ESCALATION`
     consecutive runs did no work; any run missing UpstreamDrift or with it
-    ``scan_complete=False``; any repo incomplete in
-    :data:`REPEATED_PARTIAL_THRESHOLD`+ *scanning* runs with no completed scan between
-    (repeated partial coverage alert). A no-work tick is neither credit nor debit:
+    ``scan_complete=False``; any repo with
+    :data:`REPEATED_PARTIAL_THRESHOLD`+ partial scans without a completed scan of
+    that repo between them. An omitted row or a no-work tick is neither credit nor debit:
     it does not reset a partial streak, because the #5367 outage alternated
     partial/queue_stale and stayed unalarmed under the old reset-on-any-run rule.
     """
@@ -250,13 +250,13 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
         streak = 0
         worst = 0
         for assessment in assessments:
-            if assessment.no_work_reason:
+            if assessment.no_work_reason or repo not in assessment.scan_complete:
                 continue
-            streak = streak + 1 if assessment.scan_complete.get(repo) is False else 0
+            streak = streak + 1 if assessment.scan_complete[repo] is False else 0
             worst = max(worst, streak)
         if worst >= REPEATED_PARTIAL_THRESHOLD:
             failures.append(
-                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scanning runs"
+                f"repeated partial coverage: {repo} scan_complete=False in {worst} consecutive scans of this repository"
             )
     streak, statuses = _worst_no_work_streak(assessments)
     if streak >= QUEUE_STALE_STREAK_ESCALATION:
