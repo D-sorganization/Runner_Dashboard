@@ -434,7 +434,13 @@ class ClaimStateStore(JobBoardRows):
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
         caller = (agent, session)
-        ttl = cas_reserve_ttl_seconds() if reserve_ttl_s is None else float(reserve_ttl_s)
+        explicit_ttl = reserve_ttl_s is not None
+        if explicit_ttl:
+            if isinstance(reserve_ttl_s, bool) or not isinstance(reserve_ttl_s, (int, float)):
+                raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
+            ttl = float(reserve_ttl_s)
+        else:
+            ttl = cas_reserve_ttl_seconds()
         if not math.isfinite(ttl) or ttl <= 0:
             raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
 
@@ -446,6 +452,22 @@ class ClaimStateStore(JobBoardRows):
                     # A lock wait or busy retry can outlive the previous epoch.
                     now = time.time()
                     expires = now + ttl
+                    if not math.isfinite(expires) or expires <= now:
+                        # #5454: at a large clock a tiny TTL rounds back to ``now``
+                        # (expiry includes equality), minting an instantly
+                        # reclaimable lease — or replacing a live one with a dead
+                        # one on renewal. An explicit TTL is refused before any
+                        # write; a TTL from the environment keeps the safe
+                        # fallback instead.
+                        if explicit_ttl:
+                            raise ValueError(
+                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
+                            )
+                        expires = now + _FALLBACK_CAS_RESERVE_TTL_S
+                        if not math.isfinite(expires) or expires <= now:
+                            raise ValueError(
+                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
+                            )
                     row = self._db.execute(
                         "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
