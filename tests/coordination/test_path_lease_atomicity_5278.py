@@ -6,9 +6,12 @@ is born dead.
 
 from __future__ import annotations
 
+import math
 import multiprocessing as mp
 from pathlib import Path
+from types import SimpleNamespace
 
+import path_lease_store
 import pytest
 from path_lease_store import LeaseConflictError, PathLeaseStore
 
@@ -87,3 +90,33 @@ def test_refused_ttl_leaves_the_live_lease_untouched(store: PathLeaseStore, bad_
         store.renew(lease.lease_id, "host-a", ttl_seconds=bad_ttl)  # type: ignore[arg-type]
 
     assert store.check(_REPO, "pr:1") == lease
+
+
+@pytest.mark.parametrize("operation", ["mint", "reclaim", "reacquire", "renew"])
+def test_ttl_must_advance_the_lease_clock(
+    store: PathLeaseStore, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    """A positive duration can still leave the deadline equal to the decision time."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(path_lease_store, "time", SimpleNamespace(time=lambda: now))
+    key = (_REPO, "pr:1")
+    if operation != "mint":
+        original = store.acquire(*key, "host-a", ttl_seconds=600)
+        if operation == "reclaim":
+            store.release(original.lease_id, "host-a")
+
+    before = store.check(*key)
+    history = store.claim_log(*key)
+    tick = math.ulp(now)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        if operation == "renew":
+            assert before is not None
+            store.renew(before.lease_id, "host-a", ttl_seconds=tick / 4)
+        else:
+            store.acquire(*key, "host-a", ttl_seconds=tick / 4)
+
+    assert store.check(*key) == before
+    assert store.claim_log(*key) == history
+    valid = store.acquire(*key, "host-a", ttl_seconds=tick)
+    assert valid.expires_at == now + tick
+    assert valid.epoch == (2 if operation == "reclaim" else 1)
