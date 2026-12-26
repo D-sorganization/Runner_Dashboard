@@ -15,7 +15,7 @@ even with ``force=false`` -- an in-place PATCH is not a compare-and-swap:
    survives it, and a reacquirer reclaims the slot by creating its generation ref;
 3. interval -- an interleaver creates the generation ref between our read and our
    create; the stale create must be refused instead of overwriting its commit;
-4. cleanup -- only refs this run created are deleted, each re-verified as still ours, and
+4. cleanup -- only refs matching this run's unique commits are deleted, each verified as still ours, and
    deletion is verified; a ref a newer host owns is retained, never removed, and a ref whose
    state a transport timeout leaves unverifiable is named in the failed receipt, not retried.
 
@@ -209,7 +209,10 @@ def _commit(
     )
     if done.returncode != 0:
         raise LiveReceiptRefused(f"commit create refused (rc={done.returncode})")
-    return done.stdout.strip()
+    sha = done.stdout.strip()
+    if not sha:
+        raise LiveReceiptRefused("missing receipt commit")
+    return sha
 
 
 def _http_status(rc: int, detail: str | None) -> int:
@@ -350,8 +353,32 @@ def _process_contention(
         return [CreateOutcome(**{**o.__dict__, "killed": o.worker in killed}) for o in outcomes]
 
 
+def _create_ref(
+    gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    repo: str,
+    candidates: dict[str, set[str]],
+    ref: str,
+    sha: str,
+) -> subprocess.CompletedProcess[str]:
+    """Track a potential write before sending it. A transport error can follow a successful create.
+
+    The interleaver and stale writer target the same name. Keep both possible commits
+    until the server explicitly refuses one. Cleanup independently checks the live SHA.
+    """
+    commits = candidates.setdefault(ref, set())
+    commits.add(sha)
+    done = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={ref}", f"sha={sha}"])
+    if _http_status(done.returncode, done.stderr) in (409, 422):
+        commits.remove(sha)
+        if not commits:
+            del candidates[ref]
+    return done
+
+
 def _cleanup(
-    gh: str, run: Runner, env: Mapping[str, str], repo: str, receipt: Receipt, owned: Mapping[str, str]
+    gh: str, run: Runner, env: Mapping[str, str], repo: str, receipt: Receipt, candidates: Mapping[str, set[str]]
 ) -> bool:
     """Delete only refs this run created, and only while they still point at this run's commit.
 
@@ -359,9 +386,9 @@ def _cleanup(
     atomic request. The window is instead unreachable through the reservation protocol: a newer
     owner takes over by creating a *new* generation ref, never by re-targeting an existing one
     (the guard never PATCHes or DELETEs reservation refs), so a name this run created is never
-    re-owned while it exists. Ownership is recorded only after our create succeeded and is
-    re-verified before each delete, so a ref a newer host owns -- because our create lost, or
-    because the ref moved in the interval -- is retained, never removed.
+    re-owned while it exists. Each candidate must match a nonce-bearing commit from this
+    run before deletion, including when the create reply was lost (#5419). A different owner's
+    commit or an unreadable ref never authorizes deletion.
 
     A transport failure on any single ref operation (#5413) never aborts the pass: the ref is
     reported unverified and the remaining owned refs are still checked. A timed-out or failed
@@ -370,14 +397,14 @@ def _cleanup(
     """
     retained: list[str] = []
     unverified: list[str] = []
-    for ref, sha in owned.items():
+    for ref, commits in candidates.items():
         current = _probe(gh, run, env, repo, ref)
         if current is _UNKNOWN:
             unverified.append(ref)  # ownership unknown: a blind DELETE could hit a newer owner's ref
             continue
         if current is None:
             continue
-        if current != sha:
+        if current not in commits:
             retained.append(ref)
             continue
         done: subprocess.CompletedProcess[str] | None = None
@@ -389,7 +416,7 @@ def _cleanup(
             after = _probe(gh, run, env, repo, ref)
             if after is None:
                 continue  # the delete landed despite the error -- verified, not assumed
-            if isinstance(after, str) and after != sha:
+            if isinstance(after, str) and after != current:
                 retained.append(ref)  # moved to a different owner while our request hung
             else:
                 unverified.append(ref)  # still ours, or unreadable: no blind retry
@@ -402,7 +429,7 @@ def _cleanup(
         result = "newer_owner_retained"
     else:
         result = "own_refs_deleted"
-    receipt.event("cleanup", result, refs=sorted(owned), retained=retained, unverified=unverified)
+    receipt.event("cleanup", result, refs=sorted(candidates), retained=retained, unverified=unverified)
     return not unverified and not retained
 
 
@@ -438,29 +465,39 @@ def run_receipt(
         if _ref_sha(gh, run, call_env, repo, ref) is not None:
             raise LiveReceiptRefused(f"run ref {ref} pre-exists; refusing to touch it")
     receipt = Receipt(repo=repo, run_id=run_id, started_at=at.isoformat())
-    owned_refs: dict[str, str] = {}
+    candidates: dict[str, set[str]] = {}
     race: Contention = contention or (lambda **kw: _process_contention(gh=gh, run_id=run_id, **kw))
     try:
-        receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, owned_refs)
+        receipt.ok = _run_phases(gh, run, call_env, repo, run_id, at, race, receipt, candidates)
     except Exception as exc:  # fail closed: report, attempt scoped cleanup, never raise mid-run
         receipt.error = f"{type(exc).__name__}: {exc}"
         receipt.event("error", "failed", error=receipt.error)
         try:
-            _cleanup(gh, run, call_env, repo, receipt, owned_refs)
+            _cleanup(gh, run, call_env, repo, receipt, candidates)
         except Exception as cleanup_exc:  # a receipt is always returned (#5413); every owned ref stays suspect
             receipt.event(
                 "cleanup",
                 "unverified_refs",
-                refs=sorted(owned_refs),
+                refs=sorted(candidates),
                 retained=[],
-                unverified=sorted(owned_refs),
+                unverified=sorted(candidates),
                 error=f"{type(cleanup_exc).__name__}: {cleanup_exc}",
             )
         receipt.ok = False
     return receipt
 
 
-def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  # type: ignore[no-untyped-def]
+def _run_phases(
+    gh: str,
+    run: Runner,
+    env: Mapping[str, str],
+    repo: str,
+    run_id: str,
+    at: datetime,
+    race: Contention,
+    receipt: Receipt,
+    candidates: dict[str, set[str]],
+) -> bool:
     ref0, ref1 = slot_ref(run_id, 0), slot_ref(run_id, 1)
     head, tree = _head(gh, run, env, repo)
     shas = {
@@ -469,6 +506,8 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         )
         for w in _WORKERS
     }
+    # Either worker may have created the slot before losing its report.
+    candidates[ref0] = set(shas.values())
     outcomes = race(repo=repo, ref=ref0, shas=shas, run=run, env=env)
     winners = [o for o in outcomes if o.rc == 0]
     losers = [o for o in outcomes if o.rc != 0]
@@ -477,16 +516,10 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
     )
     receipt.event("contention", "one_winner" if passed else "failed", outcomes=[o.__dict__ for o in outcomes])
     if not passed:
-        # A worker's create can land while its report is lost (rc -1, sha ""), so ``owned`` is
-        # still empty here. The ref is ours only when it points at a sha this run wrote;
-        # record that evidence so cleanup deletes it instead of reporting success over a leak.
-        current = _ref_sha(gh, run, env, repo, ref0)
-        if current in shas.values():
-            owned[ref0] = current
-        _cleanup(gh, run, env, repo, receipt, owned)
+        _cleanup(gh, run, env, repo, receipt, candidates)
         return False
     winner = winners[0]
-    owned[ref0] = winner.sha  # recorded only now: the winner's create is what made it ours
+    candidates[ref0] = {winner.sha}
     receipt.event(
         "kill_winner",
         "winner_terminated" if winner.killed else "failed",
@@ -500,16 +533,16 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
     base = _commit(
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-a", at=at), tree=tree, parent=head
     )
-    created = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={ref1}", f"sha={base}"])
-    if created.returncode == 0:
-        owned[ref1] = base
+    created = _create_ref(gh, run, env, repo, candidates, ref1, base)
+    if created.returncode != 0:
+        raise LiveReceiptRefused(f"cannot confirm create of {ref1} (rc={created.returncode})")
     gen1 = generation_ref(ref1, base)
     interleaver = _commit(
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-b", at=at), tree=tree, parent=base
     )
-    interleaved = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={interleaver}"])
-    if interleaved.returncode == 0:
-        owned[gen1] = interleaver
+    interleaved = _create_ref(gh, run, env, repo, candidates, gen1, interleaver)
+    if interleaved.returncode != 0:
+        raise LiveReceiptRefused(f"cannot confirm create of {gen1} (rc={interleaved.returncode})")
     stale = _commit(
         gh,
         run,
@@ -519,9 +552,9 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         tree=tree,
         parent=base,
     )
-    refused = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen1}", f"sha={stale}"])
+    refused = _create_ref(gh, run, env, repo, candidates, gen1, stale)
     status = _http_status(refused.returncode, refused.stderr)
-    interval_ok = created.returncode == 0 and status == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
+    interval_ok = status == 422 and _ref_sha(gh, run, env, repo, gen1) == interleaver
     receipt.event("interval_create", "refused_after_interleave" if interval_ok else "failed", rc=status)
     passed = passed and interval_ok
     # Reacquire: create the dead winner's slot-0 generation ref, parented on its commit.
@@ -535,13 +568,11 @@ def _run_phases(gh, run, env, repo, run_id, at, race, receipt, owned) -> bool:  
         tree=tree,
         parent=winner.sha,
     )
-    took = _api(gh, run, env, repo, "git/refs", method="POST", fields=[f"ref={gen0}", f"sha={reacquire}"])
-    if took.returncode == 0:
-        owned[gen0] = reacquire
+    took = _create_ref(gh, run, env, repo, candidates, gen0, reacquire)
     reacquire_ok = took.returncode == 0 and _ref_sha(gh, run, env, repo, gen0) == reacquire
     receipt.event("reacquire", "generation_create" if reacquire_ok else "failed", rc=took.returncode)
     passed = passed and reacquire_ok
-    passed = _cleanup(gh, run, env, repo, receipt, owned) and passed
+    passed = _cleanup(gh, run, env, repo, receipt, candidates) and passed
     return passed
 
 

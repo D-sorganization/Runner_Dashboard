@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from staff.wip_gate_live_receipt import (
     REF_PREFIX,
+    Contention,
     CreateOutcome,
     LiveReceiptRefused,
     run_receipt,
@@ -71,7 +72,7 @@ class _FakeGitHub:
             if tok == "-X" and i + 1 < len(cmd):
                 method = cmd[i + 1]
             elif tok in ("-f", "-F") and i + 1 < len(cmd):
-                k, _, v = cmd[i + 1].partition("=")
+                k, _sep, v = cmd[i + 1].partition("=")
                 fields[k] = v
         if path.endswith("/commits/HEAD"):
             return done("headsha\ttreesha\n")
@@ -87,8 +88,8 @@ class _FakeGitHub:
             with self.lock:
                 if self.on_get is not None:
                     self.on_get(name)  # type: ignore[operator]
-                sha = self.refs.get(name)
-            return done("", 404, "HTTP 404") if sha is None else done(sha + "\n")
+                current_sha = self.refs.get(name)
+            return done("", 404, "HTTP 404") if current_sha is None else done(current_sha + "\n")
         if path.endswith("/git/refs") and method == "POST":
             with self.lock:
                 ref = fields.get("ref", "")
@@ -118,11 +119,11 @@ class _FakeGitHub:
         return done("", 1, f"unexpected {method} {path}")
 
 
-def _fake_contention(server: _FakeGitHub, winner: str = "host-a"):
+def _fake_contention(server: _FakeGitHub, winner: str = "host-a") -> Contention:
     """Two workers race ``create`` on slot-0; the named worker wins, the other gets 422."""
 
     def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
-        outcomes = []
+        outcomes: list[CreateOutcome] = []
         for worker in ("host-a", "host-b"):
             cmd = ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas[worker]}"]
             done = run(cmd, capture_output=True, text=True, env=dict(env))
