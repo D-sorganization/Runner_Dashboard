@@ -31,6 +31,7 @@
         "anti-phantom-merge.yml",
         "apply-required-checks-supplement.yml",
         "architecture-map-contract.yml",
+        "ci-era001-diff-gate.yml",
         "ci-secrets.yml",
         "ci-spec-check.yml",
         "ci-auto-deploy-regression.yml",

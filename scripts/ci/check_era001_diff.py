@@ -139,14 +139,17 @@ def parse_added_lines(patch: str) -> dict[str, frozenset[int]]:
     """
     added: dict[str, set[int]] = {}
     current: str | None = None
+    in_hunk = False
     new_line = 0
-    for raw in patch.splitlines():
-        if raw.startswith("diff --git "):
+    for raw in patch.split("\n"):
+        line = raw[:-1] if raw.endswith("\r") else raw
+        if line.startswith("diff --git "):
             current = None
-        elif raw.startswith("+++ "):
-            target = raw[len("+++ ") :].strip()
+            in_hunk = False
+        elif not in_hunk and line.startswith("+++ "):
+            target = line[len("+++ ") :].strip()
             if target.startswith('"') or target.endswith('"'):
-                raise GateError(f"quoted diff path header is unsupported: {raw!r}")
+                raise GateError(f"quoted diff path header is unsupported: {line!r}")
             if target.startswith("b/"):
                 target = target[2:]
             if target == "/dev/null" or not target.endswith(".py"):
@@ -156,12 +159,13 @@ def parse_added_lines(patch: str) -> dict[str, frozenset[int]]:
                 added.setdefault(target, set())
         elif current is None:
             continue
-        elif raw.startswith("@@ "):
-            new_line = _hunk_new_start(raw)
-        elif raw.startswith("+"):
+        elif line.startswith("@@ "):
+            in_hunk = True
+            new_line = _hunk_new_start(line)
+        elif in_hunk and line.startswith("+"):
             added[current].add(new_line)
             new_line += 1
-        elif raw.startswith(" ") or raw == "":
+        elif in_hunk and (line.startswith(" ") or line == ""):
             new_line += 1
         # "-" (removed) and "\\" (no-newline marker) leave the new side alone.
     return {path: frozenset(lines) for path, lines in added.items()}
@@ -214,6 +218,8 @@ def run_ruff(paths: Sequence[str], repo: Path) -> list[Finding]:
     root = repo.resolve()
     findings = []
     for item in payload:
+        if item.get("code") != RULE:
+            continue
         name = Path(item["filename"])
         path = name.resolve().relative_to(root) if name.is_absolute() else name
         findings.append(Finding(path=path.as_posix(), line=int(item["location"]["row"]), message=item["message"]))

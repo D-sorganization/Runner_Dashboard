@@ -142,6 +142,42 @@ def test_parse_added_lines_rejects_quoted_path_header() -> None:
         check_era001_diff.parse_added_lines(patch)
 
 
+def test_parse_added_lines_ignores_triple_plus_inside_hunk() -> None:
+    patch = (
+        "diff --git a/pkg/a.py b/pkg/a.py\n"
+        "--- a/pkg/a.py\n"
+        "+++ b/pkg/a.py\n"
+        "@@ -1,0 +2,3 @@\n"
+        "+TEXT = '''\n"
+        '+++ "not a header"\n'
+        "+# import os\n"
+    )
+
+    assert check_era001_diff.parse_added_lines(patch) == {"pkg/a.py": frozenset({2, 3, 4})}
+
+
+def test_form_feed_does_not_shift_added_line_numbers(repo: Path) -> None:
+    (repo / "module.py").write_text("V = 1\n\f\n# import os\n", encoding="utf-8")
+    _commit(repo, "add commented-out code after a form feed")
+
+    result = _gate(repo, "--mode", "blocking")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "findings=1" in result.stdout
+    assert "module.py:3" in result.stdout
+
+
+def test_syntax_error_is_not_mislabeled_as_era001(repo: Path) -> None:
+    (repo / "module.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+    _commit(repo, "add invalid syntax")
+
+    result = _gate(repo, "--mode", "blocking")
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "findings=0" in result.stdout
+    assert "ERA001" not in result.stdout
+
+
 def test_report_only_mode_reports_a_new_violation_without_failing(repo: Path) -> None:
     (repo / "module.py").write_text(VIOLATION_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
     _commit(repo, "add commented-out code")
