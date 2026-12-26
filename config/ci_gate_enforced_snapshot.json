@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "as_of": "2026-12-26",
+  "description": "Committed snapshot of live required-status-check enforcement on main, verified against classic branch protection and active rulesets. Policy entries absent here are intent only and are rendered as intended-not-enforced, never blocking. Refresh when live protection/rulesets change.",
+  "enforced": {
+    "quality-gate": "classic branch protection + org ruleset Repository_Protections",
+    "tests": "classic branch protection",
+    "frontend-required": "repo ruleset 24444089 (required status checks supplement)"
+  }
+}

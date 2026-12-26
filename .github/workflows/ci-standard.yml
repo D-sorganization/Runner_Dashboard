@@ -526,6 +526,26 @@ jobs:
             echo "$OVER"
           fi
           echo "Per-file line advisory complete (non-blocking)."
+      - name: Unlinked HACK/WORKAROUND comment scan (report-only)
+        # #5387 burn-in: findings are warnings, never a merge gate. Drop
+        # continue-on-error and add --strict when the two-week burn-in ends.
+        continue-on-error: true
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "Not a pull request; no added lines to scan."
+            exit 0
+          fi
+          if [ -z "${BASE_SHA:-}" ]; then
+            echo "::error::pull_request event has no base SHA; cannot compute changed files."
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          git diff -U0 "$BASE_SHA" HEAD -- '*.py' '*.pyi' \
+            | python3 scripts/ci/hack_comment_scanner.py --repo-root .
       - name: Bootstrap environment
         if: needs.changes.outputs.run_python_tests == 'true'
         run: |
@@ -579,6 +599,8 @@ jobs:
       PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
         with:
           python-version: "3.11"
@@ -618,6 +640,9 @@ jobs:
           echo "All tool versions are consistent"
       - name: Lint
         run: ruff check backend/ clients/
+      - name: Suppression freeze (report-only burn-in)
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group'
+        run: python -m scripts.suppression_freeze --report-only
       - name: Check Formatting
         run: ruff format --check backend/ clients/
       - name: Install type stubs
@@ -668,6 +693,8 @@ jobs:
         run: >
           python -m scripts.export_grok_role_bundles --check
           --roles-dir tests/fixtures/grok_role_sync/roles
+      - name: CI gate-status docs drift check (report-only toggle)
+        run: python scripts/ci/generate_ci_gate_status.py --check
       - name: Run bandit security scan
         # pull_request (in scope), schedule, or workflow_dispatch — not merge_group.
         if: >-
