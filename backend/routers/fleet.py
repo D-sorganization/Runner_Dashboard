@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import math
+import os
 from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import Any
@@ -52,7 +55,7 @@ from system_utils import (
     get_deployment_info,
     resource_offline_reason,
 )
-from time_utils import now_ms
+from time_utils import now_ms, parse_github_ts, utc_now_iso
 
 log = logging.getLogger("dashboard.fleet")
 router = APIRouter(tags=["fleet"])
@@ -135,6 +138,105 @@ async def _fleet_control_local(action: str) -> dict:
 # Runner control routes are defined in routers/runners.py
 
 
+# Last-known-good metrics per fleet host, so a peer probe timeout keeps the
+# numbers it last reported instead of answering with an empty offline stub
+# (#5374). Bounded by ``MAX_PEER_LAST_KNOWN_AGE_S``; a row kept from beyond the
+# window is dropped, so a long-dead host reads absent rather than stale-healthy.
+def _parse_peer_last_known_age_s(raw: str | None, default: float = 600.0) -> float:
+    """Parse ``RUNNER_DASHBOARD_PEER_LAST_KNOWN_S``, failing back to ``default``.
+
+    Blank, invalid, non-finite, or negative values return ``default`` so a bad
+    env override cannot block backend import or disable expiry.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0.0:
+        return default
+    return value
+
+
+MAX_PEER_LAST_KNOWN_AGE_S = _parse_peer_last_known_age_s(os.environ.get("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S"))
+_LAST_GOOD_PEER_METRICS: dict[str, dict[str, Any]] = {}
+
+
+def _record_peer_success(peer_pool_name: str, updates: dict[str, Any]) -> None:
+    """Remember each healthy host row a peer pool just reported.
+
+    Preconditions: ``updates`` maps host name to that host's metrics payload.
+    Postconditions: offline or stale rows are ignored so they never overwrite
+    cached healthy metrics; stored rows preserve the host's own sample time
+    when present so replayed offline rows never falsify freshness.
+    """
+    from fleet_status_cache import format_sampled_at, host_sampled_at
+
+    fallback_sampled_at = utc_now_iso()
+    for name, metrics in updates.items():
+        if not isinstance(metrics, dict):
+            continue
+        if metrics.get("status") == "offline" or metrics.get("offline_reason") or metrics.get("metrics_stale") is True:
+            continue
+        host_ts = host_sampled_at(metrics)
+        sampled_at = format_sampled_at(host_ts) if host_ts is not None else fallback_sampled_at
+        _LAST_GOOD_PEER_METRICS[str(name)] = {
+            "metrics": copy.deepcopy(metrics),
+            "sampled_at": sampled_at,
+            "pool": peer_pool_name,
+        }
+
+
+def _last_known_peer_rows(peer_pool_name: str) -> dict[str, dict[str, Any]]:
+    """Return the rows a peer pool reported within ``MAX_PEER_LAST_KNOWN_AGE_S``.
+
+    Postconditions: returns ``{}`` when the pool never answered or every stored
+    row is older than the window; otherwise each row is a copy, so a caller's
+    mutation cannot corrupt the remembered metrics.
+    """
+    moment = datetime.now(UTC)
+    rows: dict[str, dict[str, Any]] = {}
+    for name, record in _LAST_GOOD_PEER_METRICS.items():
+        if not isinstance(record, dict) or record.get("pool") != peer_pool_name:
+            continue
+        metrics = record.get("metrics")
+        try:
+            sampled = parse_github_ts(record.get("sampled_at"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metrics, dict) or sampled is None or sampled.tzinfo is None:
+            continue
+        if (moment - sampled).total_seconds() > MAX_PEER_LAST_KNOWN_AGE_S:
+            continue
+        rows[name] = copy.deepcopy(metrics)
+    return rows
+
+
+def _offline_peer_rows(peer_pool_name: str, reason: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Rows for a failed peer probe.
+
+    Preconditions: ``reason`` is a ``classify_node_offline`` result. Postconditions:
+    every row reads ``status``/``offline``; when the pool reported recently the row
+    keeps those metrics flagged ``metrics_stale`` with their sample time, otherwise
+    the pool gets the bare offline stub.
+    """
+    stub: dict[str, Any] = {
+        "status": "offline",
+        "error": reason["offline_detail"],
+        **reason,
+    }
+    last_known = _last_known_peer_rows(peer_pool_name)
+    if not last_known:
+        return {peer_pool_name: stub}
+    rows: dict[str, dict[str, Any]] = {}
+    for name, metrics in last_known.items():
+        record = _LAST_GOOD_PEER_METRICS[name]
+        rows[name] = {**metrics, **stub, "metrics_stale": True, "_sampled_at": record["sampled_at"]}
+    return rows
+
+
 def _node_probe_timeout() -> httpx.Timeout:
     """Bounded HTTP timeout for cross-node fleet probes (#2110).
 
@@ -172,30 +274,19 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
             if resp.status_code == 200:
                 payload = resp.json()
                 if single_key and isinstance(payload, dict):
-                    return {peer_pool_name: payload}
-                return (
-                    {k: v for k, v in payload.items() if not str(k).startswith("_")}
-                    if isinstance(payload, dict)
-                    else {}
-                )
-            reason = classify_node_offline(status_code=resp.status_code)
-            return {
-                peer_pool_name: {
-                    "status": "offline",
-                    "error": reason["offline_detail"],
-                    **reason,
-                }
-            }
+                    updates = {peer_pool_name: payload}
+                else:
+                    updates = (
+                        {k: v for k, v in payload.items() if not str(k).startswith("_")}
+                        if isinstance(payload, dict)
+                        else {}
+                    )
+                _record_peer_success(peer_pool_name, updates)
+                return updates
+            return _offline_peer_rows(peer_pool_name, classify_node_offline(status_code=resp.status_code))
     except Exception as e:  # noqa: BLE001 — any failure means the peer is offline
         log.warning("Failed to query peer pool %s at %s: %s", peer_pool_name, peer_url, e)
-        reason = classify_node_offline(e)
-        return {
-            peer_pool_name: {
-                "status": "offline",
-                "error": reason["offline_detail"],
-                **reason,
-            }
-        }
+        return _offline_peer_rows(peer_pool_name, classify_node_offline(e))
 
 
 async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
