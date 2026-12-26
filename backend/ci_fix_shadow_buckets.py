@@ -126,15 +126,17 @@ def record_shadow_sample(
     workflow_name: str,
     live_failure_type: str,
     log_text: str,
+    conflict_dispatch: bool = False,
 ) -> None:
     """Store the bucket this failure would get. Never raises and returns nothing to act on.
 
+    Only an explicit merge-conflict dispatch can supply missing Git conflict evidence.
+    The live classifier is recorded for comparison and never decides the shadow bucket.
     Post: at most one row per observed failure, holding no log text (it may carry secrets).
     """
     try:
         result = bucket_ci_failure(workflow_name, log_text)
-        if live_failure_type == "conflict" and result.bucket != "merge_conflict":
-            # A conflict dispatch usually carries no log; the live type is the evidence.
+        if conflict_dispatch and result.bucket != "merge_conflict":
             result = FailureBucket("merge_conflict", _fingerprint("merge_conflict", {workflow_name}))
         with closing(_connect()) as db:
             db.execute(
