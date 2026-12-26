@@ -32,12 +32,14 @@ import json
 import logging
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
 import time
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -281,6 +283,13 @@ def _worker_create(args: argparse.Namespace) -> int:
     return 0
 
 
+def _reap_unfinished(proc: subprocess.Popen[bytes]) -> None:
+    """Stop a stranded child on launch, report or wait failure, before removing its directory."""
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=30)
+
+
 def _process_contention(
     *, repo: str, run_id: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
 ) -> list[CreateOutcome]:  # noqa: ARG001
@@ -290,7 +299,7 @@ def _process_contention(
     backend = str(Path(__file__).resolve().parents[1])
     child_env = {**os.environ, **dict(env), "PYTHONPATH": backend}
     outcomes: list[CreateOutcome] = []
-    with tempfile.TemporaryDirectory(prefix="wip-live-receipt-") as td:
+    with tempfile.TemporaryDirectory(prefix="wip-live-receipt-") as td, ExitStack() as workers:
         root = Path(td)
         barrier, release = root / "go", root / "release"
         procs: dict[str, subprocess.Popen[bytes]] = {}
@@ -320,6 +329,7 @@ def _process_contention(
                 str(root / f"{worker}.json"),
             ]
             procs[worker] = subprocess.Popen(cmd, env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            workers.callback(_reap_unfinished, procs[worker])
         barrier.touch()
         for worker in _WORKERS:
             out_path = root / f"{worker}.json"
@@ -338,18 +348,20 @@ def _process_contention(
                     detail=str(data.get("detail", "")),
                 )
             )
+        # A termination request can race a normal exit. Keep the release barrier
+        # closed until wait confirms SIGTERM (TerminateProcess exit code 1 on Windows).
+        terminated = 1 if sys.platform == "win32" else -signal.SIGTERM
         killed: set[str] = set()
         for outcome in outcomes:
             proc = procs[outcome.worker]
             if outcome.rc == 0 and proc.poll() is None:
                 proc.terminate()
-                killed.add(outcome.worker)
+                if proc.wait(timeout=30) == terminated:
+                    killed.add(outcome.worker)
         release.touch()
-        for proc in procs.values():
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+        for outcome in outcomes:
+            if outcome.rc != 0:  # includes a worker whose report never arrived
+                procs[outcome.worker].wait(timeout=30)
         return [CreateOutcome(**{**o.__dict__, "killed": o.worker in killed}) for o in outcomes]
 
 
