@@ -57,6 +57,7 @@
         "reusable-pr-freshness-guard.yml",
         "safe-remote-branch-prune.yml",
         "taxonomy-rollout.yml",
+        "unlinked-comments.yml",
         "Verify-Issue-Closure.yml"
       ]
     },
