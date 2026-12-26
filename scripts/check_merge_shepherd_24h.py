@@ -47,12 +47,12 @@ DEFAULT_WORKFLOW = "merge-shepherd.yml"
 
 _Runner = Callable[..., subprocess.CompletedProcess[str]]
 
-_LEDGER_AFTER_REPO = re.compile(
-    r'"repo"\s*:\s*"(?P<repo>[^"]+)"[^}]{0,600}?"scan_complete"\s*:\s*(?P<value>true|false)'
-)
-_SCAN_BEFORE_REPO = re.compile(r'"scan_complete"\s*:\s*(?P<value>true|false)[^}]{0,600}?"repo"\s*:\s*"(?P<repo>[^"]+)"')
+# gh run view --log adds job, step and timestamp columns to each line.
+_GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
+_REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
+_LEDGER_KEY = re.compile(r'"scan_ledger"\s*:')
 _TABLE_ROW = re.compile(
-    r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|]*\|[^|]*\|\s*(?P<value>true|false)\s*\|"
+    r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|\r\n]*\|[^|\r\n]*\|(?P<value>[^|\r\n]*)\|"
 )
 #: The run-age guard record printed in a refusal payload, e.g. ``"guard": "run_age_clock"``
 #: followed by ``"status": "clock_future"`` (payload keys are sorted).
@@ -119,51 +119,61 @@ class WindowAssessment:
     truncated: bool = False
 
 
-def _ledger_from_payload(payload: Any) -> dict[str, bool]:
-    """Extract repo -> scan_complete from a decoded payload mapping, else {}."""
-    if not isinstance(payload, Mapping):
-        return {}
-    ledger = payload.get("scan_ledger")
-    if not isinstance(ledger, list):
-        return {}
-    result: dict[str, bool] = {}
+def _record_scan(result: dict[str, bool], repo: str, complete: bool) -> None:
+    """A later row cannot erase a partial or invalid scan for this repository."""
+    result[repo] = result.get(repo, True) and complete
+
+
+def _read_ledger(ledger: list[object], result: dict[str, bool]) -> None:
+    """Only a JSON boolean true attests to completion, even for repeated rows."""
     for row in ledger:
-        if isinstance(row, Mapping) and isinstance(row.get("repo"), str) and "scan_complete" in row:
-            result[str(row["repo"])] = bool(row["scan_complete"])
-    return result
+        if isinstance(row, Mapping) and isinstance(row.get("repo"), str):
+            _record_scan(result, row["repo"], row.get("scan_complete") is True)
+
+
+def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate evidence keys before JSON decoding can overwrite them."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields and key in {"scan_ledger", "repo", "scan_complete"}:
+            raise ValueError(f"duplicate scan field: {key}")
+        fields[key] = value
+    return fields
 
 
 def parse_scan_ledger(log_text: str) -> dict[str, bool]:
-    """Parse repo -> scan_complete from a workflow-run log.
+    """Read complete JSON reports from workflow output, falling back to a summary table.
 
-    Tries, in order: fenced JSON blocks, the whole text as JSON, then
-    order-tolerant regexes over the raw log (``gh run view --log`` prefixes
-    lines, which breaks spanning JSON), then the step-summary table.
-    Pre: ``log_text`` is any string (possibly empty). Post: never raises.
+    Decode each report as a unit so only direct fields of scan_ledger rows count.
+    Prefix removal preserves the report's own indentation and JSON string contents.
     """
-    if not log_text:
-        return {}
-    for block in re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", log_text, flags=re.DOTALL):
-        try:
-            parsed = _ledger_from_payload(json.loads(block))
-        except ValueError:
-            continue
-        if parsed:
-            return parsed
-    try:
-        parsed = _ledger_from_payload(json.loads(log_text))
-    except ValueError:
-        parsed = {}
-    if parsed:
-        return parsed
+    text = _GH_PREFIX.sub("", log_text)
     result: dict[str, bool] = {}
-    for pattern in (_LEDGER_AFTER_REPO, _SCAN_BEFORE_REPO):
-        for match in pattern.finditer(log_text):
-            result[match.group("repo")] = match.group("value") == "true"
-    if result:
-        return result
-    for match in _TABLE_ROW.finditer(log_text):
-        result[match.group("repo")] = match.group("value") == "true"
+    decoder = json.JSONDecoder(object_pairs_hook=_report_fields)
+    end = 0
+    for match in _REPORT_START.finditer(text):
+        if match.start() < end:
+            continue  # Inside a report already consumed, e.g. a nested result.
+        try:
+            payload, report_end = decoder.raw_decode(text, match.end() - 1)
+        except (ValueError, RecursionError):
+            continue
+        # Unparsed log noise is fine, but a ledger outside a decoded report
+        # may contain contradictory evidence. Never certify just the intact part.
+        if _LEDGER_KEY.search(text, end, match.start()):
+            return {}
+        end = report_end
+        if isinstance(payload, Mapping) and "scan_ledger" in payload:
+            ledger = payload["scan_ledger"]
+            if not isinstance(ledger, list):
+                return {}
+            _read_ledger(ledger, result)
+    if _LEDGER_KEY.search(text, end):
+        return {}
+    # A table is only an alternative when the log has no JSON ledger at all.
+    if not result and not _LEDGER_KEY.search(text):
+        for match in _TABLE_ROW.finditer(text):
+            _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
     return result
 
 
