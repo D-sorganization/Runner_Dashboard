@@ -89,3 +89,34 @@ def test_workflow_scan_evidence_cannot_cross_nested_object_boundaries() -> None:
 def test_damaged_workflow_ledger_does_not_fall_back_to_unrelated_table() -> None:
     damaged = _log("prefixed", False).replace("false", "falseish", 1)
     assert checker.parse_scan_ledger(damaged + "\n" + _log("summary", True)).get(_REPO) is not True
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        '"scan_complete": false, "scan_complete": true',
+        r'"scan_complete": "false", "scan_\u0063omplete": true',
+        '"repo": "example/other", "scan_complete": true',
+    ],
+)
+def test_duplicate_row_fields_cannot_certify_a_scan(fields: str) -> None:
+    log = '{"scan_ledger": [{' + fields + ', "repo": "' + _REPO + '"}]}'
+    assert checker.parse_scan_ledger(log).get(_REPO) is not True
+
+
+def test_duplicate_ledger_key_cannot_mask_a_partial_scan() -> None:
+    log = _log("json", False)[:-1] + "," + _log("json", True)[1:]
+    assert checker.parse_scan_ledger(log).get(_REPO) is not True
+
+
+@pytest.mark.parametrize("damaged_first", [True, False])
+def test_truncated_report_cannot_be_ignored_beside_complete_report(damaged_first: bool) -> None:
+    damaged = _log("prefixed", False).rsplit("\n", 1)[0]
+    complete = _log("prefixed", True)
+    reports = [damaged, complete] if damaged_first else [complete, damaged]
+    assert checker.parse_scan_ledger("\n".join(reports)).get(_REPO) is not True
+
+
+def test_unrelated_damaged_log_line_does_not_invalidate_scan() -> None:
+    log = "{unrelated output\n" + _log("prefixed", True) + "\n{trailing output"
+    assert checker.parse_scan_ledger(log) == {_REPO: True, _OTHER: True}
