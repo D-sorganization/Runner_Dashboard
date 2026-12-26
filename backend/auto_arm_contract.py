@@ -16,6 +16,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
+from coordination.merge_shepherd_holds import OWNER_HOLD_PHRASES as OWNER_HOLD_VOCABULARY
+from coordination.merge_shepherd_holds import owner_hold_phrase, strip_markdown_code
 from head_sha import FULL_SHA_CHARS, is_head_sha
 from private_topology_guard import _BLOCKED_HOSTNAME_TOKENS as _PRIVATE_HOSTS
 
@@ -42,21 +44,15 @@ HOLD_LABELS = frozenset(
     }
 )
 _DO_NOT_ARM = "do-not-arm"
-#: Substrings that mark a real owner hold in a PR body (issue 4931). Author
-#: boilerplate such as "Do not arm (this head)" is not a hold; the hyphenated
-#: ``do-not-arm`` opt-out mirrors the hold label.
-OWNER_HOLD_PHRASES: tuple[str, ...] = (
-    "do not merge",
-    "leave unarmed",
-    "deliberately unarmed",
-    "intentionally unarmed",
-    "needs-owner",
-    _DO_NOT_ARM,
-)
+#: Every phrase that marks a real owner hold in a PR body (#5369). The verb
+#: phrases are the canonical vocabulary both gates read; the hyphenated label
+#: tokens hold only in an explicit directive position (#5108). Author boilerplate
+#: such as "Do not arm (this head)" is not a hold (#4931), so bare ``do not arm``
+#: is deliberately absent here.
+OWNER_HOLD_PHRASES: tuple[str, ...] = (*OWNER_HOLD_VOCABULARY, "needs-owner", _DO_NOT_ARM)
+_HOLD_LABEL_TOKENS = tuple(phrase for phrase in OWNER_HOLD_PHRASES if "-" in phrase)
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
 _AUDIT_MARKER = "<!-- auto-arm-audit #4919 -->"
-_FENCED_CODE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.DOTALL)
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
 
 
 class AutoArmContractError(ValueError):
@@ -346,12 +342,6 @@ def _enabled_before(enabled_at: str | None, approved_at: str | None) -> bool:
         return False
 
 
-def _strip_markdown_code(body: str) -> str:
-    """Remove fenced code blocks and paired inline code spans; leave unclosed spans intact."""
-    without_fences = _FENCED_CODE_RE.sub(" ", body)
-    return _INLINE_CODE_RE.sub(" ", without_fences)
-
-
 def _label_token_is_directive(lowered: str, phrase: str) -> bool:
     """True when a hyphenated hold label is used as a directive, not mentioned in prose (#5108).
 
@@ -375,18 +365,19 @@ def _label_token_is_directive(lowered: str, phrase: str) -> bool:
 def body_hold_phrase(body: str) -> str | None:
     """Return the first :data:`OWNER_HOLD_PHRASES` hold outside markdown code, else ``None``.
 
-    Verb phrases (``do not merge``, ``deliberately unarmed``, ...) hold anywhere
-    outside code. Hyphenated label tokens (``needs-owner``, ``do-not-arm``)
+    Verb phrases (``do not merge``, ``hold this``, ...) hold as the canonical
+    vocabulary defines them: declarative ones anywhere, imperative ones only in
+    directive position. Hyphenated label tokens (``needs-owner``, ``do-not-arm``)
     hold only in an explicit directive position (#5108); prose describing the
     hold-label vocabulary is not a hold.
     """
-    lowered = _strip_markdown_code(body).casefold()
-    for phrase in OWNER_HOLD_PHRASES:
-        if "-" in phrase:
-            if _label_token_is_directive(lowered, phrase):
-                return phrase
-        elif phrase in lowered:
-            return phrase
+    lowered = strip_markdown_code(body).casefold()
+    phrase = owner_hold_phrase(lowered)
+    if phrase is not None:
+        return phrase
+    for token in _HOLD_LABEL_TOKENS:
+        if _label_token_is_directive(lowered, token):
+            return token
     return None
 
 

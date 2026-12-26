@@ -19,7 +19,16 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime
 from typing import Any
 
-from coordination.merge_shepherd_holds import MergeShepherdHoldLabel
+from coordination.merge_shepherd_holds import (
+    OWNER_HOLD_PHRASES,
+    OWNER_HOLD_RETRY_PHRASES,
+    OWNER_HOLD_UNBLOCK_PHRASES,
+    MergeShepherdHoldLabel,
+    ambiguous_owner_hold,
+    owner_hold_matches,
+    phrase_regex,
+    strip_markdown_code,
+)
 from head_sha import head_sha_or_empty
 
 # GitHub's dequeue reason for a failing queue check. ``failed_checks`` stays a
@@ -71,7 +80,7 @@ _AUTHORIZED_RETRY_LOGINS = frozenset(
         "openbot-barb",
     }
 )
-_RETRY_AUTHORIZED = re.compile(r"\b(?:retry|requeue) authorized\b", re.IGNORECASE)
+_RETRY_AUTHORIZED = phrase_regex(OWNER_HOLD_RETRY_PHRASES)
 #: What :func:`manual_dequeue_unreleased` accepts, for the removal note and the arm
 #: refusal (#5351). The guard posts it as the shared App bot, so it must not contain a
 #: ``merge_shepherd._RETRY_PHRASES`` entry: that would authorize its own removal.
@@ -85,10 +94,18 @@ MANUAL_DEQUEUE_RELEASES = (
 # A status sentence that merely mentions "unarmed" is not that instruction.
 # A first-person handoff disclaimer ("I do not arm this PR myself") is not that
 # instruction either; _has_owner_unarmed_instruction skips those matches (#5072).
-_OWNER_UNARMED = re.compile(
-    r"\b(?:leave|stay|keep|remain) unarmed\b|\b(?:do not|don't|don’t) (?:requeue|arm)\b",
-    re.IGNORECASE,
+# The canonical phrases live in merge_shepherd_holds (#5369), which the auto-arm
+# gate reads too; only the arming verbs below are requeue-local, because the
+# auto-arm body check treats "Do not arm (this head)" as author boilerplate (#4931).
+_OWNER_UNARMED_PHRASES: tuple[str, ...] = (
+    "do not arm",
+    "don't arm",
+    "don’t arm",
+    "do not requeue",
+    "don't requeue",
+    "don’t requeue",
 )
+_OWNER_HOLD_PHRASES: tuple[str, ...] = OWNER_HOLD_PHRASES + _OWNER_UNARMED_PHRASES
 _FIRST_PERSON_SUBJECT = re.compile(
     r"(?:\bi\b|\bwe\b)(?:\s+(?:myself|ourselves|personally|just|really))*\s*$",
     re.IGNORECASE,
@@ -96,26 +113,31 @@ _FIRST_PERSON_SUBJECT = re.compile(
 _SENTENCE_BOUNDARY = re.compile(r"[.;:\n!?]")
 
 
-def _has_owner_unarmed_instruction(body: str) -> bool:
-    """True when ``body`` carries an imperative owner-unarmed instruction.
+def _has_owner_unarmed_instruction(body: str, *, strict_directives: bool = True) -> bool:
+    """True when ``body`` carries an owner-unarmed instruction.
 
-    Pre: ``body`` is comment or description text.
+    Pre: ``body`` is comment or description text; a description reaches this
+    function already stripped of markdown code, because a code span is prose (#5108).
     Post: a match governed by a first-person subject in the same sentence
     (``I do not arm ... myself``, ``I don't arm PRs``) is an author handoff
-    disclaimer and does not count. A later imperative match still counts.
+    disclaimer and does not count. A later hold match still counts. Any canonical
+    hold phrase from ``merge_shepherd_holds`` counts (#5369); pass
+    ``strict_directives=False`` for owner/Barb comments so un-negated imperative
+    phrases fail closed while pull-request descriptions keep the strict directive rule.
     """
-    for match in _OWNER_UNARMED.finditer(body):
-        prefix = body[max(0, match.start() - 64) : match.start()]
-        same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
-        if _FIRST_PERSON_SUBJECT.search(same_sentence):
-            continue
+    for start, phrase in owner_hold_matches(body, _OWNER_HOLD_PHRASES, strict_directives=strict_directives):
+        if phrase in _OWNER_UNARMED_PHRASES:
+            prefix = body[max(0, start - 64) : start]
+            same_sentence = _SENTENCE_BOUNDARY.split(prefix)[-1]
+            if _FIRST_PERSON_SUBJECT.search(same_sentence):
+                continue
         return True
     return False
 
 
 # The owner login whose approval or unblock releases a stale hold (#4906).
 _OWNER_LOGIN = "dieterolson"
-_OWNER_UNBLOCK = re.compile(r"\bowner unblock approved\b", re.IGNORECASE)
+_OWNER_UNBLOCK = phrase_regex(OWNER_HOLD_UNBLOCK_PHRASES)
 # Sentinel author for the pull-request description. It can set a hold and cannot clear one.
 _PR_DESCRIPTION_AUTHOR = "pr-description"
 # Labels that keep a stale unarmed note or manual dequeue in force.
@@ -861,11 +883,13 @@ def _description_hold(node: Mapping[str, Any]) -> tuple[str, str, str] | None:
 
     Pre: ``body`` may be absent. ``lastEditedAt`` wins over ``createdAt``.
     Post: ``None`` when the text is not an unarmed instruction or has no stamp.
+    A phrase quoted in a code span is prose, not an instruction, so the body is read
+    through :func:`coordination.merge_shepherd_holds.strip_markdown_code` first (#5108).
     The author is :data:`_PR_DESCRIPTION_AUTHOR`, so the description can set a hold
     and cannot clear one.
     """
     body = _text(node.get("body"))
-    if not body or not _has_owner_unarmed_instruction(body):
+    if not body or not _has_owner_unarmed_instruction(strip_markdown_code(body), strict_directives=True):
         return None
     stamp = _text(node.get("lastEditedAt")) or _text(node.get("createdAt"))
     if not stamp:
@@ -910,14 +934,18 @@ def _owner_unarmed_active(
     Post: a later ``retry authorized`` from an exact owner or Barb login clears the
     hold. A release stamp that is at least as new as the instruction also clears it.
     ``force_hold`` keeps the instruction in force. A newer head commit does not
-    clear it. Other logins do not set or lift it.
+    clear it. Other logins do not set or lift it. An owner comment that hedges the
+    merge decision (``maybe hold``, ``not sure we should merge yet``) holds too, so
+    unclear owner intent fails closed (#5369); an explicit retry still wins. A
+    description row (:data:`_PR_DESCRIPTION_AUTHOR`) is read without markdown code,
+    so a body quoting the vocabulary in a code span is not a hold (#5108).
     """
     held = False
     held_at = ""
     saw_unarmed = False
     for created_at, author, body in sorted(comments, key=lambda row: row[0]):
         if author == _PR_DESCRIPTION_AUTHOR:
-            if _has_owner_unarmed_instruction(body):
+            if _has_owner_unarmed_instruction(strip_markdown_code(body), strict_directives=True):
                 held = True
                 held_at = created_at
                 saw_unarmed = True
@@ -927,7 +955,7 @@ def _owner_unarmed_active(
         if _RETRY_AUTHORIZED.search(body):
             held = False
             held_at = ""
-        elif _has_owner_unarmed_instruction(body):
+        elif _has_owner_unarmed_instruction(body, strict_directives=False) or ambiguous_owner_hold(body):
             held = True
             held_at = created_at
             saw_unarmed = True
