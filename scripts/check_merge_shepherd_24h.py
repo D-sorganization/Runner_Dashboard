@@ -50,6 +50,7 @@ _Runner = Callable[..., subprocess.CompletedProcess[str]]
 # gh run view --log adds job, step and timestamp columns to each line.
 _GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
 _REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
+_LEDGER_KEY = re.compile(r'"scan_ledger"\s*:')
 _TABLE_ROW = re.compile(
     r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|\r\n]*\|[^|\r\n]*\|(?P<value>[^|\r\n]*)\|"
 )
@@ -117,13 +118,21 @@ def _record_scan(result: dict[str, bool], repo: str, complete: bool) -> None:
     result[repo] = result.get(repo, True) and complete
 
 
-def _read_ledger(ledger: object, result: dict[str, bool]) -> None:
+def _read_ledger(ledger: list[object], result: dict[str, bool]) -> None:
     """Only a JSON boolean true attests to completion, even for repeated rows."""
-    if not isinstance(ledger, list):
-        return
     for row in ledger:
         if isinstance(row, Mapping) and isinstance(row.get("repo"), str):
             _record_scan(result, row["repo"], row.get("scan_complete") is True)
+
+
+def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate evidence keys before JSON decoding can overwrite them."""
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields and key in {"scan_ledger", "repo", "scan_complete"}:
+            raise ValueError(f"duplicate scan field: {key}")
+        fields[key] = value
+    return fields
 
 
 def parse_scan_ledger(log_text: str) -> dict[str, bool]:
@@ -134,19 +143,29 @@ def parse_scan_ledger(log_text: str) -> dict[str, bool]:
     """
     text = _GH_PREFIX.sub("", log_text)
     result: dict[str, bool] = {}
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(object_pairs_hook=_report_fields)
     end = 0
     for match in _REPORT_START.finditer(text):
         if match.start() < end:
             continue  # Inside a report already consumed, e.g. a nested result.
         try:
-            payload, end = decoder.raw_decode(text, match.end() - 1)
+            payload, report_end = decoder.raw_decode(text, match.end() - 1)
         except (ValueError, RecursionError):
             continue
+        # Unparsed log noise is fine, but a ledger outside a decoded report
+        # may contain contradictory evidence. Never certify just the intact part.
+        if _LEDGER_KEY.search(text, end, match.start()):
+            return {}
+        end = report_end
         if isinstance(payload, Mapping) and "scan_ledger" in payload:
-            _read_ledger(payload["scan_ledger"], result)
+            ledger = payload["scan_ledger"]
+            if not isinstance(ledger, list):
+                return {}
+            _read_ledger(ledger, result)
+    if _LEDGER_KEY.search(text, end):
+        return {}
     # A table is only an alternative when the log has no JSON ledger at all.
-    if not result and not re.search(r'"scan_ledger"\s*:', text):
+    if not result and not _LEDGER_KEY.search(text):
         for match in _TABLE_ROW.finditer(text):
             _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
     return result
