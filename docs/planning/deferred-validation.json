@@ -218,8 +218,8 @@
         "The operator's willingness to be named in the receipt operator field"
       ],
       "acceptance_criteria": [
-        "A human operator runs /rd-prompt in the native Codex Desktop client and saves the verbatim transcript to tests/fixtures/rd_prompt_canary_4975<run>.txt, where <run> is a non-empty suffix (the bare rd_prompt_canary_4975.txt is refused) and the suffix is one of .txt, .md, .log or .jsonl.",
-        "A rd_prompt_canary.v1 receipt is appended to tests/fixtures/rd_prompt_canary_4975.json with client and surface both exactly codex_desktop, prompt_id rd-prompt, issue_ref 4975, a non-empty client_version, the operator's name, and no field padded with surrounding whitespace.",
+        "A human operator runs /rd-prompt in the native Codex Desktop client and saves the verbatim transcript to tests/fixtures/rd_prompt_canary_4975<run>.<suffix>, where <run> is a non-empty suffix (the bare rd_prompt_canary_4975.txt is refused) and <suffix> is one of .txt, .md, .log or .jsonl.",
+        "A receipt with schema rd_prompt_canary.v1 is appended to tests/fixtures/rd_prompt_canary_4975.json with client and surface both exactly codex_desktop, prompt_id rd-prompt, issue_ref 4975, a non-empty client_version, the operator's name in the operator field, evidence_path set to that same repo-relative transcript path (tests/fixtures/rd_prompt_canary_4975<run>.<suffix>), verdict exactly pass or fail (only pass satisfies the canary), and no field padded with surrounding whitespace.",
         "started_at, finished_at and recorded_at are all aware ISO-8601 stamps inside the 30-day canary window, ordered so finished_at is not before started_at and recorded_at is not before finished_at beyond the 5-minute clock skew.",
         "transcript_sha256 is the sha256 of the committed transcript bytes, and is_recorded_rd_prompt_canary_satisfied() returns True on main after the receipt and transcript are merged.",
         "The desktop run is recorded on issue #4975 with a link to the transcript artifact before that tracker is marked completed."

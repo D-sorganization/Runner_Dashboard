@@ -120,12 +120,16 @@ def test_deferred_validation_catalog_lists_native_desktop_canary_receipt() -> No
 
 def test_canary_deferral_criteria_name_the_validator_contract() -> None:
     """The parked criteria must track the real schema, not a paraphrase of it."""
+    from backend.rd_prompt_canary import KNOWN_RECEIPT_FIELDS
+
     row = _record("DV-#4975")
     criteria = " ".join(row["acceptance_criteria"])
     assert "rd_prompt_canary.v1" in criteria
     assert "codex_desktop" in criteria
     assert "rd-prompt" in criteria
     assert "is_recorded_rd_prompt_canary_satisfied" in criteria
+    for field in sorted(KNOWN_RECEIPT_FIELDS):
+        assert field in criteria, f"acceptance criteria omit receipt field {field!r}"
     for field in ("blocked_on", "evidence", "resource_prerequisites", "acceptance_criteria", "reopen_criteria"):
         assert row[field], f"{field} must not be empty"
 
