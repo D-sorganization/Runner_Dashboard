@@ -744,7 +744,9 @@ class ClaimStateStore(JobBoardRows):
                 continue
             if int(entry["token"]) not in known:
                 violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
-        if row is not None and row.token not in known:
+        # A capped scan never read the whole mint set, so ``known`` is a
+        # truncated prefix and cannot condemn the live row (#5444).
+        if row is not None and not capped and row.token not in known:
             violations.append(f"live row token {row.token} was never minted")
         if capped:
             violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")

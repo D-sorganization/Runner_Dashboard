@@ -367,18 +367,16 @@ def test_capped_lineage_scan_fail_closes_without_a_fabricated_mismatch(
 ) -> None:
     """#5444: a scan stopped by the hard entry cap is incomplete, never a clean verdict.
 
-    The history is legitimate and, once scanned, fully settled (the lease was
-    released, so there is no live row), so the truncated prefix itself has
-    nothing wrong with it. The only sound verdict is the incomplete-scan
-    violation naming the cap -- not `consistent`, and not a token mismatch
-    fabricated from entries the scan never reached.
+    The fourth epoch is still held, so its live row exists outside the
+    truncated prefix. Bullet 3: a cap-truncated log must report the
+    incomplete-scan violation only -- never a token mismatch fabricated from
+    a mint the scan never read.
     """
     store = _store(tmp_path)
-    agent, session = CALLER
-    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
-    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
-    store.try_acquire(REPO, ISSUE, agent=agent, session=session)
-    assert store.release(REPO, ISSUE, agent=agent, session=session) is True
+    for index in range(3):
+        store.try_acquire(REPO, ISSUE, agent=f"a{index}", session=f"s{index}", reserve_ttl_s=0.001)
+        _expire(store)
+    store.try_acquire(REPO, ISSUE, agent="a3", session="s3")
     assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
 
     cap = 2
@@ -388,7 +386,7 @@ def test_capped_lineage_scan_fail_closes_without_a_fabricated_mismatch(
     assert audit.consistent is False
     assert audit.violations == (f"claim log scan stopped at {cap} entries; the verdict is incomplete",)
     assert audit.entry_count == cap + 1
-    assert audit.minted_tokens == (1,)
+    assert audit.minted_tokens == (1, 2, 3)
 
 
 @pytest.mark.unit
