@@ -42,7 +42,7 @@ def _gap_lines(failures: tuple[str, ...]) -> list[str]:
 def _rows(*before_minutes: float) -> list[dict[str, object]]:
     return [
         {
-            "databaseId": i,
+            "databaseId": i + 1,
             "createdAt": (_END - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "status": "completed",
             "event": "schedule",
