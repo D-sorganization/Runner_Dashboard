@@ -1,0 +1,54 @@
+name: Unlinked Workaround Scan
+
+# Report-only diff scanner for unlinked HACK/WORKAROUND/KLUDGE/DO NOT TOUCH
+# comments on added Python lines (Epic #5384 Phase 1.3, Runner_Dashboard#5387).
+# 2-week burn-in: violations are advisory warnings, never a merge gate; toggle
+# a rule with `--rule <name>=on|off` below. Because `pull_request` runs this
+# file from the PR's own revision, it must NEVER become a required status
+# check (config/required_status_checks_policy.json or the ruleset supplement).
+# Fork PRs are skipped (canonical SAME_REPO_GUARD from
+# scripts/fork_pr_runner_guard.py) so the fleet runner never serves fork code.
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unlinked-workaround-scan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Unlinked Workaround Scan
+    if: ${{ !github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: d-sorg-fleet
+    timeout-minutes: 5
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7
+        with:
+          python-version: "3.12"
+      - name: Scan added comment tokens (report-only)
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff -U0 "${BASE_SHA}...HEAD" -- '*.py' > "${RUNNER_TEMP}/pr.diff"
+          python -m scripts.check_linked_workarounds \
+            --diff-file "${RUNNER_TEMP}/pr.diff" --root . --report-only \
+            | tee -a "$GITHUB_STEP_SUMMARY"
