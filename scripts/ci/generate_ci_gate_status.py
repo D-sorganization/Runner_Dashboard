@@ -18,6 +18,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 POLICY_REL = Path("config/required_status_checks_policy.json")
 SUPPLEMENT_REL = Path("config/repository_rulesets/required-status-checks-supplement.json")
+ENFORCED_SNAPSHOT_REL = Path("config/ci_gate_enforced_snapshot.json")
 RULES_CONFIG_REL = Path("config/ci_gate_rules.json")
 WORKFLOWS_REL, OUTPUT_REL = Path(".github/workflows"), Path("docs/ci-gate-status.md")
 RULE_NAME, ENV_MODE_VAR = "ci_gate_status_drift", "CI_GATE_STATUS_DRIFT_MODE"
@@ -28,7 +29,8 @@ END_MARKER = "<!-- END GENERATED: ci-gate-status -->"
 DOC_HEADER = (
     "# CI Gate Status\n\n"
     "Generated from `.github/workflows/*.yml`, `config/required_status_checks_policy.json`, "
-    "`config/repository_rulesets/required-status-checks-supplement.json`, and `config/ci_gate_rules.json`.\n\n"
+    "`config/ci_gate_enforced_snapshot.json` (committed snapshot of live enforcement), "
+    "and `config/ci_gate_rules.json`.\n\n"
     "Regenerate with: `python scripts/ci/generate_ci_gate_status.py --write`\n\n"
 )
 
@@ -72,6 +74,28 @@ def _load_rules_map(path: Path) -> dict[str, tuple[str, int | None, str]]:
         if issue is not None and (isinstance(issue, bool) or not isinstance(issue, int) or issue < 1):
             raise ValueError(f"rule {rid!r} issue must be a positive int, got {issue!r}")
         parsed[rid] = (validate_mode(entry.get("mode")), issue, str(entry.get("description") or "").strip())
+    return parsed
+
+
+def _load_enforced_snapshot(path: Path) -> dict[str, str]:
+    """Load committed snapshot of live enforcement: context -> source label.
+
+    The policy file states intent; only contexts listed here are reported as
+    blocking. Missing snapshot means nothing is claimed enforced (fail closed
+    towards 'intended-not-enforced', never false 'blocking').
+    """
+    if not path.is_file():
+        return {}
+    data = _load_json_dict(path)
+    ver, enforced = data.get("schema_version"), data.get("enforced")
+    if isinstance(ver, bool) or ver != 1 or not isinstance(enforced, dict):
+        raise ValueError(f"invalid enforced snapshot schema in {path}")
+    parsed: dict[str, str] = {}
+    for ctx in sorted(enforced):
+        source = enforced[ctx]
+        if not isinstance(ctx, str) or not ctx.strip() or not isinstance(source, str) or not source.strip():
+            raise ValueError(f"enforced snapshot entry {ctx!r} must map context -> non-empty source string")
+        parsed[ctx] = source.strip()
     return parsed
 
 
@@ -127,18 +151,11 @@ def render_generated_block(repo_root: Path, *, rules_config_path: Path | None = 
     entries = policy.get("required_contexts")
     if not isinstance(entries, list) or not entries:
         raise ValueError("policy.required_contexts must be a non-empty list")
-    supp_rules = (
-        _load_json_dict(repo_root / SUPPLEMENT_REL).get("rules") or [] if (repo_root / SUPPLEMENT_REL).is_file() else []
-    )
-    supp = {
-        c["context"]
-        for r in supp_rules
-        if isinstance(r, dict) and r.get("type") == "required_status_checks"
-        for c in (r.get("parameters") or {}).get("required_status_checks") or []
-        if isinstance(c, dict) and isinstance(c.get("context"), str)
-    }
+    enforced = _load_enforced_snapshot(repo_root / ENFORCED_SNAPSHOT_REL)
     req_files: set[str] = set()
     blocking: list[tuple[str, tuple[str, ...]]] = []
+    intended: list[tuple[str, tuple[str, ...]]] = []
+    policy_contexts: set[str] = set()
     for entry in entries:
         if not isinstance(entry, dict):
             raise ValueError("each required_contexts entry must be a mapping")
@@ -148,13 +165,28 @@ def render_generated_block(repo_root: Path, *, rules_config_path: Path | None = 
         rel, doc, trigs = by_name[wf_name]
         if jid not in (doc.get("jobs") or {}):
             raise ValueError(f"required context {ctx!r} references missing job {jid!r} in {rel}")
+        policy_contexts.add(ctx)
         evs = ", ".join(f"`{e}`" for e in PR_EVENTS if e in trigs) or "-"
-        src = "supplement ruleset" if ctx in supp else "branch protection / org ruleset"
-        row = (f"`{ctx}`", f"`{wf_name}` (`{rel}`)", f"`{jid}`", evs, "blocking", src)
-        blocking.append((f"{ctx.lower()}:{jid}", row))
+        if ctx in enforced:
+            row = (f"`{ctx}`", f"`{wf_name}` (`{rel}`)", f"`{jid}`", evs, "blocking", enforced[ctx])
+            blocking.append((f"{ctx.lower()}:{jid}", row))
+        else:
+            row = (
+                f"`{ctx}`",
+                f"`{wf_name}` (`{rel}`)",
+                f"`{jid}`",
+                evs,
+                "intended-not-enforced",
+                "not in enforced snapshot",
+            )
+            intended.append((f"{ctx.lower()}:{jid}", row))
         req_files.add(rel)
+    unknown_enforced = sorted(set(enforced) - policy_contexts)
+    if unknown_enforced:
+        raise ValueError(f"enforced snapshot lists contexts not in policy: {unknown_enforced!r}")
 
     b_rows = [r for _, r in sorted(blocking, key=lambda p: p[0])]
+    i_rows = [r for _, r in sorted(intended, key=lambda p: p[0])]
     note = "not in required_status_checks_policy.json"
     nb_rows = [
         (f"`{n}`", f"`{rel}`", ", ".join(f"`{e}`" for e in PR_EVENTS if e in t), "report-only", note)
@@ -175,10 +207,14 @@ def render_generated_block(repo_root: Path, *, rules_config_path: Path | None = 
         f"- **Merge queue required:** `{mq_req}` ({mq_meta})",
         f"- **Require branches up to date before merging:** `{str(up_to_date).lower()}`",
         f"- **Blocking required checks:** `{len(b_rows)}`",
+        f"- **Intended but not currently enforced:** `{len(i_rows)}`",
         f"- **Non-blocking / report-only PR workflows:** `{len(nb_rows)}`",
         "\n## Blocking Required Status Checks\n",
         _render_table(b_hdrs, b_rows),
     ]
+    if i_rows:
+        parts.append("\n## Intended Required Checks (Not Currently Enforced)\n")
+        parts.append(_render_table(b_hdrs, i_rows))
     if nb_rows:
         parts.append("\n## Non-Blocking / Report-Only PR Workflows\n")
         parts.append(_render_table(("Workflow", "File", "PR / Queue Events", "Status", "Notes"), nb_rows))

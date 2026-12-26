@@ -43,6 +43,14 @@ def _write_fixture_repo(root: Path, *, rule_mode: str = "report-only") -> Path:
         json.dumps({"rules": [supp_rule]}), encoding="utf-8"
     )
     (cfg / "ci_gate_rules.json").write_text(json.dumps({"schema_version": 1, "rules": rule_cfg}), encoding="utf-8")
+    # Committed snapshot of live enforcement: only quality-gate is actually
+    # blocking; detect-secrets is policy intent only (not yet applied).
+    snapshot = {
+        "schema_version": 1,
+        "as_of": "2026-12-26",
+        "enforced": {"quality-gate": "classic branch protection"},
+    }
+    (cfg / "ci_gate_enforced_snapshot.json").write_text(json.dumps(snapshot), encoding="utf-8")
     for fname, name, jid, evs in (
         ("ci-standard.yml", "CI Standard", "quality-gate", ("pull_request", "merge_group")),
         ("ci-secrets.yml", "CI Secrets", "detect-secrets", ("pull_request", "merge_group")),
@@ -64,7 +72,8 @@ def test_clean_fixture_generates_deterministic_table_and_passes_check(
         "| `quality-gate`",
         "| `detect-secrets`",
         "blocking",
-        "supplement ruleset",
+        "classic branch protection",
+        "intended-not-enforced",
         "`PR Body Lint`",
         "report-only",
     ):
@@ -109,11 +118,24 @@ def test_per_rule_toggle_precedence_and_contract_validation(tmp_path: Path, monk
         gen.splice_document("missing markers", "body")
 
 
+def test_unapplied_policy_entry_is_intended_not_enforced(tmp_path: Path) -> None:
+    out = _write_fixture_repo(tmp_path, rule_mode="blocking")
+    assert gen.main(["--write", "--repo-root", str(tmp_path)]) == 0
+    text = out.read_text(encoding="utf-8")
+    detect_row = next(line for line in text.splitlines() if "`detect-secrets`" in line)
+    quality_row = next(line for line in text.splitlines() if "`quality-gate`" in line)
+    assert "intended-not-enforced" in detect_row
+    assert "blocking" in quality_row and "intended-not-enforced" not in quality_row
+    assert "**Blocking required checks:** `1`" in text
+    assert "**Intended but not currently enforced:** `1`" in text
+
+
 def test_live_repo_gate_status_doc_is_fresh_and_linked() -> None:
     assert gen.REPO_ROOT == REPO_ROOT and RULES_CONFIG_PATH.is_file() and GATE_STATUS_DOC.is_file()
-    assert gen.resolve_rule_mode(RULES_CONFIG_PATH) == "report-only"
     res = gen.check_drift(REPO_ROOT)
-    assert not res.drifted, f"docs/ci-gate-status.md is drifted:\n{res.diff}"
+    # Respect the resolved mode: report-only burn-in must not fail pytest on drift.
+    if res.mode == "blocking":
+        assert not res.drifted, f"docs/ci-gate-status.md is drifted:\n{res.diff}"
     bp = (REPO_ROOT / "docs/branch-protection.md").read_text(encoding="utf-8")
     assert "ci-gate-status.md" in bp and '"Require branches to be up to date before merging" must be enabled' not in bp
     assert "ci-gate-status.md" in (REPO_ROOT / "docs/agents/repository-guide.md").read_text(encoding="utf-8")

@@ -14,21 +14,27 @@ python scripts/ci/generate_ci_gate_status.py --write
 
 - **Merge queue required:** `true` (`SQUASH`, grouping `ALLGREEN`)
 - **Require branches up to date before merging:** `false`
-- **Blocking required checks:** `8`
+- **Blocking required checks:** `3`
+- **Intended but not currently enforced:** `5`
 - **Non-blocking / report-only PR workflows:** `16`
 
 ## Blocking Required Status Checks
 
-| Check Context                         | Workflow                                                                                 | Job ID                      | PR / Queue Events                                    | Status   | Source                          |
-| ------------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------- | -------- | ------------------------------- |
-| `Adversarial redaction gate fixtures` | `Private roles redaction gate` (`.github/workflows/ci-private-roles-redaction-gate.yml`) | `redaction-gate`            | `pull_request`, `merge_group`                        | blocking | branch protection / org ruleset |
-| `api-contract-regeneration`           | `API Contract Regeneration` (`.github/workflows/api-contract-regeneration.yml`)          | `api-contract-regeneration` | `pull_request`, `merge_group`                        | blocking | branch protection / org ruleset |
-| `detect-secrets (baseline diff)`      | `CI Secrets` (`.github/workflows/ci-secrets.yml`)                                        | `detect-secrets`            | `pull_request`, `merge_group`                        | blocking | supplement ruleset              |
-| `frontend-required`                   | `Frontend Tests` (`.github/workflows/frontend-tests.yml`)                                | `frontend-required`         | `pull_request`, `merge_group`                        | blocking | supplement ruleset              |
-| `guard`                               | `Anti-Phantom Merge Guard` (`.github/workflows/anti-phantom-merge.yml`)                  | `guard`                     | `pull_request`, `pull_request_target`, `merge_group` | blocking | branch protection / org ruleset |
-| `quality-gate`                        | `CI Standard` (`.github/workflows/ci-standard.yml`)                                      | `quality-gate`              | `pull_request`, `merge_group`                        | blocking | branch protection / org ruleset |
-| `tests`                               | `CI Standard` (`.github/workflows/ci-standard.yml`)                                      | `tests-required`            | `pull_request`, `merge_group`                        | blocking | branch protection / org ruleset |
-| `TypeScript typecheck (tsc)`          | `Frontend Tests` (`.github/workflows/frontend-tests.yml`)                                | `typecheck`                 | `pull_request`, `merge_group`                        | blocking | supplement ruleset              |
+| Check Context       | Workflow                                                  | Job ID              | PR / Queue Events             | Status   | Source                                                         |
+| ------------------- | --------------------------------------------------------- | ------------------- | ----------------------------- | -------- | -------------------------------------------------------------- |
+| `frontend-required` | `Frontend Tests` (`.github/workflows/frontend-tests.yml`) | `frontend-required` | `pull_request`, `merge_group` | blocking | repo ruleset 24444089 (required status checks supplement)      |
+| `quality-gate`      | `CI Standard` (`.github/workflows/ci-standard.yml`)       | `quality-gate`      | `pull_request`, `merge_group` | blocking | classic branch protection + org ruleset Repository_Protections |
+| `tests`             | `CI Standard` (`.github/workflows/ci-standard.yml`)       | `tests-required`    | `pull_request`, `merge_group` | blocking | classic branch protection                                      |
+
+## Intended Required Checks (Not Currently Enforced)
+
+| Check Context                         | Workflow                                                                                 | Job ID                      | PR / Queue Events                                    | Status                | Source                   |
+| ------------------------------------- | ---------------------------------------------------------------------------------------- | --------------------------- | ---------------------------------------------------- | --------------------- | ------------------------ |
+| `Adversarial redaction gate fixtures` | `Private roles redaction gate` (`.github/workflows/ci-private-roles-redaction-gate.yml`) | `redaction-gate`            | `pull_request`, `merge_group`                        | intended-not-enforced | not in enforced snapshot |
+| `api-contract-regeneration`           | `API Contract Regeneration` (`.github/workflows/api-contract-regeneration.yml`)          | `api-contract-regeneration` | `pull_request`, `merge_group`                        | intended-not-enforced | not in enforced snapshot |
+| `detect-secrets (baseline diff)`      | `CI Secrets` (`.github/workflows/ci-secrets.yml`)                                        | `detect-secrets`            | `pull_request`, `merge_group`                        | intended-not-enforced | not in enforced snapshot |
+| `guard`                               | `Anti-Phantom Merge Guard` (`.github/workflows/anti-phantom-merge.yml`)                  | `guard`                     | `pull_request`, `pull_request_target`, `merge_group` | intended-not-enforced | not in enforced snapshot |
+| `TypeScript typecheck (tsc)`          | `Frontend Tests` (`.github/workflows/frontend-tests.yml`)                                | `typecheck`                 | `pull_request`, `merge_group`                        | intended-not-enforced | not in enforced snapshot |
 
 ## Non-Blocking / Report-Only PR Workflows
 
