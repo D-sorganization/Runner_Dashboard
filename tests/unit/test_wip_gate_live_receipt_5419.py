@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import subprocess
+from typing import Never
 
 import pytest
-from staff.wip_gate_live_receipt import slot_ref
+from staff.wip_gate_live_receipt import run_receipt, slot_ref
 
 from tests.unit.test_wip_gate_live_receipt_5113 import _FakeGitHub
-from tests.unit.test_wip_gate_live_receipt_5413 import RUN, _gen_refs, _get_path, _run
+from tests.unit.test_wip_gate_live_receipt_5413 import REPO, RUN, _gen_refs, _get_path, _run
 
 pytestmark = pytest.mark.unit
 
@@ -78,3 +79,18 @@ def test_lost_reply_when_stale_create_unexpectedly_wins() -> None:
     assert not receipt.ok
     assert not server.refs
     assert server.deletes.count(INTERLEAVE) == 1
+
+
+def test_worker_transport_raises_after_slot_creation() -> None:
+    server = _FakeGitHub()
+    slot = slot_ref(RUN, 0)
+
+    def interrupted(*, ref: str, shas: dict[str, str], **_kwargs: object) -> Never:
+        server.refs[ref] = shas["host-b"]
+        raise OSError("worker report lost")
+
+    receipt = run_receipt(repo=REPO, run_id=RUN, run=server.runner, contention=interrupted, enable_live=True)
+    assert not receipt.ok
+    assert "worker report lost" in receipt.error
+    assert not server.refs
+    assert server.deletes == [slot]
