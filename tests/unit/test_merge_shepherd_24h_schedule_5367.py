@@ -108,7 +108,7 @@ def test_the_16_minute_queue_wait_from_5367_is_now_eligible() -> None:
     assert verdict.eligible is True
 
 
-def test_a_run_older_than_one_cron_interval_still_refuses() -> None:
+def test_a_run_at_the_run_age_threshold_still_refuses() -> None:
     verdict = judge_run_age_clock(enqueued_at=_NOW - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=_NOW)
     assert verdict.status == "queue_stale"
     assert verdict.eligible is False
