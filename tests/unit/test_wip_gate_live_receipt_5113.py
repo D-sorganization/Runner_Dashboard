@@ -376,7 +376,9 @@ def test_cleanup_cannot_certify_an_unreadable_deleted_ref() -> None:
     server = Unverified()
     receipt = _run(server)
     assert not receipt.ok
-    assert receipt.events[-1]["result"] == "failed"
+    # #5413 names the ref whose post-delete state stayed unreadable instead of a bare "failed".
+    assert receipt.events[-1]["result"] == "unverified_refs"
+    assert receipt.events[-1]["detail"]["unverified"] == [slot_ref("receipt-test-1", 0)]
     assert not server.refs  # Other owned refs still receive scoped cleanup.
 
 
