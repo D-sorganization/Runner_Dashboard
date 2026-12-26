@@ -11,12 +11,15 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 from coordination import claim_state as claim_state_mod
 from coordination import cursor_dispatch_lease as cursor_lease_mod
-from path_lease_store import PathLeaseStore, default_path_lease_db_path
+from path_lease_store import PathLeaseRecord, PathLeaseStore, default_path_lease_db_path
 from staff.dispatch_self_claim import expected_staff_session
 from staff.plan import RunPlan
 from staff.store import RunRecord, RunStore
@@ -225,3 +228,106 @@ def test_pre_launch_and_pre_publish_enforce_dbc_preconditions() -> None:
     with pytest.raises(ValueError, match="repo"):
         cursor_lease_mod.pre_publish_lease_recheck("  ", ITEM_NUM, None, "run-a")
     assert claim_state_mod.get_store().read(BARE_REPO, ITEM_NUM) is None
+
+
+@pytest.mark.parametrize("renewal", [False, True])
+def test_mirror_open_error_unwinds_only_a_fresh_claim(renewal: bool) -> None:
+    store = claim_state_mod.get_store()
+    if renewal:
+        assert store.try_acquire(BARE_REPO, ITEM_NUM, agent="cursor-agent", session="run").acquired
+
+    with (
+        patch.object(cursor_lease_mod, "PathLeaseStore", side_effect=OSError("mirror unavailable")),
+        pytest.raises(OSError, match="mirror unavailable"),
+    ):
+        cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "run", 60)
+
+    row = store.read(BARE_REPO, ITEM_NUM)
+    if renewal:
+        assert row is not None and row.token == 1 and row.session == "run"
+    else:
+        assert row is None
+    assert store.verify_claim_lineage(BARE_REPO, ITEM_NUM).consistent
+
+
+@pytest.mark.parametrize("change", ["expired", "released", "same-session", "other-lane", "mirror-replaced"])
+def test_launch_rechecks_both_generations_after_mirror_acquisition(
+    monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """Interleave a real store change before the mirror call returns, without timing sleeps."""
+    store = claim_state_mod.get_store()
+    acquire = PathLeaseStore.acquire
+    scope = f"pr:{ITEM_NUM}"
+
+    def interleave(mirror: PathLeaseStore, *args: Any, **kwargs: Any) -> PathLeaseRecord:
+        record = acquire(mirror, *args, **kwargs)
+        if change == "mirror-replaced":
+            mirror.release(record.lease_id, "run")
+            acquire(mirror, FULL_REPO, scope, "run", 60)
+        elif change == "released":
+            assert store.release(BARE_REPO, ITEM_NUM, kind="pr", agent="cursor-agent", session="run", token=1)
+        else:
+            _expire_claim_state("pr")
+            if change != "expired":
+                agent = "cursor-agent" if change == "same-session" else "codex"
+                successor = store.try_acquire(BARE_REPO, ITEM_NUM, kind="pr", agent=agent, session="run")
+                assert successor.acquired and successor.token == 2
+        return record
+
+    monkeypatch.setattr(PathLeaseStore, "acquire", interleave)
+    assert cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, None, ITEM_NUM, "run", 60) is None
+
+    row = store.read(BARE_REPO, ITEM_NUM, kind="pr")
+    if change in {"same-session", "other-lane"}:
+        assert row is not None and row.token == 2
+    else:
+        assert row is None
+    with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+        live = mirror.check(FULL_REPO, scope)
+        if change == "mirror-replaced":
+            assert live is not None and live.epoch == 2
+        else:
+            assert live is None
+    assert store.verify_claim_lineage(BARE_REPO, ITEM_NUM, kind="pr").consistent
+
+
+def test_authority_read_error_frees_both_fresh_reservations() -> None:
+    store = claim_state_mod.get_store()
+    with patch.object(store, "read", side_effect=OSError("read failed")), pytest.raises(OSError, match="read failed"):
+        cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "run", 60)
+    assert store.read(BARE_REPO, ITEM_NUM) is None
+    with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+        assert mirror.check(FULL_REPO, f"issue:{ITEM_NUM}") is None
+
+
+def test_new_claim_epoch_cannot_reuse_a_live_mirror_id_from_the_same_run() -> None:
+    """A late release by the previous launch must never own its successor's mirror."""
+    launch = cursor_lease_mod.pre_launch_lease_recheck
+    first = launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    assert first is not None
+    _expire_claim_state("issue")
+    assert launch(FULL_REPO, ITEM_NUM, None, "run", 60) is None
+    assert claim_state_mod.get_store().read(BARE_REPO, ITEM_NUM) is None
+    cursor_lease_mod.release_lease_quietly(first)
+    retry = launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    assert retry is not None and retry.lease_id != first.lease_id
+    cursor_lease_mod.release_lease_quietly(retry)
+
+
+def test_failed_renewal_check_preserves_previously_registered_lease() -> None:
+    launch = cursor_lease_mod.pre_launch_lease_recheck
+    first = launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    assert first is not None
+    with (
+        patch.object(PathLeaseStore, "check", side_effect=OSError("check failed")),
+        pytest.raises(OSError, match="check failed"),
+    ):
+        launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+        live = mirror.check(FULL_REPO, first.scope)
+        assert live is not None and live.lease_id == first.lease_id
+    store = claim_state_mod.get_store()
+    row = store.read(BARE_REPO, ITEM_NUM)
+    assert row is not None and row.token == 1
+    cursor_lease_mod.release_lease_quietly(first)
+    assert store.read(BARE_REPO, ITEM_NUM) is None

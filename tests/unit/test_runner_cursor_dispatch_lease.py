@@ -12,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from coordination import claim_state as claim_state_mod
 from path_lease_store import PathLeaseStore
+from staff.adapters import ProviderAdapter
 from staff.github_run_env import StaffGithubToken
 from staff.plan import RunPlan
 from staff.runner import RunRecord, StaffRunner
@@ -36,22 +37,9 @@ _FAKE_GITHUB_ENV = {"PATH": "/bin", "GH_TOKEN": _FAKE_GHS, "GITHUB_TOKEN": _FAKE
 _FAKE_GITHUB_CRED = StaffGithubToken(token=_FAKE_GHS, expires_at=0.0, source="github_app")
 
 
-class _DummyCloudAdapter:
-    executable = "cursor-agent"
-    prompt_via_stdin = False
-    lease_agent = "cursor-agent"
-
-    def installed(self) -> bool:
-        return True
-
-    def build_command(self, prompt: str, workdir: str, model: str | None = None, **kwargs: Any) -> list[str]:
-        return ["cursor-agent"]
-
-    def runtime_env(self) -> dict[str, str]:
-        return {}
-
-    def parse_line(self, line: str) -> dict[str, Any]:
-        return {"kind": "text", "text": line}
+_CURSOR_ADAPTER = ProviderAdapter(
+    provider_id="cursor-agent", label="Test Cursor", executable="cursor-agent", argv=(), installed_override=lambda: True
+)
 
 
 def _cursor_plan() -> RunPlan:
@@ -73,8 +61,7 @@ def _cursor_plan() -> RunPlan:
 
 def _runner(tmp_path: Path) -> tuple[StaffRunner, RunStore, RunRecord]:
     store = RunStore(tmp_path / "runs.db")
-    runner = StaffRunner(store=store)
-    runner._adapters = {"cursor-agent": _DummyCloudAdapter()}
+    runner = StaffRunner(store=store, adapters={"cursor-agent": _CURSOR_ADAPTER})
     from staff.roles import RoleSpec
 
     role = RoleSpec(
@@ -130,9 +117,13 @@ def test_pre_launch_block_prevents_popen_when_another_run_holds_the_scope(
             return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED),
         ),
         patch("subprocess.Popen") as mock_popen,
+        patch("staff.runner.revoke_run_token") as revoke,
+        patch("staff.runner.workspace.finalize_run_worktree") as finalize_worktree,
     ):
         runner._execute(rec, plan, workdir, lease_note="")
     assert not mock_popen.called
+    revoke.assert_called_once_with(rec.id)
+    finalize_worktree.assert_called_once()
 
     updated = store.get_run(rec.id)
     assert updated is not None
@@ -182,8 +173,7 @@ def test_local_cursor_pr_run_releases_shared_claim_state_epoch(tmp_path: Path, m
     """Blocking 1: local cursor-agent runs on PR targets must release their claim_state epoch."""
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
     store = RunStore(tmp_path / "runs.db")
-    runner = StaffRunner(store=store)
-    runner._adapters = {"cursor-agent": _DummyCloudAdapter()}
+    runner = StaffRunner(store=store, adapters={"cursor-agent": _CURSOR_ADAPTER})
     from staff.roles import RoleSpec
 
     role = RoleSpec(
@@ -328,20 +318,27 @@ def test_lease_store_failure_never_skips_the_rest_of_run_cleanup(
     workdir = tmp_path / "work"
     workdir.mkdir()
 
+    locked = MagicMock(side_effect=sqlite3.OperationalError("database is locked"))
+
+    def fail_after_preflight(*args: Any, **kwargs: Any) -> None:
+        # Inject the fault during cleanup only. Launch now reads both stores too.
+        monkeypatch.setattr(store_cls, method, locked)
+        raise RuntimeError("boom")
+
     with (
         patch(
             "staff.cloud_dispatch.resolve_execute_launch",
             return_value=(["cursor-agent"], "cursor-agent (cloud)", None),
         ),
         patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
-        patch("subprocess.Popen", side_effect=RuntimeError("boom")),
+        patch("subprocess.Popen", side_effect=fail_after_preflight),
         patch("staff.runner.revoke_run_token") as revoke,
         patch("staff.runner.workspace.finalize_run_worktree") as finalize_worktree,
-        patch.object(store_cls, method, side_effect=sqlite3.OperationalError("database is locked")),
     ):
         with pytest.raises(RuntimeError, match="boom"):
             runner._execute(rec, _cursor_plan(), workdir, lease_note="")
 
+    locked.assert_called_once()
     revoke.assert_called_once_with(rec.id)
     finalize_worktree.assert_called_once()
 
@@ -367,3 +364,23 @@ def test_epoch_reminted_after_ritual_expiry_is_released_by_the_hook(
 
     # The ritual's own release still carries the expired epoch's token, so it cannot free this one.
     assert claims.read("Runner_Dashboard", 101, kind="issue") is None
+
+
+def test_preflight_read_failure_prevents_launch_and_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    runner, _, rec = _runner(tmp_path)
+    with (
+        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor", None)),
+        patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
+        patch.object(PathLeaseStore, "check", side_effect=sqlite3.OperationalError("database is locked")),
+        patch("subprocess.Popen") as popen,
+        patch("staff.runner.revoke_run_token") as revoke,
+        patch("staff.runner.workspace.finalize_run_worktree") as finalize_worktree,
+        pytest.raises(sqlite3.OperationalError, match="database is locked"),
+    ):
+        runner._execute(rec, _cursor_plan(), tmp_path, lease_note="")
+
+    popen.assert_not_called()
+    revoke.assert_called_once_with(rec.id)
+    finalize_worktree.assert_called_once()
+    assert claim_state_mod.get_store().read("Runner_Dashboard", 101) is None
