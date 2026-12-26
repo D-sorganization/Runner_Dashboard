@@ -168,3 +168,49 @@ def test_contended_store_does_not_stall_the_event_loop(dispatch: Any, monkeypatc
 
     asyncio.run(_scenario())
     assert writer_threads and writer_threads[0] != threading.get_ident()
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "ERROR tests/test_db.py - ImportError: no module named db",
+        "ERROR tests/test_db.py::TestDB::test_connect - RuntimeError: fixture unavailable",
+        "FAILED tests/test_a.py::test_value[two words] - assert 0",
+        "FAILED tests/test_a.py::test_value[1 - 2] - assert 0",
+    ],
+)
+def test_pytest_summary_retains_the_node_id_without_the_reason(summary: str) -> None:
+    node, _, _ = summary.rpartition(" - ")
+    expected = shadow.bucket_ci_failure("CI", node)
+    assert expected.bucket == "test_failure"
+    assert shadow.bucket_ci_failure("CI", summary) == expected
+    assert shadow.bucket_ci_failure("Other", f"2026-12-23T18:00:01Z {node} - different details") == expected
+
+
+def test_mixed_pytest_summary_fingerprints_every_distinct_node() -> None:
+    error = "ERROR tests/test_db.py::test_connect[pool 12] - failed setup"
+    mixed = shadow.bucket_ci_failure("CI", f"{TEST_LOG}\n{error}")
+    assert mixed != shadow.bucket_ci_failure("CI", TEST_LOG)
+    assert mixed != shadow.bucket_ci_failure("CI", f"{TEST_LOG}\n{error.replace('12', '13')}")
+    assert mixed == shadow.bucket_ci_failure("CI", f"{error}\n{TEST_LOG}\n{error}")
+
+
+@pytest.mark.parametrize("line", ["ERROR cache - connection lost", "ERROR could not read tests/test_a.py - missing"])
+def test_other_diagnostics_are_not_pytest_summaries(line: str) -> None:
+    assert shadow.bucket_ci_failure("CI", line).bucket == shadow.UNCLASSIFIED
+
+
+def test_pytest_error_reaches_shadow_evidence_without_changing_live_extraction(dispatch: Any) -> None:
+    error = "ERROR tests/test_db.py::test_connect - RuntimeError: setup failed"
+    result, commands = dispatch(log_tail=error)
+    assert result["failing_tests"] == []
+    assert len(commands) == 1
+    summary = shadow.shadow_summary()
+    assert summary["classified"] == 1
+    assert summary["by_bucket"]["test_failure"] == 1
+
+
+def test_pytest_parameter_separator_is_part_of_the_id() -> None:
+    first = "FAILED tests/test_a.py::test_value[1 - 2] - assert 0"
+    second = first.replace("2]", "3]")
+    assert shadow.bucket_ci_failure("CI", first) != shadow.bucket_ci_failure("CI", second)
