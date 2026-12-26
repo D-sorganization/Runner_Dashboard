@@ -158,13 +158,33 @@ _CLAUSE_SPLIT_RE = re.compile(
     r"[.!?;:\n,]|--+|—|\s[-–]\s|\b(?:so|but|therefore|hence|and)\b",
     re.IGNORECASE,
 )
-#: Negations that invert an imperative hold phrase in the same clause
-#: (``not a directive to hold this PR``, ``no longer on hold``, ``don't hold this``,
-#: ``Nothing is on hold anymore``).
-_IMPERATIVE_NEGATION_RE = re.compile(
-    r"\b(?:not|never|without|nothing|nobody|no\s+(?:longer|need|reason)"
-    r"|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t|won['’]t|needn['’]t"
-    r"|(?:can['’]t|cannot|couldn['’]t|shouldn['’]t|wouldn['’]t)(?!\s+(?:we|you|i)\b))\b",
+#: Imperative hold phrases whose words may also be hyphenated (``on-hold``)
+#: without colliding with label tokens such as ``do-not-merge`` (#5369).
+_HYPHENATED_HOLD_PHRASES: frozenset[str] = frozenset({"on hold"})
+
+#: Closed link words allowed between a negator and the hold phrase or verb it
+#: governs (``not on hold``, ``Nothing is on hold``, ``not a directive to hold``,
+#: ``no need to hold``, ``won't be held``). Any other words between a negator
+#: and a hold belong to an earlier clause fragment (``If CI is not green hold
+#: this``), so the hold stays active and fails closed (#5369).
+_NEGATION_LINK_WORDS = (
+    r"(?:(?:is|are|was|were)\s+(?:being\s+)?|(?:be|being|been)\s+)?"
+    r"(?:(?:currently|still)\s+)?"
+    r"(?:(?:a|an)\s+)?"
+    r"(?:(?:directive|instruction|need|reason)\s+)?"
+    r"(?:to\s+(?:be\s+)?)?"
+    r"(?:on\s+)?"
+)
+#: Negations that govern an imperative hold phrase or bare hold verb in the same
+#: clause (``not a directive to hold this PR``, ``no longer on hold``,
+#: ``don't hold this``, ``Nothing is on hold anymore``). Anchored at the end of
+#: the clause prefix so an unrelated earlier negation cannot cancel a hold.
+_GOVERNING_NEGATION_RE = re.compile(
+    r"\b(?:not|never|without|nothing|nobody|no\s+(?:longer|need|reason|directive|instruction)"
+    r"|don['’]t|doesn['’]t|didn['’]t|isn['’]t|aren['’]t|wasn['’]t|weren['’]t"
+    r"|won['’]t|haven['’]t|hasn['’]t|hadn['’]t|needn['’]t"
+    r"|can['’]t|cannot|couldn['’]t|shouldn['’]t|wouldn['’]t)"
+    rf"\s+{_NEGATION_LINK_WORDS}$",
     re.IGNORECASE,
 )
 _BARE_NO_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
@@ -219,11 +239,17 @@ def _hold_phrase_regex(phrase: str) -> re.Pattern[str]:
 
     Post: each space in ``phrase`` matches a run of spaces/tabs or at most one line
     break (``do  not merge``, ``Do not\\nmerge``); a blank line still separates words.
-    Release phrases keep the exact :func:`phrase_regex` matcher.
+    ``on hold`` also matches hyphenated ``on-hold`` when not embedded inside a
+    longer hyphenated identifier. Release phrases keep the exact :func:`phrase_regex`
+    matcher.
     """
-    words = (re.escape(word) for word in phrase.split(" "))
+    words = [re.escape(word) for word in phrase.split(" ")]
     body = r"(?:[ \t]+|[ \t]*\n[ \t]*)".join(words)
-    return re.compile(rf"(?<!\w)(?:{body})(?!\w)", re.IGNORECASE)
+    pattern = rf"(?<!\w)(?:{body})(?!\w)"
+    if phrase in _HYPHENATED_HOLD_PHRASES:
+        hyphenated = "-".join(words)
+        pattern = rf"{pattern}|(?<![\w-]){hyphenated}(?![\w-])"
+    return re.compile(pattern, re.IGNORECASE)
 
 
 def strip_markdown_code(text: str) -> str:
@@ -277,10 +303,12 @@ def _directive_position(text: str, start: int) -> bool:
     return bool(_DIRECTIVE_LABEL_PREFIX_RE.fullmatch(remainder))
 
 
-def _is_negated_in_clause(text: str, start: int) -> bool:
-    """True when ``text`` negates the imperative hold phrase at ``start`` in the same clause."""
+def _is_negated_in_clause(text: str, start: int, *, allow_bare_no: bool = False) -> bool:
+    """True when a negator directly governs the hold phrase or verb at ``start``."""
     clause_prefix = _CLAUSE_SPLIT_RE.split(text[:start])[-1]
-    return bool(_IMPERATIVE_NEGATION_RE.search(clause_prefix) or _BARE_NO_PREFIX_RE.search(clause_prefix))
+    if _GOVERNING_NEGATION_RE.search(clause_prefix):
+        return True
+    return allow_bare_no and bool(_BARE_NO_PREFIX_RE.search(clause_prefix))
 
 
 def _is_hold_noun(text: str, start: int, phrase: str) -> bool:
@@ -314,7 +342,7 @@ def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
     for match in _BARE_HOLD_RE.finditer(clean):
         start = match.start()
         verb = match.group(0).casefold()
-        if _is_negated_in_clause(clean, start):
+        if _is_negated_in_clause(clean, start, allow_bare_no=verb in {"hold", "holds"}):
             continue
         is_det_noun = bool(_HOLD_NOUN_DETERMINER_RE.search(clean[:start]))
         if verb == "hold" and _hold_is_lifted_in_clause(clean, match.end(), allow_clause_body=is_det_noun):

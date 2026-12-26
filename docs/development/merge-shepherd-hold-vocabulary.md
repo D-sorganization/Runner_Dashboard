@@ -33,11 +33,14 @@ position — line start (including markdown list bullets, checkboxes, emphasis,
 and `@mention` prefixes), after sentence punctuation, after `please`/`kindly`,
 or after a short `Label:` prefix — so prose that quotes the vocabulary is not a
 hold. In owner and Barb comments, any un-negated imperative match holds (failing
-closed), while explicit negations such as `no longer on hold`,
-`Nothing is on hold anymore` or `not a directive to hold this PR` stay
-non-holding, and a noun use after a determiner (`The hold this PR had is lifted`)
-is not a hold. Inline markdown emphasis (such as `do **not** merge` or
-`**On hold**`) is stripped before matching, and each space in a phrase also
+closed), while a negator directly governing the hold phrase (or separated only
+by a closed set of link words, as in `no longer on hold`,
+`Nothing is on hold anymore` or `not a directive to hold this PR`) stays
+non-holding — an unrelated earlier negation in the same clause (`If CI is not
+green hold this`, `Not ready yet hold`) does not cancel the hold — and a noun
+use after a determiner (`The hold this PR had is lifted`) is not a hold. Inline
+markdown emphasis (such as `do **not** merge` or `**On hold**`) is stripped
+before matching, `on-hold` matches `on hold`, and each space in a phrase also
 matches a run of spaces or a single line break (`do  not merge`, `Do not` then
 `merge` on the next line):
 
