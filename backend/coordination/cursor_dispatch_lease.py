@@ -1,19 +1,83 @@
-"""Pre-launch/pre-publish path-lease re-check hook for Cursor dispatch (#3931 S2).
+"""Pre-launch/pre-publish path-lease re-check hook for Cursor dispatch (#3931 S2, #5278).
 
-``path_lease_store`` (S1) exists specifically for this: before a Cursor cloud
-run launches, the dispatcher reserves the target (``issue:<n>`` or ``pr:<n>``)
-with a TTL; right before that run's result is treated as published, it
-re-checks the same scope is still held by this run, catching a concurrent
-dispatch on the same target instead of silently racing it.
+``claim_state.issue_claims`` is the single authoritative lease table for
+``(repo, kind, number)`` (#5278): Cursor cloud dispatch reserves its issue or
+PR target there first so it contends on the same monotonic epoch and append-only
+claim log as operator claims, job-board claims, and staff dispatch leases.
+``path_lease_store`` (S1) stays as a strict mirror that can refuse a launch
+when held by an external path-lease caller, and can never grant a lease alone.
 """
 
 from __future__ import annotations
 
+import logging
+import math
+import threading
+import time
+from dataclasses import dataclass
 from typing import Any
 
+from coordination import claim_state as claim_state_mod
+from coordination.lease_expiry import is_expired
+from coordination.models import bare_repo
 from path_lease_store import LeaseConflictError, PathLeaseRecord, PathLeaseStore, default_path_lease_db_path
 
+CURSOR_LEASE_AGENT = "cursor-agent"
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _ClaimBinding:
+    bare_repo: str
+    kind: str
+    number: int
+    session: str
+    token: int
+    owned_by_hook: bool
+
+
+_registry_lock = threading.Lock()
 _active_leases: dict[str, tuple[PathLeaseRecord, int | None, int | None]] = {}
+_claim_bindings: dict[str, _ClaimBinding] = {}
+
+
+def _require_non_blank(field: str, value: object) -> str:
+    """Contract: identity and repository fields are non-blank ``str`` values, never coerced."""
+    if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-blank string, got {value!r}")
+    return value.strip()
+
+
+def _require_positive_ttl(ttl_seconds: object) -> float:
+    """Contract: TTL is a finite number strictly greater than zero."""
+    if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    ttl = float(ttl_seconds)
+    if not math.isfinite(ttl) or ttl <= 0:
+        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    return ttl
+
+
+def _target_key(repo: str, issue_number: int | None, pr_number: int | None) -> tuple[str, str, int, str]:
+    """Resolve ``(bare_repo, kind, number, scope)`` for one Cursor dispatch target.
+
+    Pre: ``repo`` is a non-blank repository name (bare or ``owner/name``) and
+    at least one of ``issue_number`` / ``pr_number`` is a positive int.
+    Post: ``bare`` has any ``owner/`` prefix stripped via :func:`bare_repo`,
+    ``kind`` is ``"issue"`` or ``"pr"``, ``number > 0``, and ``scope`` is
+    ``f"{kind}:{number}"``.
+    """
+    clean_repo = _require_non_blank("repo", repo)
+    bare = bare_repo(clean_repo).strip()
+    if not bare:
+        raise ValueError(f"repo must name a repository, got {repo!r}")
+    scope = cursor_dispatch_scope(issue_number, pr_number)
+    kind, raw_num = scope.split(":", 1)
+    number = int(raw_num)
+    if number <= 0:
+        raise ValueError(f"{kind} number must be positive, got {number!r}")
+    return bare, kind, number, scope
 
 
 def has_dispatch_scope(issue_number: int | None, pr_number: int | None) -> bool:
@@ -31,52 +95,178 @@ def cursor_dispatch_scope(issue_number: int | None, pr_number: int | None) -> st
 
 
 def pre_launch_lease_recheck(
-    repo: str, issue_number: int | None, pr_number: int | None, owner: str, ttl_seconds: float
+    repo: str,
+    issue_number: int | None,
+    pr_number: int | None,
+    owner: str,
+    ttl_seconds: float,
+    *,
+    claim_session: str | None = None,
+    owned_by_hook: bool = True,
 ) -> PathLeaseRecord | None:
-    """Acquire the path lease right before launching Cursor.
+    """Atomically reserve the target on the shared ``claim_state`` table and mirror to ``PathLeaseStore``.
 
-    Returns the lease record on success, or ``None`` when another owner
-    already holds this scope (the launch should be blocked).
+    Pre: ``repo`` and ``owner`` (and ``claim_session`` if given) are non-blank
+    strings, ``ttl_seconds`` is finite and > 0, and either ``issue_number`` or
+    ``pr_number`` is a positive int.
+    Post: returns the mirror :class:`PathLeaseRecord` iff both ``claim_state``
+    and ``PathLeaseStore`` admit this holder; returns ``None`` on any conflict
+    without leaving a freshly-minted ``claim_state`` epoch leaked behind.
     """
-    store = PathLeaseStore(default_path_lease_db_path())
-    scope = cursor_dispatch_scope(issue_number, pr_number)
-    try:
-        return store.acquire(repo, scope, owner, ttl_seconds)
-    except LeaseConflictError:
+    bare, kind, number, scope = _target_key(repo, issue_number, pr_number)
+    clean_owner = _require_non_blank("owner", owner)
+    ttl = _require_positive_ttl(ttl_seconds)
+    session = _require_non_blank("claim_session", claim_session) if claim_session is not None else clean_owner
+
+    claim_store = claim_state_mod.get_store()
+    cas = claim_store.try_acquire(
+        bare,
+        number,
+        agent=CURSOR_LEASE_AGENT,
+        session=session,
+        kind=kind,
+        reserve_ttl_s=ttl,
+    )
+    if not cas.acquired:
         return None
 
+    path_store = PathLeaseStore(default_path_lease_db_path())
+    try:
+        record = path_store.acquire(repo, scope, clean_owner, ttl)
+    except LeaseConflictError:
+        if not cas.renewed:
+            claim_store.abandon_acquire(
+                bare, number, agent=CURSOR_LEASE_AGENT, session=session, kind=kind, token=cas.token
+            )
+        return None
+    except Exception:
+        if not cas.renewed:
+            claim_store.abandon_acquire(
+                bare, number, agent=CURSOR_LEASE_AGENT, session=session, kind=kind, token=cas.token
+            )
+        raise
+    finally:
+        path_store.close()
 
-def pre_publish_lease_recheck(repo: str, issue_number: int | None, pr_number: int | None, owner: str) -> bool:
-    """``True`` when *owner* still holds (or nobody holds) the scope, so it is safe to publish."""
+    with _registry_lock:
+        existing = _claim_bindings.get(record.lease_id)
+        # An epoch minted here (not renewed) is ours to free, even when the ritual's own has expired.
+        keep_owned = owned_by_hook or not cas.renewed or (existing is not None and existing.owned_by_hook)
+        _claim_bindings[record.lease_id] = _ClaimBinding(
+            bare_repo=bare,
+            kind=kind,
+            number=number,
+            session=session,
+            token=cas.token,
+            owned_by_hook=keep_owned,
+        )
+    return record
+
+
+def pre_publish_lease_recheck(
+    repo: str,
+    issue_number: int | None,
+    pr_number: int | None,
+    owner: str,
+    *,
+    claim_session: str | None = None,
+) -> bool:
+    """``True`` iff neither ``claim_state`` nor ``PathLeaseStore`` is held by another live owner.
+
+    Pre: ``repo`` and ``owner`` (and ``claim_session`` if given) are non-blank
+    strings and either ``issue_number`` or ``pr_number`` is a positive int.
+    Post: returns ``False`` whenever another lane/run holds a live epoch in the
+    shared ``claim_state`` table or a live mirror row in ``PathLeaseStore``.
+    """
+    bare, kind, number, scope = _target_key(repo, issue_number, pr_number)
+    clean_owner = _require_non_blank("owner", owner)
+    session = _require_non_blank("claim_session", claim_session) if claim_session is not None else clean_owner
+
+    row = claim_state_mod.get_store().read(bare, number, kind=kind)
+    if row is not None and (row.expires_at is None or not is_expired(row.expires_at, now=time.time())):
+        if (row.agent, row.session) != (CURSOR_LEASE_AGENT, session):
+            return False
+
     store = PathLeaseStore(default_path_lease_db_path())
-    scope = cursor_dispatch_scope(issue_number, pr_number)
-    rec = store.check(repo, scope)
-    return rec is None or rec.owner == owner
+    try:
+        rec = store.check(repo, scope)
+    finally:
+        store.close()
+    return rec is None or rec.owner == clean_owner
 
 
 def release_lease_quietly(lease: PathLeaseRecord) -> None:
-    """Best-effort release once Cursor dispatch is done with this scope; never raises."""
-    store = PathLeaseStore(default_path_lease_db_path())
+    """Best-effort token-fenced release of both the mirror and owned ``claim_state`` epoch; never raises."""
+    with _registry_lock:
+        binding = _claim_bindings.pop(lease.lease_id, None)
+
+    # Each store is freed on its own: a failure in one is logged and its row expires by TTL.
     try:
-        store.release(lease.lease_id, lease.owner)
+        store = PathLeaseStore(default_path_lease_db_path())
+        try:
+            store.release(lease.lease_id, lease.owner)
+        finally:
+            store.close()
     except LeaseConflictError:
         pass
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
+
+    if binding is None or not binding.owned_by_hook:
+        return
+    try:
+        claim_state_mod.get_store().release(
+            binding.bare_repo,
+            binding.number,
+            agent=CURSOR_LEASE_AGENT,
+            session=binding.session,
+            kind=binding.kind,
+            token=binding.token,
+        )
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: claim_state release failed", lease.lease_id)
 
 
 def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_timeout: float) -> bool:
     """Runner hook: re-check the lease right before launch; mark the run blocked on conflict.
 
-    No-ops (returns ``True``) for non-``cursor-agent`` plans. Keeps the resulting lease in
-    this module's own registry, keyed by ``rec.id``, so :func:`cursor_finalize_on_publish`
-    needs no extra state threaded through the caller.
+    No-ops (returns ``True``) for non-``cursor-agent`` plans. When ``plan.lease_ritual``
+    already reserved the issue in ``claim_state`` under ``expected_staff_session(rec.id)``,
+    this hook renews that same epoch without self-blocking and leaves final release to
+    the ritual's ``finally`` path.
     """
-    if plan.provider != "cursor-agent":
+    if plan.provider != CURSOR_LEASE_AGENT:
         return True
     from staff.cloud_dispatch import targets_from_record
+    from staff.dispatch_self_claim import expected_staff_session
     from staff.store import _now
 
     issue_number, pr_number = targets_from_record(plan.target_kind, plan.target_ref)
-    lease = pre_launch_lease_recheck(plan.repo, issue_number, pr_number, rec.id, wall_clock_timeout + 300.0)
+    ritual_session = expected_staff_session(rec.id)
+    ritual_holds_claim = False
+    if getattr(plan, "lease_ritual", False) and issue_number:
+        latest = run_store.get_run(rec.id) if hasattr(run_store, "get_run") else None
+        current = latest if latest is not None else rec
+        if getattr(current, "lease_id", None) or getattr(current, "lease_token", None):
+            ritual_holds_claim = True
+        else:
+            bare, kind, number, _ = _target_key(plan.repo, issue_number, None)
+            row = claim_state_mod.get_store().read(bare, number, kind=kind)
+            ritual_holds_claim = (
+                row is not None
+                and (row.expires_at is None or not is_expired(row.expires_at, now=time.time()))
+                and (row.agent, row.session) == (CURSOR_LEASE_AGENT, ritual_session)
+            )
+    claim_session = ritual_session if ritual_holds_claim else rec.id
+    lease = pre_launch_lease_recheck(
+        plan.repo,
+        issue_number,
+        pr_number,
+        rec.id,
+        wall_clock_timeout + 300.0,
+        claim_session=claim_session,
+        owned_by_hook=not ritual_holds_claim,
+    )
     if lease is None:
         from staff.run_status import RunStatus, transition_to
 
@@ -90,18 +280,29 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
         )
         run_store.append_event(rec.id, "blocked", "pre-launch path-lease re-check: scope already leased")
         return False
-    _active_leases[rec.id] = (lease, issue_number, pr_number)
+    with _registry_lock:
+        _active_leases[rec.id] = (lease, issue_number, pr_number)
     return True
 
 
 def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
-    """Runner hook: re-check + release a registered Cursor lease when a cloud run publishes."""
-    entry = _active_leases.pop(rec_id, None)
+    """Runner hook: re-check + release a registered Cursor lease; never raises.
+
+    The runner calls this first in its ``finally`` block, so an error here must not skip
+    the run-token revocation and worktree cleanup that follow.
+    """
+    with _registry_lock:
+        entry = _active_leases.pop(rec_id, None)
+        binding = _claim_bindings.get(entry[0].lease_id) if entry is not None else None
     if entry is None:
         return
     lease, issue_number, pr_number = entry
-    if not pre_publish_lease_recheck(lease.repo, issue_number, pr_number, rec_id):
-        run_store.append_event(
-            rec_id, "lease", "pre-publish path-lease re-check: scope taken over by another run since launch"
-        )
+    claim_session = binding.session if binding is not None else rec_id
+    try:
+        if not pre_publish_lease_recheck(lease.repo, issue_number, pr_number, rec_id, claim_session=claim_session):
+            run_store.append_event(
+                rec_id, "lease", "pre-publish path-lease re-check: scope taken over by another run since launch"
+            )
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: pre-publish re-check failed", lease.lease_id)
     release_lease_quietly(lease)
