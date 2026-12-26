@@ -1108,8 +1108,10 @@ def _step_summary_markdown(payload: dict[str, Any]) -> str:
     ]
     queue_slo = payload.get("queue_slo")
     if isinstance(queue_slo, Mapping):
-        hold = queue_slo.get("hold_read") if isinstance(queue_slo.get("hold_read"), Mapping) else {}
-        scan = queue_slo.get("scan_coverage") if isinstance(queue_slo.get("scan_coverage"), Mapping) else {}
+        hold_read = queue_slo.get("hold_read")
+        hold = hold_read if isinstance(hold_read, Mapping) else {}
+        scan_coverage = queue_slo.get("scan_coverage")
+        scan = scan_coverage if isinstance(scan_coverage, Mapping) else {}
         age = queue_slo.get("oldest_queued_pr_age_minutes")
         lines += [
             "### Queue SLO inputs",

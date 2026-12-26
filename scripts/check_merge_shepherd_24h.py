@@ -55,9 +55,8 @@ _Runner = Callable[..., subprocess.CompletedProcess[str]]
 _GH_PREFIX = re.compile(r"^[^\t\r\n]+\t[^\t\r\n]*\t\d{4}-\d\d-\d\dT[\d:.]+Z ", re.MULTILINE)
 _REPORT_START = re.compile(r"^[ \t]*(?:```(?:json)?[ \t]*)?\{", re.MULTILINE)
 _LEDGER_KEY = re.compile(r'"scan_ledger"\s*:')
-_TABLE_ROW = re.compile(
-    r"\|\s*(?P<repo>[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)\s*\|[^|\r\n]*\|[^|\r\n]*\|(?P<value>[^|\r\n]*)\|"
-)
+_SUMMARY_COLUMNS = ("repo", "outcome", "scanned_at", "scan_complete", "last_complete_pass_utc", "reason")
+_REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 #: The run-age guard record printed in a refusal payload, e.g. ``"guard": "run_age_clock"``
 #: followed by ``"status": "clock_future"`` (payload keys are sorted).
 _RUN_AGE_GUARD = re.compile(r'"guard"\s*:\s*"run_age_clock"[^}]{0,400}?"status"\s*:\s*"(?P<status>[a-z_]+)"')
@@ -145,6 +144,35 @@ def _read_ledger(ledger: list[object], result: dict[str, bool]) -> None:
             _record_scan(result, row["repo"], row.get("scan_complete") is True)
 
 
+def _read_summary(text: str) -> dict[str, bool]:
+    """Read the six columns emitted by _step_summary_markdown, including bare row excerpts."""
+    result: dict[str, bool] = {}
+    accept_rows = True
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("|"):
+            accept_rows = True
+            continue
+        # Reasons may contain escaped pipes. Never search inside a message for a row.
+        cells = tuple(cell.strip() for cell in re.split(r"(?<!\\)\|", line[1:-1]))
+        if all(cell == "---" for cell in cells):
+            continue
+        repo = cells[0]
+        if not _REPO_NAME.fullmatch(repo):
+            # An explicit header takes precedence over the bare-row fallback.
+            accept_rows = line.endswith("|") and cells == _SUMMARY_COLUMNS
+            continue
+        if accept_rows:
+            complete = (
+                line.endswith("|")
+                and len(cells) == len(_SUMMARY_COLUMNS)
+                and cells[1] in {"scanned", "retried_ok"}
+                and cells[3] == "true"
+            )
+            _record_scan(result, repo, complete)
+    return result
+
+
 def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     """Reject duplicate evidence keys before JSON decoding can overwrite them."""
     fields: dict[str, object] = {}
@@ -186,8 +214,7 @@ def parse_scan_ledger(log_text: str) -> dict[str, bool]:
         return {}
     # A table is only an alternative when the log has no JSON ledger at all.
     if not result and not _LEDGER_KEY.search(text):
-        for match in _TABLE_ROW.finditer(text):
-            _record_scan(result, match.group("repo"), match.group("value").strip() == "true")
+        return _read_summary(text)
     return result
 
 
