@@ -11,6 +11,12 @@ on:
   pull_request:
   merge_group:
   workflow_dispatch:
+    inputs:
+      base_ref:
+        description: "Base git revision to diff against"
+        required: false
+        default: "HEAD~1"
+        type: string
 
 permissions:
   contents: read
@@ -49,10 +55,11 @@ jobs:
 
       - name: Diff-only ERA001 gate (report-only burn-in)
         env:
-          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || github.event.pull_request.base.sha }}
+          BASE_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.base_sha || (github.event_name == 'pull_request' && github.event.pull_request.base.sha || (github.event_name == 'workflow_dispatch' && (inputs.base_ref || 'HEAD~1') || '')) }}
+          HEAD_SHA: ${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}
         run: >-
           python3.12 scripts/ci/check_era001_diff.py
           --repo .
           --base "$BASE_SHA"
-          --head "${{ github.event_name == 'merge_group' && github.event.merge_group.head_sha || github.sha }}"
+          --head "$HEAD_SHA"
           --config config/era001_gate.json

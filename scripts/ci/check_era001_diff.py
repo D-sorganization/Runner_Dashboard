@@ -60,6 +60,10 @@ def load_config(path: Path) -> dict[str, object]:
         raise GateError(f"era001 gate config is not JSON: {path}: {exc}") from exc
     if not isinstance(config, dict):
         raise GateError(f"era001 gate config must be a JSON object: {path}")
+    if "schema_version" in config:
+        schema_version = config["schema_version"]
+        if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
+            raise GateError(f"era001 gate config schema_version must be integer 1: {schema_version!r}")
     resolve_mode(None, None, config)
     return config
 
@@ -72,27 +76,57 @@ def resolve_mode(cli_mode: str | None, env_mode: str | None, config: dict[str, o
     for source, mode in (("--mode", cli_mode), (ENV_MODE, env_mode), ("config", config.get("mode"))):
         if mode is None:
             continue
-        if mode not in MODES:
+        if not isinstance(mode, str) or mode not in MODES:
             raise GateError(f"unknown era001 gate mode {mode!r} from {source}; expected one of {', '.join(MODES)}")
-        return str(mode)
+        return mode
     raise GateError(f"no era001 gate mode configured; expected {', '.join(MODES)}")
+
+
+def _validate_revision(name: str, value: str) -> str:
+    """Reject empty, whitespace-only, non-string, or option-like git revisions."""
+    if not isinstance(value, str):
+        raise GateError(f"era001 gate requires a string {name} revision; got {type(value).__name__}")
+    stripped = value.strip()
+    if not stripped:
+        raise GateError(f"era001 gate requires a non-empty {name} revision")
+    if stripped.startswith("-"):
+        raise GateError(f"era001 gate {name} revision must not start with '-': {value!r}")
+    return stripped
 
 
 def git_diff(repo: Path, base: str, head: str) -> str:
     """Return the zero-context unified diff of Python files between base and head.
 
+    Precondition: ``base`` and ``head`` are non-empty, non-option git revisions.
     Postcondition: raises ``GateError`` when git cannot produce the diff, so a
-    missing base ref never reads as "nothing to check".
+    missing or empty base ref never reads as "nothing to check".
     """
-    result = subprocess.run(
-        ["git", "diff", "--no-color", "--no-ext-diff", "--unified=0", f"{base}...{head}", "--", "*.py"],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    base_rev = _validate_revision("base", base)
+    head_rev = _validate_revision("head", head)
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--unified=0",
+                f"{base_rev}...{head_rev}",
+                "--",
+                "*.py",
+            ],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GateError(f"git diff {base_rev}...{head_rev} could not run: {exc}") from exc
     if result.returncode != 0:
-        raise GateError(f"git diff {base}...{head} failed: {result.stderr.strip()}")
+        raise GateError(f"git diff {base_rev}...{head_rev} failed: {result.stderr.strip()}")
     return result.stdout
 
 
@@ -111,6 +145,8 @@ def parse_added_lines(patch: str) -> dict[str, frozenset[int]]:
             current = None
         elif raw.startswith("+++ "):
             target = raw[len("+++ ") :].strip()
+            if target.startswith('"') or target.endswith('"'):
+                raise GateError(f"quoted diff path header is unsupported: {raw!r}")
             if target.startswith("b/"):
                 target = target[2:]
             if target == "/dev/null" or not target.endswith(".py"):
@@ -158,13 +194,17 @@ def run_ruff(paths: Sequence[str], repo: Path) -> list[Finding]:
     """
     if not paths:
         return []
-    result = subprocess.run(
-        [*_ruff_command(), "check", "--no-cache", "--select", RULE, "--output-format", "json", *paths],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        result = subprocess.run(
+            [*_ruff_command(), "check", "--no-cache", "--select", RULE, "--output-format", "json", "--", *paths],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=False,
+        )
+    except (OSError, UnicodeDecodeError) as exc:
+        raise GateError(f"ruff {RULE} could not run: {exc}") from exc
     if result.returncode not in (0, 1):
         raise GateError(f"ruff {RULE} failed (exit {result.returncode}): {result.stderr.strip()}")
     try:

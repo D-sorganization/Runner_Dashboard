@@ -55,19 +55,27 @@ def repo(tmp_path: Path) -> Path:
 
 
 def _env(**overrides: str) -> dict[str, str]:
-    """Minimal environment: the test interpreter's bin (for ruff) plus system git."""
-    path = os.pathsep.join([str(Path(sys.executable).parent), "/usr/local/bin", "/usr/bin", "/bin"])
-    return {"PATH": path, "GITHUB_ACTIONS": "", **overrides}
+    """Subprocess environment with gate-controlling vars cleared so tests are isolated."""
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"ERA001_GATE_MODE", "ERA001_GATE_RUFF", "GITHUB_ACTIONS"}
+    }
+    py_dir = str(Path(sys.executable).parent)
+    existing_path = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join([py_dir, existing_path]) if existing_path else py_dir
+    env["GITHUB_ACTIONS"] = ""
+    env["PYTHONUTF8"] = "1"
+    env.update(overrides)
+    return env
 
 
 def _gate(repo: Path, *extra: str, base: str = "HEAD~1", head: str = "HEAD") -> subprocess.CompletedProcess[str]:
     argv = [
         "--repo",
         str(repo),
-        "--base",
-        base,
-        "--head",
-        head,
+        f"--base={base}",
+        f"--head={head}",
         "--config",
         str(CONFIG),
         *extra,
@@ -77,6 +85,7 @@ def _gate(repo: Path, *extra: str, base: str = "HEAD~1", head: str = "HEAD") -> 
         cwd=repo,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         env=_env(),
     )
@@ -118,6 +127,19 @@ def test_parse_added_lines_does_not_advance_on_removed_lines() -> None:
     )
 
     assert check_era001_diff.parse_added_lines(patch) == {"pkg/a.py": frozenset({10, 11})}
+
+
+def test_parse_added_lines_rejects_quoted_path_header() -> None:
+    patch = (
+        'diff --git "a/\\303\\251.py" "b/\\303\\251.py"\n'
+        "--- /dev/null\n"
+        '+++ "b/\\303\\251.py"\n'
+        "@@ -0,0 +1 @@\n"
+        "+# import os\n"
+    )
+
+    with pytest.raises(check_era001_diff.GateError, match="quoted"):
+        check_era001_diff.parse_added_lines(patch)
 
 
 def test_report_only_mode_reports_a_new_violation_without_failing(repo: Path) -> None:
@@ -176,6 +198,49 @@ def test_non_python_changes_are_not_scanned(repo: Path) -> None:
 
     assert result.returncode == 0, result.stdout + result.stderr
     assert "changed_files=0" in result.stdout
+
+
+def test_non_ascii_filename_is_scanned_and_blocks(repo: Path) -> None:
+    (repo / "é.py").write_text("# import os\n", encoding="utf-8")
+    _commit(repo, "add non-ascii python file with commented-out code")
+
+    result = _gate(repo, "--mode", "blocking")
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "findings=1" in result.stdout
+    assert "changed_files=1" in result.stdout
+    assert "é.py:1" in result.stdout
+
+
+@pytest.mark.parametrize(
+    ("base", "head"),
+    [
+        ("", "HEAD"),
+        ("   ", "HEAD"),
+        ("HEAD~1", ""),
+        ("HEAD~1", "   "),
+        ("--version", "HEAD"),
+        ("HEAD~1", "--version"),
+    ],
+)
+def test_empty_or_option_like_revisions_fail_closed(repo: Path, base: str, head: str) -> None:
+    (repo / "module.py").write_text(VIOLATION_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+    _commit(repo, "add commented-out code")
+
+    result = _gate(repo, "--mode", "blocking", base=base, head=head)
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "era001 gate error" in result.stderr.lower()
+
+
+def test_missing_base_ref_fails_closed(repo: Path) -> None:
+    (repo / "module.py").write_text(VIOLATION_FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+    _commit(repo, "add commented-out code")
+
+    result = _gate(repo, "--mode", "blocking", base="nonexistent-base-ref-0000")
+
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "git diff" in result.stderr.lower()
 
 
 def test_github_actions_report_only_mode_emits_warnings(repo: Path) -> None:
@@ -261,6 +326,23 @@ def test_broken_configuration_fails_closed(repo: Path, tmp_path: Path, config: s
     assert "era001" in result.stderr.lower()
 
 
+@pytest.mark.parametrize("bad_mode", [True, False, 1, 1.5, ["report-only"]])
+def test_resolve_mode_rejects_wrong_types(bad_mode: object) -> None:
+    with pytest.raises(check_era001_diff.GateError):
+        check_era001_diff.resolve_mode(None, None, {"mode": bad_mode})
+
+
+@pytest.mark.parametrize("bad_schema", [True, False, 0, 2, 1.5, "1", None])
+def test_load_config_rejects_invalid_schema_version(tmp_path: Path, bad_schema: object) -> None:
+    import json
+
+    path = tmp_path / "bad-schema.json"
+    path.write_text(json.dumps({"schema_version": bad_schema, "mode": "report-only"}), encoding="utf-8")
+
+    with pytest.raises(check_era001_diff.GateError, match="schema_version"):
+        check_era001_diff.load_config(path)
+
+
 def test_shipped_config_enables_report_only_burn_in() -> None:
     config = check_era001_diff.load_config(CONFIG)
 
@@ -277,6 +359,11 @@ def test_workflow_runs_on_pull_request_and_merge_group() -> None:
 
 def test_workflow_runs_the_gate_against_the_event_base_sha() -> None:
     workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+    triggers = workflow[True] if True in workflow else workflow["on"]
+    dispatch_inputs = (triggers.get("workflow_dispatch") or {}).get("inputs") or {}
+    assert "base_ref" in dispatch_inputs
+    assert str(dispatch_inputs["base_ref"].get("default") or "").strip()
+
     job = workflow["jobs"]["era001"]
     scripts = "\n".join(step.get("run", "") for step in job["steps"])
     env_values = "\n".join(str(value) for step in job["steps"] for value in (step.get("env") or {}).values())
@@ -284,6 +371,8 @@ def test_workflow_runs_the_gate_against_the_event_base_sha() -> None:
     assert "scripts/ci/check_era001_diff.py" in scripts
     assert "github.event.merge_group.base_sha" in env_values
     assert "github.event.pull_request.base.sha" in env_values
+    assert "inputs.base_ref" in env_values
+    assert "github.event_name == 'workflow_dispatch'" in env_values
     checkout = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/checkout")]
     assert (checkout[0].get("with") or {}).get("fetch-depth") == 0
 
