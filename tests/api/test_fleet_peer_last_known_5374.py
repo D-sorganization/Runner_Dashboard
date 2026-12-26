@@ -165,13 +165,21 @@ def test_parse_peer_last_known_age_accepts_valid_values() -> None:
     assert fleet._parse_peer_last_known_age_s(" 0 ") == 0.0
 
 
-def test_blank_peer_last_known_env_does_not_break_fleet_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    import importlib
+def test_blank_peer_last_known_env_does_not_break_fleet_import() -> None:
+    import os
+    import subprocess
 
-    monkeypatch.setenv("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S", "")
-    reloaded = importlib.reload(fleet)
-    try:
-        assert reloaded.MAX_PEER_LAST_KNOWN_AGE_S == 600.0
-    finally:
-        monkeypatch.delenv("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S", raising=False)
-        importlib.reload(fleet)
+    env = {**os.environ, "RUNNER_DASHBOARD_PEER_LAST_KNOWN_S": ""}
+    probe = (
+        f"import sys; sys.path.insert(0, {str(_BACKEND)!r}); "
+        "import routers.fleet as fleet; "
+        "assert fleet.MAX_PEER_LAST_KNOWN_AGE_S == 600.0, fleet.MAX_PEER_LAST_KNOWN_AGE_S"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
