@@ -312,3 +312,22 @@ def test_new_claim_epoch_cannot_reuse_a_live_mirror_id_from_the_same_run() -> No
     retry = launch(FULL_REPO, ITEM_NUM, None, "run", 60)
     assert retry is not None and retry.lease_id != first.lease_id
     cursor_lease_mod.release_lease_quietly(retry)
+
+
+def test_failed_renewal_check_preserves_previously_registered_lease() -> None:
+    launch = cursor_lease_mod.pre_launch_lease_recheck
+    first = launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    assert first is not None
+    with (
+        patch.object(PathLeaseStore, "check", side_effect=OSError("check failed")),
+        pytest.raises(OSError, match="check failed"),
+    ):
+        launch(FULL_REPO, ITEM_NUM, None, "run", 60)
+    with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+        live = mirror.check(FULL_REPO, first.scope)
+        assert live is not None and live.lease_id == first.lease_id
+    store = claim_state_mod.get_store()
+    row = store.read(BARE_REPO, ITEM_NUM)
+    assert row is not None and row.token == 1
+    cursor_lease_mod.release_lease_quietly(first)
+    assert store.read(BARE_REPO, ITEM_NUM) is None

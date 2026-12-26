@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 import time
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from typing import Any
 
@@ -130,37 +131,49 @@ def pre_launch_lease_recheck(
     if not cas.acquired:
         return None
 
-    path_store = PathLeaseStore(default_path_lease_db_path())
-    try:
-        record = path_store.acquire(repo, scope, clean_owner, ttl)
-    except LeaseConflictError:
+    with ExitStack() as rollback:
         if not cas.renewed:
-            claim_store.abandon_acquire(
-                bare, number, agent=CURSOR_LEASE_AGENT, session=session, kind=kind, token=cas.token
+            rollback.callback(
+                claim_store.abandon_acquire,
+                bare,
+                number,
+                agent=CURSOR_LEASE_AGENT,
+                session=session,
+                kind=kind,
+                token=cas.token,
             )
-        return None
-    except Exception:
-        if not cas.renewed:
-            claim_store.abandon_acquire(
-                bare, number, agent=CURSOR_LEASE_AGENT, session=session, kind=kind, token=cas.token
-            )
-        raise
-    finally:
-        path_store.close()
+        with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+            try:
+                # A new claim generation must never inherit a previous launch's release handle.
+                record = mirror.acquire(repo, scope, clean_owner, ttl, run_id=f"claim:{cas.token}")
+            except LeaseConflictError:
+                return None
+            with _registry_lock:
+                if record.lease_id not in _claim_bindings:
+                    rollback.callback(_release_mirror_quietly, record)
+            live = mirror.check(repo, scope)
+            if live is None or live.lease_id != record.lease_id:
+                return None
 
-    with _registry_lock:
-        existing = _claim_bindings.get(record.lease_id)
-        # An epoch minted here (not renewed) is ours to free, even when the ritual's own has expired.
-        keep_owned = owned_by_hook or not cas.renewed or (existing is not None and existing.owned_by_hook)
-        _claim_bindings[record.lease_id] = _ClaimBinding(
-            bare_repo=bare,
-            kind=kind,
-            number=number,
-            session=session,
-            token=cas.token,
-            owned_by_hook=keep_owned,
-        )
-    return record
+        # Opening or writing the mirror can block beyond the original reservation.
+        # Read the authority last, without renewing a lost epoch.
+        row = claim_store.read(bare, number, kind=kind)
+        now = time.time()
+        if (
+            row is None
+            or (row.agent, row.session, row.token) != (CURSOR_LEASE_AGENT, session, cas.token)
+            or is_expired(row.expires_at, now=now)
+            or is_expired(live.expires_at, now=now)
+        ):
+            return None
+
+        with _registry_lock:
+            existing = _claim_bindings.get(record.lease_id)
+            # The ritual releases its own renewal. Any fresh epoch belongs to this hook.
+            keep_owned = owned_by_hook or not cas.renewed or (existing is not None and existing.owned_by_hook)
+            _claim_bindings[record.lease_id] = _ClaimBinding(bare, kind, number, session, cas.token, keep_owned)
+        rollback.pop_all()
+        return record
 
 
 def pre_publish_lease_recheck(
@@ -195,23 +208,24 @@ def pre_publish_lease_recheck(
     return rec is None or rec.owner == clean_owner
 
 
+def _release_mirror_quietly(lease: PathLeaseRecord) -> None:
+    """Release only this mirror generation, including during pre-launch rollback."""
+    try:
+        with closing(PathLeaseStore(default_path_lease_db_path())) as store:
+            store.release(lease.lease_id, lease.owner)
+    except LeaseConflictError:
+        pass
+    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
+        log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
+
+
 def release_lease_quietly(lease: PathLeaseRecord) -> None:
     """Best-effort token-fenced release of both the mirror and owned ``claim_state`` epoch; never raises."""
     with _registry_lock:
         binding = _claim_bindings.pop(lease.lease_id, None)
 
     # Each store is freed on its own: a failure in one is logged and its row expires by TTL.
-    try:
-        store = PathLeaseStore(default_path_lease_db_path())
-        try:
-            store.release(lease.lease_id, lease.owner)
-        finally:
-            store.close()
-    except LeaseConflictError:
-        pass
-    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
-        log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
-
+    _release_mirror_quietly(lease)
     if binding is None or not binding.owned_by_hook:
         return
     try:
