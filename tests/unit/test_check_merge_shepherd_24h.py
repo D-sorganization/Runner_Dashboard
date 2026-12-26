@@ -107,7 +107,9 @@ def test_evaluate_fails_when_log_missing_upstreamdrift_row() -> None:
     assert any("UpstreamDrift" in failure for failure in verdict.failures)
 
 
-def test_main_fails_with_fixture_runner(partial_log: str, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_main_fails_with_fixture_runner(
+    partial_log: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     runs = "2026-12-18T00:00:00Z"
     monkeypatch.setattr(
         chk,
@@ -229,7 +231,9 @@ def test_a_hung_gh_reaches_main_as_the_documented_oserror() -> None:
         chk._run_gh(["run", "list"], runner=_hung)
 
 
-def test_main_reports_a_timed_out_gh_as_a_json_checker_error(monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+def test_main_reports_a_timed_out_gh_as_a_json_checker_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     def _hung(**kwargs: object) -> list[dict[str, object]]:
         raise OSError("gh run list timed out after 120s")
 
