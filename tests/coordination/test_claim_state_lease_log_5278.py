@@ -12,6 +12,7 @@ verifier that recomputes its verdict; holder-visible results are unchanged.
 
 from __future__ import annotations
 
+import sqlite3
 from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
@@ -375,7 +376,7 @@ def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> N
     original_execute = store._execute
     fired = False
 
-    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> object:
+    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
         nonlocal fired
         if "sqlite_master" in sql and not fired and not store._db.in_transaction:
             fired = True
@@ -414,7 +415,7 @@ def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
     original_read = store.read
     fired = False
 
-    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> object:
+    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> claim_state.ClaimRow | None:
         nonlocal fired
         if not fired:
             fired = True
