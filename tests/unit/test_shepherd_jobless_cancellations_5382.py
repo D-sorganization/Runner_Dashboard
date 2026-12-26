@@ -20,7 +20,7 @@ def _ledger(complete: bool) -> str:
 
 
 def _window(
-    ticks: list[tuple[str, str]], *, jobs: str = _ZERO, api_exit: int = 0
+    ticks: list[tuple[str, str]], *, jobs: str = _ZERO, api_exit: int | None = 0
 ) -> tuple[list[checker.RunAssessment], list[int]]:
     """Run the real history reader against newest-first gh responses."""
     lookups: list[int] = []
@@ -51,6 +51,8 @@ def _window(
         assert "?" not in path
         assert path.startswith("repos/org/project/actions/runs/") and path.endswith("/jobs")
         lookups.append(int(path.split("/")[-2]))
+        if api_exit is None:
+            raise subprocess.TimeoutExpired(cmd, 120)
         return subprocess.CompletedProcess(cmd, api_exit, jobs)
 
     window = checker.assess_window(repo="org/project", runner=run, now=datetime(2026, 12, 25, 20, tzinfo=UTC))
@@ -85,9 +87,10 @@ def test_jobless_tick_does_not_erase_partial_history() -> None:
         ("null", 0),
         ("invalid", 0),
         (_ZERO, 1),
+        pytest.param(_ZERO, None, id="jobs-timeout"),
     ],
 )
-def test_unproven_cancellations_still_fail_as_missing_evidence(jobs: str, exit_code: int) -> None:
+def test_unproven_cancellations_still_fail_as_missing_evidence(jobs: str, exit_code: int | None) -> None:
     stale = ("failure", _STALE)
     runs, _ = _window([stale, ("cancelled", ""), stale], jobs=jobs, api_exit=exit_code)
     failures = checker.evaluate_runs(runs).failures
