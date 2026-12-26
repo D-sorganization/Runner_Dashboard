@@ -4,10 +4,9 @@
 Newly added Python comments admitting a workaround (HACK/WORKAROUND/KLUDGE/
 DO NOT TOUCH) must link a GitHub issue, e.g. ``# WORKAROUND(#1234): why``.
 Real ``tokenize`` COMMENT tokens on diff-added lines only, so string literals
-and docstrings that mention the tokens never match. ``--report-only``
-(burn-in) makes violations advisory exit 0 + ``::warning``; enforced
-violations exit 1; tool errors always exit 2, never blurred.
-"""
+and docstrings that mention the tokens never match. ``--report-only`` (burn-in)
+makes violations advisory exit 0 + ``::warning``; enforced violations exit 1;
+tool errors always exit 2, never blurred."""
 
 from __future__ import annotations
 
