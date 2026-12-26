@@ -151,7 +151,8 @@ def _legacy_database(tmp_path: Path, *, with_token: bool) -> Path:
     with closing(sqlite3.connect(path, isolation_level=None)) as db:
         db.execute(
             "CREATE TABLE issue_claims (repo TEXT NOT NULL, issue INTEGER NOT NULL, agent TEXT NOT NULL,"
-            f" session TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL{columns}, PRIMARY KEY (repo, issue))"
+            f" session TEXT NOT NULL, state TEXT NOT NULL, updated_at REAL NOT NULL{columns},"
+            " PRIMARY KEY (repo, issue))"
         )
         db.execute(
             f"INSERT INTO issue_claims VALUES (?, ?, ?, ?, 'held', 1{values})",
