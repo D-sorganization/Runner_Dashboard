@@ -157,7 +157,7 @@ def test_summary_fallback_respects_table_boundaries_and_workflow_prefixes() -> N
     from scripts.merge_shepherd_pass import _step_summary_markdown
 
     rows = [
-        {"repo": _OTHER, "outcome": "retried_ok", "scanned_at": "time", "scan_complete": True},
+        {"repo": _OTHER, "outcome": "retried_ok", "scanned_at": "time", "scan_complete": True, "reason": "a | b"},
         {
             "repo": "org/error",
             "outcome": "fetch_error",
