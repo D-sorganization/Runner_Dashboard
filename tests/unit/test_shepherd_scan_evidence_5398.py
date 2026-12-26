@@ -53,3 +53,13 @@ def test_another_fenced_block_cannot_hide_a_partial_scan() -> None:
 def test_truncated_boolean_prefix_is_not_evidence(kind: str) -> None:
     log = _log(kind, True).replace("true", "trueish", 1)
     assert checker.parse_scan_ledger(log).get(_REPO) is not True
+
+
+def test_unrelated_table_cannot_override_workflow_ledger() -> None:
+    log = _log("prefixed", True) + f"\n| {_REPO} | running | time | pending |"
+    assert checker.parse_scan_ledger(log)[_REPO] is True
+
+
+def test_unrelated_json_row_outside_scan_ledger_does_not_certify_coverage() -> None:
+    payload = {"results": [{"repo": _REPO, "scan_complete": True}], "scan_ledger": []}
+    assert checker.parse_scan_ledger(json.dumps(payload)) == {}
