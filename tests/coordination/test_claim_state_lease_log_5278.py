@@ -497,3 +497,76 @@ def test_claim_clock_starts_after_writer_wait(
             assert not store.release(REPO, ISSUE, agent=holder[0], session=holder[1], token=1)
             assert blocker.read(REPO, ISSUE) == row
         assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param("DELETE FROM issue_claims", id="missing-row"),
+        pytest.param("UPDATE issue_claims SET token = 1", id="rewound-row"),
+        pytest.param(
+            "UPDATE claim_decisions SET token = 2, predecessor_token = 2 WHERE event = 'renewed' AND token = 1",
+            id="future-renewal",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET token = 1, predecessor_token = 1 WHERE event = 'renewed' AND token = 2",
+            id="superseded-renewal",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 1 WHERE event = 'released'", id="stale-predecessor"
+        ),
+    ],
+)
+def test_operator_lineage_requires_the_current_epoch_at_each_decision(tmp_path: Path, damage: str) -> None:
+    """A valid token from a different point in the history cannot justify a write."""
+    with closing(_store(tmp_path)) as store:
+        for agent, session in (CALLER, ("cursor", "cursor-1")):
+            claim = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+            assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).renewed
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=claim.token)
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        store._execute(damage)
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+        assert audit.minted_tokens == (1, 2)
+        assert not audit.consistent and audit.violations
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(
+            "UPDATE claim_decisions SET outcome = 'rejected' WHERE event = 'baseline'", id="rejected-baseline"
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 1 WHERE event = 'baseline'",
+            id="invalid-baseline-predecessor",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 0 WHERE event = 'reclaimed'",
+            id="skipped-baseline-predecessor",
+        ),
+    ],
+)
+def test_operator_lineage_requires_a_single_valid_upgrade_anchor(tmp_path: Path, damage: str) -> None:
+    with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
+        _expire(store)
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1").token == 4
+        store._execute(damage)
+        assert not store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+def test_operator_lineage_does_not_require_a_row_for_rejected_releases(tmp_path: Path) -> None:
+    with closing(_store(tmp_path)) as store:
+        assert not store.release(REPO, ISSUE, agent="cursor", session="cursor-1")
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+def test_operator_lineage_rejects_duplicate_baselines(tmp_path: Path) -> None:
+    with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
+        store._execute(claim_state._BASELINE_INSERT, (2.0,))
+        assert not store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
