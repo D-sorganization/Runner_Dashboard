@@ -10,17 +10,25 @@ runs did no work at all (#5367). In-progress runs are skipped (reported, not
 assessed); a window with no completed scheduled runs fails rather than passing
 vacuously.
 
+Run-level judging is blind to a silent schedule (#5367): this checker projects
+the shepherd's cron cadence onto the window and fails with ``schedule_gap`` when
+silence (anchored leading edge, between ticks, or trailing to ``window_end``)
+exceeds :data:`SCHEDULE_GAP_INTERVAL_FACTOR` intervals, ``zero_runs`` when no
+tick fired, and ``history_truncated`` when ``--limit`` stopped inside the window.
+
 This checker is where cross-pass repetition lives: the shepherd pass itself
 keeps only in-memory cut streaks plus last-complete scan timestamps, so it
 cannot see that the same repo was cut run after run.
 
     python scripts/check_merge_shepherd_24h.py [--hours 24] [--repo R] [--workflow F]
+                                               [--cadence-minutes N]
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -58,6 +66,18 @@ REFUSAL_STATUSES = frozenset({"queue_stale", "clock_unknown", "clock_future"})
 #: observed outage ran 13 such ticks while each refusal was reported in isolation.
 QUEUE_STALE_STREAK_ESCALATION = 3
 
+#: Silence (in cron intervals) tolerated before declaring the lane stalled (#5367).
+SCHEDULE_GAP_INTERVAL_FACTOR = 3
+
+#: Widest intra-day cron interval accepted for window projection.
+MAX_CRON_INTERVAL_MINUTES = 1440
+
+#: Single source of truth for the shepherd's scheduled cadence (#5367).
+SHEPHERD_WORKFLOW_PATH = ".github/workflows/merge-shepherd.yml"
+
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+_CRON_FIELDS = 5
+
 
 @dataclass(frozen=True)
 class RunAssessment:
@@ -80,6 +100,17 @@ class Verdict:
 
     ok: bool
     failures: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class WindowAssessment:
+    """Scheduled runs in ``(window_start, window_end]`` plus leading-edge state."""
+
+    assessments: list[RunAssessment]
+    skipped_in_progress: int
+    tick_stamps: list[datetime]
+    leading_anchor: datetime | None = None
+    truncated: bool = False
 
 
 def _ledger_from_payload(payload: Any) -> dict[str, bool]:
@@ -217,6 +248,172 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     return Verdict(ok=not failures, failures=tuple(failures))
 
 
+def _require_int_minutes(value: object, *, name: str, low: int, high: int) -> int:
+    """Validate an int in ``[low, high]`` (rejects ``bool``, floats, NaN/inf, out-of-range)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an int, got {type(value).__name__}: {value!r}")
+    if not low <= value <= high:
+        raise ValueError(f"{name} must be within [{low}, {high}], got {value}")
+    return value
+
+
+def _as_aware_utc(value: object, *, name: str) -> datetime:
+    """Validate a timezone-aware datetime and normalise it to UTC."""
+    if not isinstance(value, datetime):
+        raise TypeError(f"{name} must be a datetime, got {type(value).__name__}: {value!r}")
+    if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+        raise ValueError(f"{name} must be a timezone-aware UTC timestamp, got {value!r}")
+    return value.astimezone(UTC)
+
+
+def cron_minute_interval(cron: str) -> int:
+    """Interval in minutes for an intra-hour five-field cron (``*/N * * * *`` or ``M * * * *``)."""
+    if not isinstance(cron, str):
+        raise TypeError(f"cron must be a string, got {type(cron).__name__}: {cron!r}")
+    fields = cron.split()
+    if len(fields) != _CRON_FIELDS:
+        raise ValueError(f"expected a {_CRON_FIELDS}-field cron, got {cron!r}")
+    if any(field != "*" for field in fields[1:]):
+        raise ValueError(f"only an intra-hour cadence can be projected onto a window: {cron!r}")
+    minute = fields[0]
+    if minute.startswith("*/"):
+        step = minute[2:]
+        if not step.isdigit():
+            raise ValueError(f"cron step is not a whole number of minutes: {cron!r}")
+        return _require_int_minutes(int(step), name="cron interval", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    if minute.isdigit():
+        return _require_int_minutes(60, name="cron interval", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    raise ValueError(f"cron minute field is neither */N nor a fixed minute: {cron!r}")
+
+
+def _extract_schedule_cron(text: str) -> str:
+    """Extract the first ``on.schedule[].cron`` expression using stdlib only."""
+    in_on = False
+    schedule_indent: int | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            in_on = bool(re.match(r"^(?:on|'on'|\"on\")\s*:", stripped))
+            schedule_indent = None
+            continue
+        if not in_on:
+            continue
+        if schedule_indent is None:
+            if re.match(r"^schedule\s*:", stripped):
+                schedule_indent = indent
+            continue
+        if indent < schedule_indent or (indent == schedule_indent and not stripped.startswith("-")):
+            break
+        match = re.match(r"^(?:-\s*)?cron\s*:\s*(.+)$", stripped)
+        if match:
+            value = match.group(1).strip()
+            quoted = re.match(r"^(['\"])(.*?)\1(?:\s+#.*)?$", value)
+            return quoted.group(2).strip() if quoted else value.split("#", 1)[0].strip()
+    return ""
+
+
+def shepherd_cadence_minutes(workflow: Path | None = None) -> int:
+    """Read the scheduled shepherd cadence from its workflow file (raises on missing/invalid cron)."""
+    path = Path(workflow) if workflow is not None else _REPO_ROOT / SHEPHERD_WORKFLOW_PATH
+    cron = _extract_schedule_cron(path.read_text(encoding="utf-8"))
+    if not cron:
+        raise ValueError(f"{path.name} declares no schedule cron")
+    return cron_minute_interval(cron)
+
+
+def largest_silence_minutes(
+    stamps: Sequence[datetime], *, window_end: datetime, leading_anchor: datetime | None = None
+) -> float:
+    """Longest stretch with no scheduled run fired.
+
+    Max of consecutive tick gaps, trailing silence to ``window_end``, and (when
+    ``leading_anchor`` is set) leading silence from ``leading_anchor`` to the oldest
+    tick. Monotone under removing any in-window stamp when ``leading_anchor`` is fixed;
+    when ``leading_anchor is None`` (truncated listing), removing the oldest stamp can
+    shrink the measured silence.
+    """
+    end = _as_aware_utc(window_end, name="window_end")
+    if not stamps:
+        raise ValueError("stamps must be a non-empty sequence of scheduled-run timestamps")
+    ordered = sorted(_as_aware_utc(stamp, name="run stamp") for stamp in stamps)
+    gaps = [(later - earlier).total_seconds() / 60.0 for earlier, later in zip(ordered, ordered[1:], strict=False)]
+    if leading_anchor is not None:
+        anchor = _as_aware_utc(leading_anchor, name="leading_anchor")
+        if anchor > end:
+            raise ValueError(f"leading_anchor must not follow window_end, got {anchor!r} > {end!r}")
+        if anchor <= ordered[0]:
+            gaps.append((ordered[0] - anchor).total_seconds() / 60.0)
+    gaps.append((end - ordered[-1]).total_seconds() / 60.0)
+    return max(gaps)
+
+
+def schedule_gap_failures(
+    stamps: Sequence[datetime],
+    *,
+    window_start: datetime,
+    window_end: datetime,
+    cadence_minutes: object,
+    factor: object = SCHEDULE_GAP_INTERVAL_FACTOR,
+    leading_anchor: datetime | None = None,
+    truncated: bool = False,
+) -> tuple[str, ...]:
+    """Alarm lines for a silent or truncated schedule (#5367).
+
+    Anchors the leading edge on ``leading_anchor`` (newest row ``<= window_start``) when
+    supplied, else ``window_start`` when not truncated. When ``truncated=True``, skips
+    the leading edge and emits ``history_truncated`` rather than passing silently.
+    """
+    start = _as_aware_utc(window_start, name="window_start")
+    end = _as_aware_utc(window_end, name="window_end")
+    if start >= end:
+        raise ValueError(f"window_start must precede window_end, got {start!r} >= {end!r}")
+    if not isinstance(truncated, bool):
+        raise TypeError(f"truncated must be a bool, got {type(truncated).__name__}: {truncated!r}")
+    if leading_anchor is not None:
+        if truncated:
+            raise ValueError("truncated cannot be True when leading_anchor is provided")
+        parsed_anchor = _as_aware_utc(leading_anchor, name="leading_anchor")
+        if parsed_anchor > start:
+            raise ValueError(f"leading_anchor must be <= window_start, got {parsed_anchor!r} > {start!r}")
+        anchor: datetime | None = parsed_anchor
+    else:
+        anchor = None if truncated else start
+    cadence = _require_int_minutes(cadence_minutes, name="cadence_minutes", low=1, high=MAX_CRON_INTERVAL_MINUTES)
+    multiplier = _require_int_minutes(factor, name="factor", low=1, high=1000)
+    window_minutes = (end - start).total_seconds() / 60.0
+    limit_minutes = cadence * multiplier
+    if limit_minutes >= window_minutes:
+        raise ValueError(f"schedule-gap bound {limit_minutes:.0f}m is not inside the {window_minutes:.0f}m window")
+    bounds = f"window {start:%Y-%m-%dT%H:%M:%SZ} .. {end:%Y-%m-%dT%H:%M:%SZ}"
+    trunc_line = (
+        f"history_truncated: listing hit --limit before {start:%Y-%m-%dT%H:%M:%SZ}; "
+        f"leading edge of {bounds} unverified — raise --limit (#5367)"
+    )
+    if not stamps:
+        if truncated:
+            return (trunc_line,)
+        expected = int(window_minutes // cadence)
+        return (
+            f"zero_runs: no scheduled Merge Shepherd run fired in {bounds} "
+            f"(expected ~{expected} ticks, {cadence}m cadence; #5367)",
+        )
+    failures: list[str] = []
+    silence = largest_silence_minutes(stamps, window_end=end, leading_anchor=anchor)
+    if silence > limit_minutes:
+        missing = int(silence // cadence)
+        failures.append(
+            f"schedule_gap: {silence:.0f} min with no scheduled Merge Shepherd run "
+            f"(limit {limit_minutes:.0f} min = {multiplier} x {cadence} min cadence, ~{missing} ticks missing) "
+            f"in {bounds} (#5367)"
+        )
+    if truncated:
+        failures.append(trunc_line)
+    return tuple(failures)
+
+
 def _default_gh() -> str:
     """Fleet gh wrapper first (``MERGE_SHEPHERD_GH`` overrides), else ``gh`` on PATH."""
     override = os.environ.get("MERGE_SHEPHERD_GH", "").strip()
@@ -300,24 +497,37 @@ def assess_window(
     limit: int = 100,
     now: datetime | None = None,
     runner: _Runner | None = None,
-) -> tuple[list[RunAssessment], int]:
+) -> WindowAssessment:
     """Assess completed scheduled runs created in ``(now-hours, now]``.
 
-    Returns ``(assessments, skipped_in_progress)``. Pre: ``hours > 0``.
+    Captures ``tick_stamps`` for every scheduled run in the window (including in-progress),
+    ``leading_anchor`` as the newest scheduled row at or before ``window_start``, and
+    ``truncated=True`` only when ``len(rows) >= limit`` without reaching ``window_start``.
     """
-    if hours <= 0:
-        raise ValueError("hours must be > 0")
+    if isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours) or hours <= 0:
+        raise ValueError(f"hours must be a finite number > 0, got {hours!r}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+        raise ValueError(f"limit must be a positive int, got {limit!r}")
     moment = now or datetime.now(UTC)
     if moment.tzinfo is None:
         moment = moment.replace(tzinfo=UTC)
     earliest = moment - timedelta(hours=hours)
+    rows = _list_scheduled_runs(repo=repo, workflow=workflow, limit=limit, runner=runner)
     assessments: list[RunAssessment] = []
+    tick_stamps: list[datetime] = []
+    prior_stamps: list[datetime] = []
     skipped = 0
-    for row in _list_scheduled_runs(repo=repo, workflow=workflow, limit=limit, runner=runner):
+    for row in rows:
         created = str(row.get("createdAt") or "")
         stamp = _parse_ts(created)
-        if stamp is None or not (earliest < stamp <= moment):
+        if stamp is None:
             continue
+        if stamp <= earliest:
+            prior_stamps.append(stamp)
+            continue
+        if stamp > moment:
+            continue
+        tick_stamps.append(stamp)
         if str(row.get("status") or "") != "completed":
             skipped += 1
             continue
@@ -332,33 +542,76 @@ def assess_window(
             )
         )
     assessments.sort(key=lambda item: item.created_at)
-    return assessments, skipped
+    leading_anchor = max(prior_stamps) if prior_stamps else None
+    truncated = leading_anchor is None and len(rows) >= limit
+    return WindowAssessment(
+        assessments=assessments,
+        skipped_in_progress=skipped,
+        tick_stamps=tick_stamps,
+        leading_anchor=leading_anchor,
+        truncated=truncated,
+    )
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Exit 0 only when every completed scheduled run in the window is complete."""
+    """Exit 0 only when every completed scheduled run in the window is complete *and* the
+    schedule itself kept firing."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", default=DEFAULT_REPO)
     parser.add_argument("--workflow", default=DEFAULT_WORKFLOW)
     parser.add_argument("--hours", type=float, default=24)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--now", help="ISO timestamp anchoring the window (default: current UTC)")
+    parser.add_argument(
+        "--cadence-minutes",
+        type=int,
+        help="shepherd tick interval; defaults to the cron in .github/workflows/merge-shepherd.yml",
+    )
     args = parser.parse_args(argv)
     now = _parse_ts(args.now) if args.now else None
     if args.now and now is None:
         parser.error(f"--now is not an ISO timestamp: {args.now}")
+    moment = now or datetime.now(UTC)
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=UTC)
+    window_start = moment - timedelta(hours=args.hours)
     try:
-        assessments, skipped = assess_window(
-            repo=args.repo, workflow=args.workflow, hours=args.hours, limit=args.limit, now=now
+        cadence = (
+            args.cadence_minutes
+            if args.cadence_minutes is not None
+            else shepherd_cadence_minutes(_REPO_ROOT / SHEPHERD_WORKFLOW_PATH)
+        )
+        window = assess_window(repo=args.repo, workflow=args.workflow, hours=args.hours, limit=args.limit, now=moment)
+        verdict = evaluate_runs(window.assessments)
+        gap_failures = schedule_gap_failures(
+            window.tick_stamps,
+            window_start=window_start,
+            window_end=moment,
+            cadence_minutes=cadence,
+            leading_anchor=window.leading_anchor,
+            truncated=window.truncated,
         )
     except (OSError, ValueError) as exc:
         print(json.dumps({"ok": False, "failures": [f"checker error: {exc}"]}, indent=2, sort_keys=True))
         return 1
-    verdict = evaluate_runs(assessments)
+    failures = (*verdict.failures, *gap_failures)
+    effective_anchor = None if window.truncated else (window.leading_anchor or window_start)
+    max_silence = (
+        largest_silence_minutes(window.tick_stamps, window_end=moment, leading_anchor=effective_anchor)
+        if window.tick_stamps
+        else (moment - window_start).total_seconds() / 60.0
+    )
     report = {
-        "ok": verdict.ok,
-        "failures": list(verdict.failures),
-        "skipped_in_progress": skipped,
+        "ok": not failures,
+        "failures": list(failures),
+        "skipped_in_progress": window.skipped_in_progress,
+        "scheduled_ticks": len(window.tick_stamps),
+        "cadence_minutes": cadence,
+        "schedule_gap_limit_minutes": cadence * SCHEDULE_GAP_INTERVAL_FACTOR,
+        "max_silence_minutes": round(max_silence, 1),
+        "history_truncated": window.truncated,
+        "window_start_utc": f"{window_start:%Y-%m-%dT%H:%M:%SZ}",
+        "window_end_utc": f"{moment:%Y-%m-%dT%H:%M:%SZ}",
         "runs": [
             {
                 "run_id": item.run_id,
@@ -366,11 +619,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
                 "refusal": item.refusal,
             }
-            for item in assessments
+            for item in window.assessments
         ],
     }
     print(json.dumps(report, indent=2, sort_keys=True))
-    return 0 if verdict.ok else 1
+    return 0 if not failures else 1
 
 
 if __name__ == "__main__":
