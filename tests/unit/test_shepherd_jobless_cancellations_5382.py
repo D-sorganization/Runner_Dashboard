@@ -28,6 +28,7 @@ def _window(
     rows = [
         {
             "databaseId": i,
+            "event": "schedule",
             "createdAt": (start + timedelta(minutes=20 * i)).isoformat(),
             "status": "completed",
             "conclusion": conclusion,

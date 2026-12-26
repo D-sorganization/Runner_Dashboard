@@ -47,7 +47,7 @@ def _rows(*before_minutes: float) -> list[dict[str, object]]:
             "status": "completed",
             "event": "schedule",
         }
-        for i, m in enumerate(before_minutes)
+        for i, m in enumerate(before_minutes, start=1)
     ]
 
 
