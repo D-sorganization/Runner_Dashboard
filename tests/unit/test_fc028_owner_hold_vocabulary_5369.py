@@ -150,6 +150,20 @@ THIRD_PERSON_HOLDS = (
     "held off for a bit",
 )
 
+#: Unrelated earlier negations in the same clause must not cancel an owner hold,
+#: and hyphenated ``on-hold`` must match ``on hold`` (#5369 review 6510931094).
+REVIEW_6510931094_HOLDS = (
+    "Not ready yet hold",
+    "CI not green hold",
+    "If CI is not green hold this",
+    "Because tests are not passing hold this PR",
+    "While this isn't fixed I'm holding it",
+    "Don't care what CI says hold",
+    "Without my sign-off this stays held",
+    "on-hold",
+    "I'm putting this on-hold",
+)
+
 #: Owner text that mentions a hold or a merge without holding (review 6510229308).
 NEGATED_OR_FORECAST_NOT_HOLDS = (
     "Nothing is on hold anymore",
@@ -157,6 +171,9 @@ NEGATED_OR_FORECAST_NOT_HOLDS = (
     "This might merge today",
     "This PR is not held",
     "Barb does not hold this PR",
+    "not on-hold",
+    "no longer on-hold",
+    "Nothing is on-hold anymore",
 )
 
 #: Declarative holds split by irregular whitespace (review 6510229308, non-blocking).
@@ -194,6 +211,7 @@ NOT_HOLDS = (
 DESCRIPTION_NON_DIRECTIVE_PROSE = (
     "Let's hold off on changing unrelated files in this summary.",
     "This PR documents when reviewers put a PR on hold.",
+    "This PR documents the on-hold status label.",
     "Keep this on hold vocabulary synced with the playbook.",
     "Labels such as needs-owner are vocabulary here, not a directive to hold this PR.",
     "Hold on while the CI run finishes, then read the summary.",
@@ -290,6 +308,13 @@ def test_review_12645069_unnegated_owner_holds_fail_closed(author: str, body: st
 @pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
 @pytest.mark.parametrize("body", THIRD_PERSON_HOLDS)
 def test_third_person_or_passive_owner_holds_fail_closed(author: str, body: str) -> None:
+    assert _owner_unarmed_active([(AT, author, body)]) is True
+    assert _suppression(body, author=author) == "owner_unarmed"
+
+
+@pytest.mark.parametrize("author", (OWNER, "openbot-barb"))
+@pytest.mark.parametrize("body", REVIEW_6510931094_HOLDS)
+def test_unrelated_clause_negation_and_hyphenated_on_hold_fail_closed(author: str, body: str) -> None:
     assert _owner_unarmed_active([(AT, author, body)]) is True
     assert _suppression(body, author=author) == "owner_unarmed"
 
