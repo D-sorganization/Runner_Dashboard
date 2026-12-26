@@ -94,7 +94,8 @@ class RunAssessment:
 
     ``refusal`` names the run-age verdict that stopped the pass before scanning, or
     ``""`` if no refusal was recorded. Only confirmed zero-job cancellations count
-    as no work without a refusal.
+    as no work without a refusal. A missing log alone cannot prove starvation.
+    ``log_error`` distinguishes an unsuccessful read from an empty log (#5447).
     """
 
     run_id: int
@@ -102,6 +103,7 @@ class RunAssessment:
     scan_complete: dict[str, bool] = field(default_factory=dict)
     refusal: str = ""
     cancelled_before_start: bool = False
+    log_error: str = ""
 
     @property
     def no_work_reason(self) -> str:
@@ -281,6 +283,11 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
         if assessment.refusal:
             failures.append(
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
+            )
+            continue
+        if assessment.log_error:
+            failures.append(
+                f"run {assessment.run_id}: UpstreamDrift scan_complete missing (log {assessment.log_error})"
             )
             continue
         upstream = assessment.scan_complete.get(UPSTREAMDRIFT)
@@ -541,19 +548,23 @@ def _list_scheduled_runs(
     return list(data)
 
 
-def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str:
-    """Fetch one run's log text via ``gh run view --log`` ("" when gh exits nonzero).
+def _read_run_output(args: list[str], *, runner: _Runner | None) -> str | None:
+    """Return successful stdout, even when empty. A failed read has no usable evidence."""
+    try:
+        proc = _run_gh(args, runner=runner)
+    except (OSError, UnicodeError):
+        return None
+    return proc.stdout if proc.returncode == 0 else None
 
-    A stalled call raises the :class:`OSError` :func:`_run_gh` documents instead of
-    reading as a missing ledger.
-    """
-    proc = _run_gh(["run", "view", str(run_id), "--repo", repo, "--log"], runner=runner)
-    return proc.stdout or "" if proc.returncode == 0 else ""
+
+def _fetch_run_log(run_id: int, *, repo: str = DEFAULT_REPO, runner: _Runner | None = None) -> str | None:
+    """Keep an empty log distinct from a failed read."""
+    return _read_run_output(["run", "view", str(run_id), "--repo", repo, "--log"], runner=runner)
 
 
 def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
     """Require explicit evidence across all attempts; an unreadable list proves nothing."""
-    proc = _run_gh(
+    output = _read_run_output(
         [
             "api",
             "--method",
@@ -566,10 +577,10 @@ def _has_zero_jobs(run_id: int, *, repo: str, runner: _Runner | None) -> bool:
         ],
         runner=runner,
     )
-    if proc.returncode:
+    if not output:
         return False
     try:
-        data = json.loads(proc.stdout or "")
+        data = json.loads(output)
     except ValueError:
         return False
     if not isinstance(data, dict):
@@ -721,8 +732,13 @@ def assess_window(
         )
     for run_id, row in pending:
         log_text = _fetch_run_log(run_id, repo=repo, runner=runner)
-        ledger = parse_scan_ledger(log_text)
-        refusal = parse_refusal(log_text)
+        log_error = ""
+        if log_text is None:
+            log_error = "unavailable"
+        elif not log_text.strip():
+            log_error = "empty"
+        ledger = parse_scan_ledger(log_text or "")
+        refusal = parse_refusal(log_text or "")
         cancelled_before_start = (
             row.get("conclusion") == "cancelled"
             and not ledger
@@ -736,6 +752,7 @@ def assess_window(
                 scan_complete=ledger,
                 refusal=refusal,
                 cancelled_before_start=cancelled_before_start,
+                log_error="" if cancelled_before_start else log_error,
             )
         )
     # Preserve fetch order and the reported timestamps. Only streaks need chronological order.
@@ -817,6 +834,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "created_at": item.created_at,
                 "upstream_complete": item.scan_complete.get(UPSTREAMDRIFT),
                 "refusal": item.refusal,
+                "log_error": item.log_error,
                 "cancelled_before_start": item.cancelled_before_start,
             }
             for item in window.assessments

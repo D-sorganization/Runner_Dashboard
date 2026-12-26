@@ -146,3 +146,50 @@ def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     lt[0] += 30
     assert lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1", expect_epoch=1))["epoch"] == 2
     assert lsvc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []
+
+
+def test_lineage_reads_one_snapshot_across_concurrent_reclaim(tmp_path: Path) -> None:
+    _, reader, now = _world(tmp_path)
+    writer = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
+    assert reader.claim(_b())["epoch"] == 1
+    now[0] += 31
+    committed: list[object] = []
+
+    def reclaim_before_live_read(sql: str) -> None:
+        if sql.startswith("SELECT epoch FROM work_leases"):
+            committed.append(writer.claim(_b(run_id="run-2", expect_epoch=1))["epoch"])
+
+    reader._db.set_trace_callback(reclaim_before_live_read)
+    try:
+        violations = reader.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
+    finally:
+        reader._db.set_trace_callback(None)
+    assert committed == [2]
+    assert violations == []
+    assert not reader._db.in_transaction
+    assert reader.list_leases()[0]["epoch"] == 2
+    assert reader.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+def test_lineage_requires_a_durable_row_only_after_mint(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    assert svc.verify_work_lease_lineage(*key) == []
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        svc.claim(_b(expect_epoch=1))
+    assert svc.verify_work_lease_lineage(*key) == []
+    lease = svc.claim(_b())
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_leases SET epoch=2")
+    assert svc.verify_work_lease_lineage(*key) == ["live epoch 2 != logged 1"]
+    svc._db.execute("DELETE FROM work_leases")
+    assert svc.verify_work_lease_lineage(*key) == ["missing work lease for logged epoch 1"]
+
+
+def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc._db.execute("DROP TABLE work_lease_log")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
+    assert not svc._db.in_transaction
