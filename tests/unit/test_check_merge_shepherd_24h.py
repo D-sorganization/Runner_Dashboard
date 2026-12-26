@@ -71,6 +71,30 @@ def test_evaluate_fails_and_alerts_on_repeated_partial_coverage(partial_log: str
     assert any("repeated" in failure.lower() for failure in verdict.failures)
 
 
+def test_omitted_repo_preserves_only_its_observed_partial_scans() -> None:
+    partial = _ledger_log(upstream_complete=True, affine_complete=False)
+    omitted = json.dumps({"scan_ledger": [{"repo": chk.UPSTREAMDRIFT, "scan_complete": True}]})
+    runs = [_run(1, partial), _run(2, omitted), _run(3, omitted)]
+    assert chk.evaluate_runs(runs).ok  # Missing rows do not count as partials.
+
+    verdict = chk.evaluate_runs([*runs, _run(4, partial)])
+    assert not verdict.ok
+    assert len(verdict.failures) == 1
+    assert "repeated partial coverage: D-sorganization/AffineDrift scan_complete=False in 2 " in verdict.failures[0]
+
+
+def test_only_same_repo_completion_resets_partial_scans(complete_log: str) -> None:
+    partial = _ledger_log(upstream_complete=True, affine_complete=False)
+    verdict = chk.evaluate_runs([_run(1, partial), _run(2, complete_log), _run(3, partial)])
+    assert verdict.ok
+
+
+def test_missing_upstream_row_still_fails_without_clearing_the_streak(partial_log: str) -> None:
+    verdict = chk.evaluate_runs([_run(1, partial_log), _run(2, None), _run(3, partial_log)])
+    assert any("run 2: UpstreamDrift scan_complete missing" in failure for failure in verdict.failures)
+    assert any("repeated partial coverage: " + chk.UPSTREAMDRIFT in failure for failure in verdict.failures)
+
+
 def test_evaluate_fails_when_no_scheduled_runs() -> None:
     verdict = chk.evaluate_runs([])
     assert verdict.ok is False
