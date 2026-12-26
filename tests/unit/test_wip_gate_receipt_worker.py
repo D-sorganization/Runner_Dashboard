@@ -69,10 +69,23 @@ def test_worker_refuses_before_any_side_effect(
     assert not list(worker_dir.iterdir())
 
 
-def test_coordinator_passes_scoped_arguments_to_both_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    ("rc", "stderr", "conflict"),
+    [
+        (422, "", True),
+        (422, "x" * 210 + " (HTTP 503)", False),
+        (1, "x" * 210 + " (HTTP 422)", True),
+        (1, "HTTP 422 " + "x" * 210 + " (HTTP 503)", False),
+    ],
+)
+def test_coordinator_passes_scoped_arguments_to_both_workers(
+    monkeypatch: pytest.MonkeyPatch, rc: int, stderr: str, conflict: bool
+) -> None:
     monkeypatch.setenv(receipt.LIVE_ENV, "1")
     monkeypatch.setattr(receipt, "_wait_for", lambda *args, **kwargs: True)
-    api = Mock(side_effect=[subprocess.CompletedProcess([], rc, "", "") for rc in (0, 422)])
+    api = Mock(
+        side_effect=[subprocess.CompletedProcess([], 0, "", ""), subprocess.CompletedProcess([], rc, "", stderr)]
+    )
     monkeypatch.setattr(receipt, "_api", api)
 
     def launch(command: list[str], **kwargs: object) -> Mock:
@@ -83,5 +96,6 @@ def test_coordinator_passes_scoped_arguments_to_both_workers(monkeypatch: pytest
     shas = {"host-a": _SHA, "host-b": "b" * 40}
     ref = receipt.slot_ref(_RUN, 0)
     outcomes = receipt._process_contention(repo=_REPO, run_id=_RUN, ref=ref, shas=shas, run=subprocess.run, env={})
-    assert [(o.worker, o.rc, o.killed) for o in outcomes] == [("host-a", 0, True), ("host-b", 422, False)]
+    assert [(o.worker, o.rc, o.killed) for o in outcomes] == [("host-a", 0, True), ("host-b", rc, False)]
+    assert receipt._is_ref_race(outcomes[1]) is conflict
     assert [c.kwargs["fields"] for c in api.call_args_list] == [[f"ref={ref}", f"sha={sha}"] for sha in shas.values()]
