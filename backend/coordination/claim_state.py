@@ -201,20 +201,64 @@ class AcquireResult:
 
 @dataclass(frozen=True)
 class LineageAudit:
-    """Verdict recomputed from the claim log alone (#5278); never a stored flag.
+    """Verdict recomputed from the claim log and durable row (#5278).
 
     ``violations`` is empty exactly when the log satisfies the invariant: one
     accepted mint per predecessor epoch, minted epochs rising by one from the
     lineage's first epoch (1, or one past the baseline a pre-upgrade row was
-    seeded with), and no accepted write naming an epoch the log never minted. A
-    scan stopped by the hard entry cap is a violation, so a partial read never
-    reads as clean.
+    seeded with), and each accepted write naming the current epoch. The durable
+    row must retain the final epoch, even after release. A capped scan is
+    incomplete and cannot establish consistency.
     """
 
     consistent: bool
     violations: tuple[str, ...]
     minted_tokens: tuple[int, ...]
     entry_count: int
+
+
+def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None, *, capped: bool) -> LineageAudit:
+    """Replay in log order. A later mint cannot validate an earlier decision."""
+    current = 0
+    minted: list[int] = []
+    violations: list[str] = []
+    for index, entry in enumerate(entries):
+        event = entry["event"]
+        accepted = entry["outcome"] == "accepted"
+        token, predecessor = int(entry["token"]), int(entry["predecessor_token"])
+        if event == _BASELINE_EVENT:
+            if index != 0 or not accepted or token <= 0 or predecessor != 0:
+                violations.append(f"invalid baseline at decision {index + 1}")
+            else:
+                current = token
+            continue
+        if not accepted:
+            continue
+        if predecessor != current:
+            violations.append(f"accepted {event} names predecessor {predecessor}, expected {current}")
+        if event in _MINT_EVENTS:
+            if token != current + 1:
+                violations.append(f"minted epochs must rise by one from {current}, got {token}")
+            minted.append(token)
+            current = token
+        elif not current or token != current:
+            reason = "never minted at this point" if token > current or not current else "superseded"
+            violations.append(f"accepted {event} names token {token}, {reason} (current {current})")
+
+    if capped:
+        violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
+    elif durable_token is None and current:
+        violations.append(f"missing durable claim row for logged token {current}")
+    elif durable_token is not None and not current:
+        violations.append(f"durable row token {durable_token} was never minted")
+    elif durable_token is not None and durable_token != current:
+        violations.append(f"durable row token {durable_token} differs from final logged token {current}")
+    return LineageAudit(
+        consistent=not violations,
+        violations=tuple(violations),
+        minted_tokens=tuple(minted),
+        entry_count=len(entries),
+    )
 
 
 def _default_db_path() -> Path:
@@ -717,45 +761,15 @@ class ClaimStateStore(JobBoardRows):
             self._db.execute("BEGIN")
             try:
                 entries, capped = self._claim_log_scan(key, page=page)
-                row = self.read(repo, issue, kind=kind)
+                # read() intentionally hides released rows. They still carry the epoch
+                # that the next acquisition must advance.
+                row = self._execute(
+                    "SELECT token FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
+                ).fetchone()
             finally:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
-        anchors = {int(entry["token"]) for entry in entries if entry["event"] == _BASELINE_EVENT}
-        mints = [entry for entry in entries if entry["outcome"] == "accepted" and entry["event"] in _MINT_EVENTS]
-        minted = tuple(int(entry["token"]) for entry in mints)
-        violations: list[str] = []
-        epochs_by_predecessor: dict[int, list[int]] = {}
-        known: set[int] = set(anchors)
-        first_epoch = max(anchors) + 1 if anchors else 1
-        for entry in mints:
-            epoch, predecessor = int(entry["token"]), int(entry["predecessor_token"])
-            epochs_by_predecessor.setdefault(predecessor, []).append(epoch)
-            if predecessor and predecessor not in known:
-                violations.append(f"mint of epoch {epoch} names predecessor {predecessor}, never minted before it")
-            known.add(epoch)
-        for predecessor, epochs in sorted(epochs_by_predecessor.items()):
-            if len(epochs) > 1:
-                violations.append(f"predecessor {predecessor} has {len(epochs)} accepted mints: epochs {epochs}")
-        if minted != tuple(range(first_epoch, first_epoch + len(minted))):
-            violations.append(f"minted epochs must rise by one from {first_epoch}, got {minted}")
-        for entry in entries:
-            if entry["outcome"] != "accepted" or entry["event"] in _MINT_EVENTS | {_BASELINE_EVENT}:
-                continue
-            if int(entry["token"]) not in known:
-                violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
-        # A capped scan never read the whole mint set, so ``known`` is a
-        # truncated prefix and cannot condemn the live row (#5444).
-        if row is not None and not capped and row.token not in known:
-            violations.append(f"live row token {row.token} was never minted")
-        if capped:
-            violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
-        return LineageAudit(
-            consistent=not violations,
-            violations=tuple(violations),
-            minted_tokens=minted,
-            entry_count=len(entries),
-        )
+        return _audit_claim_epochs(entries, int(row["token"]) if row is not None else None, capped=capped)
 
     def close(self) -> None:
         self._db.close()
