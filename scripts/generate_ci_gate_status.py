@@ -127,18 +127,16 @@ def render_generated_block(repo_root: Path, *, rules_config_path: Path | None = 
     entries = policy.get("required_contexts")
     if not isinstance(entries, list) or not entries:
         raise ValueError("policy.required_contexts must be a non-empty list")
-    supp_path = repo_root / SUPPLEMENT_REL
-    supp = (
-        {
-            c["context"]
-            for r in _load_json_dict(supp_path).get("rules") or []
-            if isinstance(r, dict) and r.get("type") == "required_status_checks"
-            for c in (r.get("parameters") or {}).get("required_status_checks") or []
-            if isinstance(c, dict) and isinstance(c.get("context"), str) and c["context"]
-        }
-        if supp_path.is_file()
-        else set()
+    supp_rules = (
+        _load_json_dict(repo_root / SUPPLEMENT_REL).get("rules") or [] if (repo_root / SUPPLEMENT_REL).is_file() else []
     )
+    supp = {
+        c["context"]
+        for r in supp_rules
+        if isinstance(r, dict) and r.get("type") == "required_status_checks"
+        for c in (r.get("parameters") or {}).get("required_status_checks") or []
+        if isinstance(c, dict) and isinstance(c.get("context"), str)
+    }
     req_files: set[str] = set()
     blocking: list[tuple[str, tuple[str, ...]]] = []
     for entry in entries:
@@ -152,9 +150,8 @@ def render_generated_block(repo_root: Path, *, rules_config_path: Path | None = 
             raise ValueError(f"required context {ctx!r} references missing job {jid!r} in {rel}")
         evs = ", ".join(f"`{e}`" for e in PR_EVENTS if e in trigs) or "-"
         src = "supplement ruleset" if ctx in supp else "branch protection / org ruleset"
-        blocking.append(
-            (f"{ctx.lower()}:{jid}", (f"`{ctx}`", f"`{wf_name}` (`{rel}`)", f"`{jid}`", evs, "blocking", src))
-        )
+        row = (f"`{ctx}`", f"`{wf_name}` (`{rel}`)", f"`{jid}`", evs, "blocking", src)
+        blocking.append((f"{ctx.lower()}:{jid}", row))
         req_files.add(rel)
 
     b_rows = [r for _, r in sorted(blocking, key=lambda p: p[0])]
