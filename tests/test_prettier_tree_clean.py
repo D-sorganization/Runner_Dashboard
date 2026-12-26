@@ -92,44 +92,80 @@ def _relative(path: str) -> str:
     return candidate.as_posix()
 
 
-def _dirty(rev: str, types: frozenset[str], tracked: set[str]) -> list[str]:
-    """One Prettier process: globs keep the command line short on Windows."""
-    suffixes = sorted({suffix for name in types for suffix in _TYPE_SUFFIXES[name]})
-    globs = [f"**/*{suffix}" for suffix in suffixes]
-    result = subprocess.run(
-        [
-            _npx(),
-            "--yes",
-            f"prettier@{rev}",
-            "--check",
-            "--ignore-unknown",
-            "--no-error-on-unmatched-pattern",
-            *globs,
-        ],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    if result.returncode == 0:
-        return []
-    warned = [
-        _relative(line.removeprefix("[warn] ").strip())
-        for line in f"{result.stdout}\n{result.stderr}".splitlines()
-        if line.startswith("[warn] ")
-    ]
-    dirty = sorted(path for path in warned if path in tracked)
-    if dirty:
-        return dirty
-    detail = result.stderr.strip() or result.stdout.strip() or f"prettier exited {result.returncode}"
-    return [detail]
+def _batches(files: list[str], budget: int = 4000) -> list[list[str]]:
+    """Chunk explicit paths so each Prettier invocation stays under Windows' command-line limit."""
+    batches: list[list[str]] = []
+    current: list[str] = []
+    length = 0
+    for path in files:
+        if current and length + len(path) + 1 > budget:
+            batches.append(current)
+            current, length = [], 0
+        current.append(path)
+        length += len(path) + 1
+    if current:
+        batches.append(current)
+    return batches
+
+
+def _dirty(rev: str, tracked_files: list[str]) -> list[str]:
+    """Run Prettier over the explicit tracked files, never globs.
+
+    Glob patterns also match untracked files other tests create and delete in the
+    repo root mid-run (``.tmp-*.json`` lease/config writes), which made Prettier fail
+    with ENOENT on a file that no longer existed by the time it read it.
+    """
+    tracked = set(tracked_files)
+    dirty: list[str] = []
+    for batch in _batches(tracked_files):
+        result = subprocess.run(
+            [
+                _npx(),
+                "--yes",
+                f"prettier@{rev}",
+                "--check",
+                "--ignore-unknown",
+                "--no-error-on-unmatched-pattern",
+                *batch,
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if result.returncode == 0:
+            continue
+        warned = [
+            _relative(line.removeprefix("[warn] ").strip())
+            for line in f"{result.stdout}\n{result.stderr}".splitlines()
+            if line.startswith("[warn] ")
+        ]
+        batch_dirty = sorted(path for path in warned if path in tracked)
+        if batch_dirty:
+            dirty.extend(batch_dirty)
+            continue
+        detail = result.stderr.strip() or result.stdout.strip() or f"prettier exited {result.returncode}"
+        return [detail]
+    return dirty
 
 
 def test_prettier_hook_inputs_are_clean() -> None:
     rev, types, exclude = _prettier_hook()
     files = _hook_files(types, exclude)
     assert files, "prettier hook matched no tracked files; the guard would pass vacuously"
-    dirty = _dirty(rev, types, set(files))
+    dirty = _dirty(rev, files)
     assert not dirty, f"prettier {rev} would rewrite {len(dirty)} hook file(s):\n" + "\n".join(dirty)
+
+
+def test_prettier_guard_ignores_untracked_tmp_json_in_repo_root() -> None:
+    """An untracked ``.tmp-*.json`` sibling (a concurrent test's lease write) must not fail the guard."""
+    rev, types, exclude = _prettier_hook()
+    files = _hook_files(types, exclude)
+    stray = REPO_ROOT / ".tmp-prettier-guard-probe.json"
+    stray.write_text("{invalid json", encoding="utf-8")
+    try:
+        assert _dirty(rev, files) == []
+    finally:
+        stray.unlink(missing_ok=True)
