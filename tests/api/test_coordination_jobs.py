@@ -205,6 +205,43 @@ def _claim_fetch(number: int, *, labels: list[str] | None = None) -> Any:
 
 
 @pytest.mark.unit
+def test_jobs_skip_invalid_issue_numbers_before_claim_checks(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> None:
+    largest = 2**63 - 1
+    issues = [_issue(number) for number in (True, 0, -1, largest + 1, largest)]
+    patch_gh_list_fetch(monkeypatch, _fake_evidence({TOOLS: issues}, {}))
+    rm.respond("check_agent_claim", claim_status(False))
+
+    result = jobs_mod.list_jobs(repo="Tools", limit=10, include_excluded=True)
+
+    assert [job["issue"] for job in result["jobs"]] == [largest]
+    assert result["complete"] is False
+    assert any("invalid issue number" in warning for warning in result["warnings"])
+    assert len([name for name, _ in rm.calls() if name == "check_agent_claim"]) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("received", [True, 1.0, "1", 2, 2**63])
+def test_jobs_claim_rejects_wrong_issue_evidence(
+    rm: FakeRM, monkeypatch: pytest.MonkeyPatch, received: object
+) -> None:
+    payload = {**_claim_issue(1), "number": received}
+    patch_gh_list_fetch(monkeypatch, lambda path: payload if path.endswith("/issues/1") else [])
+    rm.respond("check_agent_claim", claim_status(True, "other"))
+
+    with pytest.raises(jobs_mod.JobIneligibleError):
+        jobs_mod.claim_job("Tools", 1, agent="codex", session="codex-1", intent="ship")
+    assert not rm.calls()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("number", [True, 0, 2**63])
+def test_jobs_claim_checks_key_before_fetch(monkeypatch: pytest.MonkeyPatch, number: int) -> None:
+    monkeypatch.setattr(claims_mod, "evidence_fetch", lambda path: pytest.fail("unexpected issue lookup"))
+    with pytest.raises(ValueError, match="issue"):
+        jobs_mod.claim_job("Tools", number, agent="codex", session="codex-1", intent="ship")
+
+
+@pytest.mark.unit
 def test_jobs_claim_ineligible_409(rm: FakeRM, monkeypatch: pytest.MonkeyPatch) -> None:
     from coordination import jobs as jobs_mod
     from coordination.jobs import JobIneligibleError
