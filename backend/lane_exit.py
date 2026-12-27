@@ -622,11 +622,13 @@ class LaneExitService:
                 self._db.execute("BEGIN IMMEDIATE")
                 try:
                     res = body()
-                except Exception:
-                    self._db.execute("ROLLBACK")
+                    self._db.execute("COMMIT")
+                    return res
+                except BaseException:
+                    # COMMIT can fail with the write still pending on this shared connection.
+                    if self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
                     raise
-                self._db.execute("COMMIT")
-                return res
             except sqlite3.OperationalError as exc:
                 if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or i == 7:
                     raise
