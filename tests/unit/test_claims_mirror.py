@@ -201,15 +201,29 @@ class FakeFetch:
         return page
 
 
-def test_reconcile_invalid_key_does_not_overwrite_another_issue_or_advance_cursor(store: ClaimsMirrorStore) -> None:
-    store.apply(_event(), SOURCE_WEBHOOK)
+@pytest.mark.parametrize("invalid", [12.5, 0, False, "", None, 2**63, pytest.param(..., id="missing")])
+def test_reconcile_invalid_key_preserves_claim_and_retry_window(store: ClaimsMirrorStore, invalid: object) -> None:
+    previous = _issue(12, "2026-11-29T09:00:00Z", ["claim:codex"])
+    reconcile_once(store, FakeFetch([[previous]]), repos=["Tools"])
+    before = store.cursor()
     item = _issue(12, "2026-11-29T10:00:00Z", [])
-    item["number"] = 12.5
+    if invalid is ...:
+        del item["number"]
+    else:
+        item["number"] = invalid
+    later = _issue(13, "2026-11-29T11:00:00Z", [])
+    fetch = FakeFetch([[item, later], [{**item, "number": 12}, later]])
     with pytest.raises(ValueError, match="issue"):
-        reconcile_once(store, FakeFetch([[item]]), repos=["Tools"])
-    assert store.cursor() is None
+        reconcile_once(store, fetch, repos=["Tools"])
+    assert store.cursor() == before
     row = store.get("Tools", 12)
     assert row is not None and row["held"] and row["version"] == 1
+
+    reconcile_once(store, fetch, repos=["Tools"])
+    assert fetch.paths[0] == fetch.paths[1]
+    assert store.cursor() == _epoch(later["updated_at"])
+    row = store.get("Tools", 12)
+    assert row is not None and not row["held"] and row["version"] == 2
 
 
 def test_reconcile_advances_cursor_after_success(store: ClaimsMirrorStore) -> None:
@@ -237,7 +251,7 @@ def test_reconcile_failure_keeps_cursor_and_counts_failures(store: ClaimsMirrorS
     status = store.status(now=2500.0, failure_budget=3)
     assert status["consecutive_failures"] == 3 and "reconcile_failing" in status["alerts"]
     # Recovery: the next success resumes from the retained cursor and clears the alert.
-    fetch = FakeFetch([[[]]])
+    fetch = FakeFetch([[]])
     reconcile_once(store, fetch, now=2800.0, repos=["Tools"], org="D-sorganization")
     assert store.status(now=2800.0)["consecutive_failures"] == 0
     assert fetch.paths[0].startswith("/repos/D-sorganization/Tools/issues?")
