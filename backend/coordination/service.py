@@ -327,7 +327,7 @@ def ack_message(body: AckBody, caller: Caller) -> dict[str, Any]:
 def check_claim(repo: str, issue: int) -> dict[str, Any]:
     """Default claim read: the read model when cut over (#4597), else the live RM check."""
     if claims_read.source() == claims_read.SOURCE_MIRROR:
-        return _stamp(claims_read.read(repo, issue))
+        return _stamp(claims.read_local(repo, issue))
     return check_claim_live(repo, issue)
 
 

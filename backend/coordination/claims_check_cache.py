@@ -19,6 +19,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from coordination import claim_telemetry, claims
+from coordination.claim_keys import require_issue_number
 from time_utils import utc_now_iso
 
 DEFAULT_TTL_SECONDS = 45.0
@@ -162,7 +163,7 @@ def _current_generation(key: str) -> int:
 
 
 def _cache_key(repo: str, issue: int) -> str:
-    return f"{repo.casefold()}#{issue}"
+    return f"{repo.casefold()}#{require_issue_number(issue)}"
 
 
 def _loader(repo: str, issue: int) -> dict[str, Any]:
