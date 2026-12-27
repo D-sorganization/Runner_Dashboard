@@ -38,7 +38,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -187,14 +187,8 @@ def _report_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
-def parse_scan_ledger(log_text: str) -> dict[str, bool]:
-    """Read complete JSON reports from workflow output, falling back to a summary table.
-
-    Decode each report as a unit so only direct fields of scan_ledger rows count.
-    Prefix removal preserves the report's own indentation and JSON string contents.
-    """
-    text = _GH_PREFIX.sub("", log_text)
-    result: dict[str, bool] = {}
+def _reports(text: str) -> Iterator[tuple[int, int, Mapping[str, object]]]:
+    """Yield non-overlapping JSON reports with offsets into prefix-stripped log text."""
     decoder = json.JSONDecoder(object_pairs_hook=_report_fields)
     end = 0
     for match in _REPORT_START.finditer(text):
@@ -204,12 +198,27 @@ def parse_scan_ledger(log_text: str) -> dict[str, bool]:
             payload, report_end = decoder.raw_decode(text, match.end() - 1)
         except (ValueError, RecursionError):
             continue
+        end = report_end
+        if isinstance(payload, Mapping):
+            yield match.start(), end, payload
+
+
+def parse_scan_ledger(log_text: str) -> dict[str, bool]:
+    """Read complete JSON reports from workflow output, falling back to a summary table.
+
+    Decode each report as a unit so only direct fields of scan_ledger rows count.
+    Prefix removal preserves the report's own indentation and JSON string contents.
+    """
+    text = _GH_PREFIX.sub("", log_text)
+    result: dict[str, bool] = {}
+    end = 0
+    for start, report_end, payload in _reports(text):
         # Unparsed log noise is fine, but a ledger outside a decoded report
         # may contain contradictory evidence. Never certify just the intact part.
-        if _LEDGER_KEY.search(text, end, match.start()):
+        if _LEDGER_KEY.search(text, end, start):
             return {}
         end = report_end
-        if isinstance(payload, Mapping) and "scan_ledger" in payload:
+        if "scan_ledger" in payload:
             ledger = payload["scan_ledger"]
             if not isinstance(ledger, list):
                 return {}
@@ -222,19 +231,41 @@ def parse_scan_ledger(log_text: str) -> dict[str, bool]:
     return result
 
 
-def parse_refusal(log_text: str) -> str:
-    """The run-age refusal verdict in a workflow-run log, or ``""`` when the pass ran.
+def _report_refusal(report: Mapping[str, object]) -> str:
+    """Only the pass, its run_age field and direct run-age guards can refuse a scan."""
+    records: list[Mapping[str, object]] = [report]
+    age = report.get("run_age")
+    if isinstance(age, Mapping):
+        records.append(age)
+    guards = report.get("guards")
+    if isinstance(guards, list):
+        records.extend(g for g in guards if isinstance(g, Mapping) and g.get("guard") == "run_age_clock")
+    for record in records:
+        status = record.get("status")
+        if isinstance(status, str) and status in REFUSAL_STATUSES:
+            return status
+    return ""
 
-    Pre: ``log_text`` is any string (possibly empty). Post: one of
-    :data:`REFUSAL_STATUSES`, or ``""``; never raises.
-    """
-    if not log_text:
-        return ""
-    for match in _RUN_AGE_GUARD.finditer(log_text):
+
+def _fragment_refusal(text: str, start: int, end: int) -> str:
+    """Preserve guard evidence in truncated logs outside complete reports."""
+    for match in _RUN_AGE_GUARD.finditer(text, start, end):
         status = match.group("status")
         if status in REFUSAL_STATUSES:
             return status
     return ""
+
+
+def parse_refusal(log_text: str) -> str:
+    """Return the first explicit run-age refusal or an empty string for no evidence."""
+    text = _GH_PREFIX.sub("", log_text)
+    end = 0
+    for start, report_end, report in _reports(text):
+        refusal = _fragment_refusal(text, end, start) or _report_refusal(report)
+        if refusal:
+            return refusal
+        end = report_end
+    return _fragment_refusal(text, end, len(text))
 
 
 def _worst_no_work_streak(assessments: Sequence[RunAssessment]) -> tuple[int, frozenset[str]]:
