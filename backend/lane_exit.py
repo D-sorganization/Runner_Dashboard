@@ -587,7 +587,8 @@ class LaneExitService:
         def _body() -> str:
             now = self._clock()
             row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
-            if row is None or str(row[11]) != "active" or str(row[12]) != tok:
+            # Migration placeholders preserve old rows, but were never issued to a holder.
+            if row is None or str(row[11]) != "active" or str(row[12]) != tok or tok.startswith("legacy:"):
                 ep = int(row[10]) if row else 0
                 self._wl_log((*k, "release", "rejected", ep, None, holder, None, None, None, "stale_token", now))
                 return f"stale_token: {lbl} is not active for presented token"
