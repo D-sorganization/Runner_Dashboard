@@ -14,7 +14,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -31,6 +30,7 @@ from activity_sessions import LIVE_WINDOW_SECONDS
 from coordination.lease_expiry import is_expired
 from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 log = logging.getLogger("dashboard.lane_exit")
@@ -62,7 +62,6 @@ _DELIVERED_STATUSES = frozenset({200, 202})
 
 Sender = Callable[[str, dict[str, str], bytes], int]
 _T = TypeVar("_T")
-_WL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _WL_W = "repo=? AND item_type=? AND item_number=?"
 _WL_COLS = (
     "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
@@ -509,7 +508,9 @@ class LaneExitService:
         exp_ep, sha, raw_tok = payload.get("expect_epoch"), payload.get("head_sha"), payload.get("lease_token")
         if exp_ep is not None and (isinstance(exp_ep, bool) or not isinstance(exp_ep, int) or exp_ep < 0):
             raise ContractError("expect_epoch must be None or a non-negative integer")
-        if sha is not None and (not isinstance(sha, str) or not _WL_SHA_RE.fullmatch(sha)):
+        if (item_type == "pr" or sha is not None) and not is_canonical_head_sha(
+            sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS
+        ):
             raise ContractError("head_sha must be a 40-character lowercase hex SHA")
         tok_in = None if raw_tok is None else _require_text(raw_tok, "lease_token", 128)
         k, actor, lbl = (repo, item_type, item_number), (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"

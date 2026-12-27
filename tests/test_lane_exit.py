@@ -424,6 +424,7 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
                 {
                     "repo": "Runner_Dashboard",
                     "item_type": "pr",
+                    "head_sha": "a" * 40,
                     "item_number": 10,
                     "holder": holder,
                     "lane_id": "lane-z",

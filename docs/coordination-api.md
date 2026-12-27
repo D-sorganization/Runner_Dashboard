@@ -89,6 +89,12 @@ could forge an `<!-- agent-lease v1 -->` block. The roster is read once from the
 (`python -c "from shared_scripts.agent_identity import AGENT_IDS"`) and cached; when RM cannot answer, a static
 copy (including `gemini` and `cursor-agent` from RM #1707) is used and the read is retried after 5 minutes.
 
+For `POST /api/coordination/leases/claim`, send the PR's full `head_sha` when `item_type` is `pr`.
+Use 40 lowercase hexadecimal characters for a new claim, a reclaim after expiry or a renewal.
+A missing or malformed PR head returns **422** before the service writes a lease or log entry.
+A renewal with a different valid head returns **409** `head_mismatch` when the holder and token match.
+Issue leases may omit `head_sha`.
+
 ## Endpoints
 
 ### `GET /api/coordination/sessions?repo=`
