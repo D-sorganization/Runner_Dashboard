@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -31,13 +32,17 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[claim_sta
     monkeypatch.setattr(claim_state, "get_store", lambda: database)
     monkeypatch.setattr(job_board_lease, "datetime", Clock)
     monkeypatch.setattr(Clock, "current", NOW)
+    monkeypatch.setattr(time, "time", lambda: Clock.current.timestamp())
     yield database
     database.close()
 
 
-def seed(store: claim_state.ClaimStateStore, seconds_remaining: float) -> JobLeaseRow:
+def seed(store: claim_state.ClaimStateStore, seconds_remaining: float, *, tokened: bool = False) -> JobLeaseRow:
     fence = store.mint_fence(REPO, ISSUE)
     row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, NOW.timestamp() + seconds_remaining, 2)
+    if tokened:
+        claim = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION)
+        row = replace(row, lease_token=claim.token)
     store.put_job_lease(row)
     return row
 
@@ -153,3 +158,65 @@ def test_remote_lookup_cannot_renew_a_lease_that_became_stale(
 
     post.assert_not_called()
     assert store.get_job_lease(REPO, ISSUE) == row
+
+
+@pytest.mark.parametrize("tokened", [False, True], ids=["legacy", "tokened"])
+@pytest.mark.parametrize("change", ["expiry", "forgotten", "renewed", "new_fence", "dead_reply"])
+def test_heartbeat_reply_must_still_match_live_job_at_write(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, tokened: bool, change: str
+) -> None:
+    row = seed(store, 1, tokened=tokened)
+    _, post = remote_claim(monkeypatch)
+    expected = row
+    if change == "renewed":
+        expected = replace(row, expires_at=(NOW + timedelta(hours=3)).timestamp())
+
+    def cross_deadline(sql: str) -> None:
+        if sql == "BEGIN IMMEDIATE":
+            Clock.current = NOW + timedelta(seconds=1)
+
+    def reply(*args: object, **kwargs: object) -> dict[str, object]:
+        if change == "expiry":
+            # Still live when the remote call returns. The writer lock costs the last second.
+            store._db.set_trace_callback(cross_deadline)
+        elif change == "forgotten":
+            assert store.forget_job_lease(row)
+        elif change == "renewed":
+            store.put_job_lease(expected)
+        elif change == "new_fence":
+            store.mint_fence(REPO, ISSUE)
+        deadline = NOW if change == "dead_reply" else NOW + timedelta(hours=2)
+        return {"result": {"expires_at": deadline.isoformat()}}
+
+    post.side_effect = reply
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    post.assert_called_once()
+    assert store.get_job_lease(REPO, ISSUE) == (None if change == "forgotten" else expected)
+    claim_row = store.read(REPO, ISSUE)
+    if tokened:
+        assert claim_row is not None and claim_row.expires_at == expected.expires_at
+    else:
+        assert claim_row is None
+
+
+@pytest.mark.parametrize("tokened", [False, True], ids=["legacy-now-claimed", "issue-expired"])
+def test_issue_ownership_can_change_while_heartbeat_is_in_flight(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, tokened: bool
+) -> None:
+    row = seed(store, 60, tokened=tokened)
+    _, post = remote_claim(monkeypatch)
+
+    def reply(*args: object, **kwargs: object) -> dict[str, object]:
+        assert store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=1).acquired
+        if tokened:
+            Clock.current = NOW + timedelta(seconds=1)
+        return {"result": {"expires_at": (NOW + timedelta(hours=2)).isoformat()}}
+
+    post.side_effect = reply
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    post.assert_called_once()
+    assert store.get_job_lease(REPO, ISSUE) == row
+    current = store.read(REPO, ISSUE)
+    assert current is not None and current.expires_at == NOW.timestamp() + 1
