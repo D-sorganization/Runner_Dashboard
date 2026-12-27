@@ -1,8 +1,11 @@
-"""Offline checks for the CLI boundary of the live receipt workers (#5395)."""
+"""Offline checks for the CLI boundary of the live receipt workers (#5395, #5474)."""
 
 from __future__ import annotations
 
+import json
+import os
 import signal
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +22,52 @@ _RUN = "receipt-test-1"
 _SHA = "a" * 40
 _SHAS = {"host-a": _SHA, "host-b": "b" * 40}
 _TERMINATED = 1 if sys.platform == "win32" else -signal.SIGTERM
+
+
+def _worker_argv(tmp_path: Path, *, out: Path | None = None) -> list[str]:
+    """Worker CLI argv for a report written under ``tmp_path`` (barrier/release stay unparsed)."""
+    return [
+        "--worker-create",
+        "--run-id",
+        _RUN,
+        "--gh",
+        "gh",
+        "--repo",
+        _REPO,
+        "--worker",
+        "host-a",
+        "--sha",
+        _SHA,
+        "--ref",
+        receipt.slot_ref(_RUN, 0),
+        "--barrier",
+        str(tmp_path / "go"),
+        "--release",
+        str(tmp_path / "release"),
+        "--out",
+        str(out or (tmp_path / "host-a.json")),
+    ]
+
+
+def _publish_worker_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    rc: int,
+    stderr: str = "",
+) -> list[str]:
+    """Run the real worker CLI boundary with a mocked GitHub transport; return polled paths."""
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    monkeypatch.setattr(receipt, "_api", lambda *args, **kwargs: subprocess.CompletedProcess([], rc, "", stderr))
+    waited: list[str] = []
+
+    def fake_wait(path: Path, **kwargs: object) -> bool:
+        waited.append(path.name)
+        return True
+
+    monkeypatch.setattr(receipt, "_wait_for", fake_wait)
+    assert receipt.main(_worker_argv(tmp_path)) == 0
+    return waited
 
 
 @pytest.mark.parametrize(
@@ -170,3 +219,90 @@ def test_timeout_forces_stop_and_reaps_before_propagating(monkeypatch: pytest.Mo
     assert all(call.kwargs["timeout"] > 0 for call in stuck.wait.call_args_list)
     other.kill.assert_called_once_with()
     other.wait.assert_called_once()
+
+
+def test_report_becomes_visible_only_with_complete_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Visibility window (#5474): existence of the report is the coordinator's readiness signal.
+
+    ``Path.write_text`` creates the final path before any JSON lands on it, so a coordinator
+    scheduled inside that window reads an empty file and records a lost report for a worker
+    whose ref create actually succeeded. Publication must be one atomic operation.
+    """
+    target = tmp_path / "host-a.json"
+    in_place: list[str] = []
+    published: list[tuple[str, bool]] = []
+
+    real_write_text = Path.write_text
+
+    def tripwire(self: Path, data: str = "", **kwargs: object) -> int:
+        if self == target:
+            in_place.append(self.name)
+        return real_write_text(self, data, **kwargs)
+
+    real_replace = os.replace
+
+    def observe_rename(src: object, dst: object, *args: object, **kwargs: object) -> object:
+        if Path(str(dst)) == target:
+            published.append((Path(str(src)).read_text(encoding="utf-8"), target.exists()))
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", tripwire)
+    monkeypatch.setattr(os, "replace", observe_rename)
+    _publish_worker_report(tmp_path, monkeypatch, rc=0)
+
+    assert not in_place, "the report was created in place: readers can see it before its JSON is complete"
+    assert len(published) == 1, f"expected one atomic publish, observed {published}"
+    body, existed_before = published[0]
+    assert existed_before is False, "the final path already existed when publication replaced it"
+    assert json.loads(body) == json.loads(target.read_text(encoding="utf-8"))
+    assert [p.name for p in tmp_path.iterdir() if p.suffix == ".json"] == ["host-a.json"], (
+        "publication left a temporary sibling behind"
+    )
+
+
+def test_interrupted_publication_never_leaves_a_half_written_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An interrupted publish must fail closed as a *missing* report, never an empty one."""
+    target = tmp_path / "host-a.json"
+    real_replace = os.replace
+
+    def interrupted(src: object, dst: object, *args: object, **kwargs: object) -> object:
+        if Path(str(dst)) == target:
+            raise OSError("publish interrupted")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    monkeypatch.setattr(receipt, "_api", lambda *args, **kwargs: subprocess.CompletedProcess([], 0, "", ""))
+    monkeypatch.setattr(receipt, "_wait_for", lambda *args, **kwargs: True)
+    with pytest.raises(OSError, match="publish interrupted"):
+        receipt.main(_worker_argv(tmp_path, out=target))
+
+    assert not target.exists(), "a half-published report would read as a readiness signal"
+    assert not [p for p in tmp_path.iterdir() if p.suffix == ".json"], "an interrupted publish left litter behind"
+
+
+def test_winner_publishes_every_report_field_before_holding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The winner's report keeps all fields and the ref hold that the parent kills into."""
+    waited = _publish_worker_report(tmp_path, monkeypatch, rc=0)
+
+    assert json.loads((tmp_path / "host-a.json").read_text(encoding="utf-8")) == {
+        "worker": "host-a",
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "rc": 0,
+        "sha": _SHA,
+        "detail": "",
+    }
+    assert waited == ["go", "release"]
+
+
+def test_loser_publishes_conflict_and_never_holds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The loser's report carries the conflict status and it returns without holding the ref."""
+    waited = _publish_worker_report(tmp_path, monkeypatch, rc=1, stderr="HTTP 422 Reference already exists")
+
+    report = json.loads((tmp_path / "host-a.json").read_text(encoding="utf-8"))
+    assert report["rc"] == 1 and report["sha"] == ""
+    assert receipt._http_status(report["rc"], report["detail"]) == 422
+    assert waited == ["go"]
