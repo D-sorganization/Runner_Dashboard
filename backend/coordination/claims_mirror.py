@@ -414,8 +414,8 @@ def reconcile_once(
             if not isinstance(page, list):
                 raise RuntimeError(f"reconcile: unexpected issues page shape for {repo}")
             for item in page:
-                if not isinstance(item, dict) or not item.get("number"):
-                    continue
+                # Skipping a bad key could advance the retry window past a missed claim.
+                number = require_issue_number(item.get("number") if isinstance(item, dict) else None)
                 as_of = _epoch(item.get("updated_at"))
                 if as_of is None:
                     continue
@@ -429,7 +429,7 @@ def reconcile_once(
                     "",
                 )
                 held = bool(agent) and str(item.get("state") or "").lower() == "open"
-                claim = ClaimEvent(repo, item["number"], agent, "", held, as_of)
+                claim = ClaimEvent(repo, number, agent, "", held, as_of)
                 if store.apply(claim, SOURCE_RECONCILE, now=at) == "applied":
                     applied += 1
         store.record_reconcile_ok(newest if newest is not None else cursor, at)
