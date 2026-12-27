@@ -325,3 +325,41 @@ def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
         svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
     assert not svc._db.in_transaction
+
+
+@pytest.mark.parametrize("operation", ["claim", "release"])
+def test_refused_commit_preserves_work_lease_and_log(tmp_path: Path, operation: str) -> None:
+    """A failed commit must not leak pending changes to the next request."""
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    release = {**K, "holder": "cursor"}
+    if operation == "release":
+        release["lease_token"] = svc.claim(_b())["lease_token"]
+    before = svc.list_leases()
+    history = svc.work_lease_log(*key)
+
+    def refuse_commit(action: int, arg: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    svc._db.set_authorizer(refuse_commit)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            if operation == "release":
+                svc.release(release)
+            else:
+                svc.claim(_b())
+    finally:
+        svc._db.set_authorizer(None)
+
+    assert svc.list_leases() == before
+    assert svc.work_lease_log(*key) == history
+    assert not svc._db.in_transaction
+    if operation == "release":
+        svc.release(release)
+        assert svc.list_leases() == []
+    else:
+        assert svc.claim(_b())["epoch"] == 1
+    assert len(svc.work_lease_log(*key)) == len(history) + 1
+    assert svc.verify_work_lease_lineage(*key) == []
