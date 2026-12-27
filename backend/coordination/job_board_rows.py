@@ -17,8 +17,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
-from coordination.lease_expiry import is_expired
-
 _T = TypeVar("_T")
 
 _SCHEMA = (
@@ -73,6 +71,8 @@ class JobLeaseSnapshot:
 
     def require_live_heartbeat(self, proposed_expiry: float) -> None:
         """Both the original reservation and the proposed deadline must still be live."""
+        from coordination.lease_expiry import is_expired
+
         now = time.time()
         deadlines = (self.job.expires_at, self.issue_deadline, proposed_expiry)
         if any(is_expired(deadline, now=now) for deadline in deadlines):
