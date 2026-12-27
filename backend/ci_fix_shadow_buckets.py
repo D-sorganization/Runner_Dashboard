@@ -27,7 +27,8 @@ log = logging.getLogger("dashboard.ci_fix_shadow_buckets")
 
 UNCLASSIFIED = "unclassified"
 _FORMAT_PREFIX = r"^(?:Would reformat:|would reformat )"
-_BUILDKIT_PREFIX = re.compile(r"^#\d+\s+\d+(?:\.\d+)?\s+")
+_SOURCE_BUCKETS = frozenset({"lint_format", "type_check"})
+_BUILDKIT_PREFIX = re.compile(r"^\s*#\d+\s+\d+(?:\.\d+)?\s+")
 _SOURCE_LOCATION = re.compile(r"^([^:]+?)(?=:\d+:|\(\d+,\d+\):)")
 # First match wins. Infra precedes tests, as in the live classifier: a runner fault also fails tests.
 _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -80,9 +81,7 @@ def _test_evidence(lines: list[str]) -> set[str]:
 def _normalized_evidence(bucket: str, line: str) -> str:
     """Keep relative source paths intact while masking coordinates and run-specific noise."""
     line = line.strip()
-    if bucket in {"lint_format", "type_check"}:
-        # tsc matches anywhere in a log line. A BuildKit step and elapsed time precede the path.
-        line = _BUILDKIT_PREFIX.sub("", line)
+    if bucket in _SOURCE_BUCKETS:
         formatter = re.match(_FORMAT_PREFIX, line)
         if formatter:
             path = line[formatter.end() :].lstrip()
@@ -108,7 +107,9 @@ def bucket_ci_failure(workflow_name: str, log_text: str) -> FailureBucket:
     """
     lines = _clean_lines(log_text)
     for bucket, rule in _BUCKET_RULES:
-        matched = [line for line in lines if rule.search(line)]
+        # Anchored source rules need the path or formatter at the start of the line.
+        candidates = (_BUILDKIT_PREFIX.sub("", line) for line in lines) if bucket in _SOURCE_BUCKETS else lines
+        matched = [line for line in candidates if rule.search(line)]
         if bucket == "test_failure":
             # Test ids are the cause; their digits are meaningful, so they are not masked.
             evidence = _test_evidence(matched)
