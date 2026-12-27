@@ -530,10 +530,13 @@ class LaneExitService:
             if row is not None and st == "active" and not is_expired(exp, now=now):
                 if (h, str(row[4]), str(row[5])) != actor:
                     return _rej("held", "held")
-                if tok_in is not None and tok_in != str(row[12]):
+                # Legacy migration placeholders are derivable from the public lease list.
+                if tok_in is not None and (tok_in != str(row[12]) or tok_in.startswith("legacy:")):
                     return _rej("stale_token", "stale_token")
                 if (row[13] is not None or sha is not None) and sha != row[13]:
                     return _rej("head_mismatch", "head_mismatch")
+                if tok_in is None:
+                    return _rej("token_required", "token_required")
                 new_exp = now + ttl_sec
                 self._db.execute(
                     f"UPDATE work_leases SET ttl_sec=?, expires_at=?, claimed_at=? WHERE {_WL_W}",

@@ -311,6 +311,18 @@ default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_R
 `Runner_Dashboard`) through `gh api` off-loop. The cursor is the newest `updated_at` applied and persists only
 after a fully successful pass, so a failed pass re-reads the same window at-least-once (replay-safe per above).
 
+### `POST /api/coordination/leases/claim`
+
+For a new work lease, send `repo`, `item_type` (`issue` or `pr`), `item_number`, `holder`, `lane_id`,
+`run_id` and `ttl_sec` without a token. Keep the returned `lease_token` for renewal and release.
+To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
+renewal keeps the epoch, token and original start time.
+
+For an otherwise matching live lease, a missing token returns **409** `token_required`. An incorrect
+token or a legacy migration placeholder returns **409** `stale_token`. Neither extends the deadline.
+The lease list cannot recover a lost token. Stop work if renewal fails. After expiry, compete for a
+new lease with a fresh `run_id` and no token.
+
 ### `GET /api/coordination/jobs?repo=&limit=&include_excluded=`
 
 Fleet Job Board S1+S2 (epic #2781, issues #2782/#2783), read-only: open issues (`repo` optional,
