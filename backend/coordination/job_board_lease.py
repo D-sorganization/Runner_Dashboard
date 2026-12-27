@@ -47,7 +47,7 @@ def remember_lease(
 ) -> None:
     expires = parse_expires(expires_at, ttl_hours=ttl_hours)
     row = JobLeaseRow(repo, issue, agent, session, fence, expires.timestamp(), ttl_hours, lease_token=lease_token)
-    claim_state_mod.get_store().put_job_lease(row)  # a claim or renewal starts with a full retry budget
+    claim_state_mod.get_store().put_job_lease(row)
 
 
 def validate_ttl(ttl_hours: float) -> None:
@@ -120,16 +120,8 @@ def heartbeat_job(
         posted = claims_mod.post_lease(repo, issue, agent, session, "heartbeat", ttl_hours=ttl_hours)
         lease = posted["result"]
         expires_at = str(lease.get("expires_at") or status.get("expires_at") or "")
-        remember_lease(
-            repo,
-            issue,
-            agent=agent,
-            session=session,
-            fence=fence,
-            ttl_hours=ttl_hours,
-            expires_at=expires_at or None,
-            lease_token=row.lease_token,
-        )
+        expires = parse_expires(expires_at or None, ttl_hours=ttl_hours)
+        claim_state_mod.get_store().renew_job_lease(row, expires_at=expires.timestamp(), ttl_hours=ttl_hours)
         # fmt: off
         return {
             "heartbeated": True, "repo": repo, "issue": issue, "session": session, "fence": fence,
