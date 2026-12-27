@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import sqlite3
+import time
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -516,3 +517,44 @@ def test_locked_mirror_does_not_hide_loss_of_ritual_claim(
     assert claims.read(repo, 101) == before
     events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
     assert len(events) == (0 if change == "live" else 1)
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["renewed", "expired"])
+@pytest.mark.parametrize("locked", [True, False], ids=["locked", "readable"])
+def test_finalize_rechecks_elapsed_mirror_deadline_after_slow_claim_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renewed: bool, locked: bool
+) -> None:
+    """Only a real expiry counts if the first mirror deadline passes during a claim read."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    read = claims.read
+    with closing(PathLeaseStore(path)) as mirror:
+        original = mirror.check(plan.repo, "issue:101")
+        assert original is not None
+        deadline = mirror.renew(original.lease_id, rec.id, 1).expires_at
+
+        def slow_read(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            nonlocal now
+            if renewed:
+                mirror.renew(original.lease_id, rec.id, 60)
+            now = deadline
+            if locked:
+                raise sqlite3.OperationalError("database is locked")
+            return read(*args, **kwargs)
+
+        with patch.object(claims, "read", side_effect=slow_read):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        assert mirror.check(plan.repo, "issue:101") is None
+
+    assert claims.read("Runner_Dashboard", 101) is None
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if renewed else 1)
