@@ -61,6 +61,18 @@ def test_numbered_sources_are_distinct_despite_location_noise(template: str) -> 
     moved = template.format(version=1, line=29, column=4)
     assert first == shadow.bucket_ci_failure("Nightly", f"2026-12-26T12:34:56Z {moved}")
     assert first != shadow.bucket_ci_failure("CI", template.format(version=2, line=18, column=2))
+    assert first != shadow.bucket_ci_failure("CI", template.format(version="01", line=18, column=2))
+
+
+@pytest.mark.parametrize("location", ["(18,2)", ":18:2"])
+def test_buildkit_step_and_elapsed_time_are_not_part_of_the_typescript_path(location: str) -> None:
+    diagnostic = f"src/v1/model.ts{location}: error TS2322: Type mismatch"
+    first = shadow.bucket_ci_failure("CI", f"#14 12.31 {diagnostic}")
+    assert first.bucket == "type_check"
+    assert first == shadow.bucket_ci_failure("CI", f"#8 0.502 {diagnostic}")
+    assert first == shadow.bucket_ci_failure("CI", diagnostic)
+    assert first != shadow.bucket_ci_failure("CI", "#14 12.31 " + diagnostic.replace("v1", "v2"))
+
 
 
 @pytest.mark.parametrize("root", ["/tmp", "C:/temp"])
