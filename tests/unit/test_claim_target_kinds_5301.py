@@ -7,7 +7,7 @@ PR #5309 minted the token; the issue body also requires the typed lease path:
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import closing
 from functools import partial
 from pathlib import Path
@@ -122,6 +122,35 @@ def test_invalid_kind_is_refused_before_any_write(rm: FakeRM, kind: object) -> N
     with pytest.raises(ValueError):
         claims_mod.release(REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", kind=kind)
     assert rm.calls() == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("issue", [True, 2**63])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        claims_mod.read_local,
+        claims_mod.check,
+        partial(claims_mod.claim, agent=AGENT, session=SESSION, intent="test", kind="pr"),
+        partial(claims_mod.post_lease, agent=AGENT, session=SESSION, intent="heartbeat"),
+        partial(claims_mod.release, agent=AGENT, session=SESSION, reason="done", force=True),
+    ],
+    ids=["local", "live", "claim", "post", "force-release"],
+)
+def test_invalid_issue_refused_before_claim_io(
+    monkeypatch: pytest.MonkeyPatch, operation: Callable[[str, int], object], issue: int
+) -> None:
+    """Direct Python callers must meet the same issue contract as HTTP clients."""
+    from coordination import claims_read
+
+    def unexpected_io(*args: object, **kwargs: object) -> None:
+        pytest.fail("invalid key reached claim I/O")
+
+    monkeypatch.setattr(claims_read, "read", unexpected_io)
+    monkeypatch.setattr(claims_mod, "run_module", unexpected_io)
+    monkeypatch.setattr(claims_mod, "classify_release_reason", unexpected_io)
+    with pytest.raises(ValueError, match="issue"):
+        operation(REPO, issue)
 
 
 @pytest.mark.unit
