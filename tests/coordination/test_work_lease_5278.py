@@ -104,6 +104,47 @@ def test_stale_read_expect_epoch_and_release_epoch_monotonicity(tmp_path: Path) 
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
 
 
+def _seed_legacy_lease(db: Path) -> None:
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
+        " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
+        " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
+    )
+    conn.execute(
+        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("Runner_Dashboard", "issue", 77, "cursor", "lane-a", "r0", 30, 1700000030.0, 1700000000.0),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_migration_placeholder_cannot_release_a_work_lease(tmp_path: Path) -> None:
+    _seed_legacy_lease(tmp_path / "le.sqlite3")
+    client, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 77)
+    original = svc.list_leases()
+    (lease,) = original
+    placeholder = f"legacy:{lease['epoch']}:{lease['run_id']}"
+    refused = _r(client, placeholder, item_number=77)
+    assert refused.status_code == 409
+    assert "stale_token" in refused.json()["detail"]
+    assert placeholder not in refused.text
+    assert svc.list_leases() == original
+    baseline, rejection = svc.work_lease_log(*key)
+    assert baseline["event"] == "baseline"
+    assert (rejection["event"], rejection["outcome"], rejection["reason"]) == ("release", "rejected", "stale_token")
+    assert rejection["epoch"] == lease["epoch"]
+    assert placeholder not in str(rejection)
+
+    clock[0] += 30
+    successor = _c(client, item_number=77, run_id="next", expect_epoch=1).json()
+    assert successor["epoch"] == 2
+    assert _r(client, successor["lease_token"], item_number=77).status_code == 204
+    assert svc.list_leases() == []
+    assert svc.verify_work_lease_lineage(*key) == []
+
+
 def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     """Issue/PR key spaces, exact 40-hex head_sha, DbC, forged log, and legacy DB migration."""
     c, svc, t = _world(tmp_path)
@@ -129,18 +170,7 @@ def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "pr", 42)
 
     db = tmp_path / "legacy.sqlite3"
-    conn = sqlite3.connect(str(db))
-    conn.execute(
-        "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
-        " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
-        " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
-    )
-    conn.execute(
-        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("Runner_Dashboard", "issue", 77, "cursor", "lane-a", "r0", 30, 1700000030.0, 1700000000.0),
-    )
-    conn.commit()
-    conn.close()
+    _seed_legacy_lease(db)
     lt = [1_700_000_010.0]
     lsvc = LaneExitService(db, config=_cfg(), clock=lambda: lt[0], sender=lambda *_a: 202)
     assert lsvc.list_leases("Runner_Dashboard")[0]["epoch"] == 1
