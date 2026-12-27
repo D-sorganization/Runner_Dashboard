@@ -606,3 +606,38 @@ def test_finalize_confirms_claim_deadline_crossed_during_read(
     assert len(events) == (0 if change == "renewed" else 1)
     live = claims.read(repo, 101)
     assert (live.token if live else None) == (original.token + 1 if change == "replaced" else None)
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["renewed", "expired"])
+def test_finalize_confirms_mirror_expiry_during_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renewed: bool
+) -> None:
+    """A mirror reader may fetch the old row just before a second connection renews it."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    with closing(PathLeaseStore(path)) as writer, patch("path_lease_store.time") as clock:
+        clock.time.return_value = time.time()
+        original = writer.check(plan.repo, "issue:101")
+        assert original is not None
+        deadline = writer.renew(original.lease_id, rec.id, 1).expires_at
+
+        def after_fetch() -> float:
+            # check() samples the clock after fetching the row. Renew before the old deadline.
+            clock.time.side_effect = None
+            if renewed:
+                writer.renew(original.lease_id, rec.id, 60)
+            clock.time.return_value = deadline
+            return deadline
+
+        clock.time.side_effect = after_fetch
+        cursor_finalize_on_publish(store, rec.id)
+        assert clock.time.return_value == deadline
+        assert writer.check(plan.repo, "issue:101") is None
+
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if renewed else 1)
