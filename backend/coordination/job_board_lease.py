@@ -104,8 +104,14 @@ def verified_job_lease(
         raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
     if not status.get("held") or (status.get("agent"), status.get("session")) != (agent, session):
         raise StaleFenceError(f"session {session!r} does not hold {repo}#{issue}")
-    after = current()
-    if heartbeat and after != before:
+    if not heartbeat:
+        return current(), status
+    # The token was valid before lookup. Losing it now invalidates the verified job fence.
+    try:
+        after = current()
+    except claims_mod.StaleLeaseTokenError as exc:
+        raise StaleFenceError(f"issue lease replaced during heartbeat lookup for {repo}#{issue}") from exc
+    if after != before:
         raise StaleFenceError(f"lease changed during heartbeat lookup for {repo}#{issue}")
     return after, status
 
