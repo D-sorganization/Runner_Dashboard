@@ -387,7 +387,9 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
     other = dict(claim, holder="claude", run_id="run-2")
     conflict = client.post("/api/coordination/leases/claim", json=other, headers=headers)
     assert conflict.status_code == 409
-    renewed = client.post("/api/coordination/leases/claim", json=claim, headers=headers)
+    renewed = client.post(
+        "/api/coordination/leases/claim", json={**claim, "lease_token": first.json()["lease_token"]}, headers=headers
+    )
     assert renewed.status_code == 200
     listed = client.get("/api/coordination/leases", params={"repo": "Runner_Dashboard"}, headers=headers)
     assert listed.status_code == 200
