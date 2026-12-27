@@ -438,3 +438,48 @@ def test_finalize_checks_the_registered_launch_generation(
         row = claims.read(repo, 101)
         assert (row.token if row else None) == (2 if change == "claim-replaced" else None)
         assert mirror.check(plan.repo, scope) == (replacement if change == "mirror-replaced" else None)
+
+
+@pytest.mark.parametrize("replaced", ["claim", "mirror", "both"])
+def test_finalize_reports_takeover_after_last_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: str
+) -> None:
+    """A second writer can win after both rechecks but before either fenced release."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo, scope = "Runner_Dashboard", "issue:101"
+    with (
+        closing(PathLeaseStore(path)) as mirror,
+        closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as writer,
+    ):
+        original = mirror.check(plan.repo, scope)
+        assert original is not None
+        read = claims.read
+
+        def takeover(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            row = read(*args, **kwargs)
+            if replaced in {"mirror", "both"}:
+                mirror.release(original.lease_id, rec.id)
+                mirror.acquire(plan.repo, scope, rec.id, 60, run_id=original.run_id)
+            if replaced in {"claim", "both"}:
+                assert writer.release(repo, 101, agent=plan.provider, session=rec.id, token=1)
+                assert writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id).token == 2
+            return row
+
+        with patch.object(claims, "read", side_effect=takeover):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        row = claims.read(repo, 101)
+        assert (row.token if row else None) == (None if replaced == "mirror" else 2)
+        live = mirror.check(plan.repo, scope)
+        if replaced == "claim":
+            assert live is None
+        else:
+            assert live is not None and live.lease_id != original.lease_id
+        assert len([e for e in store.events_after(rec.id) if e["kind"] == "lease"]) == 1
