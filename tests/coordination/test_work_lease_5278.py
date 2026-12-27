@@ -88,6 +88,43 @@ def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) 
     assert hosts[0].verify_work_lease_lineage("Runner_Dashboard", "pr", 99) == []
 
 
+def test_pr_claim_requires_head_before_mint_or_reclaim(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    key = ("Runner_Dashboard", "pr", 5278)
+    missing = _c(client, item_type="pr")
+    assert missing.status_code == 422 and "head_sha" in missing.json()["detail"]
+    assert _c(client, item_type="pr", head_sha=None).status_code == 422
+    assert svc.list_leases() == []
+    assert svc.work_lease_log(*key) == []
+
+    first = _c(client, item_type="pr", head_sha=SHA_A).json()
+    assert first["epoch"] == 1 and first["head_sha"] == SHA_A
+    history = svc.work_lease_log(*key)
+    now[0] += 30
+    assert _c(client, item_type="pr", run_id="next", expect_epoch=1).status_code == 422
+    assert svc.work_lease_log(*key) == history
+    second = _c(client, item_type="pr", run_id="next", expect_epoch=1, head_sha=SHA_B).json()
+    assert second["epoch"] == 2 and second["head_sha"] == SHA_B
+
+
+def test_pr_claim_requires_head_in_service_and_on_renewal(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    with pytest.raises(ContractError, match="head_sha"):
+        svc.claim(_b(item_type="pr"))
+    assert svc.claim(_b())["head_sha"] is None
+    lease = svc.claim(_b(item_type="pr", head_sha=SHA_A))
+    token = lease["lease_token"]
+    before = svc.list_leases()
+    now[0] += 5
+    assert _c(client, item_type="pr", lease_token=token).status_code == 422
+    mismatch = _c(client, item_type="pr", lease_token=token, head_sha=SHA_B)
+    assert mismatch.status_code == 409 and "head_mismatch" in mismatch.json()["detail"]
+    assert svc.list_leases() == before
+    renewed = _c(client, item_type="pr", lease_token=token, head_sha=SHA_A).json()
+    assert renewed["head_sha"] == SHA_A and renewed["epoch"] == lease["epoch"]
+    assert renewed["expires_at"] == now[0] + 30
+
+
 def test_stale_read_expect_epoch_and_release_epoch_monotonicity(tmp_path: Path) -> None:
     """Release never deletes rows; stale expect_epoch and reused run_id cannot claim."""
     c, svc, t = _world(tmp_path)
