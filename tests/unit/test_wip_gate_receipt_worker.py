@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import json
+import os
 import signal
 import subprocess
 import sys
 from pathlib import Path
+from typing import IO, Any
 from unittest.mock import Mock
 
 import pytest
@@ -19,6 +22,65 @@ _RUN = "receipt-test-1"
 _SHA = "a" * 40
 _SHAS = {"host-a": _SHA, "host-b": "b" * 40}
 _TERMINATED = 1 if sys.platform == "win32" else -signal.SIGTERM
+
+
+def _worker_args(worker_dir: Path, override: dict[str, str] | None = None) -> list[str]:
+    options = {
+        "--run-id": _RUN,
+        "--repo": _REPO,
+        "--worker": "host-a",
+        "--sha": _SHA,
+        "--ref": receipt.slot_ref(_RUN, 0),
+        "--barrier": str(worker_dir / "go"),
+        "--release": str(worker_dir / "release"),
+        "--out": str(worker_dir / "result.json"),
+        **(override or {}),
+    }
+    return ["--worker-create", *(arg for pair in options.items() for arg in pair)]
+
+
+@pytest.mark.parametrize("rc", [0, 422])
+def test_worker_report_is_complete_at_first_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int
+) -> None:
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    monkeypatch.setattr(receipt, "_api", Mock(return_value=subprocess.CompletedProcess([], rc, "", "")))
+    monkeypatch.setattr(receipt.socket, "gethostname", lambda: "test-worker")
+    (tmp_path / "go").touch()
+    (tmp_path / "release").touch()
+    report = tmp_path / "result.json"
+    original_open = Path.open
+    original_replace = os.replace
+    observed: list[bytes] = []
+
+    def observe_open(path: Path, mode: str = "r", **kwargs: Any) -> IO[Any]:
+        stream = original_open(path, mode, **kwargs)
+        # Schedule the coordinator between creation and the worker's first write.
+        if path == report and "w" in mode:
+            observed.append(report.read_bytes())
+        return stream
+
+    def observe_replace(source: str, target: Path) -> None:
+        original_replace(source, target)
+        if Path(target) == report:
+            observed.append(report.read_bytes())
+
+    monkeypatch.setattr(Path, "open", observe_open)
+    monkeypatch.setattr(os, "replace", observe_replace)
+    assert receipt.main(_worker_args(tmp_path)) == 0
+    assert observed == [report.read_bytes()]
+    outcome = json.loads(observed[0])
+    assert (outcome["worker"], outcome["rc"], outcome["sha"]) == ("host-a", rc, _SHA if rc == 0 else "")
+
+
+def test_interrupted_worker_publication_leaves_no_ready_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    monkeypatch.setattr(receipt, "_api", Mock(return_value=subprocess.CompletedProcess([], 422, "", "")))
+    (tmp_path / "go").touch()
+    monkeypatch.setattr(os, "replace", Mock(side_effect=OSError("publication failed")))
+    with pytest.raises(OSError, match="publication failed"):
+        receipt.main(_worker_args(tmp_path))
+    assert list(tmp_path.iterdir()) == [tmp_path / "go"]
 
 
 @pytest.mark.parametrize(
@@ -51,23 +113,11 @@ def test_worker_refuses_before_any_side_effect(
         monkeypatch.setenv(receipt.LIVE_ENV, flag)
     worker_dir = tmp_path / "worker"
     worker_dir.mkdir()
-    options = {
-        "--run-id": _RUN,
-        "--repo": _REPO,
-        "--worker": "host-a",
-        "--sha": _SHA,
-        "--ref": receipt.slot_ref(_RUN, 0),
-        "--barrier": str(worker_dir / "go"),
-        "--release": str(worker_dir / "release"),
-        "--out": str(worker_dir / "result.json"),
-        **override,
-    }
     wait = Mock(return_value=False)
     api = Mock(side_effect=AssertionError("unexpected GitHub call"))
     monkeypatch.setattr(receipt, "_wait_for", wait)
     monkeypatch.setattr(receipt, "_api", api)
-    argv = ["--worker-create", *(arg for pair in options.items() for arg in pair)]
-    assert receipt.main(argv) == 2
+    assert receipt.main(_worker_args(worker_dir, override)) == 2
     wait.assert_not_called()
     api.assert_not_called()
     assert not list(worker_dir.iterdir())
