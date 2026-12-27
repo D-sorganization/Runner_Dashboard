@@ -96,8 +96,9 @@ def test_oversized_issue_rejected_before_remote_write(
 
 
 @pytest.mark.parametrize("path", ["claims", "claims/live", "claims/mirror"])
-def test_oversized_issue_rejected_before_claim_lookup(client: TestClient, rm: FakeRM, path: str) -> None:
-    response = client.get(f"/api/coordination/{path}", params={"repo": "Tools", "issue": 2**63})
+@pytest.mark.parametrize("issue", [str(2**63), "1.0", "1_0", " 1"])
+def test_invalid_issue_rejected_before_claim_lookup(client: TestClient, rm: FakeRM, path: str, issue: str) -> None:
+    response = client.get(f"/api/coordination/{path}", params={"repo": "Tools", "issue": issue})
     assert response.status_code == 422, response.text
     assert response.json()["detail"].startswith("query.issue:")
     assert not rm.calls()
