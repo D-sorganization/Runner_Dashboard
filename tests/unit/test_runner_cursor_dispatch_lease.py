@@ -483,3 +483,36 @@ def test_finalize_reports_takeover_after_last_read(
         else:
             assert live is not None and live.lease_id != original.lease_id
         assert len([e for e in store.events_after(rec.id) if e["kind"] == "lease"]) == 1
+
+
+@pytest.mark.parametrize("change", ["live", "expired", "replaced"])
+def test_locked_mirror_does_not_hide_loss_of_ritual_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The hook cannot rely on its release to detect loss of a staff-owned claim."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    claims = claim_state_mod.get_store()
+    session = expected_staff_session(rec.id)
+    repo = "Runner_Dashboard"
+    ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
+    store.update_run(rec.id, lease_id=session, lease_token=ritual.token)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    if change == "expired":
+        claims._execute("UPDATE issue_claims SET expires_at = 1")
+    elif change == "replaced":
+        assert claims.release(repo, 101, agent=plan.provider, session=session, token=ritual.token)
+        assert claims.try_acquire(repo, 101, agent=plan.provider, session=session).token > ritual.token
+
+    before = claims.read(repo, 101)
+    with patch.object(PathLeaseStore, "check", side_effect=sqlite3.OperationalError("database is locked")):
+        cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+
+    assert claims.read(repo, 101) == before
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if change == "live" else 1)
