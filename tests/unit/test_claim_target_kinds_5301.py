@@ -129,13 +129,15 @@ def test_invalid_kind_is_refused_before_any_write(rm: FakeRM, kind: object) -> N
 @pytest.mark.parametrize(
     "operation",
     [
+        claims_mod.cached_board_claim,
+        partial(claims_mod.classify_release_reason, agent_reason="done"),
         claims_mod.read_local,
         claims_mod.check,
         partial(claims_mod.claim, agent=AGENT, session=SESSION, intent="test", kind="pr"),
         partial(claims_mod.post_lease, agent=AGENT, session=SESSION, intent="heartbeat"),
         partial(claims_mod.release, agent=AGENT, session=SESSION, reason="done", force=True),
     ],
-    ids=["local", "live", "claim", "post", "force-release"],
+    ids=["board", "release-evidence", "local", "live", "claim", "post", "force-release"],
 )
 def test_invalid_issue_refused_before_claim_io(
     monkeypatch: pytest.MonkeyPatch, operation: Callable[[str, int], object], issue: int
@@ -146,11 +148,28 @@ def test_invalid_issue_refused_before_claim_io(
     def unexpected_io(*args: object, **kwargs: object) -> None:
         pytest.fail("invalid key reached claim I/O")
 
+    monkeypatch.setattr(claims_mod.board_mod, "cached_board_state", unexpected_io)
+    monkeypatch.setattr(claims_mod, "evidence_fetch", unexpected_io)
     monkeypatch.setattr(claims_read, "read", unexpected_io)
     monkeypatch.setattr(claims_mod, "run_module", unexpected_io)
     monkeypatch.setattr(claims_mod, "classify_release_reason", unexpected_io)
     with pytest.raises(ValueError, match="issue"):
         operation(REPO, issue)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("alias", [True, 1.0])
+def test_board_presence_cannot_alias_an_integer_issue(
+    rm: FakeRM, monkeypatch: pytest.MonkeyPatch, alias: object
+) -> None:
+    """A malformed session cannot reserve issue 1 or hide its actual holder."""
+    session = {"repo": REPO, "issue": alias, "agent": "other", "branch": "other/work"}
+    sessions = [session]
+    monkeypatch.setattr(claims_mod.board_mod, "cached_board_state", lambda: {"available": True, "sessions": sessions})
+    assert claims_mod.check(REPO, 1)["held"] is False
+    sessions.append({**session, "issue": 1, "agent": AGENT})
+    holder = claims_mod.cached_board_claim(REPO, 1)
+    assert holder is not None and holder["agent"] == AGENT
 
 
 @pytest.mark.unit
