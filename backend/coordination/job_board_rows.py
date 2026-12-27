@@ -61,6 +61,14 @@ class JobLeaseRow:
     lease_token: int | None = None
 
 
+@dataclass(frozen=True)
+class JobLeaseSnapshot:
+    """A job and its independently renewable issue deadline at verification time."""
+
+    job: JobLeaseRow
+    issue_deadline: float | None
+
+
 class StaleFenceError(RuntimeError):
     """Release/heartbeat fence does not match the current lease epoch."""
 
@@ -150,36 +158,37 @@ class JobBoardRows:
             ).fetchone()
         return int(row["fence"]) if row is not None else 0
 
-    def _require_live_renewal(self, previous: JobLeaseRow, row: JobLeaseRow) -> None:
+    def _require_live_renewal(self, previous: JobLeaseSnapshot, row: JobLeaseRow) -> None:
         """Recheck the snapshot taken before the remote call after BEGIN IMMEDIATE, including on busy retries."""
         from coordination.claim_state import claim_deadline
         from coordination.lease_expiry import is_expired
 
         now = time.time()
-        if is_expired(previous.expires_at, now=now) or is_expired(row.expires_at, now=now):
+        if is_expired(previous.job.expires_at, now=now) or is_expired(row.expires_at, now=now):
             raise StaleFenceError(f"expired heartbeat for {row.repo}#{row.issue}")
-        if self.get_job_lease(row.repo, row.issue) != previous:
+        if self.get_job_lease(row.repo, row.issue) != previous.job:
             raise StaleFenceError(f"job lease changed during heartbeat for {row.repo}#{row.issue}")
         claim = self._db.execute(
             "SELECT expires_at, updated_at FROM issue_claims "
             "WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
             self._job_key(row.repo, row.issue),
         ).fetchone()
-        # An unbound legacy job cannot take over a newly claimed issue. For a bound
-        # job the UPDATE below also checks the holder and token before publication.
-        if claim is not None and (row.lease_token is None or is_expired(claim_deadline(claim), now=now)):
+        # Same-holder renewals keep their token. Compare the deadline too, including
+        # absence for legacy jobs. The UPDATE also checks the holder and token.
+        deadline = claim_deadline(claim) if claim is not None else None
+        if deadline != previous.issue_deadline or is_expired(deadline, now=now):
             raise StaleFenceError(f"issue lease changed or expired for {row.repo}#{row.issue}")
 
-    def renew_job_lease(self, previous: JobLeaseRow, *, expires_at: float, ttl_hours: float) -> None:
+    def renew_job_lease(self, previous: JobLeaseSnapshot, *, expires_at: float, ttl_hours: float) -> None:
         """Only the verified epoch may receive a new deadline and a fresh retry budget."""
-        renewed = replace(previous, expires_at=expires_at, ttl_hours=ttl_hours, release_failures=0)
+        renewed = replace(previous.job, expires_at=expires_at, ttl_hours=ttl_hours, release_failures=0)
         self._write_job_lease(renewed, renewal_of=previous)
 
     def put_job_lease(self, row: JobLeaseRow) -> None:
         """Store a newly claimed job with a full release-retry budget."""
         self._write_job_lease(row, renewal_of=None)
 
-    def _write_job_lease(self, row: JobLeaseRow, *, renewal_of: JobLeaseRow | None) -> None:
+    def _write_job_lease(self, row: JobLeaseRow, *, renewal_of: JobLeaseSnapshot | None) -> None:
         values = (
             *self._job_key(row.repo, row.issue),
             row.repo,

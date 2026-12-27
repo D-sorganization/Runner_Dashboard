@@ -609,9 +609,10 @@ def release_job(
 ) -> dict[str, Any]:
     """Release the current job. The sweeper also supplies the deadline it observed."""
     with claims_mod.hold_issue(repo, issue):
-        row, _ = job_board_lease.verified_job_lease(
+        snapshot, _ = job_board_lease.verified_job_lease(
             repo, issue, agent=agent, session=session, fence=fence, expected_expiry=expected_expiry
         )
+        row = snapshot.job
         released = claims_mod.release(
             repo,
             issue,

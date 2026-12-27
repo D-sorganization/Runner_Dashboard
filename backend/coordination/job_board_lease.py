@@ -9,7 +9,7 @@ from typing import Any
 from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
 from coordination.board import RMScriptError
-from coordination.job_board_rows import JobLeaseRow
+from coordination.job_board_rows import JobLeaseRow, JobLeaseSnapshot
 from coordination.lease_expiry import is_expired
 
 log = logging.getLogger("dashboard.coordination.job_board_lease")
@@ -57,7 +57,7 @@ def validate_ttl(ttl_hours: float) -> None:
 
 def _require_job_lease(
     repo: str, issue: int, *, agent: str, session: str, fence: int, heartbeat: bool = False
-) -> JobLeaseRow:
+) -> JobLeaseSnapshot:
     """Check both epochs. Only release may settle an expired job."""
     from coordination import jobs as jobs_mod
 
@@ -75,7 +75,7 @@ def _require_job_lease(
         now = datetime.now(UTC).timestamp()
         if is_expired(row.expires_at, now=now) or (claim is not None and is_expired(claim.expires_at, now=now)):
             raise jobs_mod.StaleFenceError(f"lease for {repo}#{issue} expired; acquire a new fence before heartbeating")
-    return row
+    return JobLeaseSnapshot(row, claim.expires_at if claim is not None else None)
 
 
 def verified_job_lease(
@@ -87,23 +87,26 @@ def verified_job_lease(
     fence: int,
     heartbeat: bool = False,
     expected_expiry: float | None = None,
-) -> tuple[JobLeaseRow, dict[str, Any]]:
+) -> tuple[JobLeaseSnapshot, dict[str, Any]]:
     """Under the issue lock, check durable ownership on both sides of the remote lookup."""
     from coordination.jobs import StaleFenceError
 
-    def current() -> JobLeaseRow:
-        row = _require_job_lease(repo, issue, agent=agent, session=session, fence=fence, heartbeat=heartbeat)
-        if expected_expiry is not None and row.expires_at != expected_expiry:
+    def current() -> JobLeaseSnapshot:
+        snapshot = _require_job_lease(repo, issue, agent=agent, session=session, fence=fence, heartbeat=heartbeat)
+        if expected_expiry is not None and snapshot.job.expires_at != expected_expiry:
             raise StaleFenceError(f"lease renewed since the expiry scan for {repo}#{issue}")
-        return row
+        return snapshot
 
-    current()
+    before = current()
     status = claims_mod.check(repo, issue)
     if not status["available"]:
         raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
     if not status.get("held") or (status.get("agent"), status.get("session")) != (agent, session):
         raise StaleFenceError(f"session {session!r} does not hold {repo}#{issue}")
-    return current(), status
+    after = current()
+    if heartbeat and after != before:
+        raise StaleFenceError(f"lease changed during heartbeat lookup for {repo}#{issue}")
+    return after, status
 
 
 def heartbeat_job(
@@ -119,12 +122,12 @@ def heartbeat_job(
     """Renew a live job-board lease TTL; delayed heartbeats cannot revive an expired epoch (#4598)."""
     validate_ttl(ttl_hours)
     with claims_mod.hold_issue(repo, issue):
-        row, status = verified_job_lease(repo, issue, agent=agent, session=session, fence=fence, heartbeat=True)
+        snapshot, status = verified_job_lease(repo, issue, agent=agent, session=session, fence=fence, heartbeat=True)
         posted = claims_mod.post_lease(repo, issue, agent, session, "heartbeat", ttl_hours=ttl_hours)
         lease = posted["result"]
         expires_at = str(lease.get("expires_at") or status.get("expires_at") or "")
         expires = parse_expires(expires_at or None, ttl_hours=ttl_hours)
-        claim_state_mod.get_store().renew_job_lease(row, expires_at=expires.timestamp(), ttl_hours=ttl_hours)
+        claim_state_mod.get_store().renew_job_lease(snapshot, expires_at=expires.timestamp(), ttl_hours=ttl_hours)
         # fmt: off
         return {
             "heartbeated": True, "repo": repo, "issue": issue, "session": session, "fence": fence,

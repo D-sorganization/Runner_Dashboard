@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Self
 from unittest.mock import Mock
 
 import pytest
@@ -22,8 +23,8 @@ class Clock(datetime):
     current = NOW
 
     @classmethod
-    def now(cls, tz: tzinfo | None = None) -> datetime:
-        return cls.current
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        return cls.fromtimestamp(cls.current.timestamp(), tz)
 
 
 @pytest.fixture
@@ -121,12 +122,14 @@ def test_fence_is_checked_after_entering_issue_lock(
     assert store.get_job_lease(REPO, ISSUE) == row
 
 
-@pytest.mark.parametrize("changed", [{"agent": "claude"}, {"session": "epoch-two"}, {"fence": 99}])
+@pytest.mark.parametrize(
+    ("agent", "session", "fence"), [("claude", SESSION, 1), (AGENT, "epoch-two", 1), (AGENT, SESSION, 99)]
+)
 def test_durable_owner_must_match_even_when_remote_claim_is_stale(
-    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, changed: dict[str, object]
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, agent: str, session: str, fence: int
 ) -> None:
     row = seed(store, 60)
-    replacement = replace(row, **changed)
+    replacement = replace(row, agent=agent, session=session, fence=fence)
     store.put_job_lease(replacement)
     check, post = remote_claim(monkeypatch)
 
@@ -279,7 +282,7 @@ def test_expired_issue_stops_remote_heartbeat_but_allows_settlement(
 
     # Release uses the same verification path without permission to renew.
     verified, _ = job_board_lease.verified_job_lease(REPO, ISSUE, agent=AGENT, session=SESSION, fence=row.fence)
-    assert verified == row
+    assert verified.job == row
 
 
 @pytest.mark.parametrize("during_lookup", [True, False], ids=["lookup", "post"])
