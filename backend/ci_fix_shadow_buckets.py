@@ -27,6 +27,7 @@ log = logging.getLogger("dashboard.ci_fix_shadow_buckets")
 
 UNCLASSIFIED = "unclassified"
 _FORMAT_PREFIX = r"^(?:Would reformat:|would reformat )"
+_BUILDKIT_PREFIX = re.compile(r"^#\d+\s+\d+(?:\.\d+)?\s+")
 _SOURCE_LOCATION = re.compile(r"^([^:]+?)(?=:\d+:|\(\d+,\d+\):)")
 # First match wins. Infra precedes tests, as in the live classifier: a runner fault also fails tests.
 _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -80,6 +81,8 @@ def _normalized_evidence(bucket: str, line: str) -> str:
     """Keep relative source paths intact while masking coordinates and run-specific noise."""
     line = line.strip()
     if bucket in {"lint_format", "type_check"}:
+        # tsc matches anywhere in a log line. A BuildKit step and elapsed time precede the path.
+        line = _BUILDKIT_PREFIX.sub("", line)
         formatter = re.match(_FORMAT_PREFIX, line)
         if formatter:
             path = line[formatter.end() :].lstrip()

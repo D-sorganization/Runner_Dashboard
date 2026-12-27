@@ -74,7 +74,6 @@ def test_buildkit_step_and_elapsed_time_are_not_part_of_the_typescript_path(loca
     assert first != shadow.bucket_ci_failure("CI", "#14 12.31 " + diagnostic.replace("v1", "v2"))
 
 
-
 @pytest.mark.parametrize("root", ["/tmp", "C:/temp"])
 def test_absolute_build_directories_still_ignore_run_ids(root: str) -> None:
     first = shadow.bucket_ci_failure("CI", f"Would reformat: {root}/run-123/models.py")
