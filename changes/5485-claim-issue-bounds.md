@@ -1,0 +1,8 @@
+---
+issue: 5485
+summary: "Reject issue and PR numbers outside the SQLite integer range before operator claims, job-board operations or claim lookups."
+branch: "codex/5485-claim-issue-bounds"
+paths: "backend/coordination/claim_keys.py,backend/coordination/claim_state.py,backend/coordination/job_board_rows.py,backend/coordination/models.py,backend/routers/coordination.py,backend/routers/claims_mirror.py"
+---
+
+Invalid requests return 422 before calling Repository Management. The job fence store also rejects non-integer keys. No migration or policy change.

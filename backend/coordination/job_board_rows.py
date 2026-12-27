@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from coordination.claim_keys import require_issue_number
+
 _T = TypeVar("_T")
 
 _SCHEMA = (
@@ -111,7 +113,7 @@ class JobBoardRows:
 
     @staticmethod
     def _job_key(repo: str, issue: int) -> tuple[str, int]:
-        return repo.casefold(), int(issue)
+        return repo.casefold(), require_issue_number(issue)
 
     def _same_lease(self, row: JobLeaseRow) -> tuple[Any, ...]:
         return (*self._job_key(row.repo, row.issue), row.session, row.fence, row.expires_at)

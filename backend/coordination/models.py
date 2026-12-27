@@ -14,8 +14,10 @@ Agent roster membership is checked in ``service`` (it may need an RM read).
 from __future__ import annotations
 
 import re
+from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from coordination.claim_keys import MAX_ISSUE_NUMBER, require_issue_number
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 IDENTIFIER = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"  # RM agent_messages._IDENTIFIER
 SESSION_PATTERN = rf"^{IDENTIFIER}$"
@@ -137,10 +139,18 @@ class AckBody(_SessionRepo):
     message_id: str = Field(pattern=MESSAGE_ID_PATTERN)
 
 
+# FastAPI serializes body schema maxima as floats, rounding the SQLite limit up.
+ClaimIssueNumber = Annotated[
+    int,
+    Field(gt=0, strict=True, description=f"Issue or PR number, at most {MAX_ISSUE_NUMBER}."),
+    AfterValidator(require_issue_number),
+]
+
+
 class ClaimBody(_SessionRepo):
     """Lease ``repo#kind#issue`` for ``agent``; 409 when another agent holds it."""
 
-    issue: int = Field(gt=0, strict=True)
+    issue: ClaimIssueNumber
     # Lease key space (#5301): an issue claim and a PR claim on one number are independent.
     kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
@@ -164,7 +174,7 @@ class ClaimBody(_SessionRepo):
 class ClaimReleaseBody(_SessionRepo):
     """Release this agent's lease on ``repo#kind#issue``."""
 
-    issue: int = Field(gt=0, strict=True)
+    issue: ClaimIssueNumber
     kind: str = Field(default="issue", pattern="^(issue|pr)$")
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     # From the claim response; when sent, a stale token is a 409 (#5301).
@@ -180,7 +190,7 @@ class ClaimReleaseBody(_SessionRepo):
 class JobClaimBody(_SessionRepo):
     """Take a listed job atomically (Fleet Job Board S3, #2784)."""
 
-    issue: int = Field(gt=0, strict=True)
+    issue: ClaimIssueNumber
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     intent: str = Field(default="implement", min_length=1, max_length=200)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=8.0)
@@ -196,7 +206,7 @@ class JobClaimBody(_SessionRepo):
 class JobReleaseBody(_SessionRepo):
     """Release a job-board claim; requires the fence returned by claim (#2784)."""
 
-    issue: int = Field(gt=0, strict=True)
+    issue: ClaimIssueNumber
     agent: str | None = Field(default=None, pattern=AGENT_PATTERN)
     fence: int = Field(gt=0, strict=True)
     reason: str = Field(default="work completed", min_length=1, max_length=300)
@@ -210,7 +220,7 @@ class JobReleaseBody(_SessionRepo):
 class JobHeartbeatBody(_SessionRepo):
     """Renew a job-board claim TTL (#2785)."""
 
-    issue: int = Field(gt=0, strict=True)
+    issue: ClaimIssueNumber
     fence: int = Field(gt=0, strict=True)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=8.0)
 

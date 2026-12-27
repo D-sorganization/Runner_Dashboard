@@ -57,6 +57,7 @@ from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
+from coordination.claim_keys import MAX_ISSUE_NUMBER
 from coordination.claims import (
     AgingPrBlockedError,
     ClaimHeldError,
@@ -196,7 +197,7 @@ async def post_message_ack(body: AckBody, caller: Caller = WRITER) -> dict[str, 
 @router.get("/claims")
 async def get_claim(
     repo: str = Query(pattern=REPO_PATTERN),
-    issue: int = Query(gt=0),
+    issue: int = Query(gt=0, le=MAX_ISSUE_NUMBER),
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     bare = _repo(repo) or ""

@@ -91,7 +91,7 @@ def test_oversized_issue_rejected_before_remote_write(
     body = {"repo": "Tools", "session": "codex-12", "issue": 2**63, **extra}
     response = client.post(f"/api/coordination/{path}", json=body, headers=_HEADERS)
     assert response.status_code == 422, response.text
-    assert response.json()["detail"][0]["loc"] == ["body", "issue"]
+    assert response.json()["detail"].startswith("body.issue:")
     assert not rm.calls()
 
 
@@ -99,7 +99,7 @@ def test_oversized_issue_rejected_before_remote_write(
 def test_oversized_issue_rejected_before_claim_lookup(client: TestClient, rm: FakeRM, path: str) -> None:
     response = client.get(f"/api/coordination/{path}", params={"repo": "Tools", "issue": 2**63})
     assert response.status_code == 422, response.text
-    assert response.json()["detail"][0]["loc"] == ["query", "issue"]
+    assert response.json()["detail"].startswith("query.issue:")
     assert not rm.calls()
 
 

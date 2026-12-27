@@ -10923,7 +10923,10 @@ export interface components {
              * @default implement
              */
             intent: string;
-            /** Issue */
+            /**
+             * Issue
+             * @description Issue or PR number, at most 9223372036854775807.
+             */
             issue: number;
             /**
              * Kind
@@ -10995,7 +10998,10 @@ export interface components {
         ClaimReleaseBody: {
             /** Agent */
             agent?: string | null;
-            /** Issue */
+            /**
+             * Issue
+             * @description Issue or PR number, at most 9223372036854775807.
+             */
             issue: number;
             /**
              * Kind
@@ -11887,7 +11893,10 @@ export interface components {
              * @default implement
              */
             intent: string;
-            /** Issue */
+            /**
+             * Issue
+             * @description Issue or PR number, at most 9223372036854775807.
+             */
             issue: number;
             /** Repo */
             repo: string;
@@ -11906,7 +11915,10 @@ export interface components {
         JobHeartbeatBody: {
             /** Fence */
             fence: number;
-            /** Issue */
+            /**
+             * Issue
+             * @description Issue or PR number, at most 9223372036854775807.
+             */
             issue: number;
             /** Repo */
             repo: string;
@@ -11927,7 +11939,10 @@ export interface components {
             agent?: string | null;
             /** Fence */
             fence: number;
-            /** Issue */
+            /**
+             * Issue
+             * @description Issue or PR number, at most 9223372036854775807.
+             */
             issue: number;
             /**
              * Reason

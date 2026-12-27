@@ -1628,6 +1628,7 @@
             "type": "string"
           },
           "issue": {
+            "description": "Issue or PR number, at most 9223372036854775807.",
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
@@ -1867,6 +1868,7 @@
             "title": "Agent"
           },
           "issue": {
+            "description": "Issue or PR number, at most 9223372036854775807.",
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
@@ -3877,6 +3879,7 @@
             "type": "string"
           },
           "issue": {
+            "description": "Issue or PR number, at most 9223372036854775807.",
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
@@ -3913,6 +3916,7 @@
             "type": "integer"
           },
           "issue": {
+            "description": "Issue or PR number, at most 9223372036854775807.",
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
@@ -3961,6 +3965,7 @@
             "type": "integer"
           },
           "issue": {
+            "description": "Issue or PR number, at most 9223372036854775807.",
             "exclusiveMinimum": 0.0,
             "title": "Issue",
             "type": "integer"
@@ -14965,6 +14970,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }
@@ -15071,6 +15077,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }
@@ -15133,6 +15140,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }
