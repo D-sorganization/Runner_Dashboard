@@ -62,20 +62,21 @@ def _require_job_lease(
     from coordination import jobs as jobs_mod
 
     jobs_mod._require_fence(repo, issue, fence)
-    row = claim_state_mod.get_store().get_job_lease(repo, issue)
+    store = claim_state_mod.get_store()
+    row = store.get_job_lease(repo, issue)
     if row is None or (row.agent, row.session, row.fence) != (agent, session, fence):
         raise jobs_mod.StaleFenceError(f"session {session!r} has no matching durable lease for {repo}#{issue}")
     claim = None
+    closed_token = None
     if row.lease_token is not None:
         claim = claims_mod.require_lease_token(repo, issue, agent=agent, session=session, token=row.lease_token)
-    elif claim_state_mod.get_store().read(repo, issue) is not None:
-        # Pre-migration rows cannot prove ownership of an existing issue epoch.
-        raise jobs_mod.StaleFenceError(f"unbound job lease for {repo}#{issue}")
+    else:
+        closed_token = store.unheld_issue_token(repo, issue)
     if heartbeat:
         now = datetime.now(UTC).timestamp()
         if is_expired(row.expires_at, now=now) or (claim is not None and is_expired(claim.expires_at, now=now)):
             raise jobs_mod.StaleFenceError(f"lease for {repo}#{issue} expired; acquire a new fence before heartbeating")
-    return JobLeaseSnapshot(row, claim.expires_at if claim is not None else None)
+    return JobLeaseSnapshot(row, claim.expires_at if claim is not None else None, closed_token)
 
 
 def verified_job_lease(
