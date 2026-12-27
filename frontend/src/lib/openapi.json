@@ -1629,6 +1629,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -1868,6 +1869,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -3878,6 +3880,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -3914,6 +3917,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -3962,6 +3966,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -5432,6 +5437,7 @@
           },
           "issue": {
             "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e18,
             "title": "Issue",
             "type": "integer"
           },
@@ -14965,6 +14971,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }
@@ -15071,6 +15078,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }
@@ -15133,6 +15141,7 @@
             "required": true,
             "schema": {
               "exclusiveMinimum": 0,
+              "maximum": 9223372036854775807,
               "title": "Issue",
               "type": "integer"
             }

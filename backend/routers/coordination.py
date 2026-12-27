@@ -65,6 +65,7 @@ from coordination.claims import (
     read_local,
 )
 from coordination.fleet_efficiency import BriefValidationError, fleet_efficiency_metadata
+from coordination.issue_bounds import MAX_SQLITE_INTEGER
 from coordination.jobs import JobIneligibleError, StaleFenceError
 from coordination.lease_expiry import LeaseExpiredError
 from coordination.models import (
@@ -196,7 +197,7 @@ async def post_message_ack(body: AckBody, caller: Caller = WRITER) -> dict[str, 
 @router.get("/claims")
 async def get_claim(
     repo: str = Query(pattern=REPO_PATTERN),
-    issue: int = Query(gt=0),
+    issue: int = Query(gt=0, le=MAX_SQLITE_INTEGER),
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     bare = _repo(repo) or ""

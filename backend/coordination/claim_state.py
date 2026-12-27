@@ -30,6 +30,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from coordination.issue_bounds import require_sqlite_int
 from coordination.job_board_rows import JobBoardRows
 from coordination.lease_expiry import is_expired
 
@@ -126,14 +127,14 @@ def normalize_kind(kind: object) -> str:
 
 
 def _require_positive_int(value: object, name: str) -> int:
-    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
+    """Contract: a real ``int`` in ``1..MAX_SQLITE_INTEGER``; bool/float/str/NaN/inf are refused, never coerced.
 
     ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
-    forged token or issue number match epoch 1 by accident (#5301).
+    forged token or issue number match epoch 1 by accident (#5301), and a value
+    above the SQLite signed 64-bit range would raise ``OverflowError`` at bind
+    time instead of a clean ``ValueError`` (#5485).
     """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
-    return value
+    return require_sqlite_int(value, name)
 
 
 def validate_lease_token(token: object) -> int:
