@@ -220,3 +220,31 @@ def test_issue_ownership_can_change_while_heartbeat_is_in_flight(
     assert store.get_job_lease(REPO, ISSUE) == row
     current = store.read(REPO, ISSUE)
     assert current is not None and current.expires_at == NOW.timestamp() + 1
+
+
+@pytest.mark.parametrize("elapsed", [0, 1], ids=["live", "expired"])
+def test_heartbeat_respects_derived_issue_deadline(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, elapsed: int
+) -> None:
+    row = seed(store, 60, tokened=True)
+    # Migrated claims with no explicit deadline expire at updated_at + reservation TTL.
+    monkeypatch.setattr(claim_state, "cas_reserve_ttl_seconds", lambda: 1.0)
+    store._db.execute("UPDATE issue_claims SET expires_at = NULL")
+    before = store.read(REPO, ISSUE)
+    assert before is not None and before.expires_at == NOW.timestamp() + 1
+    _, post = remote_claim(monkeypatch)
+
+    def reply(*args: object, **kwargs: object) -> dict[str, object]:
+        Clock.current = NOW + timedelta(seconds=elapsed)
+        return {"result": {"expires_at": (NOW + timedelta(hours=2)).isoformat()}}
+
+    post.side_effect = reply
+    if elapsed:
+        with pytest.raises(jobs.StaleFenceError):
+            beat(row.fence)
+        assert store.get_job_lease(REPO, ISSUE) == row
+        assert store.read(REPO, ISSUE) == before
+    else:
+        assert beat(row.fence)["heartbeated"] is True
+        assert store.read(REPO, ISSUE) == replace(before, expires_at=(NOW + timedelta(hours=2)).timestamp())
+    post.assert_called_once()
