@@ -325,6 +325,10 @@ def _check_launch_mirror(lease: PathLeaseRecord) -> tuple[bool, float | None]:
     try:
         with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
             live = mirror.check(lease.repo, lease.scope)
+            # check() can expire a fetched row after another connection renewed it.
+            # Confirm absence once. A different lease ID still proves replacement.
+            if live is None:
+                live = mirror.check(lease.repo, lease.scope)
             if live is None or live.lease_id != lease.lease_id:
                 return True, None
             return False, live.expires_at
