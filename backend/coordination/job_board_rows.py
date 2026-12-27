@@ -17,6 +17,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
+from coordination.lease_expiry import is_expired
+
 _T = TypeVar("_T")
 
 _SCHEMA = (
@@ -68,6 +70,13 @@ class JobLeaseSnapshot:
     job: JobLeaseRow
     issue_deadline: float | None
     closed_issue_token: int | None
+
+    def require_live_heartbeat(self, proposed_expiry: float) -> None:
+        """Both the original reservation and the proposed deadline must still be live."""
+        now = time.time()
+        deadlines = (self.job.expires_at, self.issue_deadline, proposed_expiry)
+        if any(is_expired(deadline, now=now) for deadline in deadlines):
+            raise StaleFenceError(f"expired heartbeat for {self.job.repo}#{self.job.issue}")
 
 
 class StaleFenceError(RuntimeError):
@@ -175,11 +184,8 @@ class JobBoardRows:
     def _require_live_renewal(self, previous: JobLeaseSnapshot, row: JobLeaseRow) -> None:
         """Recheck the snapshot taken before the remote call after BEGIN IMMEDIATE, including on busy retries."""
         from coordination.claim_state import claim_deadline
-        from coordination.lease_expiry import is_expired
 
-        now = time.time()
-        if is_expired(previous.job.expires_at, now=now) or is_expired(row.expires_at, now=now):
-            raise StaleFenceError(f"expired heartbeat for {row.repo}#{row.issue}")
+        previous.require_live_heartbeat(row.expires_at)
         if self.get_job_lease(row.repo, row.issue) != previous.job:
             raise StaleFenceError(f"job lease changed during heartbeat for {row.repo}#{row.issue}")
         if row.lease_token is None:
@@ -193,8 +199,8 @@ class JobBoardRows:
         ).fetchone()
         # Same-holder renewals keep their token. The UPDATE also checks the holder and token.
         deadline = claim_deadline(claim) if claim is not None else None
-        if deadline != previous.issue_deadline or is_expired(deadline, now=now):
-            raise StaleFenceError(f"issue lease changed or expired for {row.repo}#{row.issue}")
+        if deadline != previous.issue_deadline:
+            raise StaleFenceError(f"issue lease changed for {row.repo}#{row.issue}")
 
     def renew_job_lease(self, previous: JobLeaseSnapshot, *, expires_at: float, ttl_hours: float) -> None:
         """Only the verified epoch may receive a new deadline and a fresh retry budget."""
@@ -247,6 +253,9 @@ class JobBoardRows:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 values,
             )
+            if renewal_of is not None:
+                # The writes themselves can outlast a deadline. Roll back both rows together.
+                renewal_of.require_live_heartbeat(row.expires_at)
 
         self._in_transaction(persist)
 
