@@ -134,6 +134,32 @@ def test_pull_request_events_target_closed_issues_by_author() -> None:
 # ── store semantics: idempotent, replay-safe, reorder-tolerant ───────────────
 
 
+@pytest.mark.parametrize("invalid", [True, 12.5, "12", 2**63])
+def test_mirror_rejects_invalid_keys_before_coercion(store: ClaimsMirrorStore, invalid: Any) -> None:
+    store.apply(_event(), SOURCE_WEBHOOK)
+    with pytest.raises(ValueError, match="issue"):
+        store.get("Tools", invalid)
+    with pytest.raises(ValueError, match="issue"):
+        _event(issue=invalid)
+    for name, payload in [
+        ("issues", _issues_payload("labeled", "claim:codex")),
+        ("issue_comment", _comment_body(_LEASE_BODY)),
+    ]:
+        payload["issue"]["number"] = invalid
+        assert parse_claim_event(name, payload, org="D-sorganization") == []
+
+
+def test_reconcile_invalid_key_does_not_overwrite_another_issue_or_advance_cursor(store: ClaimsMirrorStore) -> None:
+    store.apply(_event(), SOURCE_WEBHOOK)
+    item = _issue(12, "2026-11-29T10:00:00Z", [])
+    item["number"] = 12.5
+    with pytest.raises(ValueError, match="issue"):
+        reconcile_once(store, FakeFetch([[item]]), repos=["Tools"])
+    assert store.cursor() is None
+    row = store.get("Tools", 12)
+    assert row is not None and row["held"] and row["version"] == 1
+
+
 def test_apply_is_idempotent_and_exposes_source_version_as_of(store: ClaimsMirrorStore) -> None:
     assert store.apply(_event(), SOURCE_WEBHOOK, now=1500.0) == "applied"
     assert store.apply(_event(), SOURCE_WEBHOOK, now=1600.0) == "unchanged"

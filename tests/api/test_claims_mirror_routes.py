@@ -115,3 +115,26 @@ def test_health_reports_freshness(client: TestClient) -> None:
     assert health["ok"] is True
     assert health["consecutive_failures"] == 0
     assert set(health["alerts"]) == set()
+
+
+@pytest.mark.parametrize("bad", ["0", str(2**63), "9" * 5000], ids=["zero", "overflow", "long"])
+def test_pr_delivery_preserves_valid_references_around_bad_issue_numbers(client: TestClient, bad: str) -> None:
+    body, headers = _labeled()
+    payload = json.loads(body)
+    payload["action"] = "opened"
+    payload["pull_request"] = {
+        "title": "Fixes #12",
+        "body": f"Closes #{bad}\nResolves #{2**63 - 1}",
+        "updated_at": "2026-11-29T10:00:00Z",
+        "user": {"login": "codex-bot"},
+    }
+    raw = json.dumps(payload).encode()
+    headers["X-GitHub-Event"] = "pull_request"
+    headers["X-Hub-Signature-256"] = "sha256=" + hmac.new(SECRET.encode(), raw, hashlib.sha256).hexdigest()
+
+    response = _post(client, raw, headers)
+    assert response.status_code == 202, response.text
+    assert response.json() == {"accepted": True, "events": 2, "applied": 2}
+    for issue in (12, 2**63 - 1):
+        assert client.get(f"{MIRROR_PATH}?repo=Tools&issue={issue}").json()["held"] is True
+    assert _post(client, raw, headers).json()["accepted"] is False
