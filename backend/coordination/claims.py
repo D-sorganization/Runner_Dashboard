@@ -84,6 +84,7 @@ def classify_release_reason(repo: str, issue: int, *, agent_reason: str) -> str:
     PR/branch lookups (the same evidence #3035's release-outcome work relies on) rather than
     adding a second classifier.
     """
+    require_issue_number(issue)
     repo_full = full_repo(repo)
     try:
         pr = _landed_pr(repo_full, issue)
@@ -257,6 +258,7 @@ def _comment_limit_fallback(issue: int | None) -> str:
 
 def cached_board_claim(repo: str, issue: int) -> dict[str, Any] | None:
     """Board hold from the cached board read only; never fetches (read-model path, #4597)."""
+    require_issue_number(issue)
     return _board_claim_override(repo, issue, allow_fetch=False)
 
 
@@ -282,7 +284,11 @@ def _board_claim_override(repo: str, issue: int, *, allow_fetch: bool = True) ->
     board_issue = _configured_board_issue()
     presence = _presence_reason(board_issue)
     for sess in state.get("sessions") or []:
-        if str(sess.get("repo") or "").casefold() == repo.casefold() and sess.get("issue") == issue:
+        try:
+            session_issue = require_issue_number(sess.get("issue"))
+        except ValueError:
+            continue
+        if str(sess.get("repo") or "").casefold() == repo.casefold() and session_issue == issue:
             if _is_non_reserving_session(sess):
                 continue
             return {
