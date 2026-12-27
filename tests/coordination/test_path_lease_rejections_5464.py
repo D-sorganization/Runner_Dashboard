@@ -81,3 +81,28 @@ def test_unknown_id_and_invalid_input_cannot_create_lease_history(tmp_path: Path
             store.renew(lease.lease_id, "other", 0)
         assert store.claim_log(*KEY) == history
         assert store.check(*KEY) == lease
+
+
+def test_expired_predecessor_is_logged_only_against_its_own_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(path_lease_store, "time", SimpleNamespace(time=lambda: now))
+    other_key = (KEY[0], "issue:5464")
+    with closing(PathLeaseStore(tmp_path / "leases.db")) as store:
+        first = store.acquire(*KEY, "lane-a", 60)
+        store.release(first.lease_id, first.owner)
+        prior = store.acquire(*KEY, "lane-b", 60)
+        now = prior.expires_at
+        live = store.acquire(*KEY, "lane-c", 60)
+        store.acquire(*other_key, prior.owner, 60)
+        other_history = store.claim_log(*other_key)
+
+        with pytest.raises(LeaseConflictError, match="no lease"):
+            store.release(prior.lease_id, prior.owner)
+
+        assert store.check(*KEY) == live
+        assert store.claim_log(*other_key) == other_history
+        rejection = store.claim_log(*KEY, limit=1)[0]
+        assert (rejection["outcome"], rejection["reason"]) == ("rejected", "stale_token")
+        assert (rejection["lease_id"], rejection["epoch"]) == (prior.lease_id, 2)
