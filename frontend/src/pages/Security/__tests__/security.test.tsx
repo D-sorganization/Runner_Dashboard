@@ -348,7 +348,7 @@ describe("security panel", () => {
     const drawer = await screen.findByTestId("security-finding-detail");
     expect(within(drawer).getByRole("status")).toHaveTextContent("Loading finding");
     finishLoading();
-    fireEvent.change(within(drawer).getByLabelText("Triage state"), { target: { value: "confirmed" } });
+    fireEvent.change(await within(drawer).findByLabelText("Triage state"), { target: { value: "confirmed" } });
     fireEvent.click(within(drawer).getByRole("button", { name: /apply triage/i }));
     expect(await screen.findByTestId("security-triage-error")).toHaveTextContent(/security\.triage/);
   });
