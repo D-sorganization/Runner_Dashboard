@@ -64,11 +64,20 @@ def test_numbered_sources_are_distinct_despite_location_noise(template: str) -> 
     assert first != shadow.bucket_ci_failure("CI", template.format(version="01", line=18, column=2))
 
 
-@pytest.mark.parametrize("location", ["(18,2)", ":18:2"])
-def test_buildkit_step_and_elapsed_time_are_not_part_of_the_typescript_path(location: str) -> None:
-    diagnostic = f"src/v1/model.ts{location}: error TS2322: Type mismatch"
-    first = shadow.bucket_ci_failure("CI", f"#14 12.31 {diagnostic}")
-    assert first.bucket == "type_check"
+@pytest.mark.parametrize(
+    ("diagnostic", "bucket"),
+    [
+        ("Would reformat: backend/v1/models.py", "lint_format"),
+        ("would reformat backend/v1/models.py", "lint_format"),
+        ("backend/v1/models.py:18:2: F401 unused import", "lint_format"),
+        ("backend/v1/models.py:18: error: Missing return  [return]", "type_check"),
+        ("src/v1/model.ts(18,2): error TS2322: Type mismatch", "type_check"),
+        ("src/v1/model.ts:18:2: error TS2322: Type mismatch", "type_check"),
+    ],
+)
+def test_buildkit_progress_does_not_hide_or_change_source_paths(diagnostic: str, bucket: str) -> None:
+    first = shadow.bucket_ci_failure("CI", f"2026-12-26T12:34:56Z #14 12.31 {diagnostic}")
+    assert first.bucket == bucket
     assert first == shadow.bucket_ci_failure("CI", f"#8 0.502 {diagnostic}")
     assert first == shadow.bucket_ci_failure("CI", diagnostic)
     assert first != shadow.bucket_ci_failure("CI", "#14 12.31 " + diagnostic.replace("v1", "v2"))
