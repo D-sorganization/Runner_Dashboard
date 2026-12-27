@@ -558,3 +558,51 @@ def test_finalize_rechecks_elapsed_mirror_deadline_after_slow_claim_read(
     assert claims.read("Runner_Dashboard", 101) is None
     events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
     assert len(events) == (0 if renewed else 1)
+
+
+@pytest.mark.parametrize("change", ["renewed", "expired", "replaced"])
+def test_finalize_confirms_claim_deadline_crossed_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A reader can be descheduled after fetching the old deadline while another connection renews it."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo = "Runner_Dashboard"
+    with closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as writer:
+        original = writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id, reserve_ttl_s=1)
+        assert original.renewed
+        read = claims.read
+        deadline = now + 1
+        concurrent: list[claim_state_mod.AcquireResult] = []
+
+        def delayed_read(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            nonlocal now
+            row = read(*args, **kwargs)
+            if now < deadline:
+                if change == "renewed":
+                    concurrent.append(
+                        writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id, reserve_ttl_s=60)
+                    )
+                now = deadline
+                if change == "replaced":
+                    concurrent.append(writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id))
+            return row
+
+        with patch.object(claims, "read", side_effect=delayed_read):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+
+    assert now == deadline
+    if change != "expired":
+        assert concurrent[0].acquired and concurrent[0].renewed == (change == "renewed")
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if change == "renewed" else 1)
+    live = claims.read(repo, 101)
+    assert (live.token if live else None) == (original.token + 1 if change == "replaced" else None)
