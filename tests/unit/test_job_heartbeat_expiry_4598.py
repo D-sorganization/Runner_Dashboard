@@ -248,3 +248,35 @@ def test_heartbeat_respects_derived_issue_deadline(
         assert beat(row.fence)["heartbeated"] is True
         assert store.read(REPO, ISSUE) == replace(before, expires_at=(NOW + timedelta(hours=2)).timestamp())
     post.assert_called_once()
+
+
+@pytest.mark.parametrize("during_lookup", [False, True], ids=["before-lookup", "during-lookup"])
+def test_expired_issue_stops_remote_heartbeat_but_allows_settlement(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, during_lookup: bool
+) -> None:
+    row = seed(store, 60, tokened=True)
+    # The same holder can shorten the issue reservation without changing the job deadline.
+    renewed = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=1)
+    assert renewed.renewed and renewed.token == row.lease_token
+    before = store.read(REPO, ISSUE)
+    check, post = remote_claim(monkeypatch)
+
+    def expire_issue(*args: object) -> dict[str, object]:
+        Clock.current = NOW + timedelta(seconds=1)
+        return dict(check.return_value)
+
+    if during_lookup:
+        check.side_effect = expire_issue
+    else:
+        expire_issue()
+
+    with pytest.raises(jobs.StaleFenceError, match="expired"):
+        beat(row.fence)
+    post.assert_not_called()
+    assert check.call_count == int(during_lookup)
+    assert store.get_job_lease(REPO, ISSUE) == row
+    assert store.read(REPO, ISSUE) == before
+
+    # Release uses the same verification path without permission to renew.
+    verified, _ = job_board_lease.verified_job_lease(REPO, ISSUE, agent=AGENT, session=SESSION, fence=row.fence)
+    assert verified == row
