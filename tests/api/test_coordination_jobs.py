@@ -221,9 +221,7 @@ def test_jobs_skip_invalid_issue_numbers_before_claim_checks(rm: FakeRM, monkeyp
 
 @pytest.mark.unit
 @pytest.mark.parametrize("received", [True, 1.0, "1", 2, 2**63])
-def test_jobs_claim_rejects_wrong_issue_evidence(
-    rm: FakeRM, monkeypatch: pytest.MonkeyPatch, received: object
-) -> None:
+def test_jobs_claim_rejects_wrong_issue_evidence(rm: FakeRM, monkeypatch: pytest.MonkeyPatch, received: object) -> None:
     payload = {**_claim_issue(1), "number": received}
     patch_gh_list_fetch(monkeypatch, lambda path: payload if path.endswith("/issues/1") else [])
     rm.respond("check_agent_claim", claim_status(True, "other"))

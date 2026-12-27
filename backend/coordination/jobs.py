@@ -20,6 +20,7 @@ from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
 from coordination import claims_check_cache, gh_cli, issue_list_cache, job_board_lease
 from coordination.board import RMScriptError
+from coordination.claim_keys import require_issue_number
 from coordination.claims_check_cache import ClaimCheckUnavailable
 from coordination.job_board_rows import StaleFenceError as StaleFenceError
 from coordination.job_filters import gate_reason, repo_schedule_holds
@@ -260,8 +261,13 @@ def list_jobs(
                 complete = False
                 budget_stop = f"{one_repo}: stopped at job-board response budget before claim checks finished"
                 break
-            number = issue.get("number")
-            if not isinstance(number, int):
+            try:
+                number = require_issue_number(issue.get("number"))
+            except ValueError:
+                warning = f"{one_repo}: invalid issue number in job listing"
+                if warning not in warnings:
+                    warnings.append(warning)
+                complete = False
                 continue
             labels = _label_names(issue)
             lowered = {name.strip().lower() for name in labels}
@@ -401,10 +407,13 @@ def _fetch_open_issue(repo: str, issue: int) -> dict[str, Any]:
     return raw
 
 
-def _ineligible_reason(repo: str, issue: dict[str, Any], pulls_by_repo: dict[str, list[Any]]) -> str | None:
-    number = issue.get("number")
-    if not isinstance(number, int):
-        return "invalid issue payload"
+def _ineligible_reason(repo: str, issue: dict[str, Any], expected_number: int) -> str | None:
+    try:
+        number = require_issue_number(issue.get("number"))
+    except ValueError:
+        return "invalid issue number in claim evidence"
+    if number != expected_number:
+        return "issue number in claim evidence does not match the request"
     labels = _label_names(issue)
     lowered = {name.strip().lower() for name in labels}
     scoped_holds, holds_readable = repo_schedule_holds(repo)
@@ -421,7 +430,7 @@ def _ineligible_reason(repo: str, issue: dict[str, Any], pulls_by_repo: dict[str
         return gate_or_hold
     repo_full = full_repo(repo)
     try:
-        hit = _closing_pr(repo_full, number, pulls_by_repo)
+        hit = _closing_pr(repo_full, number, {})
     except Exception as exc:  # noqa: BLE001
         return f"PR lookup unavailable: {exc}"
     if hit is not None:
@@ -439,7 +448,7 @@ def _ineligible_reason(repo: str, issue: dict[str, Any], pulls_by_repo: dict[str
 
 def _assert_claimable(repo: str, issue: int) -> None:
     issue_payload = _fetch_open_issue(repo, issue)
-    reason = _ineligible_reason(repo, issue_payload, {})
+    reason = _ineligible_reason(repo, issue_payload, issue)
     if reason:
         raise JobIneligibleError(reason)
 
@@ -492,6 +501,7 @@ def claim_job(
 ) -> dict[str, Any]:
     """Atomic job-board claim with monotonic fencing (#2784)."""
     assert agent and session and intent  # noqa: S101 — route validates
+    require_issue_number(issue)
     job_board_lease.validate_ttl(ttl_hours)
     with claims_mod.hold_issue(repo, issue):
         _assert_claimable(repo, issue)
