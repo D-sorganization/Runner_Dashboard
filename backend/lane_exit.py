@@ -715,8 +715,11 @@ class LaneExitService:
                     prevs.add(int(prev))
                 known.add(ep)
                 last_ep = ep
-            elif ev in {"renewed", "released", "abandoned"} and ep not in known:
-                bad.append(f"unminted {ev} epoch={ep}")
+            elif ev in {"renewed", "released", "abandoned"}:
+                if ep not in known:
+                    bad.append(f"unminted {ev} epoch={ep}")
+                elif ep != last_ep:
+                    bad.append(f"stale {ev} epoch={ep} current={last_ep}")
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and int(live[0]) != last_ep:

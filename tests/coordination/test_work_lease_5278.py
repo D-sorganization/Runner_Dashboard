@@ -187,6 +187,33 @@ def test_lineage_requires_a_durable_row_only_after_mint(tmp_path: Path) -> None:
     assert svc.verify_work_lease_lineage(*key) == ["missing work lease for logged epoch 1"]
 
 
+def test_lineage_rejects_stale_accepted_events_after_successor_minted(tmp_path: Path) -> None:
+    """Accepted renewed/released/abandoned must name the epoch current at that point in the log (#5459)."""
+    _, svc, t = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    assert first["epoch"] == 1
+    # Normal renewal names the current epoch and stays clean.
+    assert svc.claim(_b(lease_token=first["lease_token"]))["epoch"] == 1
+    # Normal expiry: abandoned(1) then minted(2), in decision order.
+    t[0] += 31
+    assert svc.claim(_b(holder="claude", lane_id="lane-b", run_id="run-2"))["epoch"] == 2
+    assert svc.verify_work_lease_lineage(*key) == []
+    # Rejected stale events are history, not violations.
+    svc._db.execute(
+        "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, at) "
+        "VALUES ('Runner_Dashboard', 'issue', 5278, 'renewed', 'rejected', 1, NULL, 1700000100.0)"
+    )
+    assert svc.verify_work_lease_lineage(*key) == []
+    for ev in ("renewed", "released", "abandoned"):
+        svc._db.execute(
+            "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, at) "
+            "VALUES ('Runner_Dashboard', 'issue', 5278, ?, 'accepted', 1, NULL, 1700000101.0)",
+            (ev,),
+        )
+        assert svc.verify_work_lease_lineage(*key)
+
+
 def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
     _, svc, _ = _world(tmp_path)
     svc._db.execute("DROP TABLE work_lease_log")
