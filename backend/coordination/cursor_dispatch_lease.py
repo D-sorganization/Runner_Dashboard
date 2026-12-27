@@ -214,28 +214,29 @@ def pre_publish_lease_recheck(
     return rec is None or rec.owner == clean_owner
 
 
-def _release_mirror_quietly(lease: PathLeaseRecord) -> None:
-    """Release only this mirror generation, including during pre-launch rollback."""
+def _release_mirror_quietly(lease: PathLeaseRecord) -> bool:
+    """Return whether the mirror explicitly refused this generation during cleanup."""
     try:
         with closing(PathLeaseStore(default_path_lease_db_path())) as store:
             store.release(lease.lease_id, lease.owner)
     except LeaseConflictError:
-        pass
+        return True
     except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
         log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
+    return False
 
 
-def release_lease_quietly(lease: PathLeaseRecord) -> None:
-    """Best-effort token-fenced release of both the mirror and owned ``claim_state`` epoch; never raises."""
+def release_lease_quietly(lease: PathLeaseRecord) -> bool:
+    """Release both owned generations, reporting a confirmed conflict even if the other store fails."""
     with _registry_lock:
         binding = _claim_bindings.pop(lease.lease_id, None)
 
     # Each store is freed on its own: a failure in one is logged and its row expires by TTL.
-    _release_mirror_quietly(lease)
+    conflict = _release_mirror_quietly(lease)
     if binding is None or not binding.owned_by_hook:
-        return
+        return conflict
     try:
-        claim_state_mod.get_store().release(
+        released = claim_state_mod.get_store().release(
             binding.bare_repo,
             binding.number,
             agent=CURSOR_LEASE_AGENT,
@@ -243,8 +244,10 @@ def release_lease_quietly(lease: PathLeaseRecord) -> None:
             kind=binding.kind,
             token=binding.token,
         )
+        return conflict or not released
     except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
         log.exception("cursor lease %s: claim_state release failed", lease.lease_id)
+        return conflict
 
 
 def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_timeout: float) -> bool:
@@ -316,13 +319,21 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
         if lease is None:
             return
         binding = _claim_bindings.get(lease.lease_id)
+    lost = binding is None
     try:
         # An unbound availability probe allows a free scope. A launched run must
         # still hold its original claim token and mirror ID, even on a same-name retry.
         with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
             live = mirror.check(lease.repo, lease.scope)
-        if binding is None or not binding.is_current(lease.lease_id, live, claim_state_mod.get_store()):
-            run_store.append_event(rec_id, "lease", "pre-publish path-lease re-check: launch lease lost or replaced")
+        if binding is not None:
+            lost = not binding.is_current(lease.lease_id, live, claim_state_mod.get_store())
     except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
         log.exception("cursor lease %s: pre-publish re-check failed", lease.lease_id)
-    release_lease_quietly(lease)
+
+    # A successor can take over after the last read. Always attempt both releases.
+    conflict = release_lease_quietly(lease)
+    if lost or conflict:
+        try:
+            run_store.append_event(rec_id, "lease", "pre-publish path-lease re-check: launch lease lost or replaced")
+        except Exception:  # noqa: BLE001 - event storage must not block subsequent runner cleanup
+            log.exception("cursor lease %s: could not record lease loss", lease.lease_id)
