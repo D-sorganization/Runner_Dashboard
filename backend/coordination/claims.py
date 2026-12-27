@@ -32,6 +32,7 @@ from coordination import claim_state as claim_state_mod
 from coordination import gh_cli
 from coordination.board import BOARD_COMMENT_LIMIT, RMScriptError
 from coordination.board_pagination import BoardConfigUnavailable, board_config
+from coordination.claim_keys import require_issue_number
 from coordination.gh_cli import gh_api_json
 from coordination.pr_age_rule import claim_blocked_by_aging_prs
 from coordination.rm_scripts import ScriptResult, run_module
@@ -182,6 +183,7 @@ def hold_issue(repo: str, issue: int, kind: str = "issue") -> Iterator[None]:
 
 
 def _issue_lock(repo: str, issue: int, kind: str = "issue") -> threading.RLock:
+    require_issue_number(issue)
     key = f"{repo.casefold()}#{kind}#{issue}"
     with _locks_guard:
         return _issue_locks.setdefault(key, threading.RLock())
@@ -315,8 +317,9 @@ def read_local(repo: str, issue: int) -> dict[str, Any]:
     hold. Acquisition stays on :func:`check` and :func:`claim`, so a fail-open
     read cannot create a second reservation.
     """
-    if not str(repo).strip() or issue <= 0:
-        raise ValueError("read_local requires a bare repo and a positive issue")
+    if not str(repo).strip():
+        raise ValueError("read_local requires a bare repo")
+    require_issue_number(issue)
     # Lazy import: claims_read imports this module for the cached board hold.
     from coordination import claims_read
 
@@ -325,6 +328,7 @@ def read_local(repo: str, issue: int) -> dict[str, Any]:
 
 def check(repo: str, issue: int) -> dict[str, Any]:
     """``{available, held, agent, session, reason, expires_at}``; unavailable when RM cannot answer."""
+    require_issue_number(issue)
     res = run_module("check_agent_claim", "--repo", repo, "--issue", str(issue))
     data = res.json()
     if data is None or "held" not in data:
@@ -433,6 +437,7 @@ def post_lease(
     named in the raised ``RMScriptError``. Renewals (heartbeat) leave it False so a failed
     post never releases the valid lease being renewed.
     """
+    require_issue_number(issue)
     args: list[str] = [
         "--repo",
         repo,
@@ -578,6 +583,7 @@ def release(
     A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
+    require_issue_number(issue)
     if lease_token is None and not force:
         raise MissingLeaseTokenError(f"release of {repo}#{kind}#{issue} must name its lease token (#5278)")
     if lease_token is not None:  # refuse early: classifying the outcome below reads GitHub
