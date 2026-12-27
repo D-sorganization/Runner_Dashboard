@@ -311,7 +311,7 @@ default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_R
 `Runner_Dashboard`) through `gh api` off-loop. The cursor is the newest `updated_at` applied and persists only
 after a fully successful pass, so a failed pass re-reads the same window at-least-once (replay-safe per above).
 
-### `POST /api/coordination/leases/claim`
+### Work lease claims (`POST /api/coordination/leases/claim`)
 
 For a new work lease, send `repo`, `item_type` (`issue` or `pr`), `item_number`, `holder`, `lane_id`,
 `run_id` and `ttl_sec` without a token. Keep the returned `lease_token` for renewal and release.
