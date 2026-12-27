@@ -148,6 +148,32 @@ def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     assert lsvc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []
 
 
+@pytest.mark.parametrize("event", ["renewed", "released", "abandoned"])
+def test_lineage_rejects_superseded_epoch_at_decision_time(tmp_path: Path, event: str) -> None:
+    _, svc, now = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    now[0] += 31
+    second = svc.claim(_b(run_id="run-2"))
+    assert second["epoch"] == 2
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    svc.claim(_b(run_id="run-2", lease_token=second["lease_token"]))
+    if event == "released":
+        svc.release({**K, "holder": "cursor", "lease_token": second["lease_token"]})
+    else:
+        now[0] += 31
+    assert svc.claim(_b(run_id="run-3"))["epoch"] == 3
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # Epoch 1 existed, but only epoch 2 could be acted on at this point in the log.
+    changed = svc._db.execute(
+        "UPDATE work_lease_log SET epoch=1 WHERE epoch=2 AND event=? AND outcome='accepted'", (event,)
+    )
+    assert changed.rowcount == 1
+    assert svc.verify_work_lease_lineage(*key) == [f"superseded {event} epoch=1 current=2"]
+
+
 def test_lineage_reads_one_snapshot_across_concurrent_reclaim(tmp_path: Path) -> None:
     _, reader, now = _world(tmp_path)
     writer = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
