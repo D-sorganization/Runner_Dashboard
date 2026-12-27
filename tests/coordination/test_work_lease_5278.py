@@ -10,6 +10,7 @@ import lane_exit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 from lane_exit import ContractError, LaneExitConfig, LaneExitService, LeaseConflictError, get_service
 
 TOK, SEC = "test-bearer-token", "test-webhook-secret"  # pragma: allowlist secret
@@ -34,11 +35,11 @@ def _b(**kw: object) -> dict[str, object]:
     return {**K, "holder": "cursor", "lane_id": "lane-a", "run_id": "run-1", "ttl_sec": 30, **kw}
 
 
-def _c(c: TestClient, **kw: object):
+def _c(c: TestClient, **kw: object) -> Response:
     return c.post("/api/coordination/leases/claim", json=_b(**kw), headers=HDR)
 
 
-def _r(c: TestClient, tok: str | None = None, **kw: object):
+def _r(c: TestClient, tok: str | None = None, **kw: object) -> Response:
     b = {**K, "holder": "cursor", **({} if tok is None else {"lease_token": tok}), **kw}
     return c.post("/api/coordination/leases/release", json=b, headers=HDR)
 
@@ -70,7 +71,9 @@ def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) 
         barrier.wait(2)
         try:
             q = _b(item_type="pr", item_number=99, holder=tag, lane_id=tag, run_id=tag, head_sha=SHA_A, expect_epoch=0)
-            out.append(("win", int(svc.claim(q)["epoch"])))
+            epoch = svc.claim(q)["epoch"]
+            assert isinstance(epoch, int)
+            out.append(("win", epoch))
         except LeaseConflictError:
             out.append(("conflict", 409))
 
