@@ -37,10 +37,22 @@ class _ClaimBinding:
     token: int
     owned_by_hook: bool
 
-    def is_current(self, claims: claim_state_mod.ClaimStateStore, *, mirror_deadline: float | None) -> bool:
-        """Check the claim token and all known deadlines after the last read."""
+    def is_current(
+        self,
+        claims: claim_state_mod.ClaimStateStore,
+        *,
+        mirror_deadline: float | None = None,
+        confirm_expiry: bool = False,
+    ) -> bool:
+        """Check the launch token and all known deadlines after the last read."""
+        started = time.time() if confirm_expiry else None
         row = claims.read(self.bare_repo, self.number, kind=self.kind)
         now = time.time()
+        # During finalization a concurrent renewal can keep the token alive
+        # beyond the observed deadline. Confirm once if it passed during the read.
+        if started is not None and row is not None and row.expires_at is not None and started < row.expires_at <= now:
+            row = claims.read(self.bare_repo, self.number, kind=self.kind)
+            now = time.time()
         return (
             row is not None
             and (row.agent, row.session, row.token) == (CURSOR_LEASE_AGENT, self.session, self.token)
@@ -338,7 +350,7 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
     # The staff ritual releases its own claim. Check it even if the mirror was unavailable.
     if binding is not None and not lost:
         try:
-            lost = not binding.is_current(claim_state_mod.get_store(), mirror_deadline=None)
+            lost = not binding.is_current(claim_state_mod.get_store(), confirm_expiry=True)
         except Exception:  # noqa: BLE001 - both releases must still run
             log.exception("cursor lease %s: pre-publish claim check failed", lease.lease_id)
 
