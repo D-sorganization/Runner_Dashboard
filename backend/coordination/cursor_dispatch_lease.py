@@ -308,6 +308,19 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
     return True
 
 
+def _check_launch_mirror(lease: PathLeaseRecord) -> tuple[bool, float | None]:
+    """Return confirmed loss and the observed deadline. A failed read proves neither."""
+    try:
+        with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+            live = mirror.check(lease.repo, lease.scope)
+            if live is None or live.lease_id != lease.lease_id:
+                return True, None
+            return False, live.expires_at
+    except Exception:  # noqa: BLE001 - cleanup must continue
+        log.exception("cursor lease %s: pre-publish mirror check failed", lease.lease_id)
+        return False, None
+
+
 def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
     """Runner hook: re-check + release a registered Cursor lease; never raises.
 
@@ -319,24 +332,20 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
         if lease is None:
             return
         binding = _claim_bindings.get(lease.lease_id)
-    lost = binding is None
-    mirror_deadline = None
-    try:
-        with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
-            live = mirror.check(lease.repo, lease.scope)
-            if live is None or live.lease_id != lease.lease_id:
-                lost = True
-            else:
-                mirror_deadline = live.expires_at
-    except Exception:  # noqa: BLE001 - an unreadable mirror does not prove loss
-        log.exception("cursor lease %s: pre-publish mirror check failed", lease.lease_id)
+    lost, mirror_deadline = _check_launch_mirror(lease)
+    lost = lost or binding is None
 
     # The staff ritual releases its own claim. Check it even if the mirror was unavailable.
     if binding is not None and not lost:
         try:
-            lost = not binding.is_current(claim_state_mod.get_store(), mirror_deadline=mirror_deadline)
+            lost = not binding.is_current(claim_state_mod.get_store(), mirror_deadline=None)
         except Exception:  # noqa: BLE001 - both releases must still run
             log.exception("cursor lease %s: pre-publish claim check failed", lease.lease_id)
+
+    # The claim read can outlast a mirror deadline, even when it raises. A renewal
+    # keeps the lease ID, so confirm expiry instead of trusting the old deadline.
+    if not lost and is_expired(mirror_deadline, now=time.time()):
+        lost, _ = _check_launch_mirror(lease)
 
     # A successor can take over after the last read. Always attempt both releases.
     conflict = release_lease_quietly(lease)
