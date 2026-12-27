@@ -312,3 +312,36 @@ def test_delayed_heartbeat_preserves_same_holder_renewal(
     assert store.get_job_lease(REPO, ISSUE) == expected
     claim = store.read(REPO, ISSUE)
     assert claim is not None and claim.expires_at == deadline
+
+
+@pytest.mark.parametrize("prior_release", [False, True], ids=["absent", "released"])
+@pytest.mark.parametrize("turnover", ["lookup", "post", "none"])
+def test_legacy_heartbeat_detects_an_intervening_closed_issue_epoch(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, prior_release: bool, turnover: str
+) -> None:
+    def cycle_issue() -> None:
+        claim = store.try_acquire(REPO, ISSUE, agent="other", session="other-session")
+        assert claim.acquired
+        assert store.release(REPO, ISSUE, agent="other", session="other-session", token=claim.token)
+
+    if prior_release:
+        cycle_issue()
+    row = seed(store, 60)
+    check, post = remote_claim(monkeypatch)
+    if turnover == "none":
+        assert beat(row.fence)["heartbeated"] is True
+        assert store.read(REPO, ISSUE) is None
+        return
+
+    remote = check if turnover == "lookup" else post
+
+    def reply(*args: object, **kwargs: object) -> dict[str, object]:
+        cycle_issue()
+        return dict(remote.return_value)
+
+    remote.side_effect = reply
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert post.call_count == int(turnover == "post")
+    assert store.get_job_lease(REPO, ISSUE) == row
+    assert store.read(REPO, ISSUE) is None
