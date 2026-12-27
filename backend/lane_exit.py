@@ -696,7 +696,7 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
-        """Audit each event against its then-current epoch and compare the final epoch to the same snapshot."""
+        """Check accepted decisions against the current open epoch and the final epoch against the same snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
         with self._mu, self._db:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
@@ -705,6 +705,7 @@ class LaneExitService:
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
             live = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W}", k).fetchone()
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
+        closed_by = ""
         for r in rows[:cap]:
             ev, out, ep, prev = str(r[1]), str(r[2]), int(r[3]), r[4]
             if out != "accepted":
@@ -719,11 +720,16 @@ class LaneExitService:
                     prevs.add(int(prev))
                 known.add(ep)
                 last_ep = ep
+                closed_by = ""
             elif ev in {"renewed", "released", "abandoned"}:
                 if ep not in known:
                     bad.append(f"unminted {ev} epoch={ep}")
                 elif ep != last_ep:
                     bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
+                elif closed_by:
+                    bad.append(f"{ev} on closed epoch={ep} ({closed_by})")
+                elif ev in {"released", "abandoned"}:
+                    closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and int(live[0]) != last_ep:
