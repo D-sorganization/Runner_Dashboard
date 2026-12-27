@@ -370,3 +370,35 @@ def test_replaced_issue_epoch_rejects_heartbeat_as_stale_fence(
     assert store.get_job_lease(REPO, ISSUE) == row
     current = store.read(REPO, ISSUE)
     assert current is not None and current.token != row.lease_token and current.expires_at == row.expires_at
+
+
+@pytest.mark.parametrize(
+    ("tokened", "expires"),
+    [(False, "job"), (False, "reply"), (True, "job"), (True, "reply"), (True, "issue")],
+)
+def test_heartbeat_rolls_back_if_deadline_passes_during_sql_write(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, tokened: bool, expires: str
+) -> None:
+    """A slow job insert can consume the last second after the issue row has been updated."""
+    row = seed(store, 1 if expires == "job" else 60, tokened=tokened)
+    if expires == "issue":
+        assert store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=1).renewed
+    before = store.read(REPO, ISSUE)
+    _, post = remote_claim(monkeypatch)
+    boundary = NOW + timedelta(seconds=1)
+    if expires == "reply":
+        post.return_value = {"result": {"expires_at": boundary.isoformat()}}
+
+    def finish_write() -> None:
+        Clock.current = boundary
+
+    store._db.create_function("finish_write", 0, finish_write)
+    store._db.execute("CREATE TEMP TRIGGER slow_write AFTER INSERT ON job_leases BEGIN SELECT finish_write(); END")
+    with pytest.raises(jobs.StaleFenceError, match="expired"):
+        beat(row.fence)
+
+    assert Clock.current == boundary
+    post.assert_called_once()
+    assert not store._db.in_transaction
+    assert store.get_job_lease(REPO, ISSUE) == row
+    assert store.read(REPO, ISSUE) == before
