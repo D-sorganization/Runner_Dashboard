@@ -694,7 +694,7 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
-        """Compare the log and durable epoch in one snapshot, even during a concurrent reclaim."""
+        """Audit each event against its then-current epoch and compare the final epoch to the same snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
         with self._mu, self._db:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
@@ -717,8 +717,11 @@ class LaneExitService:
                     prevs.add(int(prev))
                 known.add(ep)
                 last_ep = ep
-            elif ev in {"renewed", "released", "abandoned"} and ep not in known:
-                bad.append(f"unminted {ev} epoch={ep}")
+            elif ev in {"renewed", "released", "abandoned"}:
+                if ep not in known:
+                    bad.append(f"unminted {ev} epoch={ep}")
+                elif ep != last_ep:
+                    bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and int(live[0]) != last_ep:
