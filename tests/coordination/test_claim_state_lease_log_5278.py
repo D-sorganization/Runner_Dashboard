@@ -619,3 +619,25 @@ def test_operator_lineage_rejects_duplicate_baselines(tmp_path: Path) -> None:
     with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
         store._execute(claim_state._BASELINE_INSERT, (2.0,))
         assert not store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("issue", [True, 1.0, "1", 0, -1, 2**63])
+def test_invalid_issue_cannot_mint_a_job_fence(tmp_path: Path, issue: Any) -> None:
+    with closing(_store(tmp_path)) as store:
+        first = store.mint_fence(REPO, 1)
+        with pytest.raises(ValueError, match="issue"):
+            store.mint_fence(REPO, issue)
+        assert store.current_fence(REPO, 1) == first
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["issue", "pr"])
+def test_claim_and_job_issue_numbers_fit_sqlite(tmp_path: Path, kind: str) -> None:
+    with closing(_store(tmp_path)) as store:
+        maximum = 2**63 - 1
+        with pytest.raises(ValueError, match="issue"):
+            store.try_acquire(REPO, maximum + 1, agent=CALLER[0], session=CALLER[1], kind=kind)
+        assert store.try_acquire(REPO, maximum, agent=CALLER[0], session=CALLER[1], kind=kind).acquired
+        assert store.mint_fence(REPO, maximum) == 1
+        assert store.current_fence(REPO, maximum) == 1

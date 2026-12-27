@@ -73,3 +73,39 @@ def test_forged_issue_type_is_422_and_keeps_the_lease(rm: FakeRM, client: TestCl
 
     released = client.post(_RELEASE, json={**_KEY, "lease_token": 1}, headers=_HEADERS)
     assert released.status_code == 200, released.text
+
+
+@pytest.mark.parametrize(
+    ("path", "extra"),
+    [
+        ("claims", {}),
+        ("claims/release", {"lease_token": 1}),
+        ("jobs/claim", {}),
+        ("jobs/release", {"fence": 1}),
+        ("jobs/heartbeat", {"fence": 1}),
+    ],
+)
+def test_oversized_issue_rejected_before_remote_write(
+    client: TestClient, rm: FakeRM, path: str, extra: dict[str, int]
+) -> None:
+    body = {"repo": "Tools", "session": "codex-12", "issue": 2**63, **extra}
+    response = client.post(f"/api/coordination/{path}", json=body, headers=_HEADERS)
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["body", "issue"]
+    assert not rm.calls()
+
+
+@pytest.mark.parametrize("path", ["claims", "claims/live", "claims/mirror"])
+def test_oversized_issue_rejected_before_claim_lookup(client: TestClient, rm: FakeRM, path: str) -> None:
+    response = client.get(f"/api/coordination/{path}", params={"repo": "Tools", "issue": 2**63})
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"][0]["loc"] == ["query", "issue"]
+    assert not rm.calls()
+
+
+def test_largest_issue_round_trips_through_claim_and_release(client: TestClient) -> None:
+    key = {**_KEY, "issue": 2**63 - 1}
+    claimed = client.post("/api/coordination/claims", json=key, headers=_HEADERS)
+    assert claimed.status_code == 200, claimed.text
+    released = client.post(_RELEASE, json={**key, "lease_token": claimed.json()["lease_token"]}, headers=_HEADERS)
+    assert released.status_code == 200, released.text
