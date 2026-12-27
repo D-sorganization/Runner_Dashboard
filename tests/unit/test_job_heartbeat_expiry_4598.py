@@ -345,3 +345,28 @@ def test_legacy_heartbeat_detects_an_intervening_closed_issue_epoch(
     assert post.call_count == int(turnover == "post")
     assert store.get_job_lease(REPO, ISSUE) == row
     assert store.read(REPO, ISSUE) is None
+
+
+@pytest.mark.parametrize("during_lookup", [True, False], ids=["lookup", "post"])
+def test_replaced_issue_epoch_rejects_heartbeat_as_stale_fence(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, during_lookup: bool
+) -> None:
+    """Even a successor with an identical holder and deadline invalidates the verified job fence."""
+    row = seed(store, 60, tokened=True)
+    check, post = remote_claim(monkeypatch)
+    remote = check if during_lookup else post
+
+    def replace_issue(*args: object, **kwargs: object) -> dict[str, object]:
+        assert row.lease_token is not None
+        assert store.release(REPO, ISSUE, agent=AGENT, session=SESSION, token=row.lease_token)
+        successor = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=60)
+        assert successor.acquired and successor.token > row.lease_token
+        return dict(remote.return_value)
+
+    remote.side_effect = replace_issue
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert post.call_count == int(not during_lookup)
+    assert store.get_job_lease(REPO, ISSUE) == row
+    current = store.read(REPO, ISSUE)
+    assert current is not None and current.token != row.lease_token and current.expires_at == row.expires_at
