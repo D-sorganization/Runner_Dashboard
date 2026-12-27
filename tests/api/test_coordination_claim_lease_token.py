@@ -104,6 +104,12 @@ def test_invalid_issue_rejected_before_claim_lookup(client: TestClient, rm: Fake
     assert not rm.calls()
 
 
+@pytest.mark.parametrize("path", ["claims", "claims/live", "claims/mirror"])
+def test_largest_decimal_issue_is_a_valid_query(client: TestClient, path: str) -> None:
+    response = client.get(f"/api/coordination/{path}", params={"repo": "Tools", "issue": str(2**63 - 1)})
+    assert response.status_code == 200, response.text
+
+
 def test_largest_issue_round_trips_through_claim_and_release(client: TestClient) -> None:
     key = {**_KEY, "issue": 2**63 - 1}
     claimed = client.post("/api/coordination/claims", json=key, headers=_HEADERS)

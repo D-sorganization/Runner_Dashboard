@@ -20,13 +20,12 @@ from typing import Any
 
 from ci_fix_events import GITHUB_WEBHOOK_SECRET_ENV, verify_github_signature
 from coordination import claims_check_cache, claims_mirror, service
-from coordination.claim_keys import MAX_ISSUE_NUMBER
 from coordination.claims_mirror import SOURCE_WEBHOOK, reconcile_once
-from coordination.models import REPO_PATTERN
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from identity import require_coordination_reader
 from replay_store import ReplayStore
+from routers.repo_query import ClaimIssueQuery, RepoQuery
 from routers.repo_query import bare_repo_query as _repo
 
 log = logging.getLogger("dashboard.routers.claims_mirror")
@@ -95,8 +94,8 @@ async def claims_webhook(
 
 @router.get("/live")
 async def get_claim_live(
-    repo: str = Query(pattern=REPO_PATTERN),
-    issue: int = Query(gt=0, le=MAX_ISSUE_NUMBER),
+    repo: RepoQuery,
+    issue: ClaimIssueQuery,
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     """Explicit live refresh (#4597): always asks RM/GitHub, whatever ``CLAIMS_READ_SOURCE`` says."""
@@ -109,8 +108,8 @@ async def get_claim_live(
 
 @router.get("/mirror")
 async def get_claim_mirror(
-    repo: str = Query(pattern=REPO_PATTERN),
-    issue: int = Query(gt=0, le=MAX_ISSUE_NUMBER),
+    repo: RepoQuery,
+    issue: ClaimIssueQuery,
     _peer: str = Depends(require_coordination_reader),  # noqa: B008
 ) -> dict[str, Any]:
     """One mirror row (``found`` + agent/session/source/version/as_of), never a live GitHub read."""

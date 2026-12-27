@@ -57,7 +57,6 @@ from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
-from coordination.claim_keys import MAX_ISSUE_NUMBER
 from coordination.claims import (
     AgingPrBlockedError,
     ClaimHeldError,
@@ -89,6 +88,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
 from identity import Principal, require_coordination_reader, require_scope
 from pydantic import BaseModel, Field
+from routers.repo_query import ClaimIssueQuery, RepoQuery
 from routers.repo_query import bare_repo_query as _repo
 from staff.barb_runtime import local_node_name
 from staff.claim_guard import full_repo
@@ -196,8 +196,8 @@ async def post_message_ack(body: AckBody, caller: Caller = WRITER) -> dict[str, 
 
 @router.get("/claims")
 async def get_claim(
-    repo: str = Query(pattern=REPO_PATTERN),
-    issue: int = Query(gt=0, le=MAX_ISSUE_NUMBER),
+    repo: RepoQuery,
+    issue: ClaimIssueQuery,
     _peer: str = Depends(require_coordination_reader),
 ) -> dict[str, Any]:
     bare = _repo(repo) or ""
