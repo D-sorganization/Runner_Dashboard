@@ -31,7 +31,7 @@ from coordination.lease_expiry import is_expired
 from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 log = logging.getLogger("dashboard.lane_exit")
 
@@ -62,6 +62,7 @@ _DELIVERED_STATUSES = frozenset({200, 202})
 
 Sender = Callable[[str, dict[str, str], bytes], int]
 _T = TypeVar("_T")
+_MAX_SQLITE_INTEGER = 2**63 - 1
 _WL_W = "repo=? AND item_type=? AND item_number=?"
 _WL_COLS = (
     "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
@@ -492,13 +493,8 @@ class LaneExitService:
         }
 
     def claim(self, payload: Mapping[str, object]) -> dict[str, object]:
-        repo = _require_text(payload.get("repo"), "repo", 200)
-        item_type = _require_text(payload.get("item_type"), "item_type", 16)
-        if item_type not in {"issue", "pr"}:
-            raise ContractError("item_type must be issue or pr")
-        item_number = _require_int(payload.get("item_number"), "item_number")
-        if item_number <= 0:
-            raise ContractError("item_number must be positive")
+        k = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = k
         holder = _require_text(payload.get("holder"), "holder", 128)
         lane_id = _require_text(payload.get("lane_id"), "lane_id", 128)
         run_id = _require_text(payload.get("run_id"), "run_id", 128)
@@ -506,14 +502,16 @@ class LaneExitService:
         if ttl_sec <= 0 or ttl_sec > 86400:
             raise ContractError("ttl_sec is out of range")
         exp_ep, sha, raw_tok = payload.get("expect_epoch"), payload.get("head_sha"), payload.get("lease_token")
-        if exp_ep is not None and (isinstance(exp_ep, bool) or not isinstance(exp_ep, int) or exp_ep < 0):
-            raise ContractError("expect_epoch must be None or a non-negative integer")
+        if exp_ep is not None:
+            exp_ep = _require_int(exp_ep, "expect_epoch")
+            if not 0 <= exp_ep <= _MAX_SQLITE_INTEGER:
+                raise ContractError("expect_epoch must fit a non-negative SQLite integer")
         if (item_type == "pr" or sha is not None) and not is_canonical_head_sha(
             sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS
         ):
             raise ContractError("head_sha must be a 40-character lowercase hex SHA")
         tok_in = None if raw_tok is None else _require_text(raw_tok, "lease_token", 128)
-        k, actor, lbl = (repo, item_type, item_number), (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
+        actor, lbl = (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
 
         def _body() -> tuple[str, dict[str, object] | None]:
             now = self._clock()
@@ -581,12 +579,11 @@ class LaneExitService:
             return rec
 
     def release(self, payload: Mapping[str, object]) -> None:
-        repo = _require_text(payload.get("repo"), "repo", 200)
-        item_type = _require_text(payload.get("item_type"), "item_type", 16)
-        item_number = _require_int(payload.get("item_number"), "item_number")
+        k = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = k
         holder = _require_text(payload.get("holder"), "holder", 128)
         tok = _require_text(payload.get("lease_token"), "lease_token", 128)
-        k, lbl = self._wl_key(repo, item_type, item_number), f"{repo} {item_type}#{item_number}"
+        lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
             now = self._clock()
@@ -677,7 +674,7 @@ class LaneExitService:
     def _wl_key(repo: object, item_type: object, item_number: object) -> tuple[str, str, int]:
         r, t = _require_text(repo, "repo", 200), _require_text(item_type, "item_type", 16)
         n = _require_int(item_number, "item_number")
-        if t not in {"issue", "pr"} or n <= 0:
+        if t not in {"issue", "pr"} or not 1 <= n <= _MAX_SQLITE_INTEGER:
             raise ContractError("invalid work-lease key")
         return r, t, n
 
@@ -1134,30 +1131,21 @@ class ClaimIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str = Field(min_length=1, max_length=200)
     item_type: str = Field(pattern=r"^(issue|pr)$")
-    item_number: int = Field(gt=0)
+    item_number: int = Field(strict=True, gt=0)
     holder: str = Field(min_length=1, max_length=128)
     lane_id: str = Field(min_length=1, max_length=128)
     run_id: str = Field(min_length=1, max_length=128)
-    ttl_sec: int = Field(ge=1, le=86400)
-    expect_epoch: int | None = Field(default=None, ge=0)
+    ttl_sec: int = Field(strict=True, ge=1, le=86400)
+    expect_epoch: int | None = Field(default=None, strict=True, ge=0)
     head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     lease_token: str | None = Field(default=None, min_length=1, max_length=128)
-
-    @field_validator("expect_epoch", mode="before")
-    @classmethod
-    def _expect_epoch_plain_int(cls, value: Any) -> Any:
-        if value is None:
-            return value
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("expect_epoch must be a non-negative integer")
-        return value
 
 
 class ReleaseIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str = Field(min_length=1, max_length=200)
     item_type: str = Field(pattern=r"^(issue|pr)$")
-    item_number: int = Field(gt=0)
+    item_number: int = Field(strict=True, gt=0)
     holder: str = Field(min_length=1, max_length=128)
     lease_token: str = Field(min_length=1, max_length=128)
 
