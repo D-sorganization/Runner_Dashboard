@@ -243,6 +243,35 @@ def test_lineage_rejects_superseded_epoch_at_decision_time(tmp_path: Path, event
     assert svc.verify_work_lease_lineage(*key) == [f"superseded {event} epoch=1 current=2"]
 
 
+@pytest.mark.parametrize("closure", ["released", "abandoned"])
+@pytest.mark.parametrize("event", ["renewed", "released", "abandoned"])
+def test_lineage_rejects_accepted_events_after_closure(tmp_path: Path, closure: str, event: str) -> None:
+    _, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    svc.claim(_b(lease_token=first["lease_token"]))
+    if closure == "released":
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    else:
+        clock[0] += 31
+    second = svc.claim(_b(run_id="run-2"))
+    svc.claim(_b(run_id="run-2", lease_token=second["lease_token"]))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # Replace the legal renewal/close pair with a close followed by another decision.
+    changed = svc._db.execute(
+        "UPDATE work_lease_log SET event=CASE WHEN event='renewed' THEN ? ELSE ? END "
+        "WHERE epoch=1 AND event IN ('renewed', 'released', 'abandoned')",
+        (closure, event),
+    )
+    assert changed.rowcount == 2
+    assert svc.verify_work_lease_lineage(*key) == [f"{event} on closed epoch=1 ({closure})"]
+    svc._db.execute(
+        "UPDATE work_lease_log SET outcome='rejected' WHERE id=(SELECT MAX(id) FROM work_lease_log WHERE epoch=1)"
+    )
+    assert svc.verify_work_lease_lineage(*key) == []
+
+
 def test_lineage_reads_one_snapshot_across_concurrent_reclaim(tmp_path: Path) -> None:
     _, reader, now = _world(tmp_path)
     writer = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
