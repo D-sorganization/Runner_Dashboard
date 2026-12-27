@@ -37,17 +37,15 @@ class _ClaimBinding:
     token: int
     owned_by_hook: bool
 
-    def is_current(self, lease_id: str, live: PathLeaseRecord | None, claims: claim_state_mod.ClaimStateStore) -> bool:
-        """Check the mirror ID, then the authoritative token and both deadlines after the last read."""
-        if live is None or live.lease_id != lease_id:
-            return False
+    def is_current(self, claims: claim_state_mod.ClaimStateStore, *, mirror_deadline: float | None) -> bool:
+        """Check the claim token and all known deadlines after the last read."""
         row = claims.read(self.bare_repo, self.number, kind=self.kind)
         now = time.time()
         return (
             row is not None
             and (row.agent, row.session, row.token) == (CURSOR_LEASE_AGENT, self.session, self.token)
             and not is_expired(row.expires_at, now=now)
-            and not is_expired(live.expires_at, now=now)
+            and not is_expired(mirror_deadline, now=now)
         )
 
 
@@ -169,7 +167,9 @@ def pre_launch_lease_recheck(
         # Opening or writing the mirror can block beyond the original reservation.
         # Read the authority last, without renewing a lost epoch.
         binding = _ClaimBinding(bare, kind, number, session, cas.token, owned_by_hook or not cas.renewed)
-        if not binding.is_current(record.lease_id, live, claim_store):
+        if live is None or live.lease_id != record.lease_id:
+            return None
+        if not binding.is_current(claim_store, mirror_deadline=live.expires_at):
             return None
 
         with _registry_lock:
@@ -320,15 +320,23 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
             return
         binding = _claim_bindings.get(lease.lease_id)
     lost = binding is None
+    mirror_deadline = None
     try:
-        # An unbound availability probe allows a free scope. A launched run must
-        # still hold its original claim token and mirror ID, even on a same-name retry.
         with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
             live = mirror.check(lease.repo, lease.scope)
-        if binding is not None:
-            lost = not binding.is_current(lease.lease_id, live, claim_state_mod.get_store())
-    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
-        log.exception("cursor lease %s: pre-publish re-check failed", lease.lease_id)
+            if live is None or live.lease_id != lease.lease_id:
+                lost = True
+            else:
+                mirror_deadline = live.expires_at
+    except Exception:  # noqa: BLE001 - an unreadable mirror does not prove loss
+        log.exception("cursor lease %s: pre-publish mirror check failed", lease.lease_id)
+
+    # The staff ritual releases its own claim. Check it even if the mirror was unavailable.
+    if binding is not None and not lost:
+        try:
+            lost = not binding.is_current(claim_state_mod.get_store(), mirror_deadline=mirror_deadline)
+        except Exception:  # noqa: BLE001 - both releases must still run
+            log.exception("cursor lease %s: pre-publish claim check failed", lease.lease_id)
 
     # A successor can take over after the last read. Always attempt both releases.
     conflict = release_lease_quietly(lease)
