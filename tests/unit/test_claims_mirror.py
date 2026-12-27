@@ -7,7 +7,7 @@ that never advances it on failure, and lag/failure alerts beyond stated bounds.
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -149,17 +149,6 @@ def test_mirror_rejects_invalid_keys_before_coercion(store: ClaimsMirrorStore, i
         assert parse_claim_event(name, payload, org="D-sorganization") == []
 
 
-def test_reconcile_invalid_key_does_not_overwrite_another_issue_or_advance_cursor(store: ClaimsMirrorStore) -> None:
-    store.apply(_event(), SOURCE_WEBHOOK)
-    item = _issue(12, "2026-11-29T10:00:00Z", [])
-    item["number"] = 12.5
-    with pytest.raises(ValueError, match="issue"):
-        reconcile_once(store, FakeFetch([[item]]), repos=["Tools"])
-    assert store.cursor() is None
-    row = store.get("Tools", 12)
-    assert row is not None and row["held"] and row["version"] == 1
-
-
 def test_apply_is_idempotent_and_exposes_source_version_as_of(store: ClaimsMirrorStore) -> None:
     assert store.apply(_event(), SOURCE_WEBHOOK, now=1500.0) == "applied"
     assert store.apply(_event(), SOURCE_WEBHOOK, now=1600.0) == "unchanged"
@@ -210,6 +199,17 @@ class FakeFetch:
         if isinstance(page, Exception):
             raise page
         return page
+
+
+def test_reconcile_invalid_key_does_not_overwrite_another_issue_or_advance_cursor(store: ClaimsMirrorStore) -> None:
+    store.apply(_event(), SOURCE_WEBHOOK)
+    item = _issue(12, "2026-11-29T10:00:00Z", [])
+    item["number"] = 12.5
+    with pytest.raises(ValueError, match="issue"):
+        reconcile_once(store, FakeFetch([[item]]), repos=["Tools"])
+    assert store.cursor() is None
+    row = store.get("Tools", 12)
+    assert row is not None and row["held"] and row["version"] == 1
 
 
 def test_reconcile_advances_cursor_after_success(store: ClaimsMirrorStore) -> None:

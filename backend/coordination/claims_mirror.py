@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+from coordination.claim_keys import require_issue_number
 from coordination.lease_expiry import is_stale_event
 from dashboard_config import ORG
 
@@ -86,8 +87,9 @@ class ClaimEvent:
     as_of: float
 
     def __post_init__(self) -> None:
-        if not self.repo or self.issue <= 0:
-            raise ValueError("ClaimEvent needs a repo and a positive issue")
+        if not self.repo:
+            raise ValueError("ClaimEvent needs a repo")
+        require_issue_number(self.issue)
         if not math.isfinite(self.as_of):
             raise ValueError("ClaimEvent.as_of must be a finite epoch")
 
@@ -111,21 +113,20 @@ def _yaml_fields(block: str) -> dict[str, str]:
     return {m.group("key"): m.group("value") for m in _YAML_KV_RE.finditer(block)}
 
 
-def _event_from_comment(repo: str, payload: dict[str, Any]) -> ClaimEvent | None:
+def _event_from_comment(repo: str, number: int, payload: dict[str, Any]) -> ClaimEvent | None:
     if payload.get("action") != "created":
         return None
     comment = payload.get("comment") or {}
-    issue = payload.get("issue") or {}
-    number, body = issue.get("number"), str(comment.get("body") or "")
+    body = str(comment.get("body") or "")
     as_of = _epoch(comment.get("created_at"))
-    if not number or as_of is None or not body.strip():
+    if as_of is None or not body.strip():
         return None
     stripped = body.lstrip()
     lease = _LEASE_BLOCK_RE.match(stripped)
     if lease:
         fields = _yaml_fields(lease.group("body"))
         if fields.get("agent"):
-            return ClaimEvent(repo, int(number), fields["agent"], fields.get("session", ""), True, as_of)
+            return ClaimEvent(repo, number, fields["agent"], fields.get("session", ""), True, as_of)
         return None
     release = _RELEASE_V2_RE.match(stripped)
     if release:
@@ -134,10 +135,10 @@ def _event_from_comment(repo: str, payload: dict[str, Any]) -> ClaimEvent | None
         except json.JSONDecodeError:
             return None
         agent = str(fields.get("agent") or "")
-        return ClaimEvent(repo, int(number), agent, str(fields.get("session") or ""), False, as_of) if agent else None
+        return ClaimEvent(repo, number, agent, str(fields.get("session") or ""), False, as_of) if agent else None
     legacy = _RELEASE_V1_RE.match(stripped)
     if legacy:
-        return ClaimEvent(repo, int(number), legacy.group("agent"), "", False, as_of)
+        return ClaimEvent(repo, number, legacy.group("agent"), "", False, as_of)
     return None
 
 
@@ -151,10 +152,15 @@ def _event_from_pull_request(repo: str, payload: dict[str, Any]) -> list[ClaimEv
     text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
     agent = str((pr.get("user") or {}).get("login") or "")
     held = payload["action"] != "closed"
-    return [
-        ClaimEvent(repo, int(number), agent, "", held, as_of)
-        for number in dict.fromkeys(_CLOSING_ISSUE_RE.findall(text))
-    ]
+    events = []
+    for raw in dict.fromkeys(_CLOSING_ISSUE_RE.findall(text)):
+        try:
+            number = require_issue_number(int(raw))
+        except ValueError:
+            # One bad reference in free text must not discard the rest of the delivery.
+            continue
+        events.append(ClaimEvent(repo, number, agent, "", held, as_of))
+    return events
 
 
 def parse_claim_event(event_name: str, payload: dict[str, Any], *, org: str = ORG) -> list[ClaimEvent]:
@@ -162,25 +168,28 @@ def parse_claim_event(event_name: str, payload: dict[str, Any], *, org: str = OR
     repo = _identity(payload, org)
     if not repo:
         return []
-    if event_name == "issue_comment":
-        event = _event_from_comment(repo, payload)
-        return [event] if event else []
     if event_name == "pull_request":
         return _event_from_pull_request(repo, payload)
-    if event_name != "issues":
+    if event_name not in ("issues", "issue_comment"):
         return []
-    action = payload.get("action")
     issue = payload.get("issue") or {}
-    number = issue.get("number")
+    try:
+        number = require_issue_number(issue.get("number"))
+    except ValueError:
+        return []
+    if event_name == "issue_comment":
+        event = _event_from_comment(repo, number, payload)
+        return [event] if event else []
+    action = payload.get("action")
     as_of = _epoch(issue.get("updated_at"))
-    if action not in ("labeled", "unlabeled", "closed") or not number or as_of is None:
+    if action not in ("labeled", "unlabeled", "closed") or as_of is None:
         return []
     if action == "closed":
         names = [str((label or {}).get("name") or "") for label in issue.get("labels") or []]
     else:
         names = [str((payload.get("label") or {}).get("name") or "")]
     return [
-        ClaimEvent(repo, int(number), name.removeprefix(CLAIM_PREFIX), "", action == "labeled", as_of)
+        ClaimEvent(repo, number, name.removeprefix(CLAIM_PREFIX), "", action == "labeled", as_of)
         for name in names
         if name.startswith(CLAIM_PREFIX)
     ]
@@ -219,7 +228,8 @@ class ClaimsMirrorStore:
     def get(self, repo: str, issue: int) -> dict[str, Any] | None:
         with self._lock:
             row = self._db.execute(
-                "SELECT * FROM claim_mirror WHERE repo = ? AND issue = ?", (repo.casefold(), int(issue))
+                "SELECT * FROM claim_mirror WHERE repo = ? AND issue = ?",
+                (repo.casefold(), require_issue_number(issue)),
             ).fetchone()
         return None if row is None else self._row_dict(row)
 
@@ -243,7 +253,7 @@ class ClaimsMirrorStore:
         with self._lock:
             row = self._db.execute(
                 "SELECT agent, session, held, version, as_of FROM claim_mirror WHERE repo = ? AND issue = ?",
-                (event.repo.casefold(), int(event.issue)),
+                (event.repo.casefold(), event.issue),
             ).fetchone()
             if row is not None and is_stale_event(event.as_of, float(row["as_of"])):
                 return "stale"
@@ -268,7 +278,7 @@ class ClaimsMirrorStore:
                 "   as_of = excluded.as_of, updated_at = excluded.updated_at",
                 (
                     event.repo.casefold(),
-                    int(event.issue),
+                    event.issue,
                     event.agent,
                     session,
                     int(event.held),
@@ -419,7 +429,7 @@ def reconcile_once(
                     "",
                 )
                 held = bool(agent) and str(item.get("state") or "").lower() == "open"
-                claim = ClaimEvent(repo, int(item["number"]), agent, "", held, as_of)
+                claim = ClaimEvent(repo, item["number"], agent, "", held, as_of)
                 if store.apply(claim, SOURCE_RECONCILE, now=at) == "applied":
                     applied += 1
         store.record_reconcile_ok(newest if newest is not None else cursor, at)
