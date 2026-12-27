@@ -76,11 +76,13 @@ def test_worker_report_is_complete_at_first_visibility(
 def test_interrupted_worker_publication_leaves_no_ready_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(receipt.LIVE_ENV, "1")
     monkeypatch.setattr(receipt, "_api", Mock(return_value=subprocess.CompletedProcess([], 422, "", "")))
-    (tmp_path / "go").touch()
+    worker_dir = tmp_path / "worker"
+    worker_dir.mkdir()
+    (worker_dir / "go").touch()
     monkeypatch.setattr(os, "replace", Mock(side_effect=OSError("publication failed")))
     with pytest.raises(OSError, match="publication failed"):
-        receipt.main(_worker_args(tmp_path))
-    assert list(tmp_path.iterdir()) == [tmp_path / "go"]
+        receipt.main(_worker_args(worker_dir))
+    assert list(worker_dir.iterdir()) == [worker_dir / "go"]
 
 
 @pytest.mark.parametrize(

@@ -44,6 +44,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from config_schema import atomic_write_json
 from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
 from staff.gh_wip_gate_guard import generation_ref  # noqa: E402
 
@@ -277,7 +278,8 @@ def _worker_create(args: argparse.Namespace) -> int:
         "sha": args.sha if done.returncode == 0 else "",
         "detail": detail,
     }
-    Path(args.out).write_text(json.dumps(outcome), encoding="utf-8")
+    # The coordinator treats the first appearance of this path as a complete report.
+    atomic_write_json(Path(args.out), outcome)
     if done.returncode == 0:  # winner holds (so the parent can kill it) until released
         _wait_for(Path(args.release), timeout=300.0)
     return 0
