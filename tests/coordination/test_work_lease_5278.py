@@ -178,6 +178,10 @@ def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     assert lsvc.list_leases("Runner_Dashboard")[0]["epoch"] == 1
     with pytest.raises(LeaseConflictError):
         lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1"))
+    # The migration placeholder is derived from public fields, never minted for a caller.
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        lsvc.claim(_b(item_number=77, run_id="r0", lease_token="legacy:1:r0"))
+    assert lsvc.list_leases()[0]["expires_at"] == 1700000030.0
     lt[0] += 30
     assert lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1", expect_epoch=1))["epoch"] == 2
     assert lsvc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []
