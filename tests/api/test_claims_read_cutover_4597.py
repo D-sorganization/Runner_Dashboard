@@ -184,6 +184,19 @@ def test_cached_board_session_still_blocks(mirror: None, monkeypatch: pytest.Mon
     assert (body["held"], body["agent"], body["source"]) == (True, "qwen", "mirror")
 
 
+@pytest.mark.parametrize("operation", [service.check_claim_live, claims_check_cache.invalidate, service.check_claim])
+def test_text_key_cannot_read_or_evict_a_numeric_claim(
+    mirror: None, monkeypatch: pytest.MonkeyPatch, operation: Any
+) -> None:
+    """The live cache and mirror service must reject a text key even with a warm cache."""
+    monkeypatch.setattr(claims, "check", lambda _r, _i: {"available": True, "held": True})
+    assert service.check_claim_live("Tools", 12)["held"] is True
+    monkeypatch.setattr(claims, "check", _no_github)
+    with pytest.raises(ValueError, match="issue"):
+        operation("Tools", "12")
+    assert service.check_claim_live("Tools", 12)["held"] is True
+
+
 def test_live_source_keeps_the_rm_path(mirror: None, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CLAIMS_READ_SOURCE", "live")
     monkeypatch.setattr(claims, "check", lambda _r, _i: {"available": True, "held": False})
