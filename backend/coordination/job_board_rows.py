@@ -17,8 +17,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from typing import Any, TypeVar
 
-from coordination.lease_expiry import is_expired
-
 _T = TypeVar("_T")
 
 _SCHEMA = (
@@ -154,18 +152,22 @@ class JobBoardRows:
 
     def _require_live_renewal(self, previous: JobLeaseRow, row: JobLeaseRow) -> None:
         """Recheck the snapshot taken before the remote call after BEGIN IMMEDIATE, including on busy retries."""
+        from coordination.claim_state import claim_deadline
+        from coordination.lease_expiry import is_expired
+
         now = time.time()
         if is_expired(previous.expires_at, now=now) or is_expired(row.expires_at, now=now):
             raise StaleFenceError(f"expired heartbeat for {row.repo}#{row.issue}")
         if self.get_job_lease(row.repo, row.issue) != previous:
             raise StaleFenceError(f"job lease changed during heartbeat for {row.repo}#{row.issue}")
         claim = self._db.execute(
-            "SELECT expires_at FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
+            "SELECT expires_at, updated_at FROM issue_claims "
+            "WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
             self._job_key(row.repo, row.issue),
         ).fetchone()
         # An unbound legacy job cannot take over a newly claimed issue. For a bound
         # job the UPDATE below also checks the holder and token before publication.
-        if claim is not None and (row.lease_token is None or is_expired(claim["expires_at"], now=now)):
+        if claim is not None and (row.lease_token is None or is_expired(claim_deadline(claim), now=now)):
             raise StaleFenceError(f"issue lease changed or expired for {row.repo}#{row.issue}")
 
     def renew_job_lease(self, previous: JobLeaseRow, *, expires_at: float, ttl_hours: float) -> None:

@@ -110,6 +110,12 @@ def cas_reserve_ttl_seconds() -> float:
     return _FALLBACK_CAS_RESERVE_TTL_S
 
 
+def claim_deadline(row: sqlite3.Row) -> float:
+    """Resolve the same deadline for reads, acquisitions and job heartbeat writes on migrated rows."""
+    raw = row["expires_at"]
+    return float(raw) if raw is not None else float(row["updated_at"]) + cas_reserve_ttl_seconds()
+
+
 _store_lock = threading.Lock()
 _store: ClaimStateStore | None = None
 
@@ -376,27 +382,16 @@ class ClaimStateStore(JobBoardRows):
             ).fetchone()
         if row is None or str(row["state"]) == ClaimState.UNHELD:
             return None
-        expires_raw = row["expires_at"]
-        expires_at = float(expires_raw) if expires_raw is not None else None
-        if expires_at is None:
-            expires_at = float(row["updated_at"]) + cas_reserve_ttl_seconds()
         return ClaimRow(
             repo=str(row["repo"]),
             issue=int(row["issue"]),
             agent=str(row["agent"]),
             session=str(row["session"]),
             state=ClaimState(str(row["state"])),
-            expires_at=expires_at,
+            expires_at=claim_deadline(row),
             token=int(row["token"]),
             kind=str(row["kind"]),
         )
-
-    @staticmethod
-    def _row_expires_at(row: sqlite3.Row, *, now: float) -> float:
-        raw = row["expires_at"]
-        if raw is not None:
-            return float(raw)
-        return float(row["updated_at"]) + cas_reserve_ttl_seconds()
 
     def _log(
         self,
@@ -499,7 +494,7 @@ class ClaimStateStore(JobBoardRows):
                         self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "released", token)
                         self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=token + 1)
-                    holder_expires = self._row_expires_at(row, now=now)
+                    holder_expires = claim_deadline(row)
                     same_holder = holder_agent == agent and holder_session == session
                     if same_holder and not is_expired(holder_expires, now=now):
                         if not is_legal_transition(ClaimState.HELD, ClaimState.HELD, same_holder=True):
@@ -553,7 +548,7 @@ class ClaimStateStore(JobBoardRows):
                             acquired=False,
                             holder_agent=str(fresh["agent"]),
                             holder_session=str(fresh["session"]),
-                            holder_expires_at=self._row_expires_at(fresh, now=now),
+                            holder_expires_at=claim_deadline(fresh),
                         )
                     self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "expired", token)
                     self._db.execute("COMMIT")
