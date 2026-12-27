@@ -61,6 +61,38 @@ def test_late_release_and_two_lanes_same_holder(tmp_path: Path) -> None:
     assert r3.status_code == 409 and "cursor" in r3.json()["detail"] and "epoch=2" in r3.json()["detail"]
 
 
+@pytest.mark.parametrize(("item_type", "head"), [("issue", None), ("pr", SHA_A)])
+def test_listed_work_lease_cannot_be_replayed_to_obtain_its_token(
+    tmp_path: Path, item_type: str, head: str | None
+) -> None:
+    client, svc, clock = _world(tmp_path)
+    minted = _c(client, item_type=item_type, head_sha=head).json()
+    listed = client.get("/api/coordination/leases", headers=HDR).json()["leases"]
+    (row,) = listed
+    assert "lease_token" not in row
+    clock[0] += 10
+    replay = {field: row[field] for field in (*K, "holder", "lane_id", "run_id", "head_sha")}
+    replay.update(expect_epoch=row["epoch"], ttl_sec=120)
+    for extra, reason in [({}, "token_required"), ({"lease_token": "wrong"}, "stale_token")]:
+        refused = _c(client, **replay, **extra)
+        assert refused.status_code == 409
+        assert reason in refused.json()["detail"]
+        assert minted["lease_token"] not in refused.text
+        assert svc.list_leases() == listed
+
+    renewed = _c(client, **replay, lease_token=minted["lease_token"]).json()
+    for field in ("epoch", "started_at", "lease_token"):
+        assert renewed[field] == minted[field]
+    assert renewed["expires_at"] == clock[0] + 120
+    history = svc.work_lease_log("Runner_Dashboard", item_type, 5278)
+    assert [(event["event"], event["outcome"]) for event in history] == [
+        ("minted", "accepted"),
+        ("token_required", "rejected"),
+        ("stale_token", "rejected"),
+        ("renewed", "accepted"),
+    ]
+
+
 def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) -> None:
     """Two independent host instances on one shared DB produce exactly one winner."""
     db, t = tmp_path / "shared.sqlite3", [1_700_000_000.0]
