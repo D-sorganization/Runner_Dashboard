@@ -391,6 +391,35 @@ def test_capped_lineage_scan_fail_closes_without_a_fabricated_mismatch(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("release_last", [False, True], ids=["held", "released"])
+def test_capped_lineage_reports_only_an_incomplete_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_last: bool
+) -> None:
+    """Neither a held nor a released fourth epoch can be checked against the truncated prefix."""
+    agent, session = CALLER
+    with closing(_store(tmp_path)) as store:
+        for epoch in (1, 2, 3):
+            assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == epoch
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 4
+        live = store.read(REPO, ISSUE)
+        assert live is not None and live.token == 4
+        if release_last:
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=4)
+            assert store.read(REPO, ISSUE) is None
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        monkeypatch.setattr(claim_state, "_LINEAGE_MAX_ENTRIES", 2)
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+
+    assert audit.entry_count == 3
+    assert audit.minted_tokens == (1, 2)
+    assert audit.consistent is False
+    assert audit.violations == ("claim log scan stopped at 2 entries; the verdict is incomplete",)
+
+
+@pytest.mark.unit
 def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> None:
     """Two processes upgrading one pre-#5278 database seed exactly one baseline per row.
 

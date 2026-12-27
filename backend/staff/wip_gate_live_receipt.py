@@ -548,7 +548,15 @@ def _run_phases(
     created = _create_ref(gh, run, env, repo, candidates, ref1, base)
     if created.returncode != 0:
         raise LiveReceiptRefused(f"cannot confirm create of {ref1} (rc={created.returncode})")
-    gen1 = generation_ref(ref1, base)
+    # Establish the stale writer's actual view before the interleaver acts.
+    # A duplicate create alone cannot prove the successor was ever observed vacant.
+    observed = _ref_sha(gh, run, env, repo, ref1)
+    if observed != base:
+        raise LiveReceiptRefused(f"cannot confirm interval base {ref1}")
+    gen1 = generation_ref(ref1, observed)
+    if _ref_sha(gh, run, env, repo, gen1) is not None:
+        raise LiveReceiptRefused(f"interval successor {gen1} already exists")
+    receipt.event("interval_read", "successor_absent", base=ref1, successor=gen1)
     interleaver = _commit(
         gh, run, env, repo, message=_message(repo=repo, run_id=run_id, worker="host-b", at=at), tree=tree, parent=base
     )

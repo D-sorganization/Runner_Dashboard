@@ -152,6 +152,46 @@ def test_parse_refusal_names_only_a_run_age_refusal() -> None:
 
 
 @pytest.mark.parametrize("status", sorted(chk.REFUSAL_STATUSES))
+@pytest.mark.parametrize("source", ("status", "run_age", "guards"))
+def test_structural_refusal_overrides_complete_ledger(status: str, source: str) -> None:
+    payload: dict[str, object] = {
+        "scan_ledger": [{"repo": chk.UPSTREAMDRIFT, "scan_complete": True}],
+    }
+    if source == "status":
+        payload["status"] = status
+    elif source == "run_age":
+        payload["run_age"] = {"status": status, "eligible": False}
+    else:
+        # JSON field order and diagnostic length cannot change the guard verdict.
+        payload["guards"] = [{"status": status, "detail": "x" * 800, "guard": "run_age_clock"}]
+    log = json.dumps(payload, indent=2)
+    assert chk.parse_scan_ledger(log)[chk.UPSTREAMDRIFT] is True
+    assessment = _run(7, log)
+    assert assessment.refusal == status
+    verdict = chk.evaluate_runs([assessment])
+    assert not verdict.ok
+    assert any(status in failure and "refused before scanning" in failure for failure in verdict.failures)
+
+
+@pytest.mark.parametrize(
+    "unrelated",
+    (
+        {"diagnostic": {"status": "queue_stale"}},
+        {"guards": [{"guard": "holds_read", "status": "queue_stale"}]},
+        {"diagnostic": {"guard": "run_age_clock", "status": "queue_stale"}},
+    ),
+)
+def test_unrelated_nested_status_does_not_refuse_complete_scan(unrelated: dict[str, object]) -> None:
+    payload = {
+        "scan_ledger": [{"repo": chk.UPSTREAMDRIFT, "scan_complete": True}],
+        **unrelated,
+    }
+    log = json.dumps(payload, indent=2)
+    assert chk.parse_refusal(log) == ""
+    assert chk.evaluate_runs([_run(7, log)]).ok
+
+
+@pytest.mark.parametrize("status", sorted(chk.REFUSAL_STATUSES))
 def test_a_refused_run_is_its_own_state_not_success_and_not_partial_coverage(status: str) -> None:
     verdict = chk.evaluate_runs([_run(7, _refusal_log(status))])
     assert verdict.ok is False
