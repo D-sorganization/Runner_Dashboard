@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -384,3 +385,56 @@ def test_preflight_read_failure_prevents_launch_and_cleans_up(tmp_path: Path, mo
     revoke.assert_called_once_with(rec.id)
     finalize_worktree.assert_called_once()
     assert claim_state_mod.get_store().read("Runner_Dashboard", 101) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "claim-expired",
+        "claim-closed",
+        "claim-replaced",
+        "mirror-expired",
+        "mirror-closed",
+        "mirror-replaced",
+        "renewed",
+    ],
+)
+def test_finalize_checks_the_registered_launch_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The same run name can hold a successor. Report loss once and never free the successor."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    db_path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(db_path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo, scope = "Runner_Dashboard", "issue:101"
+    with closing(PathLeaseStore(db_path)) as mirror:
+        original = mirror.check(plan.repo, scope)
+        assert original is not None
+        if change == "claim-expired":
+            claims._execute("UPDATE issue_claims SET expires_at = 1")
+        elif change in {"claim-closed", "claim-replaced"}:
+            assert claims.release(repo, 101, agent=plan.provider, session=rec.id, token=1)
+            if change == "claim-replaced":
+                assert claims.try_acquire(repo, 101, agent=plan.provider, session=rec.id).token == 2
+        elif change == "mirror-expired":
+            mirror._execute("UPDATE path_leases SET expires_at = 1")
+        elif change in {"mirror-closed", "mirror-replaced"}:
+            mirror.release(original.lease_id, rec.id)
+            if change == "mirror-replaced":
+                replacement = mirror.acquire(plan.repo, scope, rec.id, 60, run_id=original.run_id)
+        else:
+            assert claims.try_acquire(repo, 101, agent=plan.provider, session=rec.id).renewed
+            mirror.renew(original.lease_id, rec.id, 60)
+
+        cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+        assert len(events) == (0 if change == "renewed" else 1)
+        row = claims.read(repo, 101)
+        assert (row.token if row else None) == (2 if change == "claim-replaced" else None)
+        assert mirror.check(plan.repo, scope) == (replacement if change == "mirror-replaced" else None)
