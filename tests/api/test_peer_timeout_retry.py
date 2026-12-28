@@ -13,6 +13,7 @@ from staff import fleet as staff
 
 pytestmark = pytest.mark.asyncio
 _PEER = {"name": "peer", "url": "https://peer.invalid"}
+_BOARD_ARGS = (_PEER["name"], _PEER["url"])
 
 
 @pytest.fixture(autouse=True)
@@ -23,7 +24,7 @@ def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.parametrize("local", [True, False])
 async def test_pool_recovers_capacity_on_second_sample(monkeypatch: pytest.MonkeyPatch, local: bool) -> None:
-    metrics = {"runner_capacity": {"installed_runners": 4}}
+    metrics: dict[str, object] = {"runner_capacity": {"installed_runners": 4}}
     response = httpx.Response(200, json=metrics if local else {"peer": metrics})
     get = AsyncMock(side_effect=[httpx.ReadTimeout("slow"), response])
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
@@ -57,8 +58,8 @@ async def test_two_timeouts_are_offline(monkeypatch: pytest.MonkeyPatch) -> None
 async def test_second_board_read_replaces_stale_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
     get = AsyncMock(side_effect=[{"running": []}, TimeoutError(), {"running": [{"id": "new"}]}])
     monkeypatch.setattr(staff, "get_json", get)
-    await staff.fetch_peer_board(**_PEER)
-    _, board = await staff.fetch_peer_board(**_PEER)
+    await staff.fetch_peer_board(*_BOARD_ARGS)
+    _, board = await staff.fetch_peer_board(*_BOARD_ARGS)
     assert board == {"status": "online", "running": [{"id": "new"}]}
     assert get.await_count == 3
     assert get.await_args_list[1] == get.await_args_list[2]
@@ -68,7 +69,7 @@ async def test_board_cancellation_is_not_retried(monkeypatch: pytest.MonkeyPatch
     get = AsyncMock(side_effect=asyncio.CancelledError)
     monkeypatch.setattr(staff, "get_json", get)
     with pytest.raises(asyncio.CancelledError):
-        await staff.fetch_peer_board(**_PEER)
+        await staff.fetch_peer_board(*_BOARD_ARGS)
     get.assert_awaited_once()
 
 
@@ -77,18 +78,17 @@ async def test_board_auth_refusal_invalidates_stale_board(monkeypatch: pytest.Mo
     request = httpx.Request("GET", _PEER["url"])
     denied = httpx.HTTPStatusError("forbidden", request=request, response=httpx.Response(code))
     fresh = {"running": [{"id": "new"}]}
-    get = AsyncMock(
-        side_effect=[{"running": []}, httpx.ReadTimeout("slow"), denied, TimeoutError(), TimeoutError(), fresh]
-    )
+    replies = [{"running": []}, httpx.ReadTimeout("slow"), denied, TimeoutError(), TimeoutError(), fresh]
+    get = AsyncMock(side_effect=replies)
     monkeypatch.setattr(staff, "get_json", get)
-    await staff.fetch_peer_board(**_PEER)
-    _, board = await staff.fetch_peer_board(**_PEER)
+    await staff.fetch_peer_board(*_BOARD_ARGS)
+    _, board = await staff.fetch_peer_board(*_BOARD_ARGS)
     assert board["status"] == "offline"
     assert "running" not in board
     assert get.await_count == 3
-    _, later = await staff.fetch_peer_board(**_PEER)
+    _, later = await staff.fetch_peer_board(*_BOARD_ARGS)
     assert later["status"] == "offline" and "running" not in later
-    _, recovered = await staff.fetch_peer_board(**_PEER)
+    _, recovered = await staff.fetch_peer_board(*_BOARD_ARGS)
     assert recovered == {"status": "online", "running": [{"id": "new"}]}
 
 
@@ -158,9 +158,7 @@ def _direct_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
 
 
-async def test_metrics_timeout_uses_local_liveness_when_composite_health_stalls(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_metrics_timeout_uses_local_liveness_when_health_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
     import health
     from fastapi import FastAPI
 
@@ -194,7 +192,8 @@ async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeyp
     slow = httpx.ReadTimeout("slow")
     ok = httpx.Response(200, json={"status": "online", "last_success_at": "peer-clock"})
     denied = httpx.Response(403)
-    replies = iter([denied, ok, slow, slow, denied, slow, ok, denied])
+    samples: list[httpx.Response | httpx.ReadTimeout] = [denied, ok, slow, slow, denied, slow, ok, denied]
+    replies = iter(samples)
 
     async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
         if url.endswith("/livez"):

@@ -59,14 +59,13 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(fleet, "local_system_metrics_snapshot", _metrics)
 
-    from fastapi import Response
+    from fastapi import Request, Response
 
-    class _Req:
-        pass
+    request = Request({"type": "http"})
 
     wall_budget = HttpTimeout.FLEET_NODE_PROBE_READ_S + 1.5
     t0 = time.monotonic()
-    payload = await asyncio.wait_for(fleet.get_fleet_status(_Req(), Response()), timeout=wall_budget)
+    payload = await asyncio.wait_for(fleet.get_fleet_status(request, Response()), timeout=wall_budget)
     elapsed = time.monotonic() - t0
 
     assert elapsed < wall_budget
@@ -83,7 +82,7 @@ async def test_stale_flag_while_refreshing(monkeypatch: pytest.MonkeyPatch) -> N
     cached = {"hub-a": {"hostname": "cached"}}
     cache_utils.cache_set(cache_key, cached)
 
-    def _tiered_get(key: str, ttl: float):
+    def _tiered_get(key: str, ttl: float) -> object | None:
         if key != cache_key:
             return cache_utils.cache_get(key, ttl)
         if ttl <= FLEET_STATUS_FRESH_TTL_S:
