@@ -116,11 +116,20 @@ def probe_local_provider_auth(machine: str = "", *, recovery: dict[str, Any] | N
         if previous.get(pid, {}).get("status") == "ok":
             providers[pid] = previous[pid]
             continue
-        alive, detail = provider_oauth_session_alive(pid)
-        expires = oauth_expiry_epoch_for_provider(pid)
-        refreshed = oauth_last_refresh_epoch_for_provider(pid)
-        has_refresh = oauth_has_refresh_token_for_provider(pid)
-        providers[pid] = _classify(pid, alive, detail, expires, refreshed, has_refresh_token=has_refresh)
+        try:
+            alive, detail = provider_oauth_session_alive(pid)
+            expires = oauth_expiry_epoch_for_provider(pid)
+            refreshed = oauth_last_refresh_epoch_for_provider(pid)
+            has_refresh = oauth_has_refresh_token_for_provider(pid)
+            providers[pid] = _classify(pid, alive, detail, expires, refreshed, has_refresh_token=has_refresh)
+        except (OSError, ValueError, OverflowError):
+            # A malformed timestamp or unreadable file must not suppress other
+            # renewals. Retain an existing refusal without exposing file details.
+            providers[pid] = previous.get(pid) or {
+                "provider": pid,
+                "status": "stale",
+                "detail": "Unable to verify provider credentials",
+            }
     from staff.credential_mirror_health import probe_credential_mirror_health  # noqa: PLC0415
 
     mirror_health = probe_credential_mirror_health()
