@@ -252,20 +252,28 @@ class JobBoardRows:
                 raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
             if self.current_fence(replacement.repo, replacement.issue) != replacement.fence:
                 raise StaleFenceError(f"job fence replaced for {replacement.repo}#{replacement.issue}")
-            current = self._db.execute(
-                f"SELECT {_LEASE_COLUMNS} FROM job_leases WHERE repo_key = ? AND issue = ?",  # noqa: S608
-                key,
-            ).fetchone()
-            stored = self._lease_from(current) if current is not None else None
-            if (
-                stored is None
-                or stored.agent != expected.agent
-                or stored.session != expected.session
-                or stored.fence != expected.fence
-                or stored.expires_at != float(expected.expires_at)
-                or stored.lease_token != expected.lease_token
-            ):
+            # A concurrent renewal can keep the deadline. Match the entire snapshot
+            # in one write, including the retry count. IS also matches legacy NULL tokens.
+            changed = self._db.execute(
+                "UPDATE job_leases SET expires_at = ?, ttl_hours = ?, release_failures = 0 "
+                "WHERE repo_key = ? AND issue = ? AND agent = ? AND session = ? AND fence = ? "
+                "AND expires_at = ? AND ttl_hours = ? AND release_failures = ? AND lease_token IS ?",
+                (
+                    float(replacement.expires_at),
+                    float(replacement.ttl_hours),
+                    *key,
+                    expected.agent,
+                    expected.session,
+                    expected.fence,
+                    float(expected.expires_at),
+                    float(expected.ttl_hours),
+                    expected.release_failures,
+                    expected.lease_token,
+                ),
+            )
+            if changed.rowcount != 1:
                 raise StaleFenceError(f"job lease changed since it was verified for {expected.repo}#{expected.issue}")
+            # An issue ownership mismatch rolls the job update back in the same transaction.
             if replacement.lease_token is not None:
                 from coordination.claim_state import validate_lease_token
 
@@ -280,7 +288,7 @@ class JobBoardRows:
                         replacement.agent,
                         replacement.session,
                         validate_lease_token(replacement.lease_token),
-                        expected.expires_at,
+                        float(expected.expires_at),
                     ),
                 )
                 if changed.rowcount != 1:
@@ -294,25 +302,6 @@ class JobBoardRows:
             ):
                 # A legacy job has no token proving it owns an issue claimed during the remote call.
                 raise StaleFenceError(f"unbound job lease for {expected.repo}#{expected.issue}")
-            token_clause = "lease_token IS NULL" if expected.lease_token is None else "lease_token = ?"
-            token_params: tuple[Any, ...] = () if expected.lease_token is None else (expected.lease_token,)
-            changed = self._db.execute(
-                "UPDATE job_leases SET expires_at = ?, ttl_hours = ?, release_failures = 0 "
-                f"WHERE repo_key = ? AND issue = ? AND agent = ? AND session = ? "  # noqa: S608
-                f"AND fence = ? AND expires_at = ? AND {token_clause}",
-                (
-                    float(replacement.expires_at),
-                    float(replacement.ttl_hours),
-                    *key,
-                    expected.agent,
-                    expected.session,
-                    expected.fence,
-                    float(expected.expires_at),
-                    *token_params,
-                ),
-            )
-            if changed.rowcount != 1:
-                raise StaleFenceError(f"job lease changed since it was verified for {expected.repo}#{expected.issue}")
 
         self._in_transaction(persist)
 
