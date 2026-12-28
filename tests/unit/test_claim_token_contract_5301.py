@@ -91,6 +91,16 @@ def test_non_integer_issue_numbers_are_refused_by_the_store(tmp_path: Path, bad_
 
 
 @pytest.mark.unit
+def test_unstorable_positive_token_is_stale_on_comparison(rm: FakeRM) -> None:
+    """An oversized release token cannot match any epoch and never reaches the mirror."""
+    token = _claim()
+    with pytest.raises(claims_mod.StaleLeaseTokenError):
+        claims_mod.release(REPO, ISSUE, agent=AGENT, session=SESSION, reason="done", lease_token=2**63)
+    assert _release_calls(rm) == 0
+    assert claims_mod.require_lease_token(REPO, ISSUE, agent=AGENT, session=SESSION, token=token).token == token
+
+
+@pytest.mark.unit
 def test_lease_token_must_fit_sqlite_integer() -> None:
     """The largest storable epoch is valid. An unbindable epoch is a contract error."""
     maximum = 2**63 - 1
