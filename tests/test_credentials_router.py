@@ -682,3 +682,17 @@ def test_empty_cli_auth_is_not_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert probe["usable"] is False
     assert probe["status"] == "missing_key"
     assert probe["key_status"] == "missing"
+
+
+def test_issuer_and_nested_token_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: name)
+    monkeypatch.setattr("staff.cli_oauth_session.antigravity_oauth_session_alive", lambda _: (True, "checked"))
+    monkeypatch.setattr("staff.quota_reader.credential_probe_quota", lambda _: ("unknown", None, ""))
+    (tmp_path / "auth.json").write_text('{"https://auth.x.ai::client":{"key":"sample"}}', encoding="utf-8")
+    active = tmp_path / "antigravity-cli" / "antigravity-oauth-token"
+    active.parent.mkdir()
+    active.write_text('{"token":{"access_token":"sample","refresh_token":"sample"}}', encoding="utf-8")
+    assert _probe_grok_cli()["usable"] is True
+    assert credentials._probe_antigravity_cli()["usable"] is True

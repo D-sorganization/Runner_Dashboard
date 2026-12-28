@@ -491,3 +491,56 @@ def test_preflight_separates_active_agy_from_empty_grok(
     assert "last_refresh_at" not in rows["grok"]
     assert rows["antigravity"]["status"] == ("ok" if signed_in else "expired")
     assert rows["antigravity"]["days_since_refresh"] == 0
+
+
+@pytest.mark.parametrize("field", ["key", "refresh_token"])
+def test_grok_issuer_login_is_alive_and_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, field: str) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    auth = tmp_path / "auth.json"
+    entry = {field: _SAMPLE_VALUE, "expires_at": "2100-01-01T01:00:00+01:00"}
+    auth.write_text(json.dumps({"https://auth.x.ai::client": entry}), encoding="utf-8")
+    assert provider_oauth_session_alive("grok")[0]
+    assert oauth_last_refresh_epoch_for_provider("grok") == auth.stat().st_mtime
+    assert oauth_expiry_epoch_for_provider("grok") == 4102444800
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"key": _SAMPLE_VALUE},
+        {"https://auth.x.ai::": {"key": _SAMPLE_VALUE}},
+        {"https://example.org::client": {"key": _SAMPLE_VALUE}},
+        {"https://auth.x.ai::client": {"key": " ", "refresh_token": False}},
+        {"https://auth.x.ai::client": {"key": _SAMPLE_VALUE, "expires_at": "2000-01-01T00:00:00Z"}},
+    ],
+)
+def test_grok_rejects_invalid_issuer_sessions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record: dict[str, object]
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text(json.dumps(record), encoding="utf-8")
+    assert not provider_oauth_session_alive("grok")[0]
+    assert oauth_last_refresh_epoch_for_provider("grok") is None
+
+
+@pytest.mark.parametrize("suffix", ["", "-unified"])
+def test_nested_agy_token_only_login(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, suffix: str) -> None:
+    from staff.cli_oauth_session import antigravity_has_token_file
+
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    active = tmp_path / "antigravity-cli" / f"antigravity-oauth-token{suffix}"
+    active.parent.mkdir()
+    token = {"access_token": _SAMPLE_VALUE, "expiry": "2100-01-01T00:00:00Z"}
+    active.write_text(json.dumps({"auth_method": "consumer", "token": token}), encoding="utf-8")
+    assert antigravity_has_token_file(tmp_path)
+    invalidate_oauth_probe_cache()
+    with patch("staff.cli_oauth_session._run_probe", return_value=(True, "checked")) as probe:
+        assert antigravity_oauth_session_alive()[0]
+        probe.assert_called_once()
+    assert oauth_last_refresh_epoch_for_provider("antigravity") == active.stat().st_mtime
+    token["expiry"] = "2000-01-01T00:00:00Z"
+    active.write_text(json.dumps({"token": token}), encoding="utf-8")
+    assert not antigravity_has_token_file(tmp_path)
+    assert oauth_last_refresh_epoch_for_provider("antigravity") is None
