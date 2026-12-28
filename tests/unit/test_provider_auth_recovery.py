@@ -184,9 +184,9 @@ def test_reviewer_selection_tracks_expiry_and_verified_renewal(monkeypatch: pyte
     assert original["providers"]["claude"]["status"] == "ok"
 
 
-@pytest.mark.parametrize("renewed", [True, False])
+@pytest.mark.parametrize("renewed", [True, False, None])
 def test_one_unavailable_seat_does_not_reschedule_healthy_probes(
-    monkeypatch: pytest.MonkeyPatch, renewed: bool
+    monkeypatch: pytest.MonkeyPatch, renewed: bool | None
 ) -> None:
     """A five-minute recovery must neither recheck healthy seats nor postpone the full check."""
     initial = _report("expired")
@@ -200,12 +200,15 @@ def test_one_unavailable_seat_does_not_reschedule_healthy_probes(
     monkeypatch.setattr(preflight, "oauth_has_refresh_token_for_provider", lambda _: False)
     monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
     monkeypatch.setattr(preflight, "_seconds_until_next_evening_pt", lambda: 450)
-    calls = []
+    calls: list[tuple[str, float]] = []
     elapsed = 0.0
+    monkeypatch.setattr(preflight, "monotonic", lambda: elapsed)
 
     def check(pid: str) -> tuple[bool, str]:
         calls.append((pid, elapsed))
-        return pid == "codex" or renewed, "checked"
+        if renewed is None and elapsed == 310:
+            raise OSError("provider unavailable")
+        return pid == "codex" or bool(renewed), "checked"
 
     async def sleep(seconds: float) -> None:
         nonlocal elapsed
