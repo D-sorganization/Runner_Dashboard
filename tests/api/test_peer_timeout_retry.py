@@ -266,3 +266,26 @@ async def test_direct_status_confirms_liveness_without_inventing_metrics(
         assert row["offline_reason"] == "auth"
     else:
         assert row["runner_capacity"]["installed_runners"] == 4
+
+
+@pytest.mark.parametrize("failover", [False, True])
+async def test_auto_placement_waits_for_fresh_peer_capacity(monkeypatch: pytest.MonkeyPatch, failover: bool) -> None:
+    from staff.failover_dispatch import pick_machine_for_chain
+    from staff.provider_failover_config import FailoverStep
+
+    idle = {"providers": {"codex": True}, "running": []}
+    hub = {**idle, "machine": "hub", "running": [{"id": "busy"}]}
+    get = AsyncMock(side_effect=[dict(idle), TimeoutError(), TimeoutError(), dict(idle)])
+    monkeypatch.setattr(staff, "get_json", get)
+
+    def pick(board: dict) -> str:
+        if failover:
+            return pick_machine_for_chain(board, (FailoverStep("codex"),), "hub")
+        return staff.choose_machine(board, "codex", "hub")
+
+    peers = {"peer": _PEER["url"]}
+    assert pick(await staff.aggregate_board(hub, peers)) == "peer"
+    cached = await staff.aggregate_board(hub, peers)
+    assert "peer" in cached["online"] and cached["machines"]["peer"]["stale"]
+    assert pick(cached) == "hub"
+    assert pick(await staff.aggregate_board(hub, peers)) == "peer"
