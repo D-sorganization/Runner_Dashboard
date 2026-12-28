@@ -69,7 +69,8 @@ _WL_COLS = (
     "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
     "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
 )
-_WL_LCOLS = "id, event, outcome, epoch, prev_epoch, holder, lane_id, run_id, head_sha, reason, at"
+_WL_IDENTITY = "holder, lane_id, run_id, head_sha"
+_WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
     "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|state TEXT NOT NULL DEFAULT 'active'|"
@@ -720,27 +721,36 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
-        """Check accepted decisions against the current open epoch and the final epoch against the same snapshot."""
+        """Check epoch order and identity against each mint and the final row in a single snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
         with self._mu, self._db:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
             self._db.execute("BEGIN")
-            sql = f"SELECT {_WL_LCOLS} FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
+            sql = (
+                f"SELECT event, outcome, epoch, prev_epoch, {_WL_IDENTITY} "
+                f"FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
+            )
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
-            epochs = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W} LIMIT 2", k).fetchall()
+            epochs = self._db.execute(
+                f"SELECT epoch, {_WL_IDENTITY} FROM work_leases WHERE {_WL_W} LIMIT 2", k
+            ).fetchall()
         if len(epochs) > 1:
             return ["ambiguous_repo"]
         live = epochs[0] if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
+        minted_identity: tuple[object, ...] | None = None
         for r in rows[:cap]:
-            ev, out, ep, prev = str(r[1]), str(r[2]), int(r[3]), r[4]
+            ev, out, ep, prev = str(r[0]), str(r[1]), int(r[2]), r[3]
             if out != "accepted":
                 continue
+            identity = r[4:]
             if ev == "baseline":
+                minted_identity = identity
                 known.add(ep)
                 last_ep = max(last_ep, ep)
             elif ev == "minted":
+                minted_identity = identity
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 if prev is not None:
@@ -755,12 +765,17 @@ class LaneExitService:
                     bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
                 elif closed_by:
                     bad.append(f"{ev} on closed epoch={ep} ({closed_by})")
-                elif ev in {"released", "abandoned"}:
-                    closed_by = ev
+                else:
+                    if identity != minted_identity:
+                        bad.append(f"{ev} identity mismatch epoch={ep}")
+                    if ev in {"released", "abandoned"}:
+                        closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and int(live[0]) != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
+        elif live is not None and live[1:] != minted_identity:
+            bad.append(f"work lease row identity mismatch epoch={last_ep}")
         return bad
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
