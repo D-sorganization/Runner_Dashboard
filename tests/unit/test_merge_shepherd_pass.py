@@ -1188,6 +1188,113 @@ def test_merge_shepherd_workflow_persists_holds_snapshot_beside_scan_history() -
         assert ".merge-shepherd-holds-snapshot.json" in path
 
 
+def test_shepherd_rotates_only_scheduled_state_after_restore() -> None:
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    restore, save = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/")]
+    assert restore["with"]["key"] == "merge-shepherd-scan-v1-lookup"
+    assert restore["with"]["restore-keys"] == "merge-shepherd-scan-v1-"
+    assert restore["with"]["path"] == save["with"]["path"]
+    assert ".merge-shepherd-removal-receipts.json" in restore["with"]["path"]
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    rotate = next(step for step in steps if step.get("id") == "rotate")
+    assert steps.index(restore) < steps.index(rotate) < steps.index(save)
+    assert "github.event_name == 'schedule'" in rotate["if"]
+    assert "!cancelled()" in rotate["if"]
+    assert "hashFiles(" in rotate["if"]
+    assert rotate["env"]["RESTORED_KEY"] == "${{ steps.restore.outputs.cache-matched-key }}"
+    assert restore["id"] == "restore"
+    assert "steps.rotate.outcome == 'success'" in save["if"]
+    assert "!cancelled()" in save["if"]
+    assert save["with"]["key"] == "${{ steps.rotate.outputs.key }}"
+
+
+def test_shepherd_cache_rotation_keeps_last_copy_until_next_save() -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    prefix = "merge-shepherd-scan-v1-"
+    restored = prefix + "1234-1"
+    slots: list[dict[str, object]] = []
+    for generation in range(10):
+        session.get.return_value.json.return_value = {"total_count": len(slots), "actions_caches": slots.copy()}
+        session.delete.reset_mock()
+        target = rotate(session, "owner/repo", restored)
+        assert target == prefix + ("slot-a" if generation % 2 == 0 else "slot-b")
+        assert target != restored
+        if len(slots) == 2:
+            oldest = slots.pop()
+            session.delete.assert_called_once_with(
+                f"https://api.github.com/repos/owner/repo/actions/caches/{oldest['id']}", timeout=15
+            )
+            assert slots[0]["key"] == restored
+        else:
+            session.delete.assert_not_called()
+        slots.insert(0, {"key": target, "id": generation + 1, "ref": "refs/heads/main"})
+        restored = target
+    assert session.get.call_args.kwargs["params"]["ref"] == "refs/heads/main"
+    assert session.get.call_args.kwargs["params"]["key"] == prefix + "slot-"
+
+
+@pytest.mark.parametrize("problem", ["miss", "stale", "foreign", "duplicate", "truncated", "invalid-id"])
+def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    newest = {"key": "merge-shepherd-scan-v1-slot-a", "id": 2, "ref": "refs/heads/main"}
+    older = dict(newest, key="merge-shepherd-scan-v1-slot-b", id=1)
+    restored = {"miss": "", "stale": str(older["key"])}.get(problem, str(newest["key"]))
+    if problem == "foreign":
+        older["ref"] = "refs/heads/feature"
+    if problem == "duplicate":
+        older["key"] = newest["key"]
+    if problem == "invalid-id":
+        older["id"] = 2
+    session.get.return_value.json.return_value = {
+        "total_count": 3 if problem == "truncated" else 2,
+        "actions_caches": [newest, older],
+    }
+    with pytest.raises(ValueError):
+        rotate(session, "owner/repo", restored)
+    session.delete.assert_not_called()
+
+
+def test_shepherd_rotation_never_publishes_a_key_on_failed_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    current = "merge-shepherd-scan-v1-slot-b"
+    output = tmp_path / "outputs"
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_TOKEN": "test-only",
+        "RESTORED_KEY": current,
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    factory = MagicMock()
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
+    session = factory.return_value.__enter__.return_value
+    session.get.return_value.json.return_value = {
+        "total_count": 2,
+        "actions_caches": [
+            {"key": current, "id": 2, "ref": "refs/heads/main"},
+            {"key": "merge-shepherd-scan-v1-slot-a", "id": 1, "ref": "refs/heads/main"},
+        ],
+    }
+    session.delete.return_value.raise_for_status.side_effect = shepherd_cache.requests.HTTPError
+    with pytest.raises(shepherd_cache.requests.HTTPError):
+        shepherd_cache.main()
+    assert not output.exists()
+
+    session.delete.return_value.raise_for_status.side_effect = None
+    shepherd_cache.main()
+    assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
+
+
 def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
     """A pass needs a trusted clock, so the scheduled job must opt in to the lookup.
 
