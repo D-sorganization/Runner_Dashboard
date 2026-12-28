@@ -208,7 +208,7 @@ def test_probe_codex_cli_login_file_counts_as_authenticated(monkeypatch: pytest.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     codex_home = tmp_path / ".codex"
     codex_home.mkdir()
-    (codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    (codex_home / "auth.json").write_text('{"tokens":{"access_token":"sample"}}', encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     probe = _probe_codex_cli()
@@ -263,7 +263,7 @@ def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.M
     monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text("{}", encoding="utf-8")
+    (grok_home / "auth.json").write_text('{"access_token":"sample"}', encoding="utf-8")
     monkeypatch.setenv("GROK_HOME", str(grok_home))
 
     probe = _probe_grok_cli()
@@ -671,3 +671,15 @@ def test_all_functions_in_credentials_router_under_50_lines() -> None:
                 violating_functions.append(f"{node.name} ({length} lines)")
 
     assert not violating_functions, f"Functions exceeding 50 lines: {violating_functions}"
+
+
+@pytest.mark.parametrize("provider", ["grok", "codex"])
+def test_empty_cli_auth_is_not_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) -> None:
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text("{}", encoding="utf-8")
+    probe = _probe_grok_cli() if provider == "grok" else _probe_codex_cli()
+    assert probe["authenticated"] is False
+    assert probe["usable"] is False
+    assert probe["status"] == "missing_key"
+    assert probe["key_status"] == "missing"

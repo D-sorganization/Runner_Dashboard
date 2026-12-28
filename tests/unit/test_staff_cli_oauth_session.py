@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
@@ -154,7 +155,9 @@ def test_grok_oauth_session_alive_no_auth_file(tmp_path: Path, monkeypatch: pyte
 def test_grok_oauth_session_alive_with_auth_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text(json.dumps({"expiresAt": int((time.time() + 3600) * 1000)}), encoding="utf-8")
+    (grok_home / "auth.json").write_text(
+        json.dumps({"access_token": "sample", "expiresAt": int((time.time() + 3600) * 1000)}), encoding="utf-8"
+    )
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, _detail = provider_oauth_session_alive("grok")
@@ -166,7 +169,9 @@ def test_grok_oauth_session_alive_expired_without_refresh_token(
 ) -> None:
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text(json.dumps({"expiresAt": int((time.time() - 3600) * 1000)}), encoding="utf-8")
+    (grok_home / "auth.json").write_text(
+        json.dumps({"access_token": "sample", "expiresAt": int((time.time() - 3600) * 1000)}), encoding="utf-8"
+    )
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, detail = provider_oauth_session_alive("grok")
@@ -265,8 +270,6 @@ def test_claude_expired_with_refresh_token_refreshes_and_syncs(tmp_path: Path, m
 
 
 def test_antigravity_jetski_state_overrides_stale_oauth_creds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import os
-
     home = tmp_path / ".gemini"
     agy_dir = home / "antigravity-cli"
     agy_dir.mkdir(parents=True)
@@ -371,3 +374,79 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
     assert cli_oauth_session.provider_oauth_session_alive(provider)[0]
     assert probe.call_count == 2
     assert cache_utils.cache_get(f"cli_oauth:{other}", 60) == (True, "active")
+
+
+@pytest.mark.parametrize("provider", ["grok", "codex"])
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "{}",
+        "{",
+        "[]",
+        '{"expiresAt": 4102444800, "updated_at": 4102444700}',
+        '{"access_token": "   ", "refreshToken": false}',
+        '{"tokens": {"account_id": "sample"}}',
+        '{"api_key": "sample"}',
+    ],
+)
+def test_invalid_cli_login_is_neither_alive_nor_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, contents: str
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text(contents, encoding="utf-8")
+    assert oauth_last_refresh_epoch_for_provider(provider) is None
+    alive, detail = provider_oauth_session_alive(provider)
+    assert not alive and "auth.json" in detail
+    assert "sample" not in detail
+
+
+@pytest.mark.parametrize(
+    ("provider", "contents"),
+    [
+        ("codex", '{"tokens": {"access_token": "sample"}}'),
+        ("grok", '{"accessToken": "sample"}'),
+        ("grok", '{"refresh_token": "sample", "expiresAt": 1}'),
+    ],
+)
+def test_valid_cli_login_retains_freshness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, contents: str
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    auth = tmp_path / "auth.json"
+    auth.write_text(contents, encoding="utf-8")
+    assert provider_oauth_session_alive(provider)[0]
+    assert oauth_last_refresh_epoch_for_provider(provider) == auth.stat().st_mtime
+
+
+@pytest.mark.parametrize("directory", ["openbot-acp", "antigravity-acp", "antigravity-cli"])
+def test_antigravity_freshest_valid_token_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    legacy = tmp_path / "oauth_creds.json"
+    legacy.write_text('{"refresh_token": "legacy"}', encoding="utf-8")
+    os.utime(legacy, (1000000000, 1000000000))
+    active = tmp_path / directory / "antigravity-oauth-token"
+    active.parent.mkdir()
+    active.write_text('{"access_token": "sample"}', encoding="utf-8")
+    os.utime(active, (1500000000, 1500000000))
+    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1500000000
+    (tmp_path / "settings.json").write_text('{"theme": "dark"}', encoding="utf-8")
+    active.write_text('{"updated_at": 4102444700}', encoding="utf-8")
+    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1000000000
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_antigravity_active_token_defers_to_models_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool
+) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    (tmp_path / "oauth_creds.json").write_text('{"expiresAt": 1}', encoding="utf-8")
+    active = tmp_path / "openbot-acp" / "antigravity-oauth-token"
+    active.parent.mkdir()
+    active.write_text('{"access_token": "sample"}', encoding="utf-8")
+    invalidate_oauth_probe_cache()
+    with patch("staff.cli_oauth_session._run_probe", return_value=(signed_in, "checked")) as probe:
+        assert antigravity_oauth_session_alive() == (signed_in, "checked")
+        assert probe.call_args.args[0] == ["agy", "models"]
+    assert oauth_expiry_epoch_for_provider("antigravity") is None
