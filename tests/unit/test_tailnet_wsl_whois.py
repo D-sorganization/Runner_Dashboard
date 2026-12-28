@@ -33,7 +33,7 @@ def _mock_serve_request(
     transport_peer: str = "127.0.0.1",
     transport_port: int = 58310,
     server: tuple[str, int] | None = ("127.0.0.1", 8321),
-    resolved_host: str = "100.93.80.7",
+    resolved_host: str = "100.64.0.7",
     login: str = _APPROVER_LOGIN,
 ) -> MagicMock:
     scope: dict[str, object] = {"rd.transport_peer": transport_peer, "rd.transport_peer_port": transport_port}
@@ -49,9 +49,9 @@ _TASKLIST_SERVICES_OUTPUT = (
     '"tailscaled.exe","6400","Services","0","48,092 K"\n"tailscaled.exe","7732","Services","0","71,516 K"\n'
 )
 _NETSTAT_ACTIVE_SERVE_OUTPUT = (
-    "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+    "  TCP 100.64.254.109:443 0.0.0.0:0 LISTENING 7732\n"
     "  TCP [fd7a:115c:a1e0::3c01:feb9]:443 [::]:0 LISTENING 7732\n"
-    "  TCP 100.122.254.109:443 100.93.80.7:51842 ESTABLISHED 7732\n"
+    "  TCP 100.64.254.109:443 100.64.0.7:51842 ESTABLISHED 7732\n"
     "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 7732\n"
 )
 
@@ -65,7 +65,7 @@ def _setup_wsl_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_tcp_con
         "DASHBOARD_TAILSCALE_AUTH": "1",
         "DASHBOARD_TAILSCALE_WSL_WHOIS": "1",
         "DASHBOARD_TAILSCALE_LOGINS": _APPROVER_LOGIN,
-        "DASHBOARD_TAILSCALE_SELF_IPS": "100.122.254.109,fd7a:115c:a1e0::3c01:feb9",
+        "DASHBOARD_TAILSCALE_SELF_IPS": "100.64.254.109,fd7a:115c:a1e0::3c01:feb9",
         "DASHBOARD_TAILSCALE_OPERATOR_WRITES": "1",
     }.items():
         monkeypatch.setenv(k, v)
@@ -159,7 +159,7 @@ def _install_fake_windows_tools(
 def test_wsl_serve_loopback_proxy_admits_verified_tailnet_peer(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Windows tailscale serve (mirrored exact client port) admits verified CGNAT peer (#5530)."""
     _setup_wsl_env(monkeypatch, tmp_path)
-    calls = _install_fake_windows_tools(monkeypatch, whois={"100.93.80.7:51842": _payload(_APPROVER_LOGIN, "Approver")})
+    calls = _install_fake_windows_tools(monkeypatch, whois={"100.64.0.7:51842": _payload(_APPROVER_LOGIN, "Approver")})
     assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_peer="::1", transport_port=58310)) is None
     principal = tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=58310))
     assert principal is not None
@@ -200,15 +200,15 @@ def test_wsl_serve_linux_client_socket_fails_closed(monkeypatch: pytest.MonkeyPa
     [
         pytest.param(
             _TASKLIST_SERVICES_OUTPUT,
-            "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
-            "  TCP 100.122.254.109:443 100.93.80.7:51842 ESTABLISHED 7732\n"
+            "  TCP 100.64.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+            "  TCP 100.64.254.109:443 100.64.0.7:51842 ESTABLISHED 7732\n"
             "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 9999\n",
             id="no_tailscaled_backend",
         ),
         pytest.param(
             _TASKLIST_SERVICES_OUTPUT,
-            "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
-            "  TCP 100.122.254.109:443 100.125.64.108:51842 ESTABLISHED 7732\n"
+            "  TCP 100.64.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+            "  TCP 100.64.254.109:443 100.64.0.108:51842 ESTABLISHED 7732\n"
             "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 7732\n",
             id="no_matching_inbound_peer",
         ),
@@ -229,7 +229,7 @@ def test_wsl_serve_mismatched_whois_login_and_missing_proc_fail_closed(
 ) -> None:
     """Mismatched whois login, missing scope['server'], and unreadable /proc/net/tcp* fail closed (#5530)."""
     _setup_wsl_env(monkeypatch, tmp_path)
-    _install_fake_windows_tools(monkeypatch, whois={"100.93.80.7:51842": _payload("other@example.com")})
+    _install_fake_windows_tools(monkeypatch, whois={"100.64.0.7:51842": _payload("other@example.com")})
     assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=58310)) is None
 
     run = Mock(side_effect=AssertionError("must fail closed before spawning Windows tools"))
@@ -249,8 +249,8 @@ def test_wsl_serve_rejects_unrelated_local_client_ports_while_approver_session_a
 ) -> None:
     """Verified approver sockets exist on port 60000; unrelated local ports or NAT relays are rejected (#5530)."""
     netstat_approver = (
-        "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
-        "  TCP 100.122.254.109:443 100.93.80.7:51000 ESTABLISHED 7732\n"
+        "  TCP 100.64.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+        "  TCP 100.64.254.109:443 100.64.0.7:51000 ESTABLISHED 7732\n"
         "  TCP 127.0.0.1:60000 127.0.0.1:8321 ESTABLISHED 7732\n"
     )
     proc = _proc_net_tcp_row(local_port=forged_port, remote_port=8321, uid=0) if via_nat_relay else _EMPTY_PROC_TCP
@@ -260,7 +260,7 @@ def test_wsl_serve_rejects_unrelated_local_client_ports_while_approver_session_a
         transport_peer="127.0.0.1",
         transport_port=forged_port,
         server_port=8321,
-        resolved_host="100.93.80.7",
+        resolved_host="100.64.0.7",
         timeout=2.0,
     )
     assert peer is None

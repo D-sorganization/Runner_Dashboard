@@ -1,14 +1,6 @@
 """Fail-closed WSL2 + Windows ``tailscale serve`` socket corroboration (#5530).
 
-Corroborates a WSL2 loopback request before querying ``tailscale.exe whois``:
-1. WSL2 ``/proc/net/tcp*`` must be readable with no Linux client socket for
-   ``(transport_peer, transport_port) -> (loopback, server_port)`` (failing
-   closed on unprivileged, root, or NAT ``/init`` relay sockets).
-2. Windows ``tasklist.exe`` resolves Session-0 (Services) ``tailscaled.exe`` PIDs.
-3. Windows ``netstat.exe -ano`` confirms one of those PIDs owns the exact
-   ESTABLISHED loopback socket ``(transport_peer, transport_port) -> (loopback,
-   server_port)`` and an ESTABLISHED inbound tailnet socket from ``resolved_host``
-   to one of its own LISTENING ports.
+Corroborates a loopback request via /proc/net/tcp* plus Windows tasklist/netstat before whois.
 """
 
 from __future__ import annotations
