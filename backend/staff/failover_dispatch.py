@@ -168,11 +168,11 @@ def pick_machine_for_chain(
     machine_cooldowns: dict[str, list[dict[str, Any]]] | None = None,
 ) -> str:
     """Choose an online machine with a healthy chain provider; least loaded wins."""
+    from staff.fleet import _placement_load, placement_candidates  # noqa: PLC0415
+
     cooling = machine_cooldowns or {}
     best: tuple[int, int, float, float, int, str] | None = None
-    for name, node in (board.get("machines") or {}).items():
-        if node.get("status") != "online":
-            continue
+    for name, node in placement_candidates(board):
         installed = node.get("providers") or {}
         cooled = {row["provider"] for row in cooling.get(name, node.get("providers_cooldown") or [])}
         pick_idx: int | None = None
@@ -185,8 +185,6 @@ def pick_machine_for_chain(
             break
         if pick_idx is None:
             continue
-        from staff.fleet import _placement_load  # noqa: PLC0415
-
         runs, cpu, mem = _placement_load(node)
         local_tie = 1 if name == local_name else 0
         rank = (pick_idx, runs, cpu, mem, local_tie, name)

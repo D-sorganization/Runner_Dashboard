@@ -20,7 +20,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -345,6 +345,13 @@ async def aggregate_board(local_board: dict[str, Any], peers: dict[str, str] | N
     }
 
 
+def placement_candidates(board: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Keep last-known boards visible to operators without offering stale slots."""
+    for name, node in (board.get("machines") or {}).items():
+        if node.get("status") == "online" and not node.get("stale"):
+            yield name, node
+
+
 def _placement_load(node: dict[str, Any]) -> tuple[int, float, float]:
     """Staff runs first, then live CPU %, then memory % (lower is better; #4357)."""
     runs = len(node.get("running", [])) + len(node.get("queued", []))
@@ -362,9 +369,7 @@ def choose_machine(board: dict[str, Any], provider: str | None, local_name: str)
     Falls back to local when nothing qualifies.
     """
     best: tuple[int, float, float, int, str] | None = None
-    for name, node in board.get("machines", {}).items():
-        if node.get("status") != "online":
-            continue
+    for name, node in placement_candidates(board):
         installed = node.get("providers") or {}
         if provider and not installed.get(provider, False):
             continue
