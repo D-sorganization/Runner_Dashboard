@@ -10,6 +10,7 @@ the connection, the lock and the busy-retry policy.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -189,6 +190,105 @@ class JobBoardRows:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 values,
             )
+
+        self._in_transaction(persist)
+
+    @staticmethod
+    def _validate_lease_row(row: JobLeaseRow, *, name: str) -> None:
+        if not isinstance(row, JobLeaseRow):
+            raise TypeError(f"{name} must be a JobLeaseRow")
+        if not isinstance(row.repo, str) or not row.repo.strip():
+            raise ValueError(f"{name}.repo must be a non-empty string")
+        if isinstance(row.issue, bool) or not isinstance(row.issue, int) or row.issue <= 0:
+            raise ValueError(f"{name}.issue must be a positive int")
+        for field in ("agent", "session"):
+            value = getattr(row, field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name}.{field} must be a non-empty string")
+        if isinstance(row.fence, bool) or not isinstance(row.fence, int) or row.fence < 1:
+            raise ValueError(f"{name}.fence must be a positive int")
+        for field in ("expires_at", "ttl_hours"):
+            value = getattr(row, field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"{name}.{field} must be a finite number")
+        if row.lease_token is not None:
+            from coordination.claim_state import validate_lease_token
+
+            validate_lease_token(row.lease_token)
+
+    def renew_job_lease(self, expected: JobLeaseRow, replacement: JobLeaseRow, *, now: float) -> None:
+        """Replace ``expected`` with ``replacement`` only if the stored row is still ``expected``.
+
+        The comparison runs inside the ``BEGIN IMMEDIATE`` write transaction, so a row
+        that expired, vanished, or was renewed/replaced while a remote heartbeat call
+        was in flight is fenced here (#5486) instead of being blindly overwritten.
+        Legacy rows (``lease_token is None``) are fenced by the same snapshot match.
+        """
+        self._validate_lease_row(expected, name="expected")
+        self._validate_lease_row(replacement, name="replacement")
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+            raise ValueError("now must be a finite number")
+        identity = ("repo", "issue", "agent", "session", "fence", "lease_token")
+        if any(getattr(expected, f) != getattr(replacement, f) for f in identity):
+            raise ValueError("replacement must keep the expected lease identity")
+        if float(now) >= float(expected.expires_at):
+            raise StaleFenceError(f"lease for {expected.repo}#{expected.issue} expired before the renewal was recorded")
+        if float(now) >= float(replacement.expires_at):
+            raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
+
+        def persist() -> None:
+            if self.current_fence(replacement.repo, replacement.issue) != replacement.fence:
+                raise StaleFenceError(f"job fence replaced for {replacement.repo}#{replacement.issue}")
+            key = self._job_key(expected.repo, expected.issue)
+            current = self._db.execute(
+                f"SELECT {_LEASE_COLUMNS} FROM job_leases WHERE repo_key = ? AND issue = ?",  # noqa: S608
+                key,
+            ).fetchone()
+            stored = self._lease_from(current) if current is not None else None
+            if (
+                stored is None
+                or stored.agent != expected.agent
+                or stored.session != expected.session
+                or stored.fence != expected.fence
+                or stored.expires_at != float(expected.expires_at)
+                or stored.lease_token != expected.lease_token
+            ):
+                raise StaleFenceError(f"job lease changed since it was verified for {expected.repo}#{expected.issue}")
+            if replacement.lease_token is not None:
+                from coordination.claim_state import validate_lease_token
+
+                changed = self._db.execute(
+                    "UPDATE issue_claims SET expires_at = ? WHERE repo = ? AND kind = 'issue' AND issue = ? "
+                    "AND state = 'held' AND agent = ? AND session = ? AND token = ?",
+                    (
+                        float(replacement.expires_at),
+                        *key,
+                        replacement.agent,
+                        replacement.session,
+                        validate_lease_token(replacement.lease_token),
+                    ),
+                )
+                if changed.rowcount != 1:
+                    raise StaleFenceError(f"issue lease replaced for {replacement.repo}#{replacement.issue}")
+            token_clause = "lease_token IS NULL" if expected.lease_token is None else "lease_token = ?"
+            token_params: tuple[Any, ...] = () if expected.lease_token is None else (expected.lease_token,)
+            changed = self._db.execute(
+                "UPDATE job_leases SET expires_at = ?, ttl_hours = ?, release_failures = 0 "
+                f"WHERE repo_key = ? AND issue = ? AND agent = ? AND session = ? "  # noqa: S608
+                f"AND fence = ? AND expires_at = ? AND {token_clause}",
+                (
+                    float(replacement.expires_at),
+                    float(replacement.ttl_hours),
+                    *key,
+                    expected.agent,
+                    expected.session,
+                    expected.fence,
+                    float(expected.expires_at),
+                    *token_params,
+                ),
+            )
+            if changed.rowcount != 1:
+                raise StaleFenceError(f"job lease changed since it was verified for {expected.repo}#{expected.issue}")
 
         self._in_transaction(persist)
 

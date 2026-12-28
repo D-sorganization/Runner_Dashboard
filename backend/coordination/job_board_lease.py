@@ -44,10 +44,19 @@ def remember_lease(
     ttl_hours: float,
     expires_at: str | None,
     lease_token: int | None = None,
+    expected: JobLeaseRow | None = None,
+    now: float | None = None,
 ) -> None:
     expires = parse_expires(expires_at, ttl_hours=ttl_hours)
     row = JobLeaseRow(repo, issue, agent, session, fence, expires.timestamp(), ttl_hours, lease_token=lease_token)
-    claim_state_mod.get_store().put_job_lease(row)  # a claim or renewal starts with a full retry budget
+    store = claim_state_mod.get_store()
+    if expected is not None:
+        # Renewals are fenced against the verified snapshot inside the durable write (#5486).
+        if now is None:
+            raise ValueError("now is required when expected is given")
+        store.renew_job_lease(expected, row, now=now)
+    else:
+        store.put_job_lease(row)  # a claim starts with a full retry budget
 
 
 def validate_ttl(ttl_hours: float) -> None:
@@ -129,6 +138,8 @@ def heartbeat_job(
             ttl_hours=ttl_hours,
             expires_at=expires_at or None,
             lease_token=row.lease_token,
+            expected=row,
+            now=datetime.now(UTC).timestamp(),
         )
         # fmt: off
         return {

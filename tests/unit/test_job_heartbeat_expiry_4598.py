@@ -153,3 +153,67 @@ def test_remote_lookup_cannot_renew_a_lease_that_became_stale(
 
     post.assert_not_called()
     assert store.get_job_lease(REPO, ISSUE) == row
+
+
+def _mutate_during_post(monkeypatch: pytest.MonkeyPatch, mutate: object, *, renewed_expires: str | None = None) -> Mock:
+    _, post = remote_claim(monkeypatch)
+    expires = renewed_expires or (NOW + timedelta(hours=2)).isoformat()
+
+    def reply(*args: object, **kwargs: object) -> dict[str, object]:
+        mutate()  # type: ignore[operator]
+        return {"result": {"expires_at": expires}, "warnings": []}
+
+    post.side_effect = reply
+    return post
+
+
+def test_heartbeat_expired_during_post_is_fenced_at_write(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 60)
+    _mutate_during_post(monkeypatch, lambda: setattr(Clock, "current", NOW + timedelta(seconds=61)))
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert store.get_job_lease(REPO, ISSUE) == row
+
+
+def test_heartbeat_row_forgotten_during_post_is_not_recreated(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 3600)
+    _mutate_during_post(monkeypatch, lambda: store.forget_job_lease(row))
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert store.get_job_lease(REPO, ISSUE) is None
+
+
+def test_heartbeat_row_replaced_during_post_is_not_overwritten(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 3600)
+    replacement = replace(row, session="epoch-two", fence=99, expires_at=row.expires_at + 7200)
+    _mutate_during_post(monkeypatch, lambda: store.put_job_lease(replacement))
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert store.get_job_lease(REPO, ISSUE) == replacement
+
+
+def test_heartbeat_row_renewed_during_post_is_not_overwritten(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 3600)
+    renewed = replace(row, expires_at=row.expires_at + 7200)
+    _mutate_during_post(monkeypatch, lambda: store.put_job_lease(renewed))
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert store.get_job_lease(REPO, ISSUE) == renewed
+
+
+def test_heartbeat_with_already_expired_renewal_deadline_is_rejected(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 3600)
+    _mutate_during_post(monkeypatch, lambda: None, renewed_expires=(NOW - timedelta(seconds=1)).isoformat())
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+    assert store.get_job_lease(REPO, ISSUE) == row
