@@ -110,3 +110,35 @@ def _run_until_sleep(monkeypatch: pytest.MonkeyPatch, count: int, *, evening: fl
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(preflight.periodic_provider_auth_evening_loop(lambda: "local"))
     return delays
+
+
+@pytest.mark.parametrize("board_update", [None, "expired"])
+def test_healthy_wait_notices_later_board_refusal(monkeypatch: pytest.MonkeyPatch, board_update: str | None) -> None:
+    """A concurrent cold board read may finish after the periodic check starts sleeping."""
+    monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
+    monkeypatch.setattr(preflight, "_seconds_until_next_evening_pt", lambda: 14400)
+    elapsed = 0.0
+    calls: list[tuple[str, float]] = []
+
+    def probe(machine: str) -> dict[str, Any]:
+        calls.append((machine, elapsed))
+        if machine == "board":
+            return _report("expired")
+        if len(calls) > 1:
+            raise asyncio.CancelledError
+        return _report("ok")
+
+    async def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        if board_update and len(calls) == 1:
+            preflight.run_preflight_and_cache("board")
+        elapsed += seconds
+        assert elapsed <= 14410
+
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
+    monkeypatch.setattr(preflight, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(preflight.periodic_provider_auth_evening_loop(lambda: "periodic"))
+
+    assert calls[0] == ("periodic", 10)
+    assert calls[-1] == ("periodic", 310 if board_update else 14410)
