@@ -721,7 +721,7 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
-        """Check epoch order and identity against each mint and the final row in a single snapshot."""
+        """Check epoch order, identity and final state against the decision log in one snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
         with self._mu, self._db:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
@@ -732,7 +732,7 @@ class LaneExitService:
             )
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
             epochs = self._db.execute(
-                f"SELECT epoch, {_WL_IDENTITY} FROM work_leases WHERE {_WL_W} LIMIT 2", k
+                f"SELECT epoch, state, {_WL_IDENTITY} FROM work_leases WHERE {_WL_W} LIMIT 2", k
             ).fetchall()
         if len(epochs) > 1:
             return ["ambiguous_repo"]
@@ -774,8 +774,15 @@ class LaneExitService:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and int(live[0]) != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
-        elif live is not None and live[1:] != minted_identity:
-            bad.append(f"work lease row identity mismatch epoch={last_ep}")
+        elif live is not None:
+            if live[2:] != minted_identity:
+                bad.append(f"work lease row identity mismatch epoch={last_ep}")
+            if len(rows) <= cap:
+                # Expiry alone leaves the row active. Abandonment and its successor mint commit together.
+                if closed_by == "abandoned":
+                    bad.append(f"abandoned epoch={last_ep} without successor")
+                elif live[1] != (closed_by or "active"):
+                    bad.append(f"work lease row state mismatch epoch={last_ep}")
         return bad
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
