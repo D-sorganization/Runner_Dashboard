@@ -15,12 +15,17 @@ class _Interrupted(BaseException):
     """Simulate task cancellation without interrupting the test runner."""
 
 
-class _InterruptCommit:
-    def __init__(self, db: sqlite3.Connection) -> None:
+class _InterruptWrite:
+    def __init__(self, db: sqlite3.Connection, failure: str) -> None:
         self._db = db
+        self._failure = failure
 
     def execute(self, sql: str, *args: Any) -> sqlite3.Cursor:
-        if sql == "COMMIT":
+        if sql == "BEGIN IMMEDIATE" and self._failure == "after_begin":
+            # A pending cancellation can surface as SQLite returns with the lock.
+            self._db.execute(sql, *args)
+            raise _Interrupted
+        if sql == "COMMIT" and self._failure == "before_commit":
             raise _Interrupted
         return self._db.execute(sql, *args)
 
@@ -40,7 +45,7 @@ def _write(store: ClaimStateStore, operation: str) -> None:
 
 
 @pytest.mark.parametrize("operation", ["acquire", "release", "force_release", "fence"])
-@pytest.mark.parametrize("failure", ["interrupt", "sqlite_rollback"])
+@pytest.mark.parametrize("failure", ["after_begin", "before_commit", "sqlite_rollback"])
 def test_failed_write_leaves_no_partial_state_or_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str, failure: str
 ) -> None:
@@ -50,9 +55,9 @@ def test_failed_write_leaves_no_partial_state_or_lock(
             _write(store, "acquire")
         before = store.read("Tools", 1)
         history = store.claim_log("Tools", 1)
-        if failure == "interrupt":
+        if failure != "sqlite_rollback":
             with monkeypatch.context() as patch:
-                patch.setattr(store, "_db", _InterruptCommit(store._db))
+                patch.setattr(store, "_db", _InterruptWrite(store._db, failure))
                 with pytest.raises(_Interrupted):
                     _write(store, operation)
         else:
@@ -72,3 +77,14 @@ def test_failed_write_leaves_no_partial_state_or_lock(
         assert peer.mint_fence("Tools", 2) == 1
         _write(store, operation)
         assert peer.verify_claim_lineage("Tools", 1).consistent
+
+
+def test_failed_nested_begin_preserves_the_callers_transaction(tmp_path: Path) -> None:
+    with closing(ClaimStateStore(tmp_path / "claims.db")) as store:
+        store._db.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+                store.mint_fence("Tools", 1)
+            assert store._db.in_transaction
+        finally:
+            store._db.rollback()
