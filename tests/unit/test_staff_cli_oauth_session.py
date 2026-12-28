@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import time
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
@@ -11,6 +12,7 @@ from unittest.mock import patch
 
 import pytest
 from staff.cli_oauth_session import (
+    _expiry_epoch_from_value,
     _has_refresh_token,
     antigravity_oauth_session_alive,
     claude_oauth_session_alive,
@@ -267,7 +269,8 @@ def test_claude_expired_with_refresh_token_refreshes_and_syncs(tmp_path: Path, m
     assert alive is True
     assert ["/usr/bin/claude", "-p", "ok", "--max-turns", "1"] in calls
     assert home_cred.is_file()
-    assert (home_cred.stat().st_mode & 0o777) == 0o600
+    if sys.platform != "win32":  # NTFS does not preserve POSIX mode bits.
+        assert (home_cred.stat().st_mode & 0o777) == 0o600
 
 
 def test_antigravity_jetski_state_overrides_stale_oauth_creds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -350,10 +353,17 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
 
     monkeypatch.setattr(cache_utils, "_main_cache", cache_utils.Cache())
     monkeypatch.setattr(probe_swr, "_last_known", {})
+    probe_swr.forget(f"cli_oauth:{provider}")
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
     monkeypatch.setattr(preflight, "_skip_live_provider_auth_probe", lambda: False)
+    # The autouse hermetic stub may still be active in multi-file runs; these
+    # tests exercise the real probe, so restore the imported functions.
+    monkeypatch.setattr(preflight, "provider_oauth_session_alive", provider_oauth_session_alive)
+    monkeypatch.setattr(cli_oauth_session, "provider_oauth_session_alive", provider_oauth_session_alive)
+    monkeypatch.setattr(cli_oauth_session, "claude_oauth_session_alive", claude_oauth_session_alive)
+    monkeypatch.setattr(cli_oauth_session, "antigravity_oauth_session_alive", antigravity_oauth_session_alive)
     monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", (provider,))
     monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
     monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
@@ -470,11 +480,15 @@ def test_expired_antigravity_access_token_cannot_refresh_a_stale_seat(
 def test_preflight_separates_active_agy_from_empty_grok(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool
 ) -> None:
+    from staff import cli_oauth_session
     from staff import provider_auth_preflight as preflight
 
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
     monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    monkeypatch.setattr(preflight, "provider_oauth_session_alive", provider_oauth_session_alive)
+    monkeypatch.setattr(cli_oauth_session, "provider_oauth_session_alive", provider_oauth_session_alive)
+    monkeypatch.setattr(cli_oauth_session, "antigravity_oauth_session_alive", antigravity_oauth_session_alive)
     monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("grok", "antigravity"))
     monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
     (tmp_path / "auth.json").write_text("{}", encoding="utf-8")
@@ -581,3 +595,19 @@ def test_current_nested_agy_login_clears_stale_legacy_alert(tmp_path: Path, monk
         active.write_text('{"auth_method":"consumer","token":{"refresh_token":"sample"}}', encoding="utf-8")
         after = preflight.probe_local_provider_auth()["providers"]["antigravity"]
         assert after["status"] == "ok" and after["days_since_refresh"] == 0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [True, False, float("nan"), float("inf"), float("-inf"), None, "", "   ", "not-a-date", [], {}, 0, -1],
+)
+def test_expiry_epoch_rejects_bool_nonfinite_and_garbage(raw: object) -> None:
+    assert _expiry_epoch_from_value(raw) is None
+
+
+def test_expiry_epoch_parses_rfc3339_and_digit_strings() -> None:
+    future = int(time.time()) + 3600
+    rendered = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(future))
+    assert _expiry_epoch_from_value(rendered) == pytest.approx(future, abs=1.0)
+    assert _expiry_epoch_from_value(str(future)) == float(future)
+    assert _expiry_epoch_from_value(future * 1000) == float(future)

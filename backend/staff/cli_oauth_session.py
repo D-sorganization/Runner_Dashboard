@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -69,10 +70,12 @@ def resolve_grok_home() -> Path:
 
 
 def _expiry_epoch_from_value(raw: Any) -> float | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         ts = float(raw)
+        if not math.isfinite(ts) or ts <= 0:
+            return None
         if ts > 1e12:  # milliseconds
             ts /= 1000.0
         return ts
@@ -81,7 +84,10 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
             return _expiry_epoch_from_value(int(raw.strip()))
         try:
             stamp = datetime.fromisoformat(raw.strip())
-            return stamp.timestamp() if stamp.tzinfo is not None else None
+            if stamp.tzinfo is None:
+                return None
+            parsed = stamp.timestamp()
+            return parsed if math.isfinite(parsed) and parsed > 0 else None
         except (ValueError, OSError, OverflowError):
             return None
     return None

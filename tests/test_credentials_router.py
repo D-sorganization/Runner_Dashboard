@@ -273,6 +273,34 @@ def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.M
     assert probe["key_status"] == "oauth"
 
 
+def test_probe_grok_cli_issuer_keyed_login_file_counts_as_authenticated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(
+        json.dumps(
+            {
+                "https://auth.x.ai::client-sample": {
+                    "key": "jwt-sample",
+                    "refresh_token": "refresh-sample",
+                    "expires_at": "4102444800",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+
+    probe = _probe_grok_cli()
+    assert probe["authenticated"] is True
+    assert probe["usable"] is True
+    assert probe["status"] == "ready"
+    assert probe["detail"] == "Ready (grok login)"
+
+
 def test_probe_claude_code_cli_api_key_env_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setattr(credentials.shutil, "which", lambda cmd: "/usr/bin/claude" if cmd == "claude" else None)
     monkeypatch.setattr(credentials, "_env_present_anywhere", lambda key: key == "ANTHROPIC_API_KEY")
