@@ -184,24 +184,28 @@ async def test_metrics_timeout_uses_local_liveness_when_health_stalls(monkeypatc
     composite.assert_not_awaited()
 
 
-async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize(
+    "pressure",
+    [
+        {"disk": {"pressure": {"status": "critical"}}},
+        {"host_volume": {"status": "critical"}},
+        {"memory": {"percent": 99}},
+    ],
+)
+async def test_last_success_and_pressure_require_fresh_metrics(monkeypatch: pytest.MonkeyPatch, pressure: dict) -> None:
+    from fleet_events import classify_fleet_events, nodes_from_fleet_status
+
     _direct_peer(monkeypatch)
-    first, second = "2026-12-27T11:00:00Z", "2026-12-27T11:03:00Z"
-    clock = iter((first, second))
+    clock = iter(("first", "second", "clear"))
     monkeypatch.setattr(fleet, "utc_now_iso", lambda: next(clock))
-    slow = httpx.ReadTimeout("slow")
-    ok = httpx.Response(200, json={"status": "online", "last_success_at": "peer-clock"})
-    denied = httpx.Response(403)
-    samples: list[httpx.Response | httpx.ReadTimeout] = [denied, ok, slow, slow, denied, slow, ok, denied]
-    replies = iter(samples)
+    slow, denied = httpx.ReadTimeout("slow"), httpx.Response(403)
+    critical = httpx.Response(200, json={**pressure, "last_success_at": "peer-clock"})
+    ok = httpx.Response(200, json={"status": "ok"})
+    samples = [denied, critical, slow, slow, slow, critical, denied, slow, slow, ok, slow, slow]
+    metrics = AsyncMock(side_effect=samples)
 
     async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
-        if url.endswith("/livez"):
-            return httpx.Response(200, json={"status": "ok"})
-        result = next(replies)
-        if isinstance(result, Exception):
-            raise result
-        return result
+        return ok if url.endswith("/livez") else await metrics()
 
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
 
@@ -209,14 +213,21 @@ async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeyp
         return (await fleet._collect_fleet_status(exclude_pools=False))["peer"]
 
     assert (await read())["last_success_at"] is None
-    assert (await read())["last_success_at"] == first
-    health_only = await read()
-    assert health_only["metrics_stale"] and health_only["last_success_at"] == first
+    before, stale, after = await read(), await read(), await read()
+    assert before["last_success_at"] == stale["last_success_at"] == "first"
+    assert stale["metrics_stale"] and after["last_success_at"] == "second"
+    a, b, c = [nodes_from_fleet_status({"peer": row}) for row in (before, stale, after)]
+    assert not classify_fleet_events(a, b, ts=1) and not classify_fleet_events(b, c, ts=2)
+    expected = fleet.resource_offline_reason(pressure)
+    assert expected and expected.items() <= stale.items()
     offline = await read()
-    assert offline["status"] == "offline" and offline["last_success_at"] == first
-    assert (await read())["last_success_at"] == second
+    assert offline["status"] == "offline" and offline["last_success_at"] == "second"
     monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": "https://replacement.invalid"})
-    assert (await read())["last_success_at"] is None
+    replacement = await read()
+    assert replacement["last_success_at"] is None and "offline_reason" not in replacement
+    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
+    assert (await read())["last_success_at"] == "clear"
+    assert "offline_reason" not in await read()
 
 
 @pytest.mark.parametrize(
