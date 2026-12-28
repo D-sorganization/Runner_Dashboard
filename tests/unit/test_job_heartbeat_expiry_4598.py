@@ -292,6 +292,34 @@ def test_heartbeat_row_renewed_during_post_is_not_overwritten(
     assert store.get_job_lease(REPO, ISSUE) == renewed
 
 
+@pytest.mark.parametrize("tokened", [True, False], ids=["tokened", "legacy"])
+@pytest.mark.parametrize("change", ["duration", "release-failure"])
+def test_same_deadline_does_not_authorize_overwriting_a_changed_job(
+    store: claim_state.ClaimStateStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tokened: bool, change: str
+) -> None:
+    row = seed(store, 3600, tokened=tokened)
+    claim = store.read(REPO, ISSUE)
+    updated = replace(row, ttl_hours=1) if change == "duration" else replace(row, release_failures=1)
+
+    def concurrent_write() -> None:
+        other = claim_state.ClaimStateStore(tmp_path / "claims.sqlite3")
+        try:
+            if change == "duration":
+                other.renew_job_lease(row, updated, clock=NOW.timestamp)
+            else:
+                assert other.count_job_release_failure(row) == 1
+        finally:
+            other.close()
+
+    post = _mutate_during_post(monkeypatch, concurrent_write)
+    with pytest.raises(jobs.StaleFenceError, match="job lease changed"):
+        beat(row.fence)
+
+    post.assert_called_once()
+    assert store.get_job_lease(REPO, ISSUE) == updated
+    assert store.read(REPO, ISSUE) == claim
+
+
 def test_heartbeat_with_already_expired_renewal_deadline_is_rejected(
     store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
