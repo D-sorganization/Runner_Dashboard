@@ -560,3 +560,24 @@ def test_grok_current_issuer_is_not_masked_by_an_expired_client(
     assert provider_oauth_session_alive("grok")[0]
     assert oauth_expiry_epoch_for_provider("grok") == 4102444800
     assert oauth_last_refresh_epoch_for_provider("grok") == auth.stat().st_mtime
+
+
+def test_current_nested_agy_login_clears_stale_legacy_alert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from staff import provider_auth_preflight as preflight
+
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("antigravity",))
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
+    legacy = tmp_path / "oauth_creds.json"
+    legacy.write_text('{"refresh_token":"legacy"}', encoding="utf-8")
+    old = time.time() - 35 * 86400
+    os.utime(legacy, (old, old))
+    active = tmp_path / "openbot-acp" / "antigravity-oauth-token"
+    active.parent.mkdir()
+    invalidate_oauth_probe_cache()
+    with patch("staff.cli_oauth_session._run_probe", return_value=(True, "checked")):
+        before = preflight.probe_local_provider_auth()["providers"]["antigravity"]
+        assert before["status"] == "stale" and before["days_since_refresh"] == 35
+        active.write_text('{"auth_method":"consumer","token":{"refresh_token":"sample"}}', encoding="utf-8")
+        after = preflight.probe_local_provider_auth()["providers"]["antigravity"]
+        assert after["status"] == "ok" and after["days_since_refresh"] == 0
