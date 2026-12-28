@@ -226,7 +226,7 @@ def test_heartbeat_failed_post_reports_and_keeps_the_existing_lease(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("failing", ["_mint_fence", "remember_lease"])
+@pytest.mark.parametrize("failing", ["_mint_fence", "remember_lease", "expired_reply"])
 def test_job_claim_that_cannot_record_its_fence_or_lease_releases_the_lease(
     rm: FakeRM, monkeypatch: pytest.MonkeyPatch, failing: str
 ) -> None:
@@ -234,7 +234,10 @@ def test_job_claim_that_cannot_record_its_fence_or_lease_releases_the_lease(
     issue = 4308
     session = f"{AGENT}-{issue}"
     patch_gh_list_fetch(monkeypatch, _open_issue_fetch(issue))
-    rm.respond("post_agent_lease", lease_result())
+    reply = lease_result()
+    if failing == "expired_reply":
+        reply["expires_at"] = (datetime.now(UTC) - timedelta(seconds=1)).isoformat()
+    rm.respond("post_agent_lease", reply)
     rm.respond("release_agent_lease", release_result())
     posted = {"n": 0}
     real_post_lease = claims_mod.post_lease
@@ -253,11 +256,14 @@ def test_job_claim_that_cannot_record_its_fence_or_lease_releases_the_lease(
 
     monkeypatch.setattr(claims_mod, "post_lease", post_lease)
     monkeypatch.setattr(claims_mod, "check", check)
-    target = jobs_mod if failing == "_mint_fence" else jobs_mod.job_board_lease
-    monkeypatch.setattr(target, failing, locked)
-
-    with pytest.raises(sqlite3.OperationalError, match="locked"):
-        _claim(issue)
+    if failing == "expired_reply":
+        with pytest.raises(jobs_mod.StaleFenceError):
+            _claim(issue)
+    else:
+        target = jobs_mod if failing == "_mint_fence" else jobs_mod.job_board_lease
+        monkeypatch.setattr(target, failing, locked)
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            _claim(issue)
 
     releases = _releases(rm)
     assert len(releases) == 1, "the lease this call posted is released"

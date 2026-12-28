@@ -1,0 +1,61 @@
+"""Token-bound job claims must still be live when SQLite admits the write (#5502)."""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from coordination.claim_state import ClaimStateStore
+from coordination.job_board_rows import JobLeaseRow, StaleFenceError
+
+REPO, ISSUE, AGENT, SESSION = "Tools", 5502, "codex", "claim-5502"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[ClaimStateStore]:
+    database = ClaimStateStore(tmp_path / "claims.db")
+    try:
+        yield database
+    finally:
+        database.close()
+
+
+@pytest.mark.parametrize("stage", ["fence", "reservation", "job"])
+@pytest.mark.parametrize("late_by", [0, 1])
+def test_deadline_crossed_at_write_admission(
+    store: ClaimStateStore, monkeypatch: pytest.MonkeyPatch, stage: str, late_by: int
+) -> None:
+    now = 1_800_000_000.0
+    monkeypatch.setattr(time, "time", lambda: now)
+    token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=60).token
+    original = store.read(REPO, ISSUE)
+    fence = 0 if stage == "fence" else store.mint_fence(REPO, ISSUE, lease_token=token)
+    row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, now + (30 if stage == "job" else 120), 1, lease_token=token)
+
+    def advance_at_begin(statement: str) -> None:
+        nonlocal now
+        if statement == "BEGIN IMMEDIATE":
+            now += (30 if stage == "job" else 60) + late_by
+
+    store._db.set_trace_callback(advance_at_begin)
+    with pytest.raises(StaleFenceError):
+        if stage == "fence":
+            store.mint_fence(REPO, ISSUE, lease_token=token)
+        else:
+            store.put_job_lease(row)
+
+    assert store.current_fence(REPO, ISSUE) == fence
+    assert store.read(REPO, ISSUE) == original
+    assert store.get_job_lease(REPO, ISSUE) is None
+
+
+def test_live_reservation_can_publish_a_longer_job(store: ClaimStateStore) -> None:
+    token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=60).token
+    fence = store.mint_fence(REPO, ISSUE, lease_token=token)
+    row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, time.time() + 3600, 1, lease_token=token)
+    store.put_job_lease(row)
+    assert store.get_job_lease(REPO, ISSUE) == row
+    claim = store.read(REPO, ISSUE)
+    assert claim is not None and claim.token == token and claim.expires_at == row.expires_at
