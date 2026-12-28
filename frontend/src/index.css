@@ -1073,6 +1073,11 @@ table, .tabular {
   border-color: var(--accent-blue);
 }
 
+.shell-update-badge { border-color: var(--accent-blue); color: var(--text-primary); }
+.shell-update-badge--drawer { min-height: 44px; margin-bottom: 6px; }
+.shell-update-dot { display: inline-block; width: 7px; height: 7px; border-radius: 9999px; background: var(--accent-blue); flex-shrink: 0; }
+.shell-update-dot--inline { margin-left: 4px; vertical-align: middle; }
+
 .shell-action--avatar {
   padding: 0;
   width: 30px;

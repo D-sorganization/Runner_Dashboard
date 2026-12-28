@@ -77,8 +77,61 @@ describe("fetchGuards", () => {
 
     expect(showToast).toHaveBeenCalledWith(
       "Your session has expired. Please log in again to continue.",
-      { variant: "error", title: "Session expired" },
+      expect.objectContaining({ variant: "error", title: "Session expired" }),
     );
     expect(emitSessionExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it("deduplicates concurrent/polling 401s and ignores public 200 probes", async () => {
+    const fetchImpl = vi.fn().mockImplementation((url: string) =>
+      Promise.resolve(new Response(null, { status: ["/api/health", "/api/usage/page-view", "/api/fleet/status"].includes(url) ? 200 : 401 })),
+    );
+    const emitSessionExpired = vi.fn();
+    const showToast = vi.fn();
+    const targetWindow = { ...window, fetch: fetchImpl as unknown as typeof fetch };
+    installFetchGuards({
+      emitSessionExpired,
+      shouldIgnoreUnauthorizedResponse: (url) => String(url) === "/api/health",
+      tryRefreshSession: vi.fn().mockResolvedValue(false),
+      getToaster: () => ({ showToast }),
+      targetWindow,
+    });
+    await Promise.all([targetWindow.fetch("/api/queue"), targetWindow.fetch("/api/events"), targetWindow.fetch("/api/v1/staff/threads")]);
+    await targetWindow.fetch("/api/health");
+    await targetWindow.fetch("/api/usage/page-view", { method: "POST" });
+    await targetWindow.fetch("/api/fleet/status");
+    await targetWindow.fetch("/api/queue");
+    expect(showToast).toHaveBeenCalledTimes(1);
+    expect(emitSessionExpired).toHaveBeenCalledTimes(1);
+  });
+
+  it("resets the session-expired episode after authenticated API 200 or refresh success", async () => {
+    let authed = false;
+    const fetchImpl = vi.fn().mockImplementation(() => Promise.resolve(new Response(null, { status: authed ? 200 : 401 })));
+    const emitSessionExpired = vi.fn();
+    const showToast = vi.fn();
+    const tryRefreshSession = vi.fn().mockResolvedValue(false);
+    const targetWindow = { ...window, fetch: fetchImpl as unknown as typeof fetch };
+    installFetchGuards({
+      emitSessionExpired,
+      shouldIgnoreUnauthorizedResponse: (url) => String(url) === "/api/auth/me",
+      tryRefreshSession,
+      getToaster: () => ({ showToast }),
+      targetWindow,
+    });
+    await targetWindow.fetch("/api/queue");
+    await targetWindow.fetch("/api/queue");
+    expect(showToast).toHaveBeenCalledTimes(1);
+    authed = true;
+    await targetWindow.fetch("/api/auth/me");
+    authed = false;
+    await targetWindow.fetch("/api/queue");
+    expect(showToast).toHaveBeenCalledTimes(2);
+    tryRefreshSession.mockImplementationOnce(async () => { authed = true; return true; });
+    expect((await targetWindow.fetch("/api/queue")).status).toBe(200);
+    authed = false;
+    await targetWindow.fetch("/api/queue");
+    expect(showToast).toHaveBeenCalledTimes(3);
+    expect(emitSessionExpired).toHaveBeenCalledTimes(3);
   });
 });

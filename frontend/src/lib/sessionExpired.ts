@@ -11,7 +11,7 @@ export function emitSessionExpired(): void {
   window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
 }
 
-function requestPath(input: RequestInfo | URL): string | null {
+export function requestPathname(input: RequestInfo | URL): string | null {
   try {
     const rawUrl =
       typeof input === "string"
@@ -19,15 +19,41 @@ function requestPath(input: RequestInfo | URL): string | null {
         : input instanceof URL
           ? input.toString()
           : input.url;
-    return new URL(rawUrl, window.location.origin).pathname;
+    const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
+    return new URL(rawUrl, origin).pathname;
   } catch {
     return null;
   }
 }
 
 export function shouldIgnoreUnauthorizedResponse(input: RequestInfo | URL): boolean {
-  const path = requestPath(input);
+  const path = requestPathname(input);
   return path === "/api/auth/me" || path === "/api/health" || path === "/api/auth/refresh";
+}
+
+const AUTH_EXEMPT_RECOVERY_PATHS: ReadonlySet<string> = new Set([
+  "/api/health",
+  "/api/system",
+  "/api/fleet/status",
+  "/api/runners",
+  "/api/auth/logout",
+  "/api/auth/github",
+  "/api/auth/callback",
+  "/api/client-errors",
+  "/api/usage/page-view",
+  "/api/usage/session-telemetry",
+]);
+
+/** True iff a 2xx API response proves session recovery (never on unauthenticated probes). */
+export function isAuthenticatedRecoveryResponse(
+  input: RequestInfo | URL,
+  response: Pick<Response, "ok">,
+  unauthorizedPaths?: ReadonlySet<string>,
+): boolean {
+  if (!response.ok) return false;
+  const path = requestPathname(input);
+  if (!path || !path.startsWith("/api/")) return false;
+  return unauthorizedPaths?.has(path) ? true : !AUTH_EXEMPT_RECOVERY_PATHS.has(path);
 }
 
 const REFRESH_FAILURE_COOLDOWN_MS = 3_000;
