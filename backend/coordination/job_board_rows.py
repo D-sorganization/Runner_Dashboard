@@ -16,6 +16,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
+from coordination.issue_bounds import require_sqlite_int
+
 _T = TypeVar("_T")
 
 _SCHEMA = (
@@ -111,7 +113,9 @@ class JobBoardRows:
 
     @staticmethod
     def _job_key(repo: str, issue: int) -> tuple[str, int]:
-        return repo.casefold(), int(issue)
+        # int() would coerce True/"1"/1.5 into issue 1 and OverflowError on
+        # values past SQLite's signed 64-bit range (#5485).
+        return repo.casefold(), require_sqlite_int(issue, "issue")
 
     def _same_lease(self, row: JobLeaseRow) -> tuple[Any, ...]:
         return (*self._job_key(row.repo, row.issue), row.session, row.fence, row.expires_at)

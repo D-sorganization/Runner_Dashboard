@@ -30,6 +30,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from coordination.issue_bounds import require_sqlite_int
 from coordination.job_board_rows import JobBoardRows
 from coordination.lease_expiry import is_expired
 
@@ -364,7 +365,7 @@ class ClaimStateStore(JobBoardRows):
     def _key(repo: str, issue: int, kind: str = "issue") -> tuple[str, str, int]:
         if not isinstance(repo, str) or not repo.strip():
             raise ValueError(f"repo must be a non-empty string, got {repo!r}")
-        return repo.casefold(), normalize_kind(kind), _require_positive_int(issue, "issue")
+        return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
