@@ -6,8 +6,10 @@ is born dead.
 
 from __future__ import annotations
 
+import asyncio
 import math
 import multiprocessing as mp
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -120,3 +122,43 @@ def test_ttl_must_advance_the_lease_clock(
     valid = store.acquire(*key, "host-a", ttl_seconds=tick)
     assert valid.expires_at == now + tick
     assert valid.epoch == (2 if operation == "reclaim" else 1)
+
+
+def test_cancelled_begin_releases_path_lease_writer(
+    store: PathLeaseStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    peer = PathLeaseStore(tmp_path / "leases.db")
+    db = store._db
+
+    class InterruptBegin:
+        @property
+        def in_transaction(self) -> bool:
+            return db.in_transaction
+
+        def execute(self, sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
+            cursor = db.execute(sql, parameters)
+            if sql == "BEGIN IMMEDIATE":
+                assert db.in_transaction
+                raise asyncio.CancelledError
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_db", InterruptBegin())
+        with pytest.raises(asyncio.CancelledError):
+            store.acquire(_REPO, "pr:1", "host-a", ttl_seconds=600)
+
+    assert not db.in_transaction
+    assert store.read_all() == peer.read_all() == []
+    assert store.claim_log(_REPO, "pr:1") == peer.claim_log(_REPO, "pr:1") == []
+    lease = peer.acquire(_REPO, "pr:1", "host-b", ttl_seconds=600)
+    assert lease.epoch == 1
+
+
+def test_nested_path_lease_begin_preserves_outer_transaction(store: PathLeaseStore) -> None:
+    store._db.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            store.acquire(_REPO, "pr:1", "host-a", ttl_seconds=600)
+        assert store._db.in_transaction
+    finally:
+        store._db.rollback()

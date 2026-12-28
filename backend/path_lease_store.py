@@ -186,13 +186,16 @@ class PathLeaseStore:
         """Run *body* under ``BEGIN IMMEDIATE``, committing on success and rolling back on any error."""
 
         def _mutate() -> _T:
-            self._db.execute("BEGIN IMMEDIATE")
+            already_in_transaction = self._db.in_transaction
             try:
+                self._db.execute("BEGIN IMMEDIATE")
                 result = body()
                 self._db.execute("COMMIT")
                 return result
             except BaseException:
-                if self._db.in_transaction:
+                # Cancellation can surface as BEGIN returns with the writer lock.
+                # A refused nested BEGIN must not roll back the caller's work.
+                if not already_in_transaction and self._db.in_transaction:
                     self._db.execute("ROLLBACK")
                 raise
 
