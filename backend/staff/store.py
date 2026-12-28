@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from activity_producers import record_staff_run_activity
+from coordination.claim_state import InvalidLeaseTokenError, validate_lease_token
 from staff.dispatcher_metrics import dispatcher_origin
 from staff.redaction import redact_value
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
@@ -147,8 +148,11 @@ _REDACTED_COLUMNS = frozenset({"prompt", "target_ref", "error", "last_line", "re
 def _stored_value(column: str, value: Any) -> Any:
     # SQLite INTEGER affinity turns True, 1.0 and "1" into a valid epoch.
     # Keep malformed bindings invalid (zero), distinct from unbound runs (NULL).
-    if column == "lease_token" and value is not None and type(value) is not int:
-        return 0
+    if column == "lease_token" and value is not None:
+        try:
+            return validate_lease_token(value)
+        except InvalidLeaseTokenError:
+            return 0
     return redact_value(value) if column in _REDACTED_COLUMNS else value
 
 

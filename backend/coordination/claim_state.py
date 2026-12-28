@@ -126,20 +126,16 @@ def normalize_kind(kind: object) -> str:
     raise ValueError(f"lease kind must be one of {sorted(CLAIM_KINDS)}, got {kind!r}")
 
 
-def _require_positive_int(value: object, name: str) -> int:
-    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
-
-    ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
-    forged token or issue number match epoch 1 by accident (#5301).
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
-    return value
+class InvalidLeaseTokenError(ValueError):
+    """The supplied epoch cannot represent a durable lease token."""
 
 
 def validate_lease_token(token: object) -> int:
-    """Contract: a lease token is a positive ``int`` epoch (#5301); anything else raises."""
-    return _require_positive_int(token, "lease_token")
+    """Require a positive SQLite INTEGER epoch, without coercion (#5301)."""
+    try:
+        return require_sqlite_int(token, "lease_token")
+    except ValueError as exc:
+        raise InvalidLeaseTokenError(str(exc)) from exc
 
 
 def _require_claim_log_limit(limit: object) -> int:

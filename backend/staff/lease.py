@@ -245,7 +245,7 @@ def pre_launch_or_block(store: RunStore, run_id: str, *, repo: str, issue: str, 
             row = claims_mod.require_lease_token(
                 repo, number, agent=agent, session=current.lease_id, token=current.lease_token
             )
-        except (ValueError, claims_mod.StaleLeaseTokenError):
+        except (claim_state_mod.InvalidLeaseTokenError, claims_mod.StaleLeaseTokenError):
             pass
         else:
             if not is_expired(row.expires_at, now=time.time()):
@@ -310,7 +310,7 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
             return False
         try:
             claims_mod.require_lease_token(repo, issue_num, agent=agent, session=session, token=token)
-        except ValueError:
+        except claim_state_mod.InvalidLeaseTokenError:
             # The worker always calls release in finally. Preserve the original
             # contract error unless launch already recorded this lease refusal.
             if current.status != RunStatus.BLOCKED or current.failure_class != "lease_blocked":
