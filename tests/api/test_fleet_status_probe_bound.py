@@ -29,7 +29,7 @@ def _isolated_fleet_cache(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.asyncio
 async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    started: list[float] = []
+    started: list[str] = []
 
     class _Slow:
         async def __aenter__(self) -> _Slow:
@@ -38,8 +38,8 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
         async def __aexit__(self, *_a: object) -> bool:
             return False
 
-        async def get(self, *_a: object, **kwargs: object) -> object:
-            started.append(time.monotonic())
+        async def get(self, url: str, **kwargs: object) -> object:
+            started.append(url.rsplit("/", 1)[-1])
             timeout = kwargs.get("timeout")
             default_read = HttpTimeout.FLEET_NODE_PROBE_READ_S
             read_s = float(getattr(timeout, "read", default_read) or default_read)
@@ -71,7 +71,7 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
 
     assert elapsed < wall_budget
     assert payload["slow-node"]["status"] == "offline"
-    assert len(started) == 2  # One confirmation read inside the same wall-clock bound (#5489).
+    assert sorted(started) == ["health", "system", "system"]  # One confirmation read inside the same wall-clock bound (#5489).
 
 
 @pytest.mark.asyncio

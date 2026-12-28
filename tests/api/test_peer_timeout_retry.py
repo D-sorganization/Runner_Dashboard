@@ -138,3 +138,64 @@ async def test_coordination_budget_leaves_time_to_confirm_a_slow_board(monkeypat
     assert calls == 2
     assert warnings == []
     assert boards == {"peer": {"machine": "peer", "status": "online"}}
+
+
+@pytest.mark.parametrize(
+    ("metrics", "health", "expected"),
+    [
+        ("slow", {"status": "healthy"}, "online"),
+        ("slow", {"status": "degraded"}, "online"),
+        ("slow", {"status": "offline"}, "offline"),
+        ("slow", {}, "offline"),
+        ("slow", None, "offline"),
+        ("denied", {"status": "healthy"}, "offline"),
+        ("recovered", None, "online"),
+        ("fast", None, "online"),
+    ],
+)
+async def test_direct_status_confirms_liveness_without_inventing_metrics(
+    monkeypatch: pytest.MonkeyPatch, metrics: str, health: dict[str, str] | None, expected: str
+) -> None:
+    calls = {"system": 0, "health": 0}
+
+    async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
+        endpoint = url.rsplit("/", 1)[-1]
+        calls[endpoint] += 1
+        if endpoint == "health":
+            if health is None:
+                await asyncio.Event().wait()
+            return httpx.Response(200, json=health)
+        if metrics != "fast" and calls["system"] == 1:
+            raise httpx.ReadTimeout("slow")
+        if metrics == "slow":
+            await asyncio.Event().wait()
+        if metrics == "denied":
+            return httpx.Response(403)
+        return httpx.Response(200, json={"status": "online", "runner_capacity": {"installed_runners": 4}})
+
+    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
+    monkeypatch.setattr(fleet, "load_machine_registry", lambda: {})
+    monkeypatch.setattr(fleet, "derive_pool_topology", lambda *a, **kw: (None, []))
+    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(fleet, "_record_fleet_events", lambda _: None)
+    monkeypatch.setattr(fleet.host_metric_history, "record_fleet_status", lambda _: None)
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+    rows = await asyncio.wait_for(fleet._collect_fleet_status(exclude_pools=False), timeout=2)
+    row = rows["peer"]
+    assert row["status"] == expected
+    assert calls["system"] == (1 if metrics == "fast" else 2)
+    if metrics == "fast":
+        assert calls["health"] == 0
+    if metrics == "slow":
+        assert calls["health"] == 1
+        assert "runner_capacity" not in row
+        if expected == "online":
+            assert row["metrics_stale"] and row["dashboard_reachable"]
+            assert "offline_reason" not in row
+        else:
+            assert row["offline_reason"] == "timeout"
+    elif metrics == "denied":
+        assert row["offline_reason"] == "auth"
+    else:
+        assert row["runner_capacity"]["installed_runners"] == 4
