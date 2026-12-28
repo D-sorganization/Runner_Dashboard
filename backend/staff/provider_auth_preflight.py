@@ -9,6 +9,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from itertools import count
 from threading import Lock
+from time import monotonic
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -100,8 +101,8 @@ def _classify(
     return row
 
 
-def probe_local_provider_auth(machine: str = "") -> dict[str, Any]:
-    """Probe OAuth seats for unattended providers on this node."""
+def probe_local_provider_auth(machine: str = "", *, recovery: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Probe local seats, retaining healthy rows only during an early recovery check."""
     if _skip_live_provider_auth_probe():
         return {
             "checked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
@@ -110,7 +111,11 @@ def probe_local_provider_auth(machine: str = "") -> dict[str, Any]:
             "skipped": True,
         }
     providers: dict[str, Any] = {}
+    previous = recovery["providers"] if recovery else {}
     for pid in _PROBE_PROVIDERS:
+        if previous.get(pid, {}).get("status") == "ok":
+            providers[pid] = previous[pid]
+            continue
         alive, detail = provider_oauth_session_alive(pid)
         expires = oauth_expiry_epoch_for_provider(pid)
         refreshed = oauth_last_refresh_epoch_for_provider(pid)
@@ -119,8 +124,9 @@ def probe_local_provider_auth(machine: str = "") -> dict[str, Any]:
     from staff.credential_mirror_health import probe_credential_mirror_health  # noqa: PLC0415
 
     mirror_health = probe_credential_mirror_health()
+    # The report timestamp is the last complete check, including the retained seats.
     return {
-        "checked_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "checked_at": recovery["checked_at"] if recovery else datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         "machine": machine,
         "providers": providers,
         "credential_mirrors": mirror_health,
@@ -133,13 +139,17 @@ def unhealthy_providers(snapshot: dict[str, Any]) -> frozenset[str]:
     return frozenset(pid for pid, row in providers.items() if isinstance(row, dict) and row.get("status") != "ok")
 
 
-def run_preflight_and_cache(machine: str = "") -> dict[str, Any]:
+def run_preflight_and_cache(machine: str = "", *, recovery_only: bool = False) -> dict[str, Any]:
     """Publish only if no later-started probe has already published a report."""
     global _cache, _published_probe_id
     # A cold board read can overlap the background check. Keep I/O outside the
     # lock and order successful reports by start, not the last probe to finish.
     probe_id = next(_probe_ids)
-    report = probe_local_provider_auth(machine)
+    snapshot = provider_auth_cache_snapshot() if recovery_only else None
+    if snapshot and snapshot.get("machine") == machine:
+        report = probe_local_provider_auth(machine, recovery=snapshot)
+    else:
+        report = probe_local_provider_auth(machine)
     bad = unhealthy_providers(report)
     with _publish_lock:
         if probe_id < _published_probe_id:
@@ -202,33 +212,36 @@ def _seconds_until_next_evening_pt() -> float:
     return min(float(_KEEPALIVE_INTERVAL_SECONDS), max(30.0, (target - now).total_seconds()))
 
 
-async def _wait_for_next_probe(report: dict[str, Any]) -> None:
-    """Check for a newly published refusal without probing healthy seats more often."""
-    remaining = _seconds_until_next_evening_pt()
-    if report.get("checked_at") is None or unhealthy_providers(report):
-        remaining = min(remaining, _RECOVERY_INTERVAL_SECONDS)
+async def _wait_for_next_probe(remaining: float) -> bool:
+    """Return True for an early recovery check that can reuse healthy rows."""
     while remaining > _RECOVERY_INTERVAL_SECONDS:
         await asyncio.sleep(_RECOVERY_INTERVAL_SECONDS)
         # A concurrent board check can publish after we chose the healthy schedule.
-        if unhealthy_providers(provider_auth_cache_snapshot()):
-            return
+        snapshot = provider_auth_cache_snapshot()
+        unavailable = unhealthy_providers(snapshot)
+        if unavailable:
+            return len(unavailable) < len(snapshot["providers"])
         remaining -= _RECOVERY_INTERVAL_SECONDS
     await asyncio.sleep(remaining)
+    return False
 
 
 async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
-    """Recheck unavailable seats within five minutes. Keep healthy reports on the four-hour and evening schedule."""
+    """Recheck unavailable seats within five minutes, preserving the next full check."""
     await asyncio.sleep(10)
-    snapshot = provider_auth_cache_snapshot()
-    if snapshot.get("checked_at") is not None:
-        # The board already completed the startup check.
-        await _wait_for_next_probe(snapshot)
+    warm = provider_auth_cache_snapshot().get("checked_at") is not None
+    remaining = _seconds_until_next_evening_pt() if warm else 0.0
     while True:
+        deadline = monotonic() + remaining
+        recovery = remaining > 0 and await _wait_for_next_probe(remaining)
         try:
             machine = str(machine_loader() or "local")
-            report = await asyncio.to_thread(run_preflight_and_cache, machine)
+            await asyncio.to_thread(run_preflight_and_cache, machine, recovery_only=recovery)
         except Exception as exc:  # noqa: BLE001
             log.warning("staff provider auth preflight failed: %s", exc)
-            # Keep the previous snapshot available, but retry the failed check promptly.
-            report = {}
-        await _wait_for_next_probe(report)
+            # A failed full check needs a prompt retry even if the last report was healthy.
+            if not recovery:
+                remaining = min(_seconds_until_next_evening_pt(), _RECOVERY_INTERVAL_SECONDS)
+                continue
+        # A partial probe (including a failed one) never resets the full check deadline.
+        remaining = max(0.0, deadline - monotonic()) if recovery else _seconds_until_next_evening_pt()
