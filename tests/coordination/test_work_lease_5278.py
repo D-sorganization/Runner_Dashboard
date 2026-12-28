@@ -244,7 +244,10 @@ def test_extra_baseline_cannot_replace_work_lease_history(tmp_path: Path, migrat
         "'replacement', lane_id, run_id, head_sha, 'pre_upgrade', claimed_at FROM work_leases"
     )
     svc._db.execute("UPDATE work_leases SET holder='replacement'")
-    assert "invalid baseline at decision 2" in svc.verify_work_lease_lineage(*key)
+    assert svc.verify_work_lease_lineage(*key) == [
+        "invalid baseline at decision 2",
+        "work lease row identity mismatch epoch=1",
+    ]
 
 
 @pytest.mark.parametrize(
@@ -284,6 +287,10 @@ def test_migration_placeholder_cannot_release_a_work_lease(tmp_path: Path) -> No
     assert (rejection["event"], rejection["outcome"], rejection["reason"]) == ("release", "rejected", "stale_token")
     assert rejection["epoch"] == lease["epoch"]
     assert placeholder not in str(rejection)
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_lease_log SET run_id=NULL WHERE event='baseline'")
+    assert svc.verify_work_lease_lineage(*key) == ["work lease row identity mismatch epoch=1"]
+    svc._db.execute("UPDATE work_lease_log SET run_id='r0' WHERE event='baseline'")
 
     clock[0] += 30
     successor = _c(client, item_number=77, run_id="next", expect_epoch=1).json()
@@ -396,7 +403,7 @@ def test_lineage_reads_one_snapshot_across_concurrent_reclaim(tmp_path: Path) ->
     committed: list[object] = []
 
     def reclaim_before_live_read(sql: str) -> None:
-        if sql.startswith("SELECT epoch FROM work_leases"):
+        if sql.startswith("SELECT") and " FROM work_leases " in sql:
             committed.append(writer.claim(_b(run_id="run-2", expect_epoch=1))["epoch"])
 
     reader._db.set_trace_callback(reclaim_before_live_read)
