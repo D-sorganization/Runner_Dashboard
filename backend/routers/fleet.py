@@ -291,6 +291,11 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
         return _offline_peer_rows(peer_pool_name, classify_node_offline(e))
 
 
+# Hub receipt time for direct metrics, independent of peer clocks and cache age.
+# Keep one endpoint per node so replacing a machine cannot inherit its history.
+_LAST_NODE_SUCCESS: dict[str, tuple[str, str]] = {}
+
+
 async def _read_node_status(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
     """Keep a reachable dashboard online without treating health as fresh capacity."""
 
@@ -354,10 +359,15 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
     async def fetch_node(name: str, url: str) -> tuple[str, dict[str, Any]]:
         try:
             async with httpx.AsyncClient() as client:
-                return name, await _read_node_status(client, url)
+                data = await _read_node_status(client, url)
         except Exception as e:
             reason = classify_node_offline(e)
-            return name, {"status": "offline", "error": reason["offline_detail"], **reason}
+            data = {"status": "offline", "error": reason["offline_detail"], **reason}
+        if data.get("status") != "offline" and not data.get("metrics_stale"):
+            _LAST_NODE_SUCCESS[name] = (url, utc_now_iso())
+        previous = _LAST_NODE_SUCCESS.get(name)
+        data["last_success_at"] = previous[1] if previous and previous[0] == url else None
+        return name, data
 
     tasks: list[Awaitable[Any]] = [local_system_metrics_snapshot()]
     node_items = list(nodes_to_query.items()) if not exclude_pools else []

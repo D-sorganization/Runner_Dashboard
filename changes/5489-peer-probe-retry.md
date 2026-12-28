@@ -1,6 +1,6 @@
 ---
 issue: 5489
-summary: "Retry a timed-out fleet status, live node or staff board read once before reporting stale or offline capacity. Confirm direct node health alongside the retry and flag missing metrics as stale."
+summary: "Retry a timed-out fleet status, live node or staff board read once before reporting stale or offline capacity. Confirm direct node health alongside the retry and flag missing metrics as stale. Report the last successful direct metrics read since hub startup."
 branch: "codex/5489-peer-probe-retry"
 paths: "backend/peer_probe.py,backend/routers/fleet.py,backend/server.py,backend/staff/fleet.py,tests/api/test_peer_timeout_retry.py,tests/api/test_fleet_status_probe_bound.py"
 ---
