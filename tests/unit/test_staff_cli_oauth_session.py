@@ -315,3 +315,47 @@ async def test_claude_near_expiry_refresh_runs_off_the_event_loop(
     assert alive is True
     assert elapsed < 0.25, f"refresh blocked the event loop for {elapsed:.3f}s"
     assert refresh_threads and refresh_threads[0] != threading.current_thread().name
+
+
+@pytest.mark.parametrize(
+    ("provider", "filename"), [("claude", ".credentials.json"), ("antigravity", "oauth_creds.json")]
+)
+@pytest.mark.parametrize("recovery_only", [True, False])
+def test_renewed_seat_rechecked_despite_recent_cli_refusal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, filename: str, recovery_only: bool
+) -> None:
+    """A dispatch just before login can cache a refusal across the next scheduled check."""
+    from unittest.mock import Mock
+
+    import cache_utils
+
+    from staff import cli_oauth_session, probe_swr
+    from staff import provider_auth_preflight as preflight
+
+    monkeypatch.setattr(cache_utils, "_main_cache", cache_utils.Cache())
+    monkeypatch.setattr(probe_swr, "_last_known", {})
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setattr(preflight, "_skip_live_provider_auth_probe", lambda: False)
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", (provider,))
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
+    monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
+    probe = Mock(side_effect=[(False, "signed out"), (True, "signed in")])
+    monkeypatch.setattr(cli_oauth_session, "_run_probe", probe)
+    credential = tmp_path / filename
+    credential.write_text("{}", encoding="utf-8")
+    first = preflight.run_preflight_and_cache("local")
+    assert preflight.unhealthy_providers(first) == {provider}
+    assert not cli_oauth_session.provider_oauth_session_alive(provider)[0]
+    assert probe.call_count == 1
+
+    other = "antigravity" if provider == "claude" else "claude"
+    probe_swr.store(f"cli_oauth:{other}", (True, "active"))
+    credential.write_text('{"expiresAt": 4102444800000}', encoding="utf-8")
+    recovered = preflight.run_preflight_and_cache("local", recovery_only=recovery_only)
+
+    assert recovered["providers"][provider]["status"] == "ok"
+    assert cli_oauth_session.provider_oauth_session_alive(provider)[0]
+    assert probe.call_count == 2
+    assert cache_utils.cache_get(f"cli_oauth:{other}", 60) == (True, "active")
