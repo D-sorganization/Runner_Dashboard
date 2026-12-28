@@ -91,6 +91,15 @@ def test_non_integer_issue_numbers_are_refused_by_the_store(tmp_path: Path, bad_
 
 
 @pytest.mark.unit
+def test_lease_token_must_fit_sqlite_integer() -> None:
+    """The largest storable epoch is valid. An unbindable epoch is a contract error."""
+    maximum = 2**63 - 1
+    assert claim_state_mod.validate_lease_token(maximum) == maximum
+    with pytest.raises(ValueError, match="lease_token"):
+        claim_state_mod.validate_lease_token(maximum + 1)
+
+
+@pytest.mark.unit
 @pytest.mark.parametrize("forged", [True, 1.0, "1"])
 def test_store_release_refuses_forged_token_types(tmp_path: Path, forged: object) -> None:
     store = claim_state_mod.ClaimStateStore(tmp_path / "claims.sqlite3")

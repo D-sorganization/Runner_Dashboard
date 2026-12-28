@@ -31,7 +31,7 @@ def claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[claim_st
     ("scenario", "bad_token"),
     [
         *((scenario, None) for scenario in ("expired", "replaced", "released", "live", "unbound")),
-        *(("malformed", token) for token in ("forged", 0, -1, True, False, 1.0, 1.5, "1")),
+        *(("malformed", token) for token in ("forged", 0, -1, True, False, 1.0, 1.5, "1", 2**63, -(2**63) - 1)),
     ],
 )
 def test_launch_checks_the_persisted_lease_after_preparation(
