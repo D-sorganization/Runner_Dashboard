@@ -99,15 +99,18 @@ class JobBoardRows:
     @contextmanager
     def _write_transaction(self) -> Iterator[None]:
         """Commit one write under the caller's lock, including rejected claim decisions."""
-        self._db.execute("BEGIN IMMEDIATE")
+        # Cancellation can surface as BEGIN returns with the writer lock.
+        # A failed nested BEGIN must leave the caller's transaction alone.
+        already_in_transaction = self._db.in_transaction
         try:
+            self._db.execute("BEGIN IMMEDIATE")
             yield
             self._db.execute("COMMIT")
         except BaseException:
             # Cancellation and failed commits can leave the writer locked. SQLite
             # can also roll back on its own, in which case a second rollback
             # would hide the original error.
-            if self._db.in_transaction:
+            if not already_in_transaction and self._db.in_transaction:
                 self._db.execute("ROLLBACK")
             raise
 
