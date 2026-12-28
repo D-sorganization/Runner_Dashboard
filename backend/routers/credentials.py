@@ -343,10 +343,8 @@ def _probe_anthropic_api() -> dict[str, Any]:
 
 def _probe_codex_cli() -> dict[str, Any]:
     """Probe OpenAI Codex CLI presence and ChatGPT subscription login."""
-    from staff.cli_oauth_session import auth_json_session_alive  # noqa: PLC0415
-
     codex_binary = _find_binary("codex")
-    codex_login = _cli_login_file_present("CODEX_HOME", ".codex", "auth.json") and auth_json_session_alive("codex")[0]
+    codex_login = _cli_login_file_present("CODEX_HOME", ".codex", "auth.json")
     authenticated = codex_login
     if codex_login:
         auth_detail = "Ready (codex login)"
@@ -418,10 +416,8 @@ def _probe_qwen_cli() -> dict[str, Any]:
 
 def _probe_grok_cli() -> dict[str, Any]:
     """Probe standalone Grok CLI presence and subscription login (#4132)."""
-    from staff.cli_oauth_session import auth_json_session_alive  # noqa: PLC0415
-
     grok_binary = _find_binary("grok")
-    grok_login = _cli_login_file_present("GROK_HOME", ".grok", "auth.json") and auth_json_session_alive("grok")[0]
+    grok_login = _cli_login_file_present("GROK_HOME", ".grok", "auth.json")
     authenticated = grok_login
     if grok_login:
         auth_detail = "Ready (grok login)"
