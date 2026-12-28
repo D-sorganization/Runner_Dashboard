@@ -283,7 +283,6 @@ def claude_oauth_session_alive(binary: str | None = None) -> tuple[bool, str]:
             probe_swr.run_in_background("cli_oauth:claude:refresh", lambda: _refresh_claude_seat(exe, cfg_dir))
         else:
             _refresh_claude_seat(exe, cfg_dir)
-            invalidate_oauth_probe_cache()
     if oauth_expired_in_file(cred):
         return False, "Claude OAuth token expired (credentials file)"
 
