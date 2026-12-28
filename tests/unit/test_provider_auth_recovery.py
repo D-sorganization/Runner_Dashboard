@@ -83,6 +83,15 @@ def test_failed_periodic_check_retries_even_if_last_report_was_healthy(monkeypat
     assert preflight.provider_auth_cache_snapshot() == _report("ok")
 
 
+def test_cold_bootstrap_retries_then_resumes_healthy_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
+    probe = Mock(side_effect=[OSError("unavailable"), _report("ok")])
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
+    assert _run_until_sleep(monkeypatch, 3) == [10, 300, 14400]
+    assert probe.call_count == 2
+    assert preflight.provider_auth_cache_snapshot() == _report("ok")
+
+
 def test_evening_probe_still_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(preflight, "_cache", _report("expired"))
     assert _run_until_sleep(monkeypatch, 2, evening=70) == [10, 70]

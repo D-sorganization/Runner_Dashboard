@@ -7,6 +7,8 @@ import logging
 import os
 import time
 from datetime import UTC, datetime, timedelta
+from itertools import count
+from threading import Lock
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -29,6 +31,9 @@ _STALE_REFRESH_DAYS = float(os.environ.get("STAFF_PROVIDER_AUTH_STALE_DAYS", "7"
 
 _PROBE_PROVIDERS = tuple(sorted(SUBSCRIPTION_OAUTH_PROVIDERS))
 
+_probe_ids = count(1)
+_published_probe_id = 0
+_publish_lock = Lock()
 _cache: dict[str, Any] = {"checked_at": None, "providers": {}, "machine": ""}
 
 
@@ -112,11 +117,18 @@ def unhealthy_providers(snapshot: dict[str, Any]) -> frozenset[str]:
 
 
 def run_preflight_and_cache(machine: str = "") -> dict[str, Any]:
-    """Publish the complete report in one step so readers never observe an empty cache during recovery."""
-    global _cache
+    """Publish only if no later-started probe has already published a report."""
+    global _cache, _published_probe_id
+    # A cold board read can overlap the background check. Keep I/O outside the
+    # lock and order successful reports by start, not the last probe to finish.
+    probe_id = next(_probe_ids)
     report = probe_local_provider_auth(machine)
     bad = unhealthy_providers(report)
-    _cache = dict(report)
+    with _publish_lock:
+        if probe_id < _published_probe_id:
+            return provider_auth_cache_snapshot()
+        _cache = dict(report)
+        _published_probe_id = probe_id
     if bad:
         log.warning("staff provider auth preflight: %s on %s", ", ".join(sorted(bad)), report.get("machine") or "local")
     return report
@@ -173,25 +185,26 @@ def _seconds_until_next_evening_pt() -> float:
     return min(float(_KEEPALIVE_INTERVAL_SECONDS), max(30.0, (target - now).total_seconds()))
 
 
+def _next_probe_delay(report: dict[str, Any]) -> float:
+    delay = _seconds_until_next_evening_pt()
+    if report.get("checked_at") is None or unhealthy_providers(report):
+        return min(delay, _RECOVERY_INTERVAL_SECONDS)
+    return delay
+
+
 async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
     """Recheck unavailable seats within five minutes. Keep healthy reports on the four-hour and evening schedule."""
     await asyncio.sleep(10)
+    snapshot = provider_auth_cache_snapshot()
+    if snapshot.get("checked_at") is not None:
+        # The board already completed the startup check.
+        await asyncio.sleep(_next_probe_delay(snapshot))
     while True:
         try:
             machine = str(machine_loader() or "local")
-            if _cache.get("checked_at") is None:
-                await asyncio.to_thread(run_preflight_and_cache, machine)
+            report = await asyncio.to_thread(run_preflight_and_cache, machine)
         except Exception as exc:  # noqa: BLE001
-            log.warning("staff provider auth preflight bootstrap failed: %s", exc)
-        # Review selection skips every non-ok seat. Retry off the request path, even when
-        # the board populated the cache before bootstrap or the last retry raised.
-        snapshot = provider_auth_cache_snapshot()
-        delay = _seconds_until_next_evening_pt()
-        if snapshot.get("checked_at") is None or unhealthy_providers(snapshot):
-            delay = min(delay, _RECOVERY_INTERVAL_SECONDS)
-        await asyncio.sleep(delay)
-        try:
-            machine = str(machine_loader() or "local")
-            await asyncio.to_thread(run_preflight_and_cache, machine)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("staff provider auth evening preflight failed: %s", exc)
+            log.warning("staff provider auth preflight failed: %s", exc)
+            # Keep the previous snapshot available, but retry the failed check promptly.
+            report = {}
+        await asyncio.sleep(_next_probe_delay(report))
