@@ -19,8 +19,7 @@ _BACKEND = Path(__file__).resolve().parent.parent / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
-from cache_utils import cache_clear, cache_get, cache_set  # noqa: E402
-from dashboard_config import CacheTtl  # noqa: E402
+from cache_utils import cache_clear, cache_set  # noqa: E402
 from routers import credentials  # noqa: E402
 from routers.credentials import (  # noqa: E402
     LaunchAuthRequest,
@@ -34,11 +33,11 @@ from routers.credentials import (  # noqa: E402
     _probe_gemini_cli,
     _probe_github_cli,
     _probe_grok_cli,
-    _probe_qwen_cli,
     _probe_jules_api,
     _probe_jules_cli,
     _probe_linear_workspaces,
     _probe_ollama,
+    _probe_qwen_cli,
     _resolve_cline_detail,
     _vscode_extension_installed,
     _vscode_has_extension,

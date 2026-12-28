@@ -450,3 +450,43 @@ def test_antigravity_active_token_defers_to_models_probe(
         assert antigravity_oauth_session_alive() == (signed_in, "checked")
         assert probe.call_args.args[0] == ["agy", "models"]
     assert oauth_expiry_epoch_for_provider("antigravity") is None
+
+
+def test_expired_antigravity_access_token_cannot_refresh_a_stale_seat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    legacy = tmp_path / "oauth_creds.json"
+    legacy.write_text('{"refresh_token":"legacy"}', encoding="utf-8")
+    os.utime(legacy, (1000000000, 1000000000))
+    token = tmp_path / "openbot-acp" / "antigravity-oauth-token"
+    token.parent.mkdir()
+    token.write_text('{"access_token":"expired","expiresAt":1}', encoding="utf-8")
+    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1000000000
+
+
+@pytest.mark.parametrize("signed_in", [True, False])
+def test_preflight_separates_active_agy_from_empty_grok(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool
+) -> None:
+    from staff import provider_auth_preflight as preflight
+
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("grok", "antigravity"))
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
+    (tmp_path / "auth.json").write_text("{}", encoding="utf-8")
+    legacy = tmp_path / "oauth_creds.json"
+    legacy.write_text('{"access_token":"old","expiresAt":1}', encoding="utf-8")
+    os.utime(legacy, (1000000000, 1000000000))
+    active = tmp_path / "antigravity-acp" / "antigravity-oauth-token"
+    active.parent.mkdir()
+    active.write_text('{"refresh_token":"sample"}', encoding="utf-8")
+    invalidate_oauth_probe_cache()
+    with patch("staff.cli_oauth_session._run_probe", return_value=(signed_in, "checked")):
+        rows = preflight.probe_local_provider_auth()["providers"]
+    assert rows["grok"]["status"] == "expired"
+    assert "last_refresh_at" not in rows["grok"]
+    assert rows["antigravity"]["status"] == ("ok" if signed_in else "expired")
+    assert rows["antigravity"]["days_since_refresh"] == 0
