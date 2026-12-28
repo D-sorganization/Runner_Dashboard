@@ -141,7 +141,9 @@ async def fetch_peer_board(name: str, url: str, *, budget_seconds: float | None 
         _LAST_GOOD_PEER_BOARD[key] = (time.monotonic(), dict(data))
         return name, data
     except Exception as exc:  # noqa: BLE001
-        if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+            _LAST_GOOD_PEER_BOARD.pop(key, None)
+        elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
             stale_board = _stale_peer_board(key)
             if stale_board is not None:
                 log.info("staff.fleet: peer %s timed out (%s); serving cached board", name, exc)
