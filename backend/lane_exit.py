@@ -63,7 +63,8 @@ _DELIVERED_STATUSES = frozenset({200, 202})
 Sender = Callable[[str, dict[str, str], bytes], int]
 _T = TypeVar("_T")
 _MAX_SQLITE_INTEGER = 2**63 - 1
-_WL_W = "repo=? AND item_type=? AND item_number=?"
+_WL_REPO = "repo COLLATE NOCASE=?"
+_WL_W = f"{_WL_REPO} AND item_type=? AND item_number=?"
 _WL_COLS = (
     "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
     "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
@@ -493,8 +494,8 @@ class LaneExitService:
         }
 
     def claim(self, payload: Mapping[str, object]) -> dict[str, object]:
-        k = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
-        repo, item_type, item_number = k
+        key = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = key
         holder = _require_text(payload.get("holder"), "holder", 128)
         lane_id = _require_text(payload.get("lane_id"), "lane_id", 128)
         run_id = _require_text(payload.get("run_id"), "run_id", 128)
@@ -515,7 +516,7 @@ class LaneExitService:
 
         def _body() -> tuple[str, dict[str, object] | None]:
             now = self._clock()
-            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
+            k, row, ambiguous = self._wl_resolve(key)
             ep, st = (int(row[10]), str(row[11])) if row else (0, "free")
             h, exp = (str(row[3]), float(row[7])) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
@@ -524,6 +525,8 @@ class LaneExitService:
                 self._wl_log((*k, ev, "rejected", ep, prev, *actor, sha, why, now))
                 return f"{ev}: {lbl} ({ctx})", None
 
+            if ambiguous:
+                return _rej("ambiguous_repo", "ambiguous_repo")
             if exp_ep is not None and exp_ep != ep:
                 return _rej("stale_read", f"expect_epoch={exp_ep}", exp_ep)
             if row is not None and st == "active" and not is_expired(exp, now=now):
@@ -579,15 +582,18 @@ class LaneExitService:
             return rec
 
     def release(self, payload: Mapping[str, object]) -> None:
-        k = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
-        repo, item_type, item_number = k
+        key = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = key
         holder = _require_text(payload.get("holder"), "holder", 128)
         tok = _require_text(payload.get("lease_token"), "lease_token", 128)
         lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
             now = self._clock()
-            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
+            k, row, ambiguous = self._wl_resolve(key)
+            if ambiguous:
+                self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
+                return f"ambiguous_repo: {lbl} has multiple stored spellings"
             # Migration placeholders preserve old rows, but were never issued to a holder.
             if row is None or str(row[11]) != "active" or str(row[12]) != tok or tok.startswith("legacy:"):
                 ep = int(row[10]) if row else 0
@@ -614,9 +620,22 @@ class LaneExitService:
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
         with self._mu:
             now = self._clock()
-            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (" AND repo=?" if repo else "")
+            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (f" AND {_WL_REPO}" if repo else "")
             rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
         return [self._wl_view(r, tok=False) for r in rows if not is_expired(r[7], now=now)]
+
+    def _wl_resolve(self, key: tuple[str, str, int]) -> tuple[tuple[str, str, int], tuple[Any, ...] | None, bool]:
+        """Resolve the stored spelling under BEGIN IMMEDIATE before any upsert.
+
+        The primary key is case-sensitive. Reuse an existing spelling for the
+        whole epoch history, and never choose between two pre-upgrade rows.
+        """
+        sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W} LIMIT 2"
+        matches = self._db.execute(sql, key).fetchall()
+        if len(matches) != 1:
+            return key, None, bool(matches)
+        row = matches[0]
+        return (row[0], key[1], key[2]), row, False
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):
@@ -651,8 +670,13 @@ class LaneExitService:
                 "epoch INTEGER NOT NULL, prev_epoch INTEGER, holder TEXT, lane_id TEXT, run_id TEXT, head_sha TEXT, "
                 "reason TEXT, at REAL NOT NULL)"
             )
-            idx = "CREATE INDEX IF NOT EXISTS idx_wl_key ON work_lease_log (repo, item_type, item_number, id)"
-            self._db.execute(idx)
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wl_repo ON work_leases (repo COLLATE NOCASE, item_type, item_number)"
+            )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wl_log_repo ON work_lease_log "
+                "(repo COLLATE NOCASE, item_type, item_number, id)"
+            )
             upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
             self._db.execute(f"{upd} WHERE lease_token=''")
             if had is None:
@@ -703,7 +727,10 @@ class LaneExitService:
             self._db.execute("BEGIN")
             sql = f"SELECT {_WL_LCOLS} FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
-            live = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W}", k).fetchone()
+            epochs = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W} LIMIT 2", k).fetchall()
+        if len(epochs) > 1:
+            return ["ambiguous_repo"]
+        live = epochs[0] if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
         for r in rows[:cap]:

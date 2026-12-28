@@ -326,6 +326,12 @@ the bearer credential.
 For a new work lease, send `repo`, `item_type` (`issue` or `pr`), `item_number`, `holder`, `lane_id`,
 `run_id` and `ttl_sec`. Omit `lease_token` and keep the returned value for renewal and release.
 
+Repository names match without regard to ASCII case, including in the lease list filter. A lease
+keeps its original spelling across renewals and later epochs. Owner prefixes remain significant,
+and issues and PRs have separate keys. If older data contains multiple spellings for the same key,
+claim, renewal and release return **409** `ambiguous_repo`. Stop work on that key until an operator
+reconciles the conflicting histories. Neither row is deleted automatically.
+
 Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 through 86400) and any
 `expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
 numeric strings, floats and out-of-range integers return **422** before any lease or log write.
