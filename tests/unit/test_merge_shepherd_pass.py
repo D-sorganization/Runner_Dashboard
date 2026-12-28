@@ -1215,7 +1215,7 @@ def test_shepherd_cache_rotation_keeps_last_copy_until_next_save() -> None:
     session = MagicMock()
     prefix = "merge-shepherd-scan-v1-"
     restored = prefix + "1234-1"
-    slots = []
+    slots: list[dict[str, object]] = []
     for generation in range(10):
         session.get.return_value.json.return_value = {"total_count": len(slots), "actions_caches": slots.copy()}
         session.delete.reset_mock()
@@ -1243,7 +1243,7 @@ def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
     session = MagicMock()
     newest = {"key": "merge-shepherd-scan-v1-slot-a", "id": 2, "ref": "refs/heads/main"}
     older = dict(newest, key="merge-shepherd-scan-v1-slot-b", id=1)
-    restored = {"miss": "", "stale": older["key"]}.get(problem, newest["key"])
+    restored = {"miss": "", "stale": str(older["key"])}.get(problem, str(newest["key"]))
     if problem == "foreign":
         older["ref"] = "refs/heads/feature"
     if problem == "duplicate":
@@ -1257,6 +1257,42 @@ def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
     with pytest.raises(ValueError):
         rotate(session, "owner/repo", restored)
     session.delete.assert_not_called()
+
+
+def test_shepherd_rotation_never_publishes_a_key_on_failed_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    current = "merge-shepherd-scan-v1-slot-b"
+    output = tmp_path / "outputs"
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_TOKEN": "test-only",
+        "RESTORED_KEY": current,
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    factory = MagicMock()
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
+    session = factory.return_value.__enter__.return_value
+    session.get.return_value.json.return_value = {
+        "total_count": 2,
+        "actions_caches": [
+            {"key": current, "id": 2, "ref": "refs/heads/main"},
+            {"key": "merge-shepherd-scan-v1-slot-a", "id": 1, "ref": "refs/heads/main"},
+        ],
+    }
+    session.delete.return_value.raise_for_status.side_effect = shepherd_cache.requests.HTTPError
+    with pytest.raises(shepherd_cache.requests.HTTPError):
+        shepherd_cache.main()
+    assert not output.exists()
+
+    session.delete.return_value.raise_for_status.side_effect = None
+    shepherd_cache.main()
+    assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
 
 
 def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
