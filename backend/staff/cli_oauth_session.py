@@ -153,16 +153,13 @@ _TOKEN_MATERIAL_KEYS = frozenset(
         "tokens",
     }
 )
-_EXPIRY_MATERIAL_KEYS = frozenset({"expiresAt", "expires_at", "expiry", "expiration", "expirationTime"})
 
 
 def _has_credential_material(data: Any) -> bool:
-    """True when parsed JSON carries a usable token string or a valid expiry epoch."""
+    """True when parsed JSON carries a non-empty token string. Expiry alone is not a login."""
     if isinstance(data, dict):
         for key, value in data.items():
             if key in _TOKEN_MATERIAL_KEYS and isinstance(value, str) and value.strip():
-                return True
-            if key in _EXPIRY_MATERIAL_KEYS and _expiry_epoch_from_value(value) is not None:
                 return True
             if _has_credential_material(value):
                 return True
@@ -182,12 +179,25 @@ def _credential_file_has_material(path: Path) -> bool:
     return _has_credential_material(data)
 
 
+def _expired_without_refresh(data: Any) -> bool:
+    expiry = _find_expiry_epoch(data)
+    return expiry is not None and expiry <= time.time() + 120.0 and not _find_refresh_token(data)
+
+
 def _counts_for_refresh_freshness(path: Path, provider_or_credential_id: str) -> tuple[bool, Any]:
     """Return ``(counts, parsed)``; empty/unauthenticated JSON never counts as fresh."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return path.is_file(), None  # non-JSON login markers (e.g. jetski_state.pbtxt)
+        if path.suffix == ".json" or provider_or_credential_id in ("claude", "claude_code_cli", "codex", "grok"):
+            return False, None
+        # Non-JSON login markers (e.g. jetski_state.pbtxt) count only when non-empty.
+        try:
+            return path.is_file() and path.stat().st_size > 0, None
+        except OSError:
+            return False, None
+    if _expired_without_refresh(data):
+        return False, data
     if provider_or_credential_id in ("claude", "claude_code_cli", "codex", "grok"):
         return _has_credential_material(data), data
     if isinstance(data, (dict, list)):
@@ -487,29 +497,37 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
     return None
 
 
+def _auth_json_path(provider: str) -> Path:
+    if provider == "grok":
+        return resolve_grok_home() / "auth.json"
+    if provider == "codex":
+        return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "auth.json"
+    raise ValueError(f"Expected a provider using auth.json, got {provider!r}")
+
+
+def auth_json_session_alive(provider: str) -> tuple[bool, str]:
+    """Validate a Codex/Grok ``auth.json`` login: token material required, expiry honored."""
+    auth = _auth_json_path(provider)
+    name = provider.capitalize()
+    if not auth.is_file():
+        return False, f"no {name} auth.json"
+    if not _credential_file_has_material(auth):
+        return False, f"{name} auth.json has no credential material"
+    if provider == "grok":
+        if oauth_expired_in_file(auth) and not _has_refresh_token(auth):
+            return False, "Grok OAuth token expired (auth.json)"
+    elif oauth_expired_in_file(auth):
+        return False, "Codex OAuth token expired (auth.json)"
+    return True, ""
+
+
 def provider_oauth_session_alive(provider_or_credential_id: str) -> tuple[bool, str]:
     """Map dashboard provider / credential id to a live OAuth session check."""
+    if provider_or_credential_id in ("codex", "grok"):
+        if os.environ.get("STAFF_E2E_HERMETIC", "").strip() == "1":
+            return True, ""
+        return auth_json_session_alive(provider_or_credential_id)
     checker = _PROVIDER_CHECKERS.get(provider_or_credential_id)
     if checker is None:
-        if provider_or_credential_id == "codex":
-            if os.environ.get("STAFF_E2E_HERMETIC", "").strip() == "1":
-                return True, ""
-            home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
-            if not (home / "auth.json").is_file():
-                return False, "no Codex auth.json"
-            if not _credential_file_has_material(home / "auth.json"):
-                return False, "Codex auth.json has no credential material"
-            if oauth_expired_in_file(home / "auth.json"):
-                return False, "Codex OAuth token expired (auth.json)"
-        elif provider_or_credential_id == "grok":
-            if os.environ.get("STAFF_E2E_HERMETIC", "").strip() == "1":
-                return True, ""
-            auth = resolve_grok_home() / "auth.json"
-            if not auth.is_file():
-                return False, "no Grok auth.json"
-            if not _credential_file_has_material(auth):
-                return False, "Grok auth.json has no credential material"
-            if oauth_expired_in_file(auth) and not _has_refresh_token(auth):
-                return False, "Grok OAuth token expired (auth.json)"
         return True, ""
     return checker()

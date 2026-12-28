@@ -154,7 +154,9 @@ def test_grok_oauth_session_alive_no_auth_file(tmp_path: Path, monkeypatch: pyte
 def test_grok_oauth_session_alive_with_auth_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text(json.dumps({"expiresAt": int((time.time() + 3600) * 1000)}), encoding="utf-8")
+    (grok_home / "auth.json").write_text(
+        json.dumps({"access_token": "sample", "expiresAt": int((time.time() + 3600) * 1000)}), encoding="utf-8"
+    )
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, _detail = provider_oauth_session_alive("grok")
@@ -166,7 +168,9 @@ def test_grok_oauth_session_alive_expired_without_refresh_token(
 ) -> None:
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text(json.dumps({"expiresAt": int((time.time() - 3600) * 1000)}), encoding="utf-8")
+    (grok_home / "auth.json").write_text(
+        json.dumps({"access_token": "sample", "expiresAt": int((time.time() - 3600) * 1000)}), encoding="utf-8"
+    )
     monkeypatch.setenv("GROK_HOME", str(grok_home))
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, detail = provider_oauth_session_alive("grok")
@@ -195,6 +199,7 @@ def test_grok_empty_auth_json_is_not_authenticated(tmp_path: Path, monkeypatch: 
         {"expiresAt": float("inf")},
         {"expiresAt": -5},
         {"expiresAt": "not-a-number"},
+        {"expiresAt": 4102444800},
         {"unrelated": "value"},
     ],
 )
@@ -208,6 +213,39 @@ def test_auth_json_without_credential_material_is_not_authenticated(
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, _detail = provider_oauth_session_alive("grok")
     assert alive is False
+
+
+@pytest.mark.parametrize("contents", ["", "{", "not json", "[]"])
+@pytest.mark.parametrize("provider", ["grok", "codex"])
+def test_malformed_auth_json_is_neither_alive_nor_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, contents: str
+) -> None:
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    (tmp_path / "auth.json").write_text(contents, encoding="utf-8")
+    alive, _detail = provider_oauth_session_alive(provider)
+    assert alive is False
+    assert oauth_last_refresh_epoch_for_provider(provider) is None
+
+
+def test_expired_token_without_refresh_is_not_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(json.dumps({"access_token": "sample", "expiresAt": 1}), encoding="utf-8")
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    assert oauth_last_refresh_epoch_for_provider("grok") is None
+
+
+def test_expired_token_with_refresh_still_counts_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(
+        json.dumps({"access_token": "sample", "refresh_token": "sample", "expiresAt": 1}), encoding="utf-8"
+    )
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    assert oauth_last_refresh_epoch_for_provider("grok") is not None
 
 
 def test_codex_empty_auth_json_is_not_authenticated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

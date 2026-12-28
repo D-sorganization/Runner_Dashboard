@@ -208,8 +208,9 @@ def test_probe_codex_cli_login_file_counts_as_authenticated(monkeypatch: pytest.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     codex_home = tmp_path / ".codex"
     codex_home.mkdir()
-    (codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    (codex_home / "auth.json").write_text('{"tokens": {"access_token": "sample"}}', encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
 
     probe = _probe_codex_cli()
     assert probe["authenticated"] is True
@@ -217,6 +218,22 @@ def test_probe_codex_cli_login_file_counts_as_authenticated(monkeypatch: pytest.
     assert probe["status"] == "ready"
     assert probe["detail"] == "Ready (codex login)"
     assert probe["key_status"] == "oauth"
+
+
+@pytest.mark.parametrize("provider", ["codex", "grok"])
+@pytest.mark.parametrize("contents", ["{}", "", '{"expiresAt": 4102444800}'])
+def test_probe_cli_empty_auth_json_not_authenticated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, contents: str
+) -> None:
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text(contents, encoding="utf-8")
+    probe = _probe_codex_cli() if provider == "codex" else _probe_grok_cli()
+    assert probe["authenticated"] is False
+    assert probe["usable"] is False
+    assert probe["status"] == "missing_key"
+    assert probe["key_status"] == "missing"
 
 
 def test_probe_qwen_cli(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,8 +280,9 @@ def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.M
     monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text("{}", encoding="utf-8")
+    (grok_home / "auth.json").write_text('{"access_token": "sample"}', encoding="utf-8")
     monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
 
     probe = _probe_grok_cli()
     assert probe["authenticated"] is True
