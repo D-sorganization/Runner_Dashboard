@@ -72,7 +72,7 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
     assert elapsed < wall_budget
     assert payload["slow-node"]["status"] == "offline"
     # The health read and the metrics retry must share the original wall-clock bound.
-    assert sorted(started) == ["health", "system", "system"]
+    assert sorted(started) == ["livez", "system", "system"]
 
 
 @pytest.mark.asyncio

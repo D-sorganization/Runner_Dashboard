@@ -150,6 +150,32 @@ def _direct_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
 
 
+async def test_metrics_timeout_uses_local_liveness_when_composite_health_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
+    import health
+    from fastapi import FastAPI
+
+    app = FastAPI()
+    app.include_router(health.router)
+
+    @app.get("/api/system")
+    async def slow_metrics() -> None:
+        raise httpx.ReadTimeout("slow metrics")
+
+    async def stalled(*args: object, **kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    composite = AsyncMock(side_effect=stalled)
+    monkeypatch.setattr(health, "_health_impl", composite)
+    monkeypatch.setattr(health, "should_proxy_fleet_to_hub", lambda request: False)
+    monkeypatch.setattr(health, "should_mark_hub_circuit_degraded", lambda request: False)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app)) as client:
+        row = await asyncio.wait_for(fleet._read_node_status(client, _PEER["url"]), timeout=2)
+
+    assert row["status"] == "online"
+    assert row["metrics_stale"] and "runner_capacity" not in row
+    composite.assert_not_awaited()
+
+
 async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
     _direct_peer(monkeypatch)
     first, second = "2026-12-27T11:00:00Z", "2026-12-27T11:03:00Z"
@@ -161,8 +187,8 @@ async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeyp
     replies = iter([denied, ok, slow, slow, denied, slow, ok, denied])
 
     async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
-        if url.endswith("/health"):
-            return httpx.Response(200, json={"status": "healthy"})
+        if url.endswith("/livez"):
+            return httpx.Response(200, json={"status": "ok"})
         result = next(replies)
         if isinstance(result, Exception):
             raise result
@@ -187,12 +213,12 @@ async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeyp
 @pytest.mark.parametrize(
     ("metrics", "health", "expected"),
     [
-        ("slow", {"status": "healthy"}, "online"),
-        ("slow", {"status": "degraded"}, "online"),
+        ("slow", {"status": "ok"}, "online"),
+        ("slow", {"status": "degraded"}, "offline"),
         ("slow", {"status": "offline"}, "offline"),
         ("slow", {}, "offline"),
         ("slow", None, "offline"),
-        ("denied", {"status": "healthy"}, "offline"),
+        ("denied", {"status": "ok"}, "offline"),
         ("recovered", None, "online"),
         ("fast", None, "online"),
     ],
@@ -200,12 +226,12 @@ async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeyp
 async def test_direct_status_confirms_liveness_without_inventing_metrics(
     monkeypatch: pytest.MonkeyPatch, metrics: str, health: dict[str, str] | None, expected: str
 ) -> None:
-    calls = {"system": 0, "health": 0}
+    calls = {"system": 0, "livez": 0}
 
     async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
         endpoint = url.rsplit("/", 1)[-1]
         calls[endpoint] += 1
-        if endpoint == "health":
+        if endpoint == "livez":
             if health is None:
                 await asyncio.Event().wait()
             return httpx.Response(200, json=health)
@@ -225,9 +251,9 @@ async def test_direct_status_confirms_liveness_without_inventing_metrics(
     assert row["status"] == expected
     assert calls["system"] == (1 if metrics == "fast" else 2)
     if metrics == "fast":
-        assert calls["health"] == 0
+        assert calls["livez"] == 0
     if metrics == "slow":
-        assert calls["health"] == 1
+        assert calls["livez"] == 1
         assert "runner_capacity" not in row
         if expected == "online":
             assert row["metrics_stale"] and row["dashboard_reachable"]
