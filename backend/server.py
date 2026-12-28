@@ -186,6 +186,7 @@ from middleware import (  # noqa: E402
     csrf_check,
 )
 from models.requests import HelpChatRequest  # noqa: E402
+from peer_probe import read_peer  # noqa: E402
 from platform_utils.wsl_paths import windows_repositories_root  # noqa: E402
 from request_context import RequestIdMiddleware, configure_json_logging  # noqa: E402
 from routers import agent_profiles as _agent_profiles_router  # noqa: E402
@@ -1924,8 +1925,8 @@ async def _collect_live_fleet_nodes() -> list[dict]:
                     httpx.Response | BaseException,
                     httpx.Response | BaseException,
                 ] = await asyncio.gather(
-                    client.get(f"{url}/api/system"),
-                    client.get(f"{url}/api/health"),
+                    read_peer(lambda: client.get(f"{url}/api/system"), budget_s=HttpTimeout.PROXY_NODE_SYSTEM_S),
+                    read_peer(lambda: client.get(f"{url}/api/health"), budget_s=HttpTimeout.PROXY_NODE_SYSTEM_S),
                     return_exceptions=True,
                 )
                 sys_result, health_result = gathered

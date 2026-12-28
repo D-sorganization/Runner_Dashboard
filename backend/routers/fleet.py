@@ -40,6 +40,7 @@ from gh_utils import gh_api_admin
 from identity import require_fleet_peer  # issue #922 — intra-fleet auth gate
 from machine_registry import load_machine_registry
 from node_auto_deploy_status import read_auto_deploy_fleet_status
+from peer_probe import read_peer
 from proxy_utils import (
     fleet_auth_headers,
     proxy_to_hub,
@@ -270,7 +271,8 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
         single_key = False
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.get(peer_url, timeout=_node_probe_timeout(), headers=fleet_auth_headers())
+            headers = fleet_auth_headers()
+            resp = await read_peer(lambda: client.get(peer_url, timeout=_node_probe_timeout(), headers=headers))
             if resp.status_code == 200:
                 payload = resp.json()
                 if single_key and isinstance(payload, dict):
@@ -287,6 +289,37 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
     except Exception as e:  # noqa: BLE001 — any failure means the peer is offline
         log.warning("Failed to query peer pool %s at %s: %s", peer_pool_name, peer_url, e)
         return _offline_peer_rows(peer_pool_name, classify_node_offline(e))
+
+
+# Hub receipt time for direct metrics, independent of peer clocks and cache age.
+# Keep one endpoint per node so replacing a machine cannot inherit its history.
+_LAST_NODE_SUCCESS: dict[str, tuple[str, str, dict[str, Any]]] = {}
+
+
+async def _read_node_status(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
+    """Keep a reachable dashboard online without treating health as fresh capacity."""
+
+    async def metrics() -> dict[str, Any]:
+        resp = await client.get(f"{url}/api/system", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            reason = classify_node_offline(status_code=resp.status_code)
+            return {"status": "offline", "error": reason["offline_detail"], **reason}
+        data: dict[str, Any] = resp.json()
+        data["_role"] = "node"
+        return data
+
+    async def liveness() -> dict[str, Any] | None:
+        # Composite /api/health can proxy back to this hub or wait on GitHub.
+        # /livez proves only that the peer can still serve requests.
+        resp = await client.get(f"{url}/livez", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            return None
+        health = resp.json()
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            return None
+        return {"_role": "node", "status": "online", "dashboard_reachable": True, "metrics_stale": True}
+
+    return await read_peer(metrics, fallback=liveness)
 
 
 async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
@@ -327,29 +360,19 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
     async def fetch_node(name: str, url: str) -> tuple[str, dict[str, Any]]:
         try:
             async with httpx.AsyncClient() as client:
-                target = f"{url}/api/system"
-                resp = await client.get(target, timeout=_node_probe_timeout())
-                if resp.status_code == 200:
-                    data = resp.json()
-                    data["_role"] = "node"
-                    res_reason = resource_offline_reason(data)
-                    if res_reason:
-                        data.update(res_reason)
-                    return name, data
-
-                reason = classify_node_offline(status_code=resp.status_code)
-                return name, {
-                    "status": "offline",
-                    "error": reason["offline_detail"],
-                    **reason,
-                }
+                data = await _read_node_status(client, url)
+            if data.get("status") != "offline" and not data.get("metrics_stale"):
+                pressure = resource_offline_reason(data) or {}
+                data.update(pressure)
+                _LAST_NODE_SUCCESS[name] = (url, utc_now_iso(), pressure)
         except Exception as e:
             reason = classify_node_offline(e)
-            return name, {
-                "status": "offline",
-                "error": reason["offline_detail"],
-                **reason,
-            }
+            data = {"status": "offline", "error": reason["offline_detail"], **reason}
+        previous = _LAST_NODE_SUCCESS.get(name)
+        if previous and previous[0] == url and data.get("metrics_stale"):
+            data.update(previous[2])  # Liveness alone cannot clear a scheduling restriction.
+        data["last_success_at"] = previous[1] if previous and previous[0] == url else None
+        return name, data
 
     tasks: list[Awaitable[Any]] = [local_system_metrics_snapshot()]
     node_items = list(nodes_to_query.items()) if not exclude_pools else []

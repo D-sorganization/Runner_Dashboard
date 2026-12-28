@@ -20,7 +20,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -28,6 +28,7 @@ import httpx
 from dashboard_config import FLEET_NODES, HOSTNAME, RUNNER_ALIASES
 from fleet_autoconfig import derive_fleet_nodes_from_registry
 from machine_registry import load_machine_registry
+from peer_probe import read_peer
 from staff.adapters import available_providers, chat_only_providers
 from staff.barb_lease_fence import BarbClaim
 from staff.liveness import _parse_iso
@@ -129,15 +130,20 @@ def _stale_peer_board(key: tuple[str, str]) -> dict[str, Any] | None:
     return {**cached[1], "status": "online", "stale": True, "stale_age_seconds": round(age, 1)}
 
 
-async def fetch_peer_board(name: str, url: str) -> tuple[str, dict[str, Any]]:
+async def fetch_peer_board(name: str, url: str, *, budget_seconds: float | None = None) -> tuple[str, dict[str, Any]]:
+    """Fit both attempts inside the shorter of the caller and staff timeouts."""
+    budget = PEER_TIMEOUT_SECONDS if budget_seconds is None else min(PEER_TIMEOUT_SECONDS, budget_seconds)
     key = (name, url)
     try:
-        data = await get_json(f"{url}/api/staff/board?local=1", fleet_headers())
+        headers = fleet_headers()
+        data = await read_peer(lambda: get_json(f"{url}/api/staff/board?local=1", headers), budget_s=budget)
         data["status"] = "online"
         _LAST_GOOD_PEER_BOARD[key] = (time.monotonic(), dict(data))
         return name, data
     except Exception as exc:  # noqa: BLE001
-        if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        if isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code in (401, 403):
+            _LAST_GOOD_PEER_BOARD.pop(key, None)
+        elif isinstance(exc, (TimeoutError, httpx.TimeoutException)):
             stale_board = _stale_peer_board(key)
             if stale_board is not None:
                 log.info("staff.fleet: peer %s timed out (%s); serving cached board", name, exc)
@@ -161,7 +167,9 @@ async def fetch_peer_boards_bounded(
         raise ValueError("budget_seconds must be positive")
     boards: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
-    tasks = {asyncio.ensure_future(fetch_peer_board(n, u)): (n, u) for n, u in peers.items()}
+    tasks = {
+        asyncio.ensure_future(fetch_peer_board(n, u, budget_seconds=budget_seconds)): (n, u) for n, u in peers.items()
+    }
     if not tasks:
         return boards, warnings
     done, pending = await asyncio.wait(tasks, timeout=budget_seconds)
@@ -339,6 +347,13 @@ async def aggregate_board(local_board: dict[str, Any], peers: dict[str, str] | N
     }
 
 
+def placement_candidates(board: dict[str, Any]) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Keep last-known boards visible to operators without offering stale slots."""
+    for name, node in (board.get("machines") or {}).items():
+        if node.get("status") == "online" and not node.get("stale"):
+            yield name, node
+
+
 def _placement_load(node: dict[str, Any]) -> tuple[int, float, float]:
     """Staff runs first, then live CPU %, then memory % (lower is better; #4357)."""
     runs = len(node.get("running", [])) + len(node.get("queued", []))
@@ -356,9 +371,7 @@ def choose_machine(board: dict[str, Any], provider: str | None, local_name: str)
     Falls back to local when nothing qualifies.
     """
     best: tuple[int, float, float, int, str] | None = None
-    for name, node in board.get("machines", {}).items():
-        if node.get("status") != "online":
-            continue
+    for name, node in placement_candidates(board):
         installed = node.get("providers") or {}
         if provider and not installed.get(provider, False):
             continue
