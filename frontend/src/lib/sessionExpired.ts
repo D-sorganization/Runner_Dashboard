@@ -2,12 +2,47 @@ export const SESSION_EXPIRED_EVENT = "runner-dashboard:session-expired";
 
 export type SessionExpiredHandler = () => void;
 
+let sessionExpiredNotified = false;
+const unauthorizedPaths = new Set<string>();
+
+export function isSessionExpiredNotified(): boolean {
+  return sessionExpiredNotified;
+}
+
+export function markSessionExpiredNotified(): void {
+  sessionExpiredNotified = true;
+}
+
+export function recordUnauthorizedPath(input: RequestInfo | URL): void {
+  const path = requestPathname(input);
+  if (path) {
+    unauthorizedPaths.add(path);
+  }
+}
+
+export function resetSessionExpiredEpisode(): void {
+  sessionExpiredNotified = false;
+  unauthorizedPaths.clear();
+}
+
+export function maybeResetSessionExpiredOnResponse(
+  input: RequestInfo | URL,
+  response: Pick<Response, "ok">,
+): boolean {
+  if (!sessionExpiredNotified) return false;
+  if (!isAuthenticatedRecoveryResponse(input, response, unauthorizedPaths)) return false;
+  resetSessionExpiredEpisode();
+  return true;
+}
+
 export function subscribeSessionExpired(handler: SessionExpiredHandler): () => void {
   window.addEventListener(SESSION_EXPIRED_EVENT, handler);
   return () => window.removeEventListener(SESSION_EXPIRED_EVENT, handler);
 }
 
 export function emitSessionExpired(): void {
+  if (sessionExpiredNotified) return;
+  sessionExpiredNotified = true;
   window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
 }
 

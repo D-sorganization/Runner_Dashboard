@@ -1,4 +1,10 @@
-import { isAuthenticatedRecoveryResponse, requestPathname } from "./sessionExpired";
+import {
+  isSessionExpiredNotified,
+  markSessionExpiredNotified,
+  maybeResetSessionExpiredOnResponse,
+  recordUnauthorizedPath,
+  resetSessionExpiredEpisode,
+} from "./sessionExpired";
 
 type FetchInput = Parameters<typeof fetch>[0];
 type FetchOptions = Parameters<typeof fetch>[1];
@@ -45,12 +51,6 @@ export type InstallFetchGuardsOptions = {
 export function installFetchGuards(options: InstallFetchGuardsOptions): typeof fetch {
   const targetWindow = options.targetWindow ?? window;
   const originalFetch = options.fetchImpl ?? targetWindow.fetch.bind(targetWindow);
-  let sessionExpiredNotified = false;
-  const unauthorizedPaths = new Set<string>();
-  const resetEpisode = () => {
-    sessionExpiredNotified = false;
-    unauthorizedPaths.clear();
-  };
 
   targetWindow.fetch = async function guardedFetch(url: FetchInput, fetchOptions?: FetchOptions) {
     const guardedOptions = shouldBypassServiceWorkerCache(url)
@@ -58,22 +58,19 @@ export function installFetchGuards(options: InstallFetchGuardsOptions): typeof f
       : fetchOptions;
     const resp = await originalFetch(url, guardedOptions);
 
-    if (sessionExpiredNotified && isAuthenticatedRecoveryResponse(url, resp, unauthorizedPaths)) {
-      resetEpisode();
+    if (maybeResetSessionExpiredOnResponse(url, resp)) {
       return resp;
     }
 
     if (resp.status === 401 && !options.shouldIgnoreUnauthorizedResponse(url)) {
-      const pathname = requestPathname(url);
-      if (pathname) unauthorizedPaths.add(pathname);
+      recordUnauthorizedPath(url);
       // eslint-disable-next-line no-console
       console.warn("[auth] 401 Unauthorized from", url);
       if (await options.tryRefreshSession(originalFetch)) {
-        resetEpisode();
+        resetSessionExpiredEpisode();
         return originalFetch(url, guardedOptions);
       }
-      if (!sessionExpiredNotified) {
-        sessionExpiredNotified = true;
+      if (!isSessionExpiredNotified()) {
         try {
           const toaster = options.getToaster
             ? options.getToaster()
@@ -88,6 +85,8 @@ export function installFetchGuards(options: InstallFetchGuardsOptions): typeof f
           console.warn("[auth] Failed to emit 401 toast:", toastErr);
         }
         options.emitSessionExpired();
+        // Ensure the shared latch is marked even when a test injects a mock emitter.
+        markSessionExpiredNotified();
       }
     }
 

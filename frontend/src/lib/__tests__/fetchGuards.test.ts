@@ -3,9 +3,11 @@ import {
   installFetchGuards,
   shouldBypassServiceWorkerCache,
 } from "../fetchGuards";
+import { resetSessionExpiredEpisode } from "../sessionExpired";
 
 describe("fetchGuards", () => {
   afterEach(() => {
+    resetSessionExpiredEpisode();
     vi.restoreAllMocks();
   });
 
