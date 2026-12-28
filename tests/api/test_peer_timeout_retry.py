@@ -140,6 +140,50 @@ async def test_coordination_budget_leaves_time_to_confirm_a_slow_board(monkeypat
     assert boards == {"peer": {"machine": "peer", "status": "online"}}
 
 
+def _direct_peer(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
+    monkeypatch.setattr(fleet, "load_machine_registry", lambda: {})
+    monkeypatch.setattr(fleet, "derive_pool_topology", lambda *a, **kw: (None, []))
+    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(fleet, "_record_fleet_events", lambda _: None)
+    monkeypatch.setattr(fleet.host_metric_history, "record_fleet_status", lambda _: None)
+    monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
+
+
+async def test_last_success_tracks_metrics_not_health_or_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> None:
+    _direct_peer(monkeypatch)
+    first, second = "2026-12-27T11:00:00Z", "2026-12-27T11:03:00Z"
+    clock = iter((first, second))
+    monkeypatch.setattr(fleet, "utc_now_iso", lambda: next(clock))
+    slow = httpx.ReadTimeout("slow")
+    ok = httpx.Response(200, json={"status": "online", "last_success_at": "peer-clock"})
+    denied = httpx.Response(403)
+    replies = iter([denied, ok, slow, slow, denied, slow, ok, denied])
+
+    async def get(_client: httpx.AsyncClient, url: str, **kwargs: object) -> httpx.Response:
+        if url.endswith("/health"):
+            return httpx.Response(200, json={"status": "healthy"})
+        result = next(replies)
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+    async def read() -> dict:
+        return (await fleet._collect_fleet_status(exclude_pools=False))["peer"]
+
+    assert (await read())["last_success_at"] is None
+    assert (await read())["last_success_at"] == first
+    health_only = await read()
+    assert health_only["metrics_stale"] and health_only["last_success_at"] == first
+    offline = await read()
+    assert offline["status"] == "offline" and offline["last_success_at"] == first
+    assert (await read())["last_success_at"] == second
+    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": "https://replacement.invalid"})
+    assert (await read())["last_success_at"] is None
+
+
 @pytest.mark.parametrize(
     ("metrics", "health", "expected"),
     [
@@ -173,12 +217,7 @@ async def test_direct_status_confirms_liveness_without_inventing_metrics(
             return httpx.Response(403)
         return httpx.Response(200, json={"status": "online", "runner_capacity": {"installed_runners": 4}})
 
-    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
-    monkeypatch.setattr(fleet, "load_machine_registry", lambda: {})
-    monkeypatch.setattr(fleet, "derive_pool_topology", lambda *a, **kw: (None, []))
-    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
-    monkeypatch.setattr(fleet, "_record_fleet_events", lambda _: None)
-    monkeypatch.setattr(fleet.host_metric_history, "record_fleet_status", lambda _: None)
+    _direct_peer(monkeypatch)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
 
     rows = await asyncio.wait_for(fleet._collect_fleet_status(exclude_pools=False), timeout=2)
