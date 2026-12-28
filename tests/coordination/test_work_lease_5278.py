@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 from pathlib import Path
@@ -440,6 +441,49 @@ def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
     with pytest.raises(sqlite3.OperationalError, match="no such table"):
         svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
     assert not svc._db.in_transaction
+
+
+def test_cancelled_begin_releases_work_lease_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, svc, _ = _world(tmp_path)
+    _, peer, _ = _world(tmp_path)
+    db = svc._db
+    key = ("Runner_Dashboard", "issue", 5278)
+
+    class InterruptBegin:
+        @property
+        def in_transaction(self) -> bool:
+            return db.in_transaction
+
+        def execute(self, sql: str) -> sqlite3.Cursor:
+            cursor = db.execute(sql)
+            if sql == "BEGIN IMMEDIATE":
+                assert db.in_transaction
+                raise asyncio.CancelledError
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(svc, "_db", InterruptBegin())
+        with pytest.raises(asyncio.CancelledError):
+            svc.claim(_b())
+
+    assert not db.in_transaction
+    assert peer.list_leases() == svc.list_leases() == []
+    assert peer.work_lease_log(*key) == svc.work_lease_log(*key) == []
+    lease = peer.claim(_b())
+    assert lease["epoch"] == 1
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert peer.verify_work_lease_lineage(*key) == []
+
+
+def test_nested_work_lease_begin_preserves_outer_transaction(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc._db.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            svc.claim(_b())
+        assert svc._db.in_transaction
+    finally:
+        svc._db.rollback()
 
 
 @pytest.mark.parametrize("operation", ["claim", "release"])
