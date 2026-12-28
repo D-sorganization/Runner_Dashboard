@@ -1188,6 +1188,34 @@ def test_merge_shepherd_workflow_persists_holds_snapshot_beside_scan_history() -
         assert ".merge-shepherd-holds-snapshot.json" in path
 
 
+def test_merge_shepherd_workflow_uses_bounded_cache_key_not_per_run_key() -> None:
+    """#5532: a per-run key minted ~72 fragmented caches/day.
+
+    The shepherd runs every 20 minutes under a repo-wide concurrency group,
+    so a single fixed key is safe: the save step first evicts the prior
+    entry for that key (cache entries are immutable), keeping exactly one
+    bounded entry while the holds snapshot stays fresh (45-minute limit).
+    """
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    cache_steps = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/")]
+    keys = [str(step["with"]["key"]) for step in cache_steps]
+    assert len(keys) == 2
+    assert keys[0] == keys[1] == "merge-shepherd-scan-v2"
+    assert all("github.run_id" not in key and "github.run_attempt" not in key for key in keys)
+    raw = _WORKFLOW_PATH.read_text(encoding="utf-8")
+    assert "merge-shepherd-scan-v1-${{ github.run_id }}" not in raw
+    # Eviction of the prior bounded entry must precede the save step.
+    names = [str(step.get("name", "")) for step in steps]
+    save_index = next(i for i, step in enumerate(cache_steps) if str(step["uses"]).startswith("actions/cache/save"))
+    evict_index = next(i for i, name in enumerate(names) if "Evict prior" in name)
+    assert evict_index < names.index("Save scheduled scan timestamps and holds snapshot")
+    assert save_index >= 0
+    evict_run = str(steps[evict_index].get("run", ""))
+    assert "actions/caches" in evict_run
+    assert "merge-shepherd-scan-v2" in evict_run
+
+
 def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
     """A pass needs a trusted clock, so the scheduled job must opt in to the lookup.
 
