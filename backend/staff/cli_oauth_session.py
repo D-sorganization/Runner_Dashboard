@@ -14,6 +14,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -75,8 +76,14 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
         if ts > 1e12:  # milliseconds
             ts /= 1000.0
         return ts
-    if isinstance(raw, str) and raw.strip().isdigit():
-        return _expiry_epoch_from_value(int(raw.strip()))
+    if isinstance(raw, str):
+        if raw.strip().isdigit():
+            return _expiry_epoch_from_value(int(raw.strip()))
+        try:
+            stamp = datetime.fromisoformat(raw.strip())
+            return stamp.timestamp() if stamp.tzinfo is not None else None
+        except (ValueError, OSError, OverflowError):
+            return None
     return None
 
 
@@ -137,21 +144,38 @@ def _find_refresh_token(data: Any) -> bool:
     return False
 
 
-def _read_oauth_json(path: Path) -> dict[str, Any] | None:
-    """Read a token-bearing object. Timestamps, metadata and API keys are not logins."""
+def _has_token(entry: Any, fields: tuple[str, ...]) -> bool:
+    return isinstance(entry, dict) and any(isinstance(v := entry.get(k), str) and v.strip() for k in fields)
+
+
+def _grok_issuer_record(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Prefer a current client and keep expired evidence for the refusal reason."""
+    fallback = None
+    for issuer, entry in data.items():
+        prefix, _, client = issuer.partition("::")
+        if prefix != "https://auth.x.ai" or not client.strip() or not _has_token(entry, ("key", "refresh_token")):
+            continue
+        if not _token_expired(entry, allow_refresh=False, skew_seconds=120):
+            return entry
+        if fallback is None or _find_refresh_token(entry):
+            fallback = entry
+    return fallback
+
+
+def _read_oauth_json(path: Path, provider: str) -> dict[str, Any] | None:
+    """Accept known OAuth records only. A bare key is never proof of a login."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
     if not isinstance(data, dict):
         return None
-    for tokens in (data, data.get("tokens"), data.get("oauth")):
-        if isinstance(tokens, dict):
-            for key in ("accessToken", "access_token", "refreshToken", "refresh_token"):
-                value = tokens.get(key)
-                if isinstance(value, str) and value.strip():
-                    return data
-    return None
+    if provider == "grok" and (entry := _grok_issuer_record(data)) is not None:
+        return entry
+    fields = ("accessToken", "access_token", "refreshToken", "refresh_token")
+    if provider == "antigravity" and _has_token(data.get("token"), fields):
+        return data["token"]
+    return data if any(_has_token(record, fields) for record in (data, data.get("tokens"), data.get("oauth"))) else None
 
 
 def _token_expired(data: dict[str, Any], *, allow_refresh: bool, skew_seconds: float = 0) -> bool:
@@ -165,15 +189,18 @@ def _token_expired(data: dict[str, Any], *, allow_refresh: bool, skew_seconds: f
 
 def _agy_token_paths(home: Path) -> tuple[Path, ...]:
     return tuple(
-        home / directory / "antigravity-oauth-token"
+        home / directory / filename
         for directory in ("antigravity-cli", "antigravity-acp", "openbot-acp")
+        for filename in ("antigravity-oauth-token", "antigravity-oauth-token-unified")
     )
 
 
 def antigravity_has_token_file(home: Path) -> bool:
     """A current token permits a live CLI check, never a successful verdict by itself."""
     return any(
-        p.is_file() and (data := _read_oauth_json(p)) is not None and not _token_expired(data, allow_refresh=True)
+        p.is_file()
+        and (data := _read_oauth_json(p, "antigravity")) is not None
+        and not _token_expired(data, allow_refresh=True)
         for p in _agy_token_paths(home)
     )
 
@@ -414,7 +441,7 @@ def oauth_last_refresh_epoch_for_provider(provider_or_credential_id: str) -> flo
             elif provider_or_credential_id in ("claude", "claude_code_cli"):
                 parsed = _find_refresh_epoch(json.loads(path.read_text(encoding="utf-8")))
             else:
-                data = _read_oauth_json(path)
+                data = _read_oauth_json(path, provider_or_credential_id)
                 if data is None or _token_expired(data, allow_refresh=provider_or_credential_id != "codex"):
                     continue
                 parsed = _find_refresh_epoch(data)
@@ -452,7 +479,10 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
         auth = _auth_json_path(provider_or_credential_id)
         if auth.is_file():
             try:
-                return _find_expiry_epoch(json.loads(auth.read_text(encoding="utf-8")))
+                data = json.loads(auth.read_text(encoding="utf-8"))
+                if provider_or_credential_id == "grok" and isinstance(data, dict):
+                    data = _grok_issuer_record(data) or data
+                return _find_expiry_epoch(data)
             except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 return None
     return None
@@ -472,7 +502,7 @@ def auth_json_session_alive(provider: str) -> tuple[bool, str]:
     name = provider.capitalize()
     if not auth.is_file():
         return False, f"no {name} auth.json"
-    data = _read_oauth_json(auth)
+    data = _read_oauth_json(auth, provider)
     if data is None:
         return False, f"no {name} OAuth token in auth.json"
     if _token_expired(data, allow_refresh=provider == "grok", skew_seconds=120):
