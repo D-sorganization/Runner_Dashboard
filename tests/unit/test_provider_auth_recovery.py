@@ -182,3 +182,44 @@ def test_reviewer_selection_tracks_expiry_and_verified_renewal(monkeypatch: pyte
     ]
     assert probe.call_count == 2
     assert original["providers"]["claude"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("renewed", [True, False])
+def test_one_unavailable_seat_does_not_reschedule_healthy_probes(
+    monkeypatch: pytest.MonkeyPatch, renewed: bool
+) -> None:
+    """A five-minute recovery must neither recheck healthy seats nor postpone the full check."""
+    initial = _report("expired")
+    healthy = {"status": "ok", "detail": "original check"}
+    initial["providers"]["codex"] = healthy
+    monkeypatch.setattr(preflight, "_cache", initial)
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("claude", "codex"))
+    monkeypatch.setattr(preflight, "_skip_live_provider_auth_probe", lambda: False)
+    monkeypatch.setattr(preflight, "oauth_expiry_epoch_for_provider", lambda _: None)
+    monkeypatch.setattr(preflight, "oauth_last_refresh_epoch_for_provider", lambda _: None)
+    monkeypatch.setattr(preflight, "oauth_has_refresh_token_for_provider", lambda _: False)
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
+    monkeypatch.setattr(preflight, "_seconds_until_next_evening_pt", lambda: 450)
+    calls = []
+    elapsed = 0.0
+
+    def check(pid: str) -> tuple[bool, str]:
+        calls.append((pid, elapsed))
+        return pid == "codex" or renewed, "checked"
+
+    async def sleep(seconds: float) -> None:
+        nonlocal elapsed
+        if elapsed == 310:
+            report = preflight.provider_auth_cache_snapshot()
+            assert report["providers"]["codex"] == healthy
+            assert report["providers"]["claude"]["status"] == ("ok" if renewed else "expired")
+        if elapsed >= 460:
+            raise asyncio.CancelledError
+        elapsed += seconds
+
+    monkeypatch.setattr(preflight, "provider_oauth_session_alive", check)
+    monkeypatch.setattr(preflight, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(preflight.periodic_provider_auth_evening_loop(lambda: "local"))
+
+    assert calls == [("claude", 310), ("claude", 460), ("codex", 460)]
