@@ -44,6 +44,42 @@ def _r(c: TestClient, tok: str | None = None, **kw: object) -> Response:
     return c.post("/api/coordination/leases/release", json=b, headers=HDR)
 
 
+@pytest.mark.parametrize("field", ["item_number", "ttl_sec", "expect_epoch"])
+@pytest.mark.parametrize("value", [True, "1", 1.0, 2**63])
+def test_invalid_work_lease_integer_never_reaches_storage(tmp_path: Path, field: str, value: object) -> None:
+    client, svc, _ = _world(tmp_path)
+    claim = {**_b(), field: value}
+    assert _c(client, **{field: value}).status_code == 422
+    with pytest.raises(ContractError):
+        svc.claim(claim)
+    assert svc.list_leases() == []
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 1) == []
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 5278) == []
+
+
+@pytest.mark.parametrize("value", [True, "1", 1.0, 2**63])
+def test_invalid_release_number_cannot_select_item_one(tmp_path: Path, value: object) -> None:
+    client, svc, _ = _world(tmp_path)
+    token = _c(client, item_number=1).json()["lease_token"]
+    before = svc.list_leases()
+    assert _r(client, token, item_number=value).status_code == 422
+    with pytest.raises(ContractError):
+        svc.release({**K, "holder": "cursor", "lease_token": token, "item_number": value})
+    assert svc.list_leases() == before
+    assert len(svc.work_lease_log("Runner_Dashboard", "issue", 1)) == 1
+
+
+def test_work_lease_integer_boundaries_keep_stale_read_history(tmp_path: Path) -> None:
+    client, svc, _ = _world(tmp_path)
+    maximum = 2**63 - 1
+    token = _c(client, item_number=maximum, expect_epoch=0).json()["lease_token"]
+    stale = _c(client, item_number=maximum, expect_epoch=maximum)
+    assert stale.status_code == 409 and "stale_read" in stale.json()["detail"]
+    assert svc.work_lease_log("Runner_Dashboard", "issue", maximum)[-1]["prev_epoch"] == maximum
+    assert _c(client, item_number=maximum, expect_epoch=1, lease_token=token).status_code == 200
+    assert _r(client, token, item_number=maximum).status_code == 204
+
+
 def test_late_release_and_two_lanes_same_holder(tmp_path: Path) -> None:
     """Panel th_9ebcc1173f3a red tests 1 & 2: stale release and same-holder second lane refused."""
     c, _svc, t = _world(tmp_path)
