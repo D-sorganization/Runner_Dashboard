@@ -71,7 +71,7 @@ async def test_slow_peer_does_not_exceed_probe_wall_clock(monkeypatch: pytest.Mo
 
     assert elapsed < wall_budget
     assert payload["slow-node"]["status"] == "offline"
-    assert len(started) == 1
+    assert len(started) == 2  # One confirmation read inside the same wall-clock bound (#5489).
 
 
 @pytest.mark.asyncio
