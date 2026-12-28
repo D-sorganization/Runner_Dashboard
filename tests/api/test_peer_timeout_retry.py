@@ -150,7 +150,9 @@ def _direct_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
 
 
-async def test_metrics_timeout_uses_local_liveness_when_composite_health_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_metrics_timeout_uses_local_liveness_when_composite_health_stalls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import health
     from fastapi import FastAPI
 

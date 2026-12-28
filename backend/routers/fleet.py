@@ -310,11 +310,13 @@ async def _read_node_status(client: httpx.AsyncClient, url: str) -> dict[str, An
         return data
 
     async def liveness() -> dict[str, Any] | None:
-        resp = await client.get(f"{url}/api/health", timeout=_node_probe_timeout())
+        # Composite /api/health can proxy back to this hub or wait on GitHub.
+        # /livez proves only that the peer can still serve requests.
+        resp = await client.get(f"{url}/livez", timeout=_node_probe_timeout())
         if resp.status_code != 200:
             return None
         health = resp.json()
-        if not isinstance(health, dict) or health.get("status") not in ("healthy", "degraded"):
+        if not isinstance(health, dict) or health.get("status") != "ok":
             return None
         return {"_role": "node", "status": "online", "dashboard_reachable": True, "metrics_stale": True}
 
