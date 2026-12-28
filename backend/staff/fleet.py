@@ -28,6 +28,7 @@ import httpx
 from dashboard_config import FLEET_NODES, HOSTNAME, RUNNER_ALIASES
 from fleet_autoconfig import derive_fleet_nodes_from_registry
 from machine_registry import load_machine_registry
+from peer_probe import read_peer
 from staff.adapters import available_providers, chat_only_providers
 from staff.barb_lease_fence import BarbClaim
 from staff.liveness import _parse_iso
@@ -132,7 +133,10 @@ def _stale_peer_board(key: tuple[str, str]) -> dict[str, Any] | None:
 async def fetch_peer_board(name: str, url: str) -> tuple[str, dict[str, Any]]:
     key = (name, url)
     try:
-        data = await get_json(f"{url}/api/staff/board?local=1", fleet_headers())
+        headers = fleet_headers()
+        data = await read_peer(
+            lambda: get_json(f"{url}/api/staff/board?local=1", headers), budget_s=PEER_TIMEOUT_SECONDS
+        )
         data["status"] = "online"
         _LAST_GOOD_PEER_BOARD[key] = (time.monotonic(), dict(data))
         return name, data

@@ -70,3 +70,15 @@ async def test_board_cancellation_is_not_retried(monkeypatch: pytest.MonkeyPatch
     with pytest.raises(asyncio.CancelledError):
         await staff.fetch_peer_board(**_PEER)
     get.assert_awaited_once()
+
+
+async def test_board_auth_refusal_after_timeout_cannot_reuse_stale_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    request = httpx.Request("GET", _PEER["url"])
+    denied = httpx.HTTPStatusError("forbidden", request=request, response=httpx.Response(403))
+    get = AsyncMock(side_effect=[{"running": []}, httpx.ReadTimeout("slow"), denied])
+    monkeypatch.setattr(staff, "get_json", get)
+    await staff.fetch_peer_board(**_PEER)
+    _, board = await staff.fetch_peer_board(**_PEER)
+    assert board["status"] == "offline"
+    assert "running" not in board
+    assert get.await_count == 3
