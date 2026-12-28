@@ -72,16 +72,24 @@ async def test_board_cancellation_is_not_retried(monkeypatch: pytest.MonkeyPatch
     get.assert_awaited_once()
 
 
-async def test_board_auth_refusal_after_timeout_cannot_reuse_stale_board(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("code", [401, 403])
+async def test_board_auth_refusal_invalidates_stale_board(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
     request = httpx.Request("GET", _PEER["url"])
-    denied = httpx.HTTPStatusError("forbidden", request=request, response=httpx.Response(403))
-    get = AsyncMock(side_effect=[{"running": []}, httpx.ReadTimeout("slow"), denied])
+    denied = httpx.HTTPStatusError("forbidden", request=request, response=httpx.Response(code))
+    fresh = {"running": [{"id": "new"}]}
+    get = AsyncMock(
+        side_effect=[{"running": []}, httpx.ReadTimeout("slow"), denied, TimeoutError(), TimeoutError(), fresh]
+    )
     monkeypatch.setattr(staff, "get_json", get)
     await staff.fetch_peer_board(**_PEER)
     _, board = await staff.fetch_peer_board(**_PEER)
     assert board["status"] == "offline"
     assert "running" not in board
     assert get.await_count == 3
+    _, later = await staff.fetch_peer_board(**_PEER)
+    assert later["status"] == "offline" and "running" not in later
+    _, recovered = await staff.fetch_peer_board(**_PEER)
+    assert recovered == {"status": "online", "running": [{"id": "new"}]}
 
 
 @pytest.mark.parametrize("slow", ["health", "system"])
