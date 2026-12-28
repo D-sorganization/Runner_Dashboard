@@ -282,6 +282,15 @@ class JobBoardRows:
                 )
                 if changed.rowcount != 1:
                     raise StaleFenceError(f"issue lease replaced for {replacement.repo}#{replacement.issue}")
+            elif (
+                self._db.execute(
+                    "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
+                    key,
+                ).fetchone()
+                is not None
+            ):
+                # A legacy job has no token proving it owns an issue claimed during the remote call.
+                raise StaleFenceError(f"unbound job lease for {expected.repo}#{expected.issue}")
             token_clause = "lease_token IS NULL" if expected.lease_token is None else "lease_token = ?"
             token_params: tuple[Any, ...] = () if expected.lease_token is None else (expected.lease_token,)
             changed = self._db.execute(
