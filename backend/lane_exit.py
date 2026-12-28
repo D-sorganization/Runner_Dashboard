@@ -641,14 +641,16 @@ class LaneExitService:
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):
             try:
-                self._db.execute("BEGIN IMMEDIATE")
+                already_in_transaction = self._db.in_transaction
                 try:
+                    self._db.execute("BEGIN IMMEDIATE")
                     res = body()
                     self._db.execute("COMMIT")
                     return res
                 except BaseException:
-                    # COMMIT can fail with the write still pending on this shared connection.
-                    if self._db.in_transaction:
+                    # Cancellation can surface as BEGIN returns with the writer lock.
+                    # A refused nested BEGIN must not roll back the caller's work.
+                    if not already_in_transaction and self._db.in_transaction:
                         self._db.execute("ROLLBACK")
                     raise
             except sqlite3.OperationalError as exc:
