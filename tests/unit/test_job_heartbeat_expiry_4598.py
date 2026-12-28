@@ -232,6 +232,25 @@ def test_heartbeat_row_replaced_during_post_is_not_overwritten(
     assert store.get_job_lease(REPO, ISSUE) == replacement
 
 
+def test_legacy_heartbeat_cannot_renew_across_a_new_issue_claim(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    row = seed(store, 60)
+    acquired: list[claim_state.ClaimRow | None] = []
+
+    def claim_during_post() -> None:
+        store.try_acquire(REPO, ISSUE, agent="operator", session="replacement")
+        acquired.append(store.read(REPO, ISSUE))
+
+    post = _mutate_during_post(monkeypatch, claim_during_post)
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+
+    post.assert_called_once()
+    assert acquired[0] is not None and store.read(REPO, ISSUE) == acquired[0]
+    assert store.get_job_lease(REPO, ISSUE) == row
+
+
 def test_heartbeat_row_renewed_during_post_is_not_overwritten(
     store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
