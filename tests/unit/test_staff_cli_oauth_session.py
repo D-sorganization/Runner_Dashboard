@@ -239,13 +239,25 @@ def test_claude_expired_with_refresh_token_refreshes_and_syncs(tmp_path: Path, m
             return CompletedProcess(cmd, 0, "ok", "")
         return CompletedProcess(cmd, 0, "authenticated", "")
 
-    invalidate_oauth_probe_cache()
+    import cache_utils
+
+    from staff import probe_swr
+
+    monkeypatch.setattr(cache_utils, "_main_cache", cache_utils.Cache())
+    monkeypatch.setattr(probe_swr, "_last_known", {})
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    (tmp_path / "oauth_creds.json").write_text("{}", encoding="utf-8")
+    probe_swr.store("cli_oauth:claude", (False, "expired"))
     with (
         patch("staff.cli_oauth_session.Path.home", return_value=tmp_path),
         patch("staff.cli_oauth_session.subprocess.run", fake_run),
     ):
         assert oauth_has_refresh_token_for_provider("claude") is True
+        assert antigravity_oauth_session_alive("/usr/bin/agy")[0]
         alive, _detail = claude_oauth_session_alive("/usr/bin/claude")
+        assert antigravity_oauth_session_alive("/usr/bin/agy")[0]
+    # A Claude refresh must not force a second blocking probe of a healthy seat.
+    assert calls.count(["/usr/bin/agy", "models"]) == 1
     assert alive is True
     assert ["/usr/bin/claude", "-p", "ok", "--max-turns", "1"] in calls
     assert home_cred.is_file()
