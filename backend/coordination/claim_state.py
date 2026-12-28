@@ -569,8 +569,8 @@ class ClaimStateStore(JobBoardRows):
     ) -> bool:
         """Mark the row unheld for its holder; with ``token``, only while that lease is still current.
 
-        ``False`` when the key has no row, the row belongs to another
-        agent+session, or ``token`` is a superseded epoch. Each of those
+        ``False`` when the key is absent or already closed, the row belongs
+        to another agent+session, or ``token`` is a superseded epoch. Each of those
         refusals is logged as a rejected decision and changes no lease state
         (#5278).
         """
@@ -602,6 +602,10 @@ class ClaimStateStore(JobBoardRows):
                         return False
                     if expected_token is not None and row_token != expected_token:
                         self._log(key, "stale_token", "rejected", caller, row_token, prev, f"sent {expected_token}")
+                        self._db.execute("COMMIT")
+                        return False
+                    if not is_legal_transition(ClaimState(row["state"]), ClaimState.UNHELD):
+                        self._log(key, "already_released", "rejected", caller, row_token, prev, "epoch already closed")
                         self._db.execute("COMMIT")
                         return False
                     self._db.execute(

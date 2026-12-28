@@ -122,6 +122,33 @@ def test_release_then_reclaim_never_rewinds_the_epoch(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("forced", [False, True], ids=["holder", "hub"])
+@pytest.mark.parametrize("tokened", [False, True], ids=["legacy", "tokened"])
+def test_holder_cannot_release_a_closed_epoch_again(tmp_path: Path, forced: bool, tokened: bool) -> None:
+    """A retry on another connection must not rewrite the retained row or count a second close."""
+    agent, session = CALLER
+    with closing(_store(tmp_path)) as first, closing(_store(tmp_path)) as retry:
+        epoch = first.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        if forced:
+            assert first.force_release(REPO, ISSUE, actor="hub") == epoch
+        else:
+            assert first.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+
+        query = "SELECT * FROM issue_claims WHERE kind = 'issue'"
+        closed = first._execute(query).fetchone()
+        assert closed is not None
+        assert not retry.release(REPO, ISSUE, agent=agent, session=session, token=epoch if tokened else None)
+        assert first._execute(query).fetchone() == closed
+        assert [(e["event"], e["outcome"], e["token"]) for e in _entries(first)] == [
+            ("minted", "accepted", epoch),
+            ("force_released" if forced else "released", "accepted", epoch),
+            ("already_released", "rejected", epoch),
+        ]
+        assert retry.try_acquire(REPO, ISSUE, agent=agent, session=session).token == epoch + 1
+        assert first.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
 def test_release_of_a_key_never_claimed_is_logged_as_rejected(tmp_path: Path) -> None:
     """A release that frees nothing is still a decision, so it belongs on the log."""
     store = _store(tmp_path)
