@@ -535,7 +535,9 @@ describe("OverviewPage", () => {
     renderOverview();
 
     const region = await screen.findByRole("region", { name: "Provider Usage" });
-    expect(within(region).getByText("Claude Code")).toBeInTheDocument();
+    // The region shell renders before /api/usage resolves (see the stalled-usage
+    // case below), so await the row itself rather than assuming it is present.
+    expect(await within(region).findByText("Claude Code")).toBeInTheDocument();
     expect(within(region).getByText("42%")).toBeInTheDocument();
     expect(within(region).getByText("Codex")).toBeInTheDocument();
     expect(within(region).getByText(/Limit: Unknown/)).toBeInTheDocument();
