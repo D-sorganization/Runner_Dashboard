@@ -646,3 +646,84 @@ def test_operator_lineage_rejects_duplicate_baselines(tmp_path: Path) -> None:
     with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
         store._execute(claim_state._BASELINE_INSERT, (2.0,))
         assert not store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+
+def _forge_decision(store: claim_state.ClaimStateStore, event: str, outcome: str, token: int, predecessor: int) -> None:
+    store._execute(
+        "INSERT INTO claim_decisions (repo, kind, issue, event, outcome, agent, session, token,"
+        " predecessor_token, abandoned_agent, abandoned_session, reason, at)"
+        " VALUES (?, 'issue', ?, ?, ?, 'forger', 'forger-1', ?, ?, NULL, NULL, 'forged', 9.0)",
+        (REPO.casefold(), ISSUE, event, outcome, token, predecessor),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("forced", [False, True], ids=["holder-release", "force-release"])
+@pytest.mark.parametrize("again", ["renewed", "released", "force_released"])
+def test_accepted_action_after_closure_on_same_token_is_detected(tmp_path: Path, forced: bool, again: str) -> None:
+    """#5512: a renewal or second release after an accepted closure must not read clean."""
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        epoch = store.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        if forced:
+            assert store.force_release(REPO, ISSUE, actor="hub") == epoch
+        else:
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        _forge_decision(store, again, "accepted", epoch, epoch)
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+        assert audit.consistent is False
+        assert audit.violations
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("logged", "row_state"),
+    [("held", "unheld"), ("unheld", "held")],
+    ids=["minted-but-row-unheld", "released-but-row-held"],
+)
+def test_final_row_state_contradicting_logged_closure_is_detected(tmp_path: Path, logged: str, row_state: str) -> None:
+    """#5512: the durable row's held/unheld state must match the replayed final state."""
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        epoch = store.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        if logged == "unheld":
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+        store._execute(
+            "UPDATE issue_claims SET state = ? WHERE repo = ? AND kind = 'issue' AND issue = ?",
+            (row_state, REPO.casefold(), ISSUE),
+        )
+        audit = store.verify_claim_lineage(REPO, ISSUE)
+        assert audit.consistent is False
+        assert any("state" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+def test_rejected_actions_after_closure_do_not_change_the_verdict(tmp_path: Path) -> None:
+    """#5512: rejected renewals/releases neither close nor reopen an epoch in the replay."""
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        epoch = store.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        assert store.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+        _forge_decision(store, "renewed", "rejected", epoch, epoch)
+        _forge_decision(store, "released", "rejected", epoch, epoch)
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        reclaimed = store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
+        assert reclaimed.acquired and reclaimed.token == epoch + 1
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+
+@pytest.mark.unit
+def test_baseline_without_prior_state_still_replays_later_closures(tmp_path: Path) -> None:
+    """#5512: a baseline carries no held/unheld state, but closures after it are replayed."""
+    with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
+        # Baseline alone (token 3, prior state unrecorded) reads clean.
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        assert store.release(REPO, ISSUE, agent="legacy", session="legacy-1", token=3)
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        _forge_decision(store, "renewed", "accepted", 3, 3)
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent is False

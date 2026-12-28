@@ -84,6 +84,8 @@ _BASELINE_INSERT = (
 )
 _BASELINE_EVENT = "baseline"
 _MINT_EVENTS = frozenset({"minted", "reclaimed"})
+# #5512: accepted holder/hub closures end the epoch; only a mint reopens it.
+_CLOSE_EVENTS = frozenset({"released", "force_released"})
 _LINEAGE_SCAN_LIMIT = 1000
 #: Hard bound on one lineage scan, so a corrupted or hostile log cannot pin memory.
 _LINEAGE_MAX_ENTRIES = 100_000
@@ -207,9 +209,12 @@ class LineageAudit:
     ``violations`` is empty exactly when the log satisfies the invariant: one
     accepted mint per predecessor epoch, minted epochs rising by one from the
     lineage's first epoch (1, or one past the baseline a pre-upgrade row was
-    seeded with), and each accepted write naming the current epoch. The durable
-    row must retain the final epoch, even after release. A capped scan is
-    incomplete and cannot establish consistency.
+    seeded with), and each accepted write naming the current epoch. An epoch
+    closed by an accepted holder/force release cannot be renewed or closed
+    again until a mint starts the next epoch (#5512). The durable row must
+    retain the final epoch and its held/unheld state, even after release; a
+    baseline-only replay records no prior state to check against. A capped scan
+    is incomplete and cannot establish consistency.
     """
 
     consistent: bool
@@ -218,9 +223,27 @@ class LineageAudit:
     entry_count: int
 
 
-def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None, *, capped: bool) -> LineageAudit:
-    """Replay in log order. A later mint cannot validate an earlier decision."""
+def _audit_claim_epochs(
+    entries: list[dict[str, Any]],
+    durable_token: int | None,
+    *,
+    capped: bool,
+    durable_state: str | None = None,
+) -> LineageAudit:
+    """Replay in log order. A later mint cannot validate an earlier decision.
+
+    #5512: replay held/unheld state alongside the epoch. An accepted
+    ``released``/``force_released`` closes the epoch, so a later accepted
+    renewal or second closure naming the same token is a violation even
+    though its token still equals the current epoch; only an accepted mint
+    (``minted``/``reclaimed``) reopens it, at the next epoch. Rejected
+    entries never change the replayed state. A ``baseline`` records no
+    prior held/unheld state (``held is None``), so the first accepted
+    action after it is taken at face value and the final row state is
+    only checked once the replay has reached a known state.
+    """
     current = 0
+    held: bool | None = None
     minted: list[int] = []
     violations: list[str] = []
     for index, entry in enumerate(entries):
@@ -232,6 +255,7 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None
                 violations.append(f"invalid baseline at decision {index + 1}")
             else:
                 current = token
+                held = None
             continue
         if not accepted:
             continue
@@ -240,11 +264,24 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None
         if event in _MINT_EVENTS:
             if token != current + 1:
                 violations.append(f"minted epochs must rise by one from {current}, got {token}")
+            if event == "minted" and held is True:
+                violations.append(f"accepted minted names token {token}, epoch already held (current {current})")
             minted.append(token)
             current = token
+            held = True
         elif not current or token != current:
             reason = "never minted at this point" if token > current or not current else "superseded"
             violations.append(f"accepted {event} names token {token}, {reason} (current {current})")
+        elif event in _CLOSE_EVENTS:
+            if held is False:
+                violations.append(f"accepted {event} names token {token}, epoch already closed (current {current})")
+            else:
+                held = False
+        elif event == "renewed":
+            if held is False:
+                violations.append(f"accepted renewed names token {token}, epoch already closed (current {current})")
+            else:
+                held = True
 
     if capped:
         violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
@@ -254,6 +291,22 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None
         violations.append(f"durable row token {durable_token} was never minted")
     elif durable_token is not None and durable_token != current:
         violations.append(f"durable row token {durable_token} differs from final logged token {current}")
+    elif (
+        durable_token is not None
+        and durable_state is not None
+        and durable_state
+        not in (
+            ClaimState.HELD.value,
+            ClaimState.UNHELD.value,
+        )
+    ):
+        violations.append(f"durable row state {durable_state!r} is not held or unheld")
+    elif durable_token is not None and held is not None and durable_state is not None:
+        expected_state = ClaimState.HELD.value if held else ClaimState.UNHELD.value
+        if durable_state != expected_state:
+            violations.append(
+                f"durable row state {durable_state} contradicts final logged state {expected_state} for token {current}"
+            )
     return LineageAudit(
         consistent=not violations,
         violations=tuple(violations),
@@ -791,12 +844,17 @@ class ClaimStateStore(JobBoardRows):
                 # read() intentionally hides released rows. They still carry the epoch
                 # that the next acquisition must advance.
                 row = self._execute(
-                    "SELECT token FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
+                    "SELECT token, state FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
                 ).fetchone()
             finally:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
-        return _audit_claim_epochs(entries, int(row["token"]) if row is not None else None, capped=capped)
+        return _audit_claim_epochs(
+            entries,
+            int(row["token"]) if row is not None else None,
+            capped=capped,
+            durable_state=str(row["state"]) if row is not None else None,
+        )
 
     def close(self) -> None:
         self._db.close()
