@@ -269,15 +269,18 @@ class JobBoardRows:
             if replacement.lease_token is not None:
                 from coordination.claim_state import validate_lease_token
 
+                # An independent issue renewal keeps its token but changes the
+                # deadline published with the job. Never overwrite that renewal.
                 changed = self._db.execute(
                     "UPDATE issue_claims SET expires_at = ? WHERE repo = ? AND kind = 'issue' AND issue = ? "
-                    "AND state = 'held' AND agent = ? AND session = ? AND token = ?",
+                    "AND state = 'held' AND agent = ? AND session = ? AND token = ? AND expires_at = ?",
                     (
                         float(replacement.expires_at),
                         *key,
                         replacement.agent,
                         replacement.session,
                         validate_lease_token(replacement.lease_token),
+                        expected.expires_at,
                     ),
                 )
                 if changed.rowcount != 1:
