@@ -259,6 +259,28 @@ def test_legacy_heartbeat_cannot_renew_across_a_new_issue_claim(
     assert store.get_job_lease(REPO, ISSUE) == row
 
 
+@pytest.mark.parametrize("ttl", [1, 10800], ids=["expires-during-post", "extended"])
+def test_heartbeat_preserves_same_token_issue_renewal(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, ttl: int
+) -> None:
+    monkeypatch.setattr(claim_state, "time", Mock(time=Mock(return_value=NOW.timestamp())))
+    row = seed(store, 60, tokened=True)
+
+    def renew_issue() -> None:
+        renewal = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION, reserve_ttl_s=ttl)
+        assert renewal.renewed and renewal.token == row.lease_token
+        Clock.current = NOW + timedelta(seconds=1)
+
+    post = _mutate_during_post(monkeypatch, renew_issue)
+    with pytest.raises(jobs.StaleFenceError):
+        beat(row.fence)
+
+    post.assert_called_once()
+    claim = store.read(REPO, ISSUE)
+    assert claim is not None and claim.token == row.lease_token and claim.expires_at == NOW.timestamp() + ttl
+    assert store.get_job_lease(REPO, ISSUE) == row
+
+
 def test_heartbeat_row_renewed_during_post_is_not_overwritten(
     store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
