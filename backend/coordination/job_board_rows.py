@@ -230,8 +230,14 @@ class JobBoardRows:
         self._validate_lease_row(replacement, name="replacement")
         if not callable(clock):
             raise TypeError("clock must be callable")
-        identity = ("repo", "issue", "agent", "session", "fence", "lease_token")
-        if any(getattr(expected, f) != getattr(replacement, f) for f in identity):
+        key = self._job_key(expected.repo, expected.issue)
+        if (
+            key != self._job_key(replacement.repo, replacement.issue)
+            or expected.agent != replacement.agent
+            or expected.session != replacement.session
+            or expected.fence != replacement.fence
+            or expected.lease_token != replacement.lease_token
+        ):
             raise ValueError("replacement must keep the expected lease identity")
 
         def persist() -> None:
@@ -246,7 +252,6 @@ class JobBoardRows:
                 raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
             if self.current_fence(replacement.repo, replacement.issue) != replacement.fence:
                 raise StaleFenceError(f"job fence replaced for {replacement.repo}#{replacement.issue}")
-            key = self._job_key(expected.repo, expected.issue)
             current = self._db.execute(
                 f"SELECT {_LEASE_COLUMNS} FROM job_leases WHERE repo_key = ? AND issue = ?",  # noqa: S608
                 key,
