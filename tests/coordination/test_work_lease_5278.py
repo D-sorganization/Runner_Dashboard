@@ -129,7 +129,8 @@ def test_listed_work_lease_cannot_be_replayed_to_obtain_its_token(
     ]
 
 
-def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) -> None:
+@pytest.mark.parametrize("rival_repo", ["Runner_Dashboard", "runner_dashboard"])
+def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path, rival_repo: str) -> None:
     """Two independent host instances on one shared DB produce exactly one winner."""
     db, t = tmp_path / "shared.sqlite3", [1_700_000_000.0]
     hosts = [LaneExitService(db, config=_cfg(), clock=lambda: t[0], sender=lambda *_a: 202) for _ in range(2)]
@@ -139,6 +140,8 @@ def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) 
         barrier.wait(2)
         try:
             q = _b(item_type="pr", item_number=99, holder=tag, lane_id=tag, run_id=tag, head_sha=SHA_A, expect_epoch=0)
+            if tag == "b":
+                q["repo"] = rival_repo
             epoch = svc.claim(q)["epoch"]
             assert isinstance(epoch, int)
             out.append(("win", epoch))
@@ -428,3 +431,57 @@ def test_refused_commit_preserves_work_lease_and_log(tmp_path: Path, operation: 
         assert svc.claim(_b())["epoch"] == 1
     assert len(svc.work_lease_log(*key)) == len(history) + 1
     assert svc.verify_work_lease_lineage(*key) == []
+
+
+def test_repo_case_preserves_one_work_lease_history_after_restart(tmp_path: Path) -> None:
+    client, original, now = _world(tmp_path)
+    first = _c(client).json()
+    alias = "RUNNER_dashboard"
+    key = (alias, "issue", 5278)
+    other = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
+    assert other.list_leases(alias) == original.list_leases()
+    assert _c(client, repo=alias, run_id="rival").status_code == 409
+    renewed = other.claim(_b(repo=alias, lease_token=first["lease_token"], ttl_sec=60))
+    assert renewed["repo"] == first["repo"]
+    assert renewed["lease_token"] == first["lease_token"]
+    assert _r(client, first["lease_token"], repo=alias).status_code == 204
+    assert _c(client, repo=alias).status_code == 409  # Reusing run-1 remains forbidden.
+    next_epoch = other.claim(_b(repo=alias, run_id="run-2", expect_epoch=1))
+    assert next_epoch["epoch"] == 2 and next_epoch["repo"] == first["repo"]
+    assert original.list_leases() == other.list_leases(alias)
+    assert len(original.list_leases()) == 1
+    history = other.work_lease_log(*key)
+    assert history == original.work_lease_log(first["repo"], "issue", 5278)
+    assert [e["event"] for e in history] == ["minted", "held", "renewed", "released", "lease_expired", "minted"]
+    assert other.verify_work_lease_lineage(*key) == []
+
+
+def test_case_variant_expired_reclaim_preserves_key_boundaries(tmp_path: Path) -> None:
+    _, svc, now = _world(tmp_path)
+    assert svc.claim(_b(repo="org/Project"))["epoch"] == 1
+    assert svc.claim(_b(repo="other/project"))["epoch"] == 1
+    assert svc.claim(_b(repo="ORG/project", item_type="pr", head_sha=SHA_A))["epoch"] == 1
+    now[0] += 31
+    assert svc.claim(_b(repo="ORG/PROJECT", run_id="run-2"))["epoch"] == 2
+    assert [r["event"] for r in svc.work_lease_log("org/project", "issue", 5278)] == ["minted", "abandoned", "minted"]
+    assert svc.verify_work_lease_lineage("org/Project", "issue", 5278) == []
+
+
+def test_ambiguous_pre_upgrade_repo_case_never_picks_a_holder(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    first = _c(client).json()
+    # Simulate a second row left by a case-sensitive writer before the upgrade.
+    svc._db.execute(
+        "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,claimed_at,"
+        "started_at,lease_token) VALUES ('runner_dashboard','issue',5278,'other','b','rival',30,?,?,?,'other-token')",
+        (now[0] + 30, now[0], now[0]),
+    )
+    client, reopened, _ = _world(tmp_path)
+    before = reopened.list_leases()
+    assert len(before) == 2
+    for response in (_c(client, lease_token=first["lease_token"]), _r(client, first["lease_token"])):
+        assert response.status_code == 409 and "ambiguous_repo" in response.json()["detail"]
+        assert first["lease_token"] not in response.text
+    assert reopened.list_leases() == before
+    assert reopened.verify_work_lease_lineage("runner_dashboard", "issue", 5278) == ["ambiguous_repo"]
+    assert _c(client, item_number=5279).status_code == 200
