@@ -67,13 +67,14 @@ def _clean_lines(log_text: str) -> list[str]:
     return [_LOG_TIMESTAMP.sub("", _ANSI.sub("", line)).rstrip() for line in log_text.splitlines()]
 
 
-def _test_evidence(lines: list[str]) -> set[str]:
+def _test_evidence(lines: list[str], rule: re.Pattern[str]) -> set[str]:
     """Keep complete pytest IDs in shadow mode and reuse live extraction for other formats."""
     names: set[str] = set()
     for line in lines:
-        if match := _PYTEST_SUMMARY.fullmatch(line):
+        # Strip build progress only for pytest. The generic extractor would accept "FAILED build".
+        if match := _PYTEST_SUMMARY.fullmatch(_BUILDKIT_PREFIX.sub("", line)):
             names.add(match[1])
-        else:
+        elif rule.search(line):
             names.update(ci_fix_dispatch.extract_failing_test_names(line))
     return names
 
@@ -107,14 +108,13 @@ def bucket_ci_failure(workflow_name: str, log_text: str) -> FailureBucket:
     """
     lines = _clean_lines(log_text)
     for bucket, rule in _BUCKET_RULES:
-        # Anchored source rules need the path or formatter at the start of the line.
-        candidates = (_BUILDKIT_PREFIX.sub("", line) for line in lines) if bucket in _SOURCE_BUCKETS else lines
-        matched = [line for line in candidates if rule.search(line)]
         if bucket == "test_failure":
             # Test ids are the cause; their digits are meaningful, so they are not masked.
-            evidence = _test_evidence(matched)
+            evidence = _test_evidence(lines, rule)
         else:
-            evidence = {_normalized_evidence(bucket, line) for line in matched}
+            # Anchored source rules need the path or formatter at the start of the line.
+            candidates = (_BUILDKIT_PREFIX.sub("", line) for line in lines) if bucket in _SOURCE_BUCKETS else lines
+            evidence = {_normalized_evidence(bucket, line) for line in candidates if rule.search(line)}
         if evidence:
             return FailureBucket(bucket, _fingerprint(bucket, evidence))
     return FailureBucket(UNCLASSIFIED, _fingerprint(UNCLASSIFIED, {workflow_name}))
