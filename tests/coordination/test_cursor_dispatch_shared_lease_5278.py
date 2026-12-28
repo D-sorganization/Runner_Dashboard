@@ -331,3 +331,19 @@ def test_failed_renewal_check_preserves_previously_registered_lease() -> None:
     assert row is not None and row.token == 1
     cursor_lease_mod.release_lease_quietly(first)
     assert store.read(BARE_REPO, ITEM_NUM) is None
+
+
+def test_ambiguous_mirror_does_not_authorize_cursor_publish() -> None:
+    scope = f"issue:{ITEM_NUM}"
+    with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+        ours = mirror.acquire(FULL_REPO, scope, "ours", 60)
+        mirror._db.execute(
+            "INSERT INTO path_leases (lease_id, repo, scope, owner, acquired_at, expires_at)"
+            " VALUES ('old', ?, ?, 'another', ?, ?)",
+            (FULL_REPO.lower(), scope, ours.acquired_at, ours.expires_at),
+        )
+
+    assert not cursor_lease_mod.pre_publish_lease_recheck(FULL_REPO, ITEM_NUM, None, "ours")
+    assert cursor_lease_mod._check_launch_mirror(ours) == (True, None)
+    assert cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "ours", 60) is None
+    assert claim_state_mod.get_store().read(BARE_REPO, ITEM_NUM) is None
