@@ -1,12 +1,15 @@
-"""WSL2 Windows-hosted tailscale whois bridge (#4577)."""
+"""WSL2 Windows-hosted tailscale whois bridge (#4577, #5530)."""
 
 from __future__ import annotations
 
 import json
-from unittest.mock import Mock
+import struct
+from pathlib import Path
+from unittest.mock import MagicMock, Mock
 
 import pytest
 import tailnet_identity
+import tailnet_wsl_proxy
 
 
 def _payload(login: str, display: str = "") -> str:
@@ -14,6 +17,59 @@ def _payload(login: str, display: str = "") -> str:
     if display:
         profile["DisplayName"] = display
     return json.dumps({"UserProfile": profile})
+
+
+def _proc_net_tcp_row(*, local_port: int = 54321, remote_port: int = 8321, uid: int = 0) -> str:
+    enc = f"{struct.unpack('=I', bytes([127, 0, 0, 1]))[0]:08X}"
+    hdr = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+    return f"{hdr}   0: {enc}:{local_port:04X} {enc}:{remote_port:04X} 01 00:00 00:00 00 {uid:5d} 0 12345 1 0\n"
+
+
+def _mock_serve_request(
+    *,
+    transport_port: int = 54321,
+    server: tuple[str, int] | None = ("127.0.0.1", 8321),
+    resolved_host: str = "100.93.80.7",
+    login: str = "dieterolson@gmail.com",
+) -> MagicMock:
+    req = MagicMock()
+    req.scope = {"rd.transport_peer": "127.0.0.1", "rd.transport_peer_port": transport_port}
+    if server is not None:
+        req.scope["server"] = server
+    req.client = MagicMock(host=resolved_host)
+    headers = {"Tailscale-User-Login": login, "Tailscale-User-Name": "Dieter"}
+    req.headers = MagicMock()
+    req.headers.get.side_effect = lambda name, default=None: headers.get(name, default)
+    return req
+
+
+_TASKLIST_SERVICES_OUTPUT = (
+    '"tailscaled.exe","6400","Services","0","48,092 K"\n"tailscaled.exe","7732","Services","0","71,516 K"\n'
+)
+_NETSTAT_ACTIVE_SERVE_OUTPUT = (
+    "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+    "  TCP [fd7a:115c:a1e0::3c01:feb9]:443 [::]:0 LISTENING 7732\n"
+    "  TCP 100.122.254.109:443 100.93.80.7:51842 ESTABLISHED 7732\n"
+    "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 7732\n"
+)
+
+
+def _setup_wsl_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, proc_tcp_content: str) -> None:
+    proc_tcp, proc_tcp6 = tmp_path / "tcp", tmp_path / "tcp6"
+    proc_tcp.write_text(proc_tcp_content, encoding="utf-8")
+    proc_tcp6.write_text("  sl local rem st\n", encoding="utf-8")
+    for k, v in {
+        "WSL_DISTRO_NAME": "Ubuntu-22.04",
+        "DASHBOARD_TAILSCALE_AUTH": "1",
+        "DASHBOARD_TAILSCALE_WSL_WHOIS": "1",
+        "DASHBOARD_TAILSCALE_LOGINS": "dieterolson@gmail.com",
+        "DASHBOARD_TAILSCALE_SELF_IPS": "100.122.254.109,fd7a:115c:a1e0::3c01:feb9",
+        "DASHBOARD_TAILSCALE_OPERATOR_WRITES": "1",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(tailnet_identity, "_tailscaled_whois_localapi", lambda host, port: None)
+    monkeypatch.setattr(tailnet_wsl_proxy, "_PROC_NET_TCP_PATHS", (str(proc_tcp), str(proc_tcp6)))
+    monkeypatch.setattr(tailnet_identity.os.path, "isfile", lambda path: True)
 
 
 def test_wsl_whois_disabled_without_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -67,4 +123,140 @@ def test_localapi_success_skips_windows_cli(monkeypatch: pytest.MonkeyPatch) -> 
     run = Mock()
     monkeypatch.setattr(tailnet_identity.subprocess, "run", run)
     assert tailnet_identity._tailscaled_whois("127.0.0.1", 8321) is identity
+    run.assert_not_called()
+
+
+def _install_fake_windows_tools(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tasklist: str = _TASKLIST_SERVICES_OUTPUT,
+    netstat: str = _NETSTAT_ACTIVE_SERVE_OUTPUT,
+    whois: dict[str, str] | None = None,
+    forbid_tailscale: bool = False,
+) -> list[list[str]]:
+    calls: list[list[str]] = []
+
+    def _fake_run(argv: list[str], **_kwargs: object) -> Mock:
+        calls.append(argv)
+        exe = argv[0].lower()
+        if exe.endswith("tasklist.exe"):
+            return Mock(returncode=0, stdout=tasklist, stderr="")
+        if exe.endswith("netstat.exe"):
+            return Mock(returncode=0, stdout=netstat, stderr="")
+        if exe.endswith("tailscale.exe"):
+            assert not forbid_tailscale, f"tailscale.exe must not be queried: {argv}"
+            if whois and argv[-1] in whois:
+                return Mock(returncode=0, stdout=whois[argv[-1]], stderr="")
+            return Mock(returncode=1, stdout="", stderr="peer not found")
+        raise AssertionError(f"unexpected subprocess argv: {argv}")
+
+    monkeypatch.setattr(tailnet_identity.subprocess, "run", _fake_run)
+    return calls
+
+
+def test_wsl_serve_loopback_proxy_admits_verified_tailnet_peer(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Windows tailscale serve -> WSL2 NAT relay admits verified CGNAT peer (#5530)."""
+    _setup_wsl_env(monkeypatch, tmp_path, _proc_net_tcp_row(local_port=54321, remote_port=8321, uid=0))
+    calls = _install_fake_windows_tools(
+        monkeypatch, whois={"100.93.80.7:51842": _payload("dieterolson@gmail.com", "Dieter")}
+    )
+    principal = tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=54321))
+    assert principal is not None
+    assert principal.id == "tailscale:dieterolson@gmail.com"
+    assert {"loopback", tailnet_identity.TAILNET_APPROVER_ROLE, "operator", "admin"} <= set(principal.roles)
+    assert not any(c[0].lower().endswith("tailscale.exe") and c[-1].startswith("127.0.0.1:") for c in calls)
+
+
+def test_wsl_serve_ipv6_tailnet_peer_brackets_whois_addr(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """IPv6 tailnet peer passes RFC 3986 bracketed [ipv6]:port to tailscale.exe whois (#5530)."""
+    _setup_wsl_env(monkeypatch, tmp_path, _proc_net_tcp_row(local_port=54321, remote_port=8321, uid=0))
+    netstat_v6 = (
+        "  TCP [fd7a:115c:a1e0::3c01:feb9]:443 [::]:0 LISTENING 7732\n"
+        "  TCP [fd7a:115c:a1e0::3c01:feb9]:443 [fd7a:115c:a1e0::99]:60123 ESTABLISHED 7732\n"
+        "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 7732\n"
+    )
+    _install_fake_windows_tools(
+        monkeypatch, netstat=netstat_v6, whois={"[fd7a:115c:a1e0::99]:60123": _payload("dieterolson@gmail.com")}
+    )
+    principal = tailnet_identity.tailnet_principal(_mock_serve_request(resolved_host="fd7a:115c:a1e0::99"))
+    assert principal is not None
+    assert principal.id == "tailscale:dieterolson@gmail.com"
+    assert tailnet_identity.TAILNET_APPROVER_ROLE in principal.roles
+
+
+def test_wsl_serve_unprivileged_wsl_local_socket_fails_closed(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """An unprivileged WSL2 local process (uid != 0) forging XFF + login headers fails closed (#5530)."""
+    _setup_wsl_env(monkeypatch, tmp_path, _proc_net_tcp_row(local_port=54321, remote_port=8321, uid=1000))
+    run = Mock(side_effect=AssertionError("must reject unprivileged WSL2 socket before spawning Windows tools"))
+    monkeypatch.setattr(tailnet_identity.subprocess, "run", run)
+    assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=54321)) is None
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tasklist", "netstat"),
+    [
+        pytest.param(
+            _TASKLIST_SERVICES_OUTPUT,
+            "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+            "  TCP 100.122.254.109:443 100.93.80.7:51842 ESTABLISHED 7732\n"
+            "  TCP 127.0.0.1:59999 127.0.0.1:8321 ESTABLISHED 9999\n",
+            id="no_tailscaled_backend",
+        ),
+        pytest.param(
+            _TASKLIST_SERVICES_OUTPUT,
+            "  TCP 100.122.254.109:443 0.0.0.0:0 LISTENING 7732\n"
+            "  TCP 100.122.254.109:443 100.125.64.108:51842 ESTABLISHED 7732\n"
+            "  TCP 127.0.0.1:58310 127.0.0.1:8321 ESTABLISHED 7732\n",
+            id="no_matching_inbound_peer",
+        ),
+        pytest.param(
+            '"tailscaled.exe","7732","Console","1","12,000 K"\n',
+            _NETSTAT_ACTIVE_SERVE_OUTPUT,
+            id="non_service_session_pid",
+        ),
+    ],
+)
+def test_wsl_serve_forged_loopback_without_verified_tailscaled_proxy_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tasklist: str,
+    netstat: str,
+) -> None:
+    """Forged loopback fails closed without active Session-0 tailscaled backend + inbound peer (#5530)."""
+    _setup_wsl_env(monkeypatch, tmp_path, _proc_net_tcp_row(local_port=54321, remote_port=8321, uid=0))
+    _install_fake_windows_tools(monkeypatch, tasklist=tasklist, netstat=netstat, forbid_tailscale=True)
+    assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=54321)) is None
+
+
+def test_wsl_serve_mirrored_mode_requires_exact_client_port(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """When no Linux client socket exists (WSL2 mirrored mode), Windows tailscaled must own exact transport_port."""
+    _setup_wsl_env(monkeypatch, tmp_path, "  sl  local_address rem_address   st\n")
+    _install_fake_windows_tools(monkeypatch, whois={"100.93.80.7:51842": _payload("dieterolson@gmail.com", "Dieter")})
+    assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=54321)) is None
+    principal = tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=58310))
+    assert principal is not None
+    assert principal.id == "tailscale:dieterolson@gmail.com"
+
+
+def test_wsl_serve_mismatched_whois_login_and_missing_proc_fail_closed(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Mismatched whois login, missing scope['server'], and unreadable /proc/net/tcp* fail closed (#5530)."""
+    _setup_wsl_env(monkeypatch, tmp_path, _proc_net_tcp_row(local_port=54321, remote_port=8321, uid=0))
+    _install_fake_windows_tools(monkeypatch, whois={"100.93.80.7:51842": _payload("other@example.com")})
+    assert tailnet_identity.tailnet_principal(_mock_serve_request(transport_port=54321)) is None
+
+    run = Mock(side_effect=AssertionError("must fail closed before spawning Windows tools"))
+    monkeypatch.setattr(tailnet_identity.subprocess, "run", run)
+    assert tailnet_identity.tailnet_principal(_mock_serve_request(server=None)) is None
+    monkeypatch.setattr(tailnet_wsl_proxy, "_PROC_NET_TCP_PATHS", (str(tmp_path / "missing"),))
+    assert tailnet_identity.tailnet_principal(_mock_serve_request()) is None
     run.assert_not_called()

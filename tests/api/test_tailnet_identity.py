@@ -66,6 +66,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.delenv("DASHBOARD_TAILSCALE_LOGINS", raising=False)
     monkeypatch.delenv("DASHBOARD_LOOPBACK_AUTH", raising=False)
     monkeypatch.delenv("DASHBOARD_TAILSCALE_SELF_IPS", raising=False)
+    monkeypatch.delenv("DASHBOARD_TAILSCALE_WSL_WHOIS", raising=False)
     yield
 
 
