@@ -227,6 +227,49 @@ def _seed_legacy_lease(db: Path) -> None:
     conn.close()
 
 
+@pytest.mark.parametrize("migrated", [False, True])
+def test_extra_baseline_cannot_replace_work_lease_history(tmp_path: Path, migrated: bool) -> None:
+    if migrated:
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 77)
+    if not migrated:
+        svc.claim(_b(item_number=77))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute(
+        "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
+        "holder, lane_id, run_id, head_sha, reason, at) "
+        "SELECT lower(repo), item_type, item_number, 'baseline', 'accepted', epoch, epoch - 1, "
+        "'replacement', lane_id, run_id, head_sha, 'pre_upgrade', claimed_at FROM work_leases"
+    )
+    svc._db.execute("UPDATE work_leases SET holder='replacement'")
+    assert svc.verify_work_lease_lineage(*key) == [
+        "invalid baseline at decision 2",
+        "work lease row identity mismatch epoch=1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "epoch", "previous"),
+    [
+        ("rejected", 1, 0),
+        ("accepted", 0, -1),
+        ("accepted", 1, None),
+        ("accepted", 1, 1),
+        ("accepted", 1.5, 0),
+        ("accepted", "broken", 0),
+    ],
+)
+def test_invalid_initial_work_lease_baseline(tmp_path: Path, outcome: str, epoch: object, previous: int | None) -> None:
+    _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    if epoch == 0:
+        svc._db.execute("UPDATE work_leases SET epoch=0")
+    svc._db.execute("UPDATE work_lease_log SET outcome=?, epoch=?, prev_epoch=?", (outcome, epoch, previous))
+    assert "invalid baseline at decision 1" in svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77)
+
+
 def test_migration_placeholder_cannot_release_a_work_lease(tmp_path: Path) -> None:
     _seed_legacy_lease(tmp_path / "le.sqlite3")
     client, svc, clock = _world(tmp_path)

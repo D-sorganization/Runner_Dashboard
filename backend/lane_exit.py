@@ -740,16 +740,22 @@ class LaneExitService:
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
-        for r in rows[:cap]:
-            ev, out, ep, prev = str(r[0]), str(r[1]), int(r[2]), r[3]
+        for decision, r in enumerate(rows[:cap], start=1):
+            ev, out, epoch, prev = r[:4]
+            if ev == "baseline":
+                # Only the initial migration can seed history. Never replace a trusted identity.
+                if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
+                    bad.append(f"invalid baseline at decision {decision}")
+                    continue
+                minted_identity = r[4:]
+                known.add(epoch)
+                last_ep = epoch
+                continue
             if out != "accepted":
                 continue
+            ep = int(epoch)
             identity = r[4:]
-            if ev == "baseline":
-                minted_identity = identity
-                known.add(ep)
-                last_ep = max(last_ep, ep)
-            elif ev == "minted":
+            if ev == "minted":
                 minted_identity = identity
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
