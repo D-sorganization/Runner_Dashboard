@@ -544,3 +544,19 @@ def test_nested_agy_token_only_login(tmp_path: Path, monkeypatch: pytest.MonkeyP
     active.write_text(json.dumps({"token": token}), encoding="utf-8")
     assert not antigravity_has_token_file(tmp_path)
     assert oauth_last_refresh_epoch_for_provider("antigravity") is None
+
+
+def test_grok_current_issuer_is_not_masked_by_an_expired_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    entries = {
+        "https://auth.x.ai::old": {"key": _SAMPLE_VALUE, "expires_at": "2000-01-01T00:00:00Z"},
+        "https://auth.x.ai::current": {"key": _SAMPLE_VALUE, "expires_at": "2100-01-01T00:00:00Z"},
+    }
+    auth = tmp_path / "auth.json"
+    auth.write_text(json.dumps(entries), encoding="utf-8")
+    assert provider_oauth_session_alive("grok")[0]
+    assert oauth_expiry_epoch_for_provider("grok") == 4102444800
+    assert oauth_last_refresh_epoch_for_provider("grok") == auth.stat().st_mtime
