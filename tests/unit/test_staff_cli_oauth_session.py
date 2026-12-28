@@ -368,7 +368,10 @@ def test_claude_expired_with_refresh_token_refreshes_and_syncs(tmp_path: Path, m
     assert alive is True
     assert ["/usr/bin/claude", "-p", "ok", "--max-turns", "1"] in calls
     assert home_cred.is_file()
-    assert (home_cred.stat().st_mode & 0o777) == 0o600
+    import os
+
+    if os.name == "posix":
+        assert (home_cred.stat().st_mode & 0o777) == 0o600
 
 
 def test_antigravity_jetski_state_overrides_stale_oauth_creds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
