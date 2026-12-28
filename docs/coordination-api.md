@@ -317,6 +317,18 @@ default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_R
 `Runner_Dashboard`) through `gh api` off-loop. The cursor is the newest `updated_at` applied and persists only
 after a fully successful pass, so a failed pass re-reads the same window at-least-once (replay-safe per above).
 
+### Path leases (`/api/v1/path-leases`)
+
+Repository names match across ASCII case variants. Scope strings match exactly, so `src/App.py`
+and `src/app.py` remain distinct. A renewal keeps the original repository spelling, lease ID and epoch.
+A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
+accepted and rejected decisions in order.
+
+If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
+**409** with `ambiguous_repo`. Cursor blocks dispatch and publication. Each holder can still release its
+own lease ID. Release and expiry preserve both histories, so neither clears the conflict. Stop older
+writers and have an operator reconcile the rows and their histories before retrying.
+
 ### Work lease claims (`POST /api/coordination/leases/claim`)
 
 The lane-exit router in `backend/lane_exit.py` authenticates each request with the lane-exit bearer
