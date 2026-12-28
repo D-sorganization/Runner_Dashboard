@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import dataclasses
 import sqlite3
+import time
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -384,3 +386,258 @@ def test_preflight_read_failure_prevents_launch_and_cleans_up(tmp_path: Path, mo
     revoke.assert_called_once_with(rec.id)
     finalize_worktree.assert_called_once()
     assert claim_state_mod.get_store().read("Runner_Dashboard", 101) is None
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "claim-expired",
+        "claim-closed",
+        "claim-replaced",
+        "mirror-expired",
+        "mirror-closed",
+        "mirror-replaced",
+        "renewed",
+    ],
+)
+def test_finalize_checks_the_registered_launch_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The same run name can hold a successor. Report loss once and never free the successor."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    db_path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(db_path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo, scope = "Runner_Dashboard", "issue:101"
+    with closing(PathLeaseStore(db_path)) as mirror:
+        original = mirror.check(plan.repo, scope)
+        assert original is not None
+        if change == "claim-expired":
+            claims._execute("UPDATE issue_claims SET expires_at = 1")
+        elif change in {"claim-closed", "claim-replaced"}:
+            assert claims.release(repo, 101, agent=plan.provider, session=rec.id, token=1)
+            if change == "claim-replaced":
+                assert claims.try_acquire(repo, 101, agent=plan.provider, session=rec.id).token == 2
+        elif change == "mirror-expired":
+            mirror._execute("UPDATE path_leases SET expires_at = 1")
+        elif change in {"mirror-closed", "mirror-replaced"}:
+            mirror.release(original.lease_id, rec.id)
+            if change == "mirror-replaced":
+                replacement = mirror.acquire(plan.repo, scope, rec.id, 60, run_id=original.run_id)
+        else:
+            assert claims.try_acquire(repo, 101, agent=plan.provider, session=rec.id).renewed
+            mirror.renew(original.lease_id, rec.id, 60)
+
+        cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+        assert len(events) == (0 if change == "renewed" else 1)
+        row = claims.read(repo, 101)
+        assert (row.token if row else None) == (2 if change == "claim-replaced" else None)
+        assert mirror.check(plan.repo, scope) == (replacement if change == "mirror-replaced" else None)
+
+
+@pytest.mark.parametrize("replaced", ["claim", "mirror", "both"])
+def test_finalize_reports_takeover_after_last_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replaced: str
+) -> None:
+    """A second writer can win after both rechecks but before either fenced release."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo, scope = "Runner_Dashboard", "issue:101"
+    with (
+        closing(PathLeaseStore(path)) as mirror,
+        closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as writer,
+    ):
+        original = mirror.check(plan.repo, scope)
+        assert original is not None
+        read = claims.read
+
+        def takeover(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            row = read(*args, **kwargs)
+            if replaced in {"mirror", "both"}:
+                mirror.release(original.lease_id, rec.id)
+                mirror.acquire(plan.repo, scope, rec.id, 60, run_id=original.run_id)
+            if replaced in {"claim", "both"}:
+                assert writer.release(repo, 101, agent=plan.provider, session=rec.id, token=1)
+                assert writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id).token == 2
+            return row
+
+        with patch.object(claims, "read", side_effect=takeover):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        row = claims.read(repo, 101)
+        assert (row.token if row else None) == (None if replaced == "mirror" else 2)
+        live = mirror.check(plan.repo, scope)
+        if replaced == "claim":
+            assert live is None
+        else:
+            assert live is not None and live.lease_id != original.lease_id
+        assert len([e for e in store.events_after(rec.id) if e["kind"] == "lease"]) == 1
+
+
+@pytest.mark.parametrize("change", ["live", "expired", "replaced"])
+def test_locked_mirror_does_not_hide_loss_of_ritual_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """The hook cannot rely on its release to detect loss of a staff-owned claim."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    claims = claim_state_mod.get_store()
+    session = expected_staff_session(rec.id)
+    repo = "Runner_Dashboard"
+    ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
+    store.update_run(rec.id, lease_id=session, lease_token=ritual.token)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    if change == "expired":
+        claims._execute("UPDATE issue_claims SET expires_at = 1")
+    elif change == "replaced":
+        assert claims.release(repo, 101, agent=plan.provider, session=session, token=ritual.token)
+        assert claims.try_acquire(repo, 101, agent=plan.provider, session=session).token > ritual.token
+
+    before = claims.read(repo, 101)
+    with patch.object(PathLeaseStore, "check", side_effect=sqlite3.OperationalError("database is locked")):
+        cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+
+    assert claims.read(repo, 101) == before
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if change == "live" else 1)
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["renewed", "expired"])
+@pytest.mark.parametrize("locked", [True, False], ids=["locked", "readable"])
+def test_finalize_rechecks_elapsed_mirror_deadline_after_slow_claim_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renewed: bool, locked: bool
+) -> None:
+    """Only a real expiry counts if the first mirror deadline passes during a claim read."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    read = claims.read
+    with closing(PathLeaseStore(path)) as mirror:
+        original = mirror.check(plan.repo, "issue:101")
+        assert original is not None
+        deadline = mirror.renew(original.lease_id, rec.id, 1).expires_at
+
+        def slow_read(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            nonlocal now
+            if renewed:
+                mirror.renew(original.lease_id, rec.id, 60)
+            now = deadline
+            if locked:
+                raise sqlite3.OperationalError("database is locked")
+            return read(*args, **kwargs)
+
+        with patch.object(claims, "read", side_effect=slow_read):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+        assert mirror.check(plan.repo, "issue:101") is None
+
+    assert claims.read("Runner_Dashboard", 101) is None
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if renewed else 1)
+
+
+@pytest.mark.parametrize("change", ["renewed", "expired", "replaced"])
+def test_finalize_confirms_claim_deadline_crossed_during_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A reader can be descheduled after fetching the old deadline while another connection renews it."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    now = time.time()
+    monkeypatch.setattr(time, "time", lambda: now)
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    claims = claim_state_mod.get_store()
+    repo = "Runner_Dashboard"
+    with closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as writer:
+        original = writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id, reserve_ttl_s=1)
+        assert original.renewed
+        read = claims.read
+        deadline = now + 1
+        concurrent: list[claim_state_mod.AcquireResult] = []
+
+        def delayed_read(*args: Any, **kwargs: Any) -> claim_state_mod.ClaimRow | None:
+            nonlocal now
+            row = read(*args, **kwargs)
+            if now < deadline:
+                if change == "renewed":
+                    concurrent.append(
+                        writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id, reserve_ttl_s=60)
+                    )
+                now = deadline
+                if change == "replaced":
+                    concurrent.append(writer.try_acquire(repo, 101, agent=plan.provider, session=rec.id))
+            return row
+
+        with patch.object(claims, "read", side_effect=delayed_read):
+            cursor_finalize_on_publish(store, rec.id)
+        cursor_finalize_on_publish(store, rec.id)
+
+    assert now == deadline
+    if change != "expired":
+        assert concurrent[0].acquired and concurrent[0].renewed == (change == "renewed")
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if change == "renewed" else 1)
+    live = claims.read(repo, 101)
+    assert (live.token if live else None) == (original.token + 1 if change == "replaced" else None)
+
+
+@pytest.mark.parametrize("renewed", [True, False], ids=["renewed", "expired"])
+def test_finalize_confirms_mirror_expiry_during_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, renewed: bool
+) -> None:
+    """A mirror reader may fetch the old row just before a second connection renews it."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = _cursor_plan()
+    assert cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    with closing(PathLeaseStore(path)) as writer, patch("path_lease_store.time") as clock:
+        clock.time.return_value = time.time()
+        original = writer.check(plan.repo, "issue:101")
+        assert original is not None
+        deadline = writer.renew(original.lease_id, rec.id, 1).expires_at
+
+        def after_fetch() -> float:
+            # check() samples the clock after fetching the row. Renew before the old deadline.
+            clock.time.side_effect = None
+            if renewed:
+                writer.renew(original.lease_id, rec.id, 60)
+            clock.time.return_value = deadline
+            return deadline
+
+        clock.time.side_effect = after_fetch
+        cursor_finalize_on_publish(store, rec.id)
+        assert clock.time.return_value == deadline
+        assert writer.check(plan.repo, "issue:101") is None
+
+    events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
+    assert len(events) == (0 if renewed else 1)

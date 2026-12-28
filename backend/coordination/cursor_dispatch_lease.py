@@ -15,7 +15,7 @@ import math
 import threading
 import time
 from contextlib import ExitStack, closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from coordination import claim_state as claim_state_mod
@@ -37,9 +37,32 @@ class _ClaimBinding:
     token: int
     owned_by_hook: bool
 
+    def is_current(
+        self,
+        claims: claim_state_mod.ClaimStateStore,
+        *,
+        mirror_deadline: float | None = None,
+        confirm_expiry: bool = False,
+    ) -> bool:
+        """Check the launch token and all known deadlines after the last read."""
+        started = time.time() if confirm_expiry else None
+        row = claims.read(self.bare_repo, self.number, kind=self.kind)
+        now = time.time()
+        # During finalization a concurrent renewal can keep the token alive
+        # beyond the observed deadline. Confirm once if it passed during the read.
+        if started is not None and row is not None and row.expires_at is not None and started < row.expires_at <= now:
+            row = claims.read(self.bare_repo, self.number, kind=self.kind)
+            now = time.time()
+        return (
+            row is not None
+            and (row.agent, row.session, row.token) == (CURSOR_LEASE_AGENT, self.session, self.token)
+            and not is_expired(row.expires_at, now=now)
+            and not is_expired(mirror_deadline, now=now)
+        )
+
 
 _registry_lock = threading.Lock()
-_active_leases: dict[str, tuple[PathLeaseRecord, int | None, int | None]] = {}
+_active_leases: dict[str, PathLeaseRecord] = {}
 _claim_bindings: dict[str, _ClaimBinding] = {}
 
 
@@ -152,26 +175,21 @@ def pre_launch_lease_recheck(
                 if record.lease_id not in _claim_bindings:
                     rollback.callback(_release_mirror_quietly, record)
             live = mirror.check(repo, scope)
-            if live is None or live.lease_id != record.lease_id:
-                return None
 
         # Opening or writing the mirror can block beyond the original reservation.
         # Read the authority last, without renewing a lost epoch.
-        row = claim_store.read(bare, number, kind=kind)
-        now = time.time()
-        if (
-            row is None
-            or (row.agent, row.session, row.token) != (CURSOR_LEASE_AGENT, session, cas.token)
-            or is_expired(row.expires_at, now=now)
-            or is_expired(live.expires_at, now=now)
-        ):
+        binding = _ClaimBinding(bare, kind, number, session, cas.token, owned_by_hook or not cas.renewed)
+        if live is None or live.lease_id != record.lease_id:
+            return None
+        if not binding.is_current(claim_store, mirror_deadline=live.expires_at):
             return None
 
         with _registry_lock:
             existing = _claim_bindings.get(record.lease_id)
             # The ritual releases its own renewal. Any fresh epoch belongs to this hook.
-            keep_owned = owned_by_hook or not cas.renewed or (existing is not None and existing.owned_by_hook)
-            _claim_bindings[record.lease_id] = _ClaimBinding(bare, kind, number, session, cas.token, keep_owned)
+            if existing is not None and existing.owned_by_hook:
+                binding = replace(binding, owned_by_hook=True)
+            _claim_bindings[record.lease_id] = binding
         rollback.pop_all()
         return record
 
@@ -208,28 +226,29 @@ def pre_publish_lease_recheck(
     return rec is None or rec.owner == clean_owner
 
 
-def _release_mirror_quietly(lease: PathLeaseRecord) -> None:
-    """Release only this mirror generation, including during pre-launch rollback."""
+def _release_mirror_quietly(lease: PathLeaseRecord) -> bool:
+    """Return whether the mirror explicitly refused this generation during cleanup."""
     try:
         with closing(PathLeaseStore(default_path_lease_db_path())) as store:
             store.release(lease.lease_id, lease.owner)
     except LeaseConflictError:
-        pass
+        return True
     except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
         log.exception("cursor lease %s: path-lease mirror release failed", lease.lease_id)
+    return False
 
 
-def release_lease_quietly(lease: PathLeaseRecord) -> None:
-    """Best-effort token-fenced release of both the mirror and owned ``claim_state`` epoch; never raises."""
+def release_lease_quietly(lease: PathLeaseRecord) -> bool:
+    """Release both owned generations, reporting a confirmed conflict even if the other store fails."""
     with _registry_lock:
         binding = _claim_bindings.pop(lease.lease_id, None)
 
     # Each store is freed on its own: a failure in one is logged and its row expires by TTL.
-    _release_mirror_quietly(lease)
+    conflict = _release_mirror_quietly(lease)
     if binding is None or not binding.owned_by_hook:
-        return
+        return conflict
     try:
-        claim_state_mod.get_store().release(
+        released = claim_state_mod.get_store().release(
             binding.bare_repo,
             binding.number,
             agent=CURSOR_LEASE_AGENT,
@@ -237,8 +256,10 @@ def release_lease_quietly(lease: PathLeaseRecord) -> None:
             kind=binding.kind,
             token=binding.token,
         )
+        return conflict or not released
     except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
         log.exception("cursor lease %s: claim_state release failed", lease.lease_id)
+        return conflict
 
 
 def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_timeout: float) -> bool:
@@ -295,8 +316,25 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
         run_store.append_event(rec.id, "blocked", "pre-launch path-lease re-check: scope already leased")
         return False
     with _registry_lock:
-        _active_leases[rec.id] = (lease, issue_number, pr_number)
+        _active_leases[rec.id] = lease
     return True
+
+
+def _check_launch_mirror(lease: PathLeaseRecord) -> tuple[bool, float | None]:
+    """Return confirmed loss and the observed deadline. A failed read proves neither."""
+    try:
+        with closing(PathLeaseStore(default_path_lease_db_path())) as mirror:
+            live = mirror.check(lease.repo, lease.scope)
+            # check() can expire a fetched row after another connection renewed it.
+            # Confirm absence once. A different lease ID still proves replacement.
+            if live is None:
+                live = mirror.check(lease.repo, lease.scope)
+            if live is None or live.lease_id != lease.lease_id:
+                return True, None
+            return False, live.expires_at
+    except Exception:  # noqa: BLE001 - cleanup must continue
+        log.exception("cursor lease %s: pre-publish mirror check failed", lease.lease_id)
+        return False, None
 
 
 def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
@@ -306,17 +344,29 @@ def cursor_finalize_on_publish(run_store: Any, rec_id: str) -> None:
     the run-token revocation and worktree cleanup that follow.
     """
     with _registry_lock:
-        entry = _active_leases.pop(rec_id, None)
-        binding = _claim_bindings.get(entry[0].lease_id) if entry is not None else None
-    if entry is None:
-        return
-    lease, issue_number, pr_number = entry
-    claim_session = binding.session if binding is not None else rec_id
-    try:
-        if not pre_publish_lease_recheck(lease.repo, issue_number, pr_number, rec_id, claim_session=claim_session):
-            run_store.append_event(
-                rec_id, "lease", "pre-publish path-lease re-check: scope taken over by another run since launch"
-            )
-    except Exception:  # noqa: BLE001 - runs in the runner's cleanup path
-        log.exception("cursor lease %s: pre-publish re-check failed", lease.lease_id)
-    release_lease_quietly(lease)
+        lease = _active_leases.pop(rec_id, None)
+        if lease is None:
+            return
+        binding = _claim_bindings.get(lease.lease_id)
+    lost, mirror_deadline = _check_launch_mirror(lease)
+    lost = lost or binding is None
+
+    # The staff ritual releases its own claim. Check it even if the mirror was unavailable.
+    if binding is not None and not lost:
+        try:
+            lost = not binding.is_current(claim_state_mod.get_store(), confirm_expiry=True)
+        except Exception:  # noqa: BLE001 - both releases must still run
+            log.exception("cursor lease %s: pre-publish claim check failed", lease.lease_id)
+
+    # The claim read can outlast a mirror deadline, even when it raises. A renewal
+    # keeps the lease ID, so confirm expiry instead of trusting the old deadline.
+    if not lost and is_expired(mirror_deadline, now=time.time()):
+        lost, _ = _check_launch_mirror(lease)
+
+    # A successor can take over after the last read. Always attempt both releases.
+    conflict = release_lease_quietly(lease)
+    if lost or conflict:
+        try:
+            run_store.append_event(rec_id, "lease", "pre-publish path-lease re-check: launch lease lost or replaced")
+        except Exception:  # noqa: BLE001 - event storage must not block subsequent runner cleanup
+            log.exception("cursor lease %s: could not record lease loss", lease.lease_id)
