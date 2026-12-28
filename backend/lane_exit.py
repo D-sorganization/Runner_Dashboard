@@ -733,14 +733,20 @@ class LaneExitService:
         live = epochs[0] if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
-        for r in rows[:cap]:
-            ev, out, ep, prev = str(r[1]), str(r[2]), int(r[3]), r[4]
+        for decision, r in enumerate(rows[:cap], start=1):
+            ev, out, epoch, prev = r[1:5]
+            if ev == "baseline":
+                # Only the initial migration can seed history. Never replace an existing epoch.
+                if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
+                    bad.append(f"invalid baseline at decision {decision}")
+                    continue
+                known.add(epoch)
+                last_ep = epoch
+                continue
             if out != "accepted":
                 continue
-            if ev == "baseline":
-                known.add(ep)
-                last_ep = max(last_ep, ep)
-            elif ev == "minted":
+            ep = int(epoch)
+            if ev == "minted":
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 if prev is not None:
