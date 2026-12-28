@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import subprocess
 import time
@@ -68,10 +69,13 @@ def resolve_grok_home() -> Path:
 
 
 def _expiry_epoch_from_value(raw: Any) -> float | None:
-    if raw is None:
+    """Pre: ``raw`` may be any JSON value. Post: ``None`` unless a finite positive epoch."""
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         ts = float(raw)
+        if not math.isfinite(ts) or ts <= 0:
+            return None
         if ts > 1e12:  # milliseconds
             ts /= 1000.0
         return ts
@@ -135,6 +139,60 @@ def _find_refresh_token(data: Any) -> bool:
     if isinstance(data, list):
         return any(_find_refresh_token(item) for item in data)
     return False
+
+
+_TOKEN_MATERIAL_KEYS = frozenset(
+    {
+        "accessToken",
+        "access_token",
+        "idToken",
+        "id_token",
+        "refreshToken",
+        "refresh_token",
+        "token",
+        "tokens",
+    }
+)
+_EXPIRY_MATERIAL_KEYS = frozenset({"expiresAt", "expires_at", "expiry", "expiration", "expirationTime"})
+
+
+def _has_credential_material(data: Any) -> bool:
+    """True when parsed JSON carries a usable token string or a valid expiry epoch."""
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if key in _TOKEN_MATERIAL_KEYS and isinstance(value, str) and value.strip():
+                return True
+            if key in _EXPIRY_MATERIAL_KEYS and _expiry_epoch_from_value(value) is not None:
+                return True
+            if _has_credential_material(value):
+                return True
+        return False
+    if isinstance(data, list):
+        return any(_has_credential_material(item) for item in data)
+    return False
+
+
+def _credential_file_has_material(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    return _has_credential_material(data)
+
+
+def _counts_for_refresh_freshness(path: Path, provider_or_credential_id: str) -> tuple[bool, Any]:
+    """Return ``(counts, parsed)``; empty/unauthenticated JSON never counts as fresh."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return path.is_file(), None  # non-JSON login markers (e.g. jetski_state.pbtxt)
+    if provider_or_credential_id in ("claude", "claude_code_cli", "codex", "grok"):
+        return _has_credential_material(data), data
+    if isinstance(data, (dict, list)):
+        return bool(data), data
+    return False, data
 
 
 def _has_refresh_token(path: Path) -> bool:
@@ -305,8 +363,12 @@ def antigravity_oauth_session_alive(binary: str | None = None) -> tuple[bool, st
     )
     if not any(p.is_file() for p in login_markers) and not oauth_file.is_file():
         return False, "no Antigravity login file"
-    if oauth_expired_in_file(oauth_file) and not jetski_file.is_file() and not _has_refresh_token(oauth_file):
-        return False, "Antigravity OAuth token expired"
+    active_oauth_file = home / "antigravity-cli" / "oauth_creds.json"
+    oauth_files = tuple(p for p in (active_oauth_file, oauth_file) if p.is_file())
+    if oauth_files and not jetski_file.is_file():
+        # Expired only when every known token file is expired with no refresh token.
+        if all(oauth_expired_in_file(p) and not _has_refresh_token(p) for p in oauth_files):
+            return False, "Antigravity OAuth token expired"
     exe = binary or "agy"
 
     def _probe() -> tuple[bool, str]:
@@ -331,7 +393,12 @@ def _credential_json_paths(provider_or_credential_id: str) -> list[Path]:
         return [cred] if cred.is_file() else []
     if provider_or_credential_id == "antigravity":
         home = resolve_antigravity_home()
+        # Active ``agy`` CLI credential locations first, legacy locations after;
+        # freshness takes the max, so an active token never loses to a stale legacy file.
         candidates = (
+            home / "antigravity-cli" / "oauth_creds.json",
+            home / "antigravity-cli" / "accounts.json",
+            home / "antigravity-cli" / "active_account.json",
             home / "antigravity-cli" / "jetski_state.pbtxt",
             home / "settings.json",
             home / "oauth_creds.json",
@@ -360,15 +427,14 @@ def oauth_last_refresh_epoch_for_provider(provider_or_credential_id: str) -> flo
     """When subscription OAuth material was last refreshed (JSON hint or file mtime)."""
     best: float | None = None
     for path in _credential_json_paths(provider_or_credential_id):
+        counts, data = _counts_for_refresh_freshness(path, provider_or_credential_id)
+        if not counts:
+            continue
         try:
             mtime = path.stat().st_mtime
             best = mtime if best is None else max(best, mtime)
         except OSError:
             pass
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
         parsed = _find_refresh_epoch(data)
         if parsed is not None:
             best = parsed if best is None else max(best, parsed)
@@ -387,9 +453,10 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
             return _find_expiry_epoch(data)
     if provider_or_credential_id == "antigravity":
         home = resolve_antigravity_home()
-        oauth_file = home / "oauth_creds.json"
         jetski_file = home / "antigravity-cli" / "jetski_state.pbtxt"
-        if oauth_file.is_file():
+        for oauth_file in (home / "antigravity-cli" / "oauth_creds.json", home / "oauth_creds.json"):
+            if not oauth_file.is_file():
+                continue
             try:
                 data = json.loads(oauth_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
@@ -397,7 +464,9 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
             exp = _find_expiry_epoch(data)
             if exp is not None and exp <= time.time() and jetski_file.is_file():
                 return None
-            return exp
+            if exp is not None:
+                return exp
+        return None
     if provider_or_credential_id == "codex":
         home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
         auth = home / "auth.json"
@@ -428,6 +497,8 @@ def provider_oauth_session_alive(provider_or_credential_id: str) -> tuple[bool, 
             home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
             if not (home / "auth.json").is_file():
                 return False, "no Codex auth.json"
+            if not _credential_file_has_material(home / "auth.json"):
+                return False, "Codex auth.json has no credential material"
             if oauth_expired_in_file(home / "auth.json"):
                 return False, "Codex OAuth token expired (auth.json)"
         elif provider_or_credential_id == "grok":
@@ -436,6 +507,8 @@ def provider_oauth_session_alive(provider_or_credential_id: str) -> tuple[bool, 
             auth = resolve_grok_home() / "auth.json"
             if not auth.is_file():
                 return False, "no Grok auth.json"
+            if not _credential_file_has_material(auth):
+                return False, "Grok auth.json has no credential material"
             if oauth_expired_in_file(auth) and not _has_refresh_token(auth):
                 return False, "Grok OAuth token expired (auth.json)"
         return True, ""

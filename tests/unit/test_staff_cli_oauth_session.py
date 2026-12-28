@@ -174,6 +174,75 @@ def test_grok_oauth_session_alive_expired_without_refresh_token(
     assert detail == "Grok OAuth token expired (auth.json)"
 
 
+def test_grok_empty_auth_json_is_not_authenticated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, _detail = provider_oauth_session_alive("grok")
+    assert alive is False
+    assert oauth_last_refresh_epoch_for_provider("grok") is None
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"tokens": {"access_token": "", "refresh_token": None}},
+        {"expiresAt": True},
+        {"expiresAt": float("nan")},
+        {"expiresAt": float("inf")},
+        {"expiresAt": -5},
+        {"expiresAt": "not-a-number"},
+        {"unrelated": "value"},
+    ],
+)
+def test_auth_json_without_credential_material_is_not_authenticated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, payload: dict[str, object]
+) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, _detail = provider_oauth_session_alive("grok")
+    assert alive is False
+
+
+def test_codex_empty_auth_json_is_not_authenticated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, _detail = provider_oauth_session_alive("codex")
+    assert alive is False
+
+
+def test_antigravity_active_cli_oauth_path_supplies_freshest_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    home = tmp_path / ".gemini"
+    agy_dir = home / "antigravity-cli"
+    agy_dir.mkdir(parents=True)
+    old_ts = time.time() - 40 * 86400
+    legacy = home / "oauth_creds.json"
+    legacy.write_text(json.dumps({"refreshToken": "legacy-token"}), encoding="utf-8")
+    os.utime(legacy, (old_ts, old_ts))
+    jetski = agy_dir / "jetski_state.pbtxt"
+    jetski.write_text("user_tier: true\n", encoding="utf-8")
+    os.utime(jetski, (old_ts, old_ts))
+    active = agy_dir / "oauth_creds.json"
+    active.write_text(json.dumps({"refreshToken": "active-token"}), encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(home))
+    refreshed = oauth_last_refresh_epoch_for_provider("antigravity")
+    assert refreshed is not None and (time.time() - refreshed) < 60
+    assert oauth_has_refresh_token_for_provider("antigravity") is True
+
+
 def test_grok_oauth_expiry_epoch_reads_auth_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
