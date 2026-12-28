@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -131,11 +132,11 @@ class JobBoardRows:
 
                 current = self._db.execute(
                     "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? "
-                    "AND state = 'held' AND token = ?",
-                    (*key, validate_lease_token(lease_token)),
+                    "AND state = 'held' AND token = ? AND expires_at > ?",
+                    (*key, validate_lease_token(lease_token), time.time()),
                 ).fetchone()
                 if current is None:
-                    raise StaleFenceError(f"issue lease replaced before fencing {repo}#{issue}")
+                    raise StaleFenceError(f"issue lease replaced or expired before fencing {repo}#{issue}")
             self._db.execute(
                 "INSERT INTO job_fences (repo, issue, fence) VALUES (?, ?, 1) "
                 "ON CONFLICT (repo, issue) DO UPDATE SET fence = fence + 1",
@@ -155,7 +156,9 @@ class JobBoardRows:
         return int(row["fence"]) if row is not None else 0
 
     def put_job_lease(self, row: JobLeaseRow) -> None:
-        """Store ``row`` as the lease of its job, with a full release-retry budget."""
+        """Publish a job with a fresh retry budget. Tokened claims require two live deadlines."""
+        if row.lease_token is not None:
+            self._validate_lease_row(row, name="row")
         values = (
             *self._job_key(row.repo, row.issue),
             row.repo,
@@ -169,25 +172,27 @@ class JobBoardRows:
 
         def persist() -> None:
             if row.lease_token is not None:
-                from coordination.claim_state import validate_lease_token
-
-                # Publish the verified job deadline and issue reservation together. A delayed
-                # claim or heartbeat must never overwrite another worker's replacement.
+                # Both deadlines can pass while waiting for BEGIN IMMEDIATE, even
+                # if the same token and fence are still current (#5502).
+                now = time.time()
+                if row.expires_at <= now:
+                    raise StaleFenceError(f"job deadline expired before publication for {row.repo}#{row.issue}")
                 if self.current_fence(row.repo, row.issue) != row.fence:
                     raise StaleFenceError(f"job fence replaced for {row.repo}#{row.issue}")
                 changed = self._db.execute(
                     "UPDATE issue_claims SET expires_at = ? WHERE repo = ? AND kind = 'issue' AND issue = ? "
-                    "AND state = 'held' AND agent = ? AND session = ? AND token = ?",
+                    "AND state = 'held' AND agent = ? AND session = ? AND token = ? AND expires_at > ?",
                     (
                         row.expires_at,
                         *self._job_key(row.repo, row.issue),
                         row.agent,
                         row.session,
-                        validate_lease_token(row.lease_token),
+                        row.lease_token,
+                        now,
                     ),
                 )
                 if changed.rowcount != 1:
-                    raise StaleFenceError(f"issue lease replaced for {row.repo}#{row.issue}")
+                    raise StaleFenceError(f"issue lease replaced or expired for {row.repo}#{row.issue}")
             self._db.execute(
                 "INSERT OR REPLACE INTO job_leases "
                 "(repo_key, issue, repo, agent, session, fence, expires_at, ttl_hours, lease_token, release_failures) "

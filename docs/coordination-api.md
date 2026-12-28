@@ -375,7 +375,11 @@ renew TTL with `POST /api/coordination/jobs/heartbeat`.
 Fleet Job Board S3 (#2784): atomic claim with monotonic **fence**. Body: `{session, repo, issue, agent?, intent, ttl_hours?}`.
 Re-runs list eligibility and launch gate; 409 when ineligible or held; 502 when claim check fails open.
 The response also carries `lease_token`, the atomic CAS epoch minted for this claim (#5301);
-the hub persists it with the job fence. Heartbeat, release, expiry cleanup and rollback
+the hub persists it with the job fence. The issue reservation must still be live when
+the hub mints the fence and when it records the job. At that second write, the job
+deadline must also be in the future. Expiry at either step returns 409 and triggers
+rollback of the unrecorded claim. A minted fence is never reused.
+Heartbeat, release, expiry cleanup and rollback
 use that issue token, even after restart. A replacement issue lease makes the old job stale
 (409), even when the agent and session match. A same-number PR has its own key space.
 Jobs created before token storage cannot mutate an existing issue lease without proof
