@@ -31,6 +31,7 @@ from flow_metrics import RunGh, _default_run_gh, _gh_json
 from staff.claim_guard import full_repo
 from staff.dispatcher_metrics import dispatcher_rows_since
 from staff.provider_auth_preflight import provider_auth_cache_snapshot
+from staff.provider_auth_preflight import unhealthy_providers as unhealthy_providers
 from staff.rate_limit import rate_limit_metrics_snapshot
 from staff.review import REVIEWER_ROLE, review_scope_repos
 
@@ -106,12 +107,6 @@ def review_runs_by_machine_provider(runs: Sequence[dict[str, Any]]) -> dict[str,
         provider = str(run.get("provider") or "unknown")
         by_machine[machine][provider] += 1
     return {machine: dict(providers) for machine, providers in by_machine.items()}
-
-
-def unhealthy_providers(snapshot: dict[str, Any]) -> frozenset[str]:
-    """Provider ids whose auth preflight is not ``ok`` in a ``provider_auth_cache_snapshot()``."""
-    providers = snapshot.get("providers") or {}
-    return frozenset(pid for pid, row in providers.items() if isinstance(row, dict) and row.get("status") != "ok")
 
 
 def provider_availability_rows(snapshot: dict[str, Any]) -> list[dict[str, Any]]:

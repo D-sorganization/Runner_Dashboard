@@ -24,6 +24,7 @@ _EVENING_TZ = ZoneInfo("America/Los_Angeles")
 _EVENING_HOUR = 20
 _EXPIRING_HOURS = 48.0
 _KEEPALIVE_INTERVAL_SECONDS = 4 * 3600
+_RECOVERY_INTERVAL_SECONDS = 5 * 60
 _STALE_REFRESH_DAYS = float(os.environ.get("STAFF_PROVIDER_AUTH_STALE_DAYS", "7"))
 
 _PROBE_PROVIDERS = tuple(sorted(SUBSCRIPTION_OAUTH_PROVIDERS))
@@ -104,13 +105,20 @@ def probe_local_provider_auth(machine: str = "") -> dict[str, Any]:
     }
 
 
+def unhealthy_providers(snapshot: dict[str, Any]) -> frozenset[str]:
+    """Provider ids whose auth preflight is not ``ok`` in a ``provider_auth_cache_snapshot()``."""
+    providers = snapshot.get("providers") or {}
+    return frozenset(pid for pid, row in providers.items() if isinstance(row, dict) and row.get("status") != "ok")
+
+
 def run_preflight_and_cache(machine: str = "") -> dict[str, Any]:
+    """Publish the complete report in one step so readers never observe an empty cache during recovery."""
+    global _cache
     report = probe_local_provider_auth(machine)
-    _cache.clear()
-    _cache.update(report)
-    bad = [p for p, row in report["providers"].items() if row.get("status") != "ok"]
+    bad = unhealthy_providers(report)
+    _cache = dict(report)
     if bad:
-        log.warning("staff provider auth preflight: %s on %s", ", ".join(bad), report.get("machine") or "local")
+        log.warning("staff provider auth preflight: %s on %s", ", ".join(sorted(bad)), report.get("machine") or "local")
     return report
 
 
@@ -166,7 +174,7 @@ def _seconds_until_next_evening_pt() -> float:
 
 
 async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
-    """Run a full OAuth keepalive and preflight probe every 4 hours (and at ~20:00 PT)."""
+    """Recheck unavailable seats within five minutes. Keep healthy reports on the four-hour and evening schedule."""
     await asyncio.sleep(10)
     while True:
         try:
@@ -175,7 +183,13 @@ async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
                 await asyncio.to_thread(run_preflight_and_cache, machine)
         except Exception as exc:  # noqa: BLE001
             log.warning("staff provider auth preflight bootstrap failed: %s", exc)
-        await asyncio.sleep(min(float(_KEEPALIVE_INTERVAL_SECONDS), _seconds_until_next_evening_pt()))
+        # Review selection skips every non-ok seat. Retry off the request path, even when
+        # the board populated the cache before bootstrap or the last retry raised.
+        snapshot = provider_auth_cache_snapshot()
+        delay = _seconds_until_next_evening_pt()
+        if snapshot.get("checked_at") is None or unhealthy_providers(snapshot):
+            delay = min(delay, _RECOVERY_INTERVAL_SECONDS)
+        await asyncio.sleep(delay)
         try:
             machine = str(machine_loader() or "local")
             await asyncio.to_thread(run_preflight_and_cache, machine)
