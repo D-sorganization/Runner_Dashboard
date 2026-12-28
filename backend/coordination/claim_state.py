@@ -127,14 +127,14 @@ def normalize_kind(kind: object) -> str:
 
 
 def _require_positive_int(value: object, name: str) -> int:
-    """Contract: a real ``int`` in ``1..MAX_SQLITE_INTEGER``; bool/float/str/NaN/inf are refused, never coerced.
+    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
 
     ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
-    forged token or issue number match epoch 1 by accident (#5301), and a value
-    above the SQLite signed 64-bit range would raise ``OverflowError`` at bind
-    time instead of a clean ``ValueError`` (#5485).
+    forged token or issue number match epoch 1 by accident (#5301).
     """
-    return require_sqlite_int(value, name)
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise ValueError(f"{name} must be a positive int, got {value!r}")
+    return value
 
 
 def validate_lease_token(token: object) -> int:
@@ -365,7 +365,7 @@ class ClaimStateStore(JobBoardRows):
     def _key(repo: str, issue: int, kind: str = "issue") -> tuple[str, str, int]:
         if not isinstance(repo, str) or not repo.strip():
             raise ValueError(f"repo must be a non-empty string, got {repo!r}")
-        return repo.casefold(), normalize_kind(kind), _require_positive_int(issue, "issue")
+        return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
