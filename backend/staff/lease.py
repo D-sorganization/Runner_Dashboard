@@ -11,7 +11,9 @@ issue contend for exactly one epoch in the typed ``issue`` key space.
 
 from __future__ import annotations
 
+import math
 import re
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +21,7 @@ from typing import Any
 from activity_producers import record_job_claim_activity
 from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
+from coordination.lease_expiry import is_expired, parse_expires
 from coordination.rm_scripts import run_module
 from staff.run_status import RunStatus, transition_to
 from staff.store import RunRecord, RunStore
@@ -174,6 +177,69 @@ def acquire(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         f"The issue lease and presence registration were posted for you (agent={agent}, session={session}); "
         "do not post them again."
     )
+
+
+def tokened_issue_pre_launch_or_block(store: RunStore, plan: Any, rec: Any, *, agent: str) -> bool:
+    """Re-verify a token-bound issue lease immediately before provider launch (#5507).
+
+    ``acquire`` persists the CAS epoch on the run record before prompt/env
+    preparation; this check closes the gap between that write and ``Popen``.
+    Returns ``True`` when the run may launch: Cursor plans (their separate
+    preflight renews or blocks), unbound runs with no recorded token, and
+    tokened runs whose recorded epoch, holder (agent + session) and deadline
+    still match the live ``claim_state`` row. On any loss — expired (the
+    deadline instant itself is dead), replaced, malformed token/holder/
+    deadline — the run is marked ``blocked`` and ``False`` is returned without
+    touching the replacement's row; the token-fenced ``release`` in the
+    worker's ``finally`` stays the only cleanup.
+    """
+    if getattr(plan, "provider", None) == "cursor-agent":
+        return True
+    latest = store.get_run(rec.id) if hasattr(store, "get_run") else None
+    current = latest if latest is not None else rec
+    token = getattr(current, "lease_token", None)
+    if token is None:
+        return True
+
+    def _blocked(reason: str) -> bool:
+        transition_to(
+            store,
+            rec.id,
+            RunStatus.BLOCKED,
+            failure_class="lease_blocked",
+            ended_at=_now(),
+            error=reason,
+        )
+        store.append_event(rec.id, "blocked", f"{reason}; not starting")
+        return False
+
+    try:
+        expected = claim_state_mod.validate_lease_token(token)
+    except ValueError:
+        return _blocked("recorded issue lease token is malformed")
+    session = getattr(current, "lease_id", None)
+    if not isinstance(session, str) or not session.strip():
+        return _blocked("recorded issue lease holder is missing")
+    if not isinstance(agent, str) or not agent.strip():
+        return _blocked("issue lease agent is missing")
+    repo = getattr(plan, "repo", None)
+    if not isinstance(repo, str) or not repo.strip():
+        return _blocked("issue lease repository is missing")
+    issue_num = _issue_number(getattr(plan, "issue_number", ""))
+    if issue_num is None:
+        return _blocked("tokened issue lease cannot be re-checked without an issue number")
+    row = claim_state_mod.get_store().read(repo, issue_num, kind="issue")
+    if row is None or (row.agent, row.session, row.token) != (agent, session, expected):
+        return _blocked("issue lease lost or replaced before launch")
+    try:
+        deadline = parse_expires(row.expires_at)
+    except ValueError:
+        return _blocked("issue lease deadline is malformed")
+    if deadline is not None and not math.isfinite(deadline):
+        return _blocked("issue lease deadline is malformed")
+    if is_expired(row.expires_at, now=time.time()):
+        return _blocked("issue lease expired before launch")
+    return True
 
 
 def _record_block_diagnostics(

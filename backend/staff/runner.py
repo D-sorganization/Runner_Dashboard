@@ -314,6 +314,8 @@ class StaffRunner:
         if env is None:
             return
         try:
+            if not lease_ritual.tokened_issue_pre_launch_or_block(store, plan, rec, agent=adapter.lease_agent):
+                return
             if not cursor_pre_launch_or_block(store, plan, rec, wall_clock_timeout):
                 return
             proc = subprocess.Popen(  # noqa: S603
