@@ -82,3 +82,39 @@ async def test_board_auth_refusal_after_timeout_cannot_reuse_stale_board(monkeyp
     assert board["status"] == "offline"
     assert "running" not in board
     assert get.await_count == 3
+
+
+@pytest.mark.parametrize("slow", ["health", "system"])
+@pytest.mark.parametrize("recovers", [True, False])
+async def test_live_node_confirms_only_the_timed_out_endpoint(
+    monkeypatch: pytest.MonkeyPatch, slow: str, recovers: bool
+) -> None:
+    import server
+
+    calls = {"health": 0, "system": 0}
+    payloads = {"health": {"status": "healthy"}, "system": {"workload_capacity": {"slots": 4}}}
+
+    async def get(_client: httpx.AsyncClient, url: str) -> httpx.Response:
+        endpoint = url.rsplit("/", 1)[-1]
+        calls[endpoint] += 1
+        if endpoint == slow and (not recovers or calls[endpoint] == 1):
+            raise httpx.ReadTimeout("slow")
+        return httpx.Response(200, json=payloads[endpoint])
+
+    monkeypatch.setattr(server, "FLEET_NODES", {"peer": _PEER["url"]})
+    monkeypatch.setattr(server._system_router, "get_system_metrics", AsyncMock(return_value={}))
+    monkeypatch.setattr(server._health_router, "_health_impl", AsyncMock(return_value={}))
+    monkeypatch.setattr(httpx.AsyncClient, "get", get)
+
+    _, remote = await server._collect_live_fleet_nodes()
+
+    if recovers:
+        assert remote["online"] and remote["offline_reason"] is None
+        assert remote["health"] == payloads["health"]
+        assert remote["system"] == payloads["system"]
+    elif slow == "system":
+        assert remote["online"] and remote["offline_reason"] == "metrics_unavailable"
+        assert remote["health"] == payloads["health"]
+    else:
+        assert not remote["online"] and remote["offline_reason"] == "timeout"
+    assert calls == {"health": 1, "system": 1, slow: 2}
