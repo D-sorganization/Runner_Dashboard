@@ -1,7 +1,7 @@
 ---
 issue: 5530
-summary: "Fix Windows tailscale serve -> WSL2 whois verification in backend/tailnet_identity.py using fail-closed WSL2 procfs + Windows Session-0 tailscaled.exe TCP socket corroboration before querying tailscale.exe whois on the verified tailnet peer."
+summary: "Bind Windows tailscale serve -> WSL2 whois verification in backend/tailnet_identity.py to the exact request loopback socket owned by Session-0 tailscaled.exe (failing closed on WSL2 NAT /init relays or any Linux-owned client socket) before querying tailscale.exe whois."
 dl_state: "in_review"
-next_step: "After merge, DeskComputer auto-deploy picks up main within ~10m; verify curl -sk https://deskcomputer.tail2bbcc7.ts.net/api/auth/me from Brick/OGLaptop/ControlTower returns 200 with tailscale:dieterolson@gmail.com and tailnet-approver."
+next_step: "After merge, DeskComputer auto-deploy picks up main within ~10m; verify mirrored networking and that /api/auth/me over the DeskComputer tailnet HTTPS endpoint from peer nodes returns 200 with the configured tailscale principal and tailnet-approver."
 branch: "agy/fix-5530-wsl-tailscale-whois"
 ---

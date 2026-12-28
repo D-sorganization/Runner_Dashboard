@@ -1,13 +1,14 @@
 """Fail-closed WSL2 + Windows ``tailscale serve`` socket corroboration (#5530).
 
 Corroborates a WSL2 loopback request before querying ``tailscale.exe whois``:
-1. WSL2 ``/proc/net/tcp*`` verifies UID 0 (``/init`` relay), rejecting local
-   unprivileged WSL2 processes; missing Linux client sockets (mirrored mode)
-   require an exact client-port match in step 3.
+1. WSL2 ``/proc/net/tcp*`` must be readable with no Linux client socket for
+   ``(transport_peer, transport_port) -> (loopback, server_port)`` (failing
+   closed on unprivileged, root, or NAT ``/init`` relay sockets).
 2. Windows ``tasklist.exe`` resolves Session-0 (Services) ``tailscaled.exe`` PIDs.
-3. Windows ``netstat.exe -ano`` confirms one of those PIDs simultaneously holds
-   an ESTABLISHED loopback socket to ``server_port`` and an ESTABLISHED inbound
-   tailnet socket from ``resolved_host`` to one of its own LISTENING ports.
+3. Windows ``netstat.exe -ano`` confirms one of those PIDs owns the exact
+   ESTABLISHED loopback socket ``(transport_peer, transport_port) -> (loopback,
+   server_port)`` and an ESTABLISHED inbound tailnet socket from ``resolved_host``
+   to one of its own LISTENING ports.
 """
 
 from __future__ import annotations
@@ -76,7 +77,8 @@ def _decode_proc_net_endpoint(raw: str) -> tuple[IPAddr, int] | None:
     return (addr, port) if is_valid_port(port) else None
 
 
-def _wsl_loopback_client_origin(target_peer: IPAddr, transport_port: int, server_port: int) -> str:
+def _has_linux_client_socket(target_peer: IPAddr, transport_port: int, server_port: int) -> bool | None:
+    """Return True if a Linux socket owns the client side, False if none, None if unreadable."""
     readable_any = False
     for path in _PROC_NET_TCP_PATHS:
         try:
@@ -87,17 +89,12 @@ def _wsl_loopback_client_origin(target_peer: IPAddr, transport_port: int, server
         readable_any = True
         for line in lines[1:]:
             parts = line.split()
-            if len(parts) < 8 or parts[3] != "01":
+            if len(parts) < 8 or parts[3] == "0A":
                 continue
             local, remote = _decode_proc_net_endpoint(parts[1]), _decode_proc_net_endpoint(parts[2])
-            if (
-                local == (target_peer, transport_port)
-                and remote is not None
-                and remote[0].is_loopback
-                and remote[1] == server_port
-            ):
-                return "wsl_relay" if parts[7] == "0" else "unprivileged_local"
-    return "no_linux_client_socket" if readable_any else "unreadable"
+            if local == (target_peer, transport_port) and remote and remote[0].is_loopback and remote[1] == server_port:
+                return True
+    return False if readable_any else None
 
 
 def _windows_tailscaled_service_pids(*, timeout: float) -> frozenset[int]:
@@ -133,13 +130,14 @@ def _parse_windows_endpoint(raw: str) -> tuple[IPAddr, int] | None:
 def _windows_tailscaled_active_peer_port(
     *,
     tailscaled_pids: frozenset[int],
+    client: tuple[IPAddr, int],
     server_port: int,
     target_peer: IPAddr,
-    require_exact_client_port: int | None,
     timeout: float,
 ) -> int | None:
-    cli = os.environ.get("DASHBOARD_WINDOWS_NETSTAT_CLI", _DEFAULT_WINDOWS_NETSTAT_CLI)
-    output = run_windows_cli([cli, "-ano"], timeout=timeout)
+    output = run_windows_cli(
+        [os.environ.get("DASHBOARD_WINDOWS_NETSTAT_CLI", _DEFAULT_WINDOWS_NETSTAT_CLI), "-ano"], timeout=timeout
+    )
     if output is None:
         return None
     listening: dict[int, set[tuple[IPAddr, int]]] = {}
@@ -159,10 +157,10 @@ def _windows_tailscaled_active_peer_port(
             listening.setdefault(pid, set()).add(local)
         elif state == "ESTABLISHED":
             if (
-                local[0].is_loopback
-                and remote == (remote[0], server_port)
+                local == client
                 and remote[0].is_loopback
-                and (require_exact_client_port is None or local[1] == require_exact_client_port)
+                and remote[0].version == client[0].version
+                and remote[1] == server_port
             ):
                 has_backend.add(pid)
             if is_tailnet_ip(local[0]) and remote[0] == target_peer and is_valid_port(remote[1]):
@@ -188,8 +186,8 @@ def verify_wsl_serve_peer_port(
 ) -> int | None:
     """Verify a WSL2 loopback request came from Windows ``tailscale serve`` proxying ``resolved_host``.
 
-    Pre: loopback ``transport_peer``, valid ``transport_port`` and ``server_port``, tailnet ``resolved_host``.
-    Post: returns corroborated inbound peer port (``1..65535``) or ``None`` (fail closed).
+    Pre: loopback ``transport_peer``, valid ``transport_port != server_port``, tailnet ``resolved_host``.
+    Post: returns corroborated inbound peer port (``1..65535``) bound to this exact request, or ``None``.
     """
     peer_ip, target_ip = normalize_ip(transport_peer), normalize_ip(resolved_host)
     if not (
@@ -197,20 +195,20 @@ def verify_wsl_serve_peer_port(
         and peer_ip.is_loopback
         and is_valid_port(transport_port)
         and is_valid_port(server_port)
+        and transport_port != server_port
         and target_ip is not None
         and is_tailnet_ip(target_ip)
     ):
         return None
-    origin = _wsl_loopback_client_origin(peer_ip, transport_port, server_port)
-    if origin in ("unprivileged_local", "unreadable"):
+    if _has_linux_client_socket(peer_ip, transport_port, server_port) is not False:
         return None
     pids = _windows_tailscaled_service_pids(timeout=timeout)
     if not pids:
         return None
     return _windows_tailscaled_active_peer_port(
         tailscaled_pids=pids,
+        client=(peer_ip, transport_port),
         server_port=server_port,
         target_peer=target_ip,
-        require_exact_client_port=transport_port if origin == "no_linux_client_socket" else None,
         timeout=timeout,
     )
