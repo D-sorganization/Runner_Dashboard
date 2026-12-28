@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -45,6 +46,41 @@ def test_failed_recheck_preserves_refusal_and_retries(monkeypatch: pytest.Monkey
     assert delays == [10, 300, 300]
     assert unhealthy_providers(preflight.provider_auth_cache_snapshot()) == {"claude"}
     assert probe.call_count == 1
+
+
+@pytest.mark.parametrize(("older", "newer"), [("expired", "ok"), ("ok", "expired")])
+def test_slow_board_probe_cannot_reverse_newer_preflight(
+    monkeypatch: pytest.MonkeyPatch, older: str, newer: str
+) -> None:
+    """The first board request and periodic bootstrap can both see a cold cache."""
+    monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
+    started = threading.Event()
+    resume = threading.Event()
+
+    def probe(machine: str) -> dict[str, Any]:
+        if not started.is_set():
+            started.set()
+            assert resume.wait(timeout=5)
+            return _report(older)
+        return _report(newer)
+
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        board = pool.submit(preflight.run_preflight_and_cache, "local")
+        try:
+            assert started.wait(timeout=5)
+            assert preflight.run_preflight_and_cache("local") == _report(newer)
+        finally:
+            resume.set()
+        assert board.result() == _report(newer)
+    assert preflight.provider_auth_cache_snapshot() == _report(newer)
+
+
+def test_failed_periodic_check_retries_even_if_last_report_was_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(preflight, "_cache", _report("ok"))
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", Mock(side_effect=OSError("unavailable")))
+    assert _run_until_sleep(monkeypatch, 3) == [10, 14400, 300]
+    assert preflight.provider_auth_cache_snapshot() == _report("ok")
 
 
 def test_evening_probe_still_takes_precedence(monkeypatch: pytest.MonkeyPatch) -> None:
