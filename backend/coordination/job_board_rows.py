@@ -10,6 +10,7 @@ the connection, the lock and the busy-retry policy.
 
 from __future__ import annotations
 
+import math
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -193,6 +194,118 @@ class JobBoardRows:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
                 values,
             )
+
+        self._in_transaction(persist)
+
+    @staticmethod
+    def _validate_lease_row(row: JobLeaseRow, *, name: str) -> None:
+        if not isinstance(row, JobLeaseRow):
+            raise TypeError(f"{name} must be a JobLeaseRow")
+        if not isinstance(row.repo, str) or not row.repo.strip():
+            raise ValueError(f"{name}.repo must be a non-empty string")
+        if isinstance(row.issue, bool) or not isinstance(row.issue, int) or row.issue <= 0:
+            raise ValueError(f"{name}.issue must be a positive int")
+        for field in ("agent", "session"):
+            value = getattr(row, field)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name}.{field} must be a non-empty string")
+        if isinstance(row.fence, bool) or not isinstance(row.fence, int) or row.fence < 1:
+            raise ValueError(f"{name}.fence must be a positive int")
+        for field in ("expires_at", "ttl_hours"):
+            value = getattr(row, field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+                raise ValueError(f"{name}.{field} must be a finite number")
+        if row.lease_token is not None:
+            from coordination.claim_state import validate_lease_token
+
+            validate_lease_token(row.lease_token)
+
+    def renew_job_lease(self, expected: JobLeaseRow, replacement: JobLeaseRow, *, clock: Callable[[], float]) -> None:
+        """Replace ``expected`` with ``replacement`` only if the stored row is still ``expected``.
+
+        The comparison runs inside the ``BEGIN IMMEDIATE`` write transaction, so a row
+        that expired, vanished, or was renewed/replaced while a remote heartbeat call
+        was in flight is fenced here (#5486) instead of being blindly overwritten.
+        Legacy rows (``lease_token is None``) are fenced by the same snapshot match.
+        ``clock`` returns the current UTC epoch and is read once the write lock is held:
+        a lock wait or busy retry can outlive either deadline.
+        """
+        self._validate_lease_row(expected, name="expected")
+        self._validate_lease_row(replacement, name="replacement")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        key = self._job_key(expected.repo, expected.issue)
+        if (
+            key != self._job_key(replacement.repo, replacement.issue)
+            or expected.agent != replacement.agent
+            or expected.session != replacement.session
+            or expected.fence != replacement.fence
+            or expected.lease_token != replacement.lease_token
+        ):
+            raise ValueError("replacement must keep the expected lease identity")
+
+        def persist() -> None:
+            now = clock()
+            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+                raise ValueError("clock must return a finite number")
+            if float(now) >= float(expected.expires_at):
+                raise StaleFenceError(
+                    f"lease for {expected.repo}#{expected.issue} expired before the renewal was recorded"
+                )
+            if float(now) >= float(replacement.expires_at):
+                raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
+            if self.current_fence(replacement.repo, replacement.issue) != replacement.fence:
+                raise StaleFenceError(f"job fence replaced for {replacement.repo}#{replacement.issue}")
+            # A concurrent renewal can keep the deadline. Match the entire snapshot
+            # in one write, including the retry count. IS also matches legacy NULL tokens.
+            changed = self._db.execute(
+                "UPDATE job_leases SET expires_at = ?, ttl_hours = ?, release_failures = 0 "
+                "WHERE repo_key = ? AND issue = ? AND agent = ? AND session = ? AND fence = ? "
+                "AND expires_at = ? AND ttl_hours = ? AND release_failures = ? AND lease_token IS ?",
+                (
+                    float(replacement.expires_at),
+                    float(replacement.ttl_hours),
+                    *key,
+                    expected.agent,
+                    expected.session,
+                    expected.fence,
+                    float(expected.expires_at),
+                    float(expected.ttl_hours),
+                    expected.release_failures,
+                    expected.lease_token,
+                ),
+            )
+            if changed.rowcount != 1:
+                raise StaleFenceError(f"job lease changed since it was verified for {expected.repo}#{expected.issue}")
+            # An issue ownership mismatch rolls the job update back in the same transaction.
+            if replacement.lease_token is not None:
+                from coordination.claim_state import validate_lease_token
+
+                # An independent issue renewal keeps its token but changes the
+                # deadline published with the job. Never overwrite that renewal.
+                changed = self._db.execute(
+                    "UPDATE issue_claims SET expires_at = ? WHERE repo = ? AND kind = 'issue' AND issue = ? "
+                    "AND state = 'held' AND agent = ? AND session = ? AND token = ? AND expires_at = ?",
+                    (
+                        float(replacement.expires_at),
+                        *key,
+                        replacement.agent,
+                        replacement.session,
+                        validate_lease_token(replacement.lease_token),
+                        float(expected.expires_at),
+                    ),
+                )
+                if changed.rowcount != 1:
+                    raise StaleFenceError(f"issue lease replaced for {replacement.repo}#{replacement.issue}")
+            elif (
+                self._db.execute(
+                    "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
+                    key,
+                ).fetchone()
+                is not None
+            ):
+                # A legacy job has no token proving it owns an issue claimed during the remote call.
+                raise StaleFenceError(f"unbound job lease for {expected.repo}#{expected.issue}")
 
         self._in_transaction(persist)
 
