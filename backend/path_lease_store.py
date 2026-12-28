@@ -40,6 +40,8 @@ _SQLITE_BUSY_SLEEP_S = 0.05
 _T = TypeVar("_T")
 _COLUMNS = "lease_id, repo, scope, owner, acquired_at, expires_at, epoch"
 _FULL_COLUMNS = f"{_COLUMNS}, run_id, state"
+# GitHub names are ASCII case-insensitive. A path scope may be case-sensitive.
+_KEY = "repo = ? COLLATE NOCASE AND scope = ?"
 _LOG_COLUMNS = "event, outcome, owner, lease_id, epoch, reason, abandoned_lease_id, at"
 
 # #5278 fence columns. ALTER (not CREATE) migrates pre-#5278 databases in
@@ -162,6 +164,9 @@ class PathLeaseStore:
             " WHERE abandoned_lease_id IS NOT NULL"
         )
 
+        self._execute("CREATE INDEX IF NOT EXISTS path_lease_key ON path_leases(repo COLLATE NOCASE, scope)")
+        self._execute("CREATE INDEX IF NOT EXISTS path_lease_history ON path_lease_log(repo COLLATE NOCASE, scope, id)")
+
     # -- low-level helpers ---------------------------------------------------
 
     def _retry_sqlite_busy(self, operation: Callable[[], _T]) -> _T:
@@ -248,14 +253,19 @@ class PathLeaseStore:
         now = time.time()
         return [self._row_to_record(row) for row in rows if not is_expired(row[5], now=now)]
 
+    def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
+        """Under the caller's lock, never choose between colliding legacy histories."""
+        rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE {_KEY} LIMIT 2", (repo, scope)).fetchall()
+        if len(rows) > 1:
+            raise LeaseConflictError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
+        return rows[0] if rows else None
+
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
-        """The active lease on ``(repo, scope)``, or ``None`` if free/expired/released."""
+        """Return the live lease or None. Raise LeaseConflictError for colliding legacy keys."""
         _require_text("repo", repo)
         _require_text("scope", scope)
         with self._lock:
-            raw = self._execute(
-                f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
-            ).fetchone()
+            raw = self._lookup(repo, scope)
         if raw is None or raw[8] != "held" or is_expired(raw[5], now=time.time()):
             return None
         return self._row_to_record(raw[:8])
@@ -267,7 +277,7 @@ class PathLeaseStore:
         _require_claim_log_limit(limit)
         with self._lock:
             rows = self._execute(
-                f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
+                f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE {_KEY} ORDER BY id DESC LIMIT ?",
                 (repo, scope, limit),
             ).fetchall()
         keys = [name.strip() for name in _LOG_COLUMNS.split(",")]
@@ -307,13 +317,18 @@ class PathLeaseStore:
         _require_positive_ttl(ttl_seconds)
         _require_run_id(run_id)
         _require_expect_epoch(expect_epoch)
+        requested_repo = repo
 
         def _body() -> tuple[str, PathLeaseRecord | None]:
             now = time.time()
             expires_at = _lease_deadline(now, ttl_seconds)
-            raw = self._db.execute(
-                f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
-            ).fetchone()
+            try:
+                raw = self._lookup(requested_repo, scope)
+            except LeaseConflictError as exc:
+                self._log(requested_repo, scope, "acquire", "rejected", owner, None, None, "ambiguous_repo")
+                return str(exc), None
+            # Reclaim and audit the original key without rewriting historical rows.
+            repo = raw[1] if raw is not None else requested_repo
             epoch = raw[6] if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
@@ -414,6 +429,13 @@ class PathLeaseStore:
                 self._db.execute("UPDATE path_leases SET state = 'released' WHERE lease_id = ?", (lease_id,))
                 event = "released"
             else:
+                # A token can retire its own row even if a legacy writer created
+                # an alias. Extending a grant requires an unambiguous key.
+                try:
+                    self._lookup(rec.repo, rec.scope)
+                except LeaseConflictError as exc:
+                    self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
+                    return str(exc), None
                 self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (deadline, lease_id))
                 rec = replace(rec, expires_at=deadline)
                 event = "renewed"

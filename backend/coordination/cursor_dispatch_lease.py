@@ -169,12 +169,12 @@ def pre_launch_lease_recheck(
             try:
                 # A new claim generation must never inherit a previous launch's release handle.
                 record = mirror.acquire(repo, scope, clean_owner, ttl, run_id=f"claim:{cas.token}")
+                with _registry_lock:
+                    if record.lease_id not in _claim_bindings:
+                        rollback.callback(_release_mirror_quietly, record)
+                live = mirror.check(repo, scope)
             except LeaseConflictError:
                 return None
-            with _registry_lock:
-                if record.lease_id not in _claim_bindings:
-                    rollback.callback(_release_mirror_quietly, record)
-            live = mirror.check(repo, scope)
 
         # Opening or writing the mirror can block beyond the original reservation.
         # Read the authority last, without renewing a lost epoch.
@@ -221,6 +221,8 @@ def pre_publish_lease_recheck(
     store = PathLeaseStore(default_path_lease_db_path())
     try:
         rec = store.check(repo, scope)
+    except LeaseConflictError:
+        return False
     finally:
         store.close()
     return rec is None or rec.owner == clean_owner
@@ -332,6 +334,8 @@ def _check_launch_mirror(lease: PathLeaseRecord) -> tuple[bool, float | None]:
             if live is None or live.lease_id != lease.lease_id:
                 return True, None
             return False, live.expires_at
+    except LeaseConflictError:
+        return True, None
     except Exception:  # noqa: BLE001 - cleanup must continue
         log.exception("cursor lease %s: pre-publish mirror check failed", lease.lease_id)
         return False, None
