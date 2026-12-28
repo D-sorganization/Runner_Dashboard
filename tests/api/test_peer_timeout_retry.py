@@ -118,3 +118,23 @@ async def test_live_node_confirms_only_the_timed_out_endpoint(
     else:
         assert not remote["online"] and remote["offline_reason"] == "computer_offline"
     assert calls == {"health": 1, "system": 1, slow: 2}
+
+
+async def test_coordination_budget_leaves_time_to_confirm_a_slow_board(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The coordination fan-out has a shorter deadline than the ordinary staff board."""
+    calls = 0
+
+    async def get(url: str, headers: dict[str, str]) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await asyncio.Event().wait()
+        return {"machine": "peer"}
+
+    monkeypatch.setattr(staff, "get_json", get)
+    monkeypatch.setattr(staff, "PEER_TIMEOUT_SECONDS", 15.0)
+    boards, warnings = await staff.fetch_peer_boards_bounded({"peer": _PEER["url"]}, budget_seconds=1.0)
+
+    assert calls == 2
+    assert warnings == []
+    assert boards == {"peer": {"machine": "peer", "status": "online"}}
