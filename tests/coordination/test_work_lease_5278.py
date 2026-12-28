@@ -249,12 +249,20 @@ def test_extra_baseline_cannot_replace_work_lease_history(tmp_path: Path, migrat
 
 @pytest.mark.parametrize(
     ("outcome", "epoch", "previous"),
-    [("rejected", 1, 0), ("accepted", 0, -1), ("accepted", 1, None), ("accepted", 1, 1)],
+    [
+        ("rejected", 1, 0),
+        ("accepted", 0, -1),
+        ("accepted", 1, None),
+        ("accepted", 1, 1),
+        ("accepted", 1.5, 0),
+        ("accepted", "broken", 0),
+    ],
 )
-def test_invalid_initial_work_lease_baseline(tmp_path: Path, outcome: str, epoch: int, previous: int | None) -> None:
+def test_invalid_initial_work_lease_baseline(tmp_path: Path, outcome: str, epoch: object, previous: int | None) -> None:
     _seed_legacy_lease(tmp_path / "le.sqlite3")
     _, svc, _ = _world(tmp_path)
-    svc._db.execute("UPDATE work_leases SET epoch=?", (epoch,))
+    if epoch == 0:
+        svc._db.execute("UPDATE work_leases SET epoch=0")
     svc._db.execute("UPDATE work_lease_log SET outcome=?, epoch=?, prev_epoch=?", (outcome, epoch, previous))
     assert "invalid baseline at decision 1" in svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77)
 
