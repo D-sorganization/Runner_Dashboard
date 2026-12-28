@@ -331,22 +331,15 @@ class ClaimStateStore(JobBoardRows):
         """
 
         def create_log() -> None:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                existing = self._execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
-                ).fetchone()
-                for statement in _CLAIM_DECISIONS_SCHEMA:
-                    self._db.execute(statement)
-                if existing is None:
-                    self._db.execute(_BASELINE_INSERT, (time.time(),))
-                self._db.execute("COMMIT")
-            except Exception:
-                if self._db.in_transaction:
-                    self._db.execute("ROLLBACK")
-                raise
+            existing = self._execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
+            ).fetchone()
+            for statement in _CLAIM_DECISIONS_SCHEMA:
+                self._db.execute(statement)
+            if existing is None:
+                self._db.execute(_BASELINE_INSERT, (time.time(),))
 
-        self._retry(create_log)
+        self._in_transaction(create_log)
 
     def _retry(self, operation: Any) -> Any:
         for attempt in range(_SQLITE_BUSY_RETRIES):
@@ -448,8 +441,7 @@ class ClaimStateStore(JobBoardRows):
         with self._lock:
 
             def _mutate() -> AcquireResult:
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
+                with self._write_transaction():
                     # A lock wait or busy retry can outlive the previous epoch.
                     now = time.time()
                     expires = now + ttl
@@ -484,7 +476,6 @@ class ClaimStateStore(JobBoardRows):
                             (repo_key, kind_key, issue_num, agent, session, ClaimState.HELD, now, expires),
                         )
                         self._log(key, "minted", "accepted", caller, 1, reason="unclaimed")
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
                     token = int(row["token"])
@@ -498,7 +489,6 @@ class ClaimStateStore(JobBoardRows):
                             (agent, session, ClaimState.HELD, now, expires, repo_key, kind_key, issue_num),
                         )
                         self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "released", token)
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=token + 1)
                     holder_expires = self._row_expires_at(row, now=now)
                     same_holder = holder_agent == agent and holder_session == session
@@ -511,11 +501,9 @@ class ClaimStateStore(JobBoardRows):
                             (now, expires, repo_key, kind_key, issue_num),
                         )
                         self._log(key, "renewed", "accepted", caller, token, predecessor=token)
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, renewed=True, token=token)
                     if not is_expired(holder_expires, now=now):
                         self._log(key, "held", "rejected", caller, token, prev, "live lease")
-                        self._db.execute("COMMIT")
                         return AcquireResult(
                             acquired=False,
                             holder_agent=holder_agent,
@@ -542,7 +530,6 @@ class ClaimStateStore(JobBoardRows):
                     )
                     if cur.rowcount != 1:
                         self._log(key, "stale_read", "rejected", caller, token, prev, "replaced by a committed write")
-                        self._db.execute("COMMIT")
                         fresh = self._db.execute(
                             "SELECT agent, session, expires_at, updated_at FROM issue_claims "
                             "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -557,11 +544,7 @@ class ClaimStateStore(JobBoardRows):
                             holder_expires_at=self._row_expires_at(fresh, now=now),
                         )
                     self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "expired", token)
-                    self._db.execute("COMMIT")
                     return AcquireResult(acquired=True, token=token + 1)
-                except Exception:
-                    self._db.execute("ROLLBACK")
-                    raise
 
             return self._retry(_mutate)
 
@@ -584,8 +567,7 @@ class ClaimStateStore(JobBoardRows):
         with self._lock:
 
             def _mutate() -> bool:
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
+                with self._write_transaction():
                     row = self._db.execute(
                         "SELECT agent, session, state, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -593,32 +575,24 @@ class ClaimStateStore(JobBoardRows):
                     ).fetchone()
                     if row is None:
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
-                        self._db.execute("COMMIT")
                         return False
                     row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
                     prev = (row_agent, row_session)
                     if row_agent != agent or row_session != session:
                         self._log(key, "foreign_holder", "rejected", caller, row_token, prev, "not the holder")
-                        self._db.execute("COMMIT")
                         return False
                     if expected_token is not None and row_token != expected_token:
                         self._log(key, "stale_token", "rejected", caller, row_token, prev, f"sent {expected_token}")
-                        self._db.execute("COMMIT")
                         return False
                     if not is_legal_transition(ClaimState(row["state"]), ClaimState.UNHELD):
                         self._log(key, "already_released", "rejected", caller, row_token, prev, "epoch already closed")
-                        self._db.execute("COMMIT")
                         return False
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
                         (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),
                     )
                     self._log(key, "released", "accepted", caller, row_token, prev, predecessor=row_token)
-                    self._db.execute("COMMIT")
                     return True
-                except Exception:
-                    self._db.execute("ROLLBACK")
-                    raise
 
             return self._retry(_mutate)
 
@@ -664,8 +638,7 @@ class ClaimStateStore(JobBoardRows):
         with self._lock:
 
             def _mutate() -> int | None:
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
+                with self._write_transaction():
                     row = self._db.execute(
                         "SELECT agent, session, state, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -680,7 +653,6 @@ class ClaimStateStore(JobBoardRows):
                             int(row["token"]) if row is not None else 0,
                             reason="no live epoch to force",
                         )
-                        self._db.execute("COMMIT")
                         return None
                     row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
                     if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
@@ -693,7 +665,6 @@ class ClaimStateStore(JobBoardRows):
                             (row_agent, row_session),
                             "expected holder mismatch",
                         )
-                        self._db.execute("COMMIT")
                         return None
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
@@ -709,11 +680,7 @@ class ClaimStateStore(JobBoardRows):
                         "hub force release",
                         row_token,
                     )
-                    self._db.execute("COMMIT")
                     return row_token
-                except Exception:
-                    self._db.execute("ROLLBACK")
-                    raise
 
             return self._retry(_mutate)
 

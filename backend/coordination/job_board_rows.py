@@ -14,7 +14,8 @@ import math
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, TypeVar
 
@@ -95,20 +96,27 @@ class JobBoardRows:
 
         self._in_transaction(migrate)
 
+    @contextmanager
+    def _write_transaction(self) -> Iterator[None]:
+        """Commit one write under the caller's lock, including rejected claim decisions."""
+        self._db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+            self._db.execute("COMMIT")
+        except BaseException:
+            # Cancellation and failed commits can leave the writer locked. SQLite
+            # can also roll back on its own, in which case a second rollback
+            # would hide the original error.
+            if self._db.in_transaction:
+                self._db.execute("ROLLBACK")
+            raise
+
     def _in_transaction(self, work: Callable[[], _T]) -> _T:
-        """Run ``work`` in one ``BEGIN IMMEDIATE`` transaction, so other workers wait their turn."""
+        """Run *work* in one retryable write transaction under the store lock."""
 
         def _mutate() -> _T:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                result = work()
-                self._db.execute("COMMIT")
-            except Exception:
-                # A failed COMMIT leaves the transaction open; without the rollback every
-                # later BEGIN on this connection would fail.
-                self._db.execute("ROLLBACK")
-                raise
-            return result
+            with self._write_transaction():
+                return work()
 
         with self._lock:
             return self._retry(_mutate)
