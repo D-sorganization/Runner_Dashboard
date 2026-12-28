@@ -2,10 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from coordination.claim_state import InvalidLeaseTokenError, validate_lease_token
-from staff.redaction import redact_value
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -107,13 +104,12 @@ _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
 _REDACTED_COLUMNS = frozenset({"prompt", "target_ref", "error", "last_line", "remediation", "verification_detail"})
 
 
-def stored_run_value(column: str, value: Any) -> Any:
-    """Prepare a run column for SQLite on insert, update or conditional update."""
-    # SQLite INTEGER affinity turns True, 1.0 and "1" into a valid epoch.
-    # Keep malformed bindings invalid (zero), distinct from unbound runs (NULL).
-    if column == "lease_token" and value is not None:
-        try:
-            return validate_lease_token(value)
-        except InvalidLeaseTokenError:
-            return 0
-    return redact_value(value) if column in _REDACTED_COLUMNS else value
+def stored_lease_token(value: object) -> int | None:
+    """Preserve legacy NULLs and keep invalid bindings distinct from live epochs."""
+    if value is None:
+        return None
+    # SQLite INTEGER affinity would turn True, 1.0 and "1" into epoch 1.
+    try:
+        return validate_lease_token(value)
+    except InvalidLeaseTokenError:
+        return 0
