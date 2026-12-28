@@ -130,13 +130,13 @@ def _stale_peer_board(key: tuple[str, str]) -> dict[str, Any] | None:
     return {**cached[1], "status": "online", "stale": True, "stale_age_seconds": round(age, 1)}
 
 
-async def fetch_peer_board(name: str, url: str) -> tuple[str, dict[str, Any]]:
+async def fetch_peer_board(name: str, url: str, *, budget_seconds: float | None = None) -> tuple[str, dict[str, Any]]:
+    """Fit both attempts inside the shorter of the caller and staff timeouts."""
+    budget = PEER_TIMEOUT_SECONDS if budget_seconds is None else min(PEER_TIMEOUT_SECONDS, budget_seconds)
     key = (name, url)
     try:
         headers = fleet_headers()
-        data = await read_peer(
-            lambda: get_json(f"{url}/api/staff/board?local=1", headers), budget_s=PEER_TIMEOUT_SECONDS
-        )
+        data = await read_peer(lambda: get_json(f"{url}/api/staff/board?local=1", headers), budget_s=budget)
         data["status"] = "online"
         _LAST_GOOD_PEER_BOARD[key] = (time.monotonic(), dict(data))
         return name, data
@@ -165,7 +165,9 @@ async def fetch_peer_boards_bounded(
         raise ValueError("budget_seconds must be positive")
     boards: dict[str, dict[str, Any]] = {}
     warnings: list[str] = []
-    tasks = {asyncio.ensure_future(fetch_peer_board(n, u)): (n, u) for n, u in peers.items()}
+    tasks = {
+        asyncio.ensure_future(fetch_peer_board(n, u, budget_seconds=budget_seconds)): (n, u) for n, u in peers.items()
+    }
     if not tasks:
         return boards, warnings
     done, pending = await asyncio.wait(tasks, timeout=budget_seconds)
