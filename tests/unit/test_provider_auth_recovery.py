@@ -31,9 +31,9 @@ def test_cached_refusal_rechecked_before_next_keepalive(monkeypatch: pytest.Monk
         return _report("ok")
 
     monkeypatch.setattr(preflight, "probe_local_provider_auth", renewed)
-    delays = _run_until_sleep(monkeypatch, 3)
+    delays = _run_until_sleep(monkeypatch, 4, evening=450)
 
-    assert delays == [10, 300, 14400]
+    assert delays == [10, 300, 300, 150]
     assert len(workers) == 1 and workers[0][0] == "local" and workers[0][1] != caller
     assert not unhealthy_providers(preflight.provider_auth_cache_snapshot())
 
@@ -78,8 +78,10 @@ def test_slow_board_probe_cannot_reverse_newer_preflight(
 
 def test_failed_periodic_check_retries_even_if_last_report_was_healthy(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(preflight, "_cache", _report("ok"))
-    monkeypatch.setattr(preflight, "probe_local_provider_auth", Mock(side_effect=OSError("unavailable")))
-    assert _run_until_sleep(monkeypatch, 3) == [10, 14400, 300]
+    probe = Mock(side_effect=OSError("unavailable"))
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
+    assert _run_until_sleep(monkeypatch, 5, evening=450) == [10, 300, 150, 300, 300]
+    assert probe.call_count == 2
     assert preflight.provider_auth_cache_snapshot() == _report("ok")
 
 
@@ -87,7 +89,7 @@ def test_cold_bootstrap_retries_then_resumes_healthy_schedule(monkeypatch: pytes
     monkeypatch.setattr(preflight, "_cache", {"checked_at": None, "providers": {}})
     probe = Mock(side_effect=[OSError("unavailable"), _report("ok")])
     monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
-    assert _run_until_sleep(monkeypatch, 3) == [10, 300, 14400]
+    assert _run_until_sleep(monkeypatch, 4, evening=450) == [10, 300, 300, 150]
     assert probe.call_count == 2
     assert preflight.provider_auth_cache_snapshot() == _report("ok")
 

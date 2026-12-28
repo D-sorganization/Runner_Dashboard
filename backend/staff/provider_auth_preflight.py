@@ -185,11 +185,18 @@ def _seconds_until_next_evening_pt() -> float:
     return min(float(_KEEPALIVE_INTERVAL_SECONDS), max(30.0, (target - now).total_seconds()))
 
 
-def _next_probe_delay(report: dict[str, Any]) -> float:
-    delay = _seconds_until_next_evening_pt()
+async def _wait_for_next_probe(report: dict[str, Any]) -> None:
+    """Check for a newly published refusal without probing healthy seats more often."""
+    remaining = _seconds_until_next_evening_pt()
     if report.get("checked_at") is None or unhealthy_providers(report):
-        return min(delay, _RECOVERY_INTERVAL_SECONDS)
-    return delay
+        remaining = min(remaining, _RECOVERY_INTERVAL_SECONDS)
+    while remaining > _RECOVERY_INTERVAL_SECONDS:
+        await asyncio.sleep(_RECOVERY_INTERVAL_SECONDS)
+        # A concurrent board check can publish after we chose the healthy schedule.
+        if unhealthy_providers(provider_auth_cache_snapshot()):
+            return
+        remaining -= _RECOVERY_INTERVAL_SECONDS
+    await asyncio.sleep(remaining)
 
 
 async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
@@ -198,7 +205,7 @@ async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
     snapshot = provider_auth_cache_snapshot()
     if snapshot.get("checked_at") is not None:
         # The board already completed the startup check.
-        await asyncio.sleep(_next_probe_delay(snapshot))
+        await _wait_for_next_probe(snapshot)
     while True:
         try:
             machine = str(machine_loader() or "local")
@@ -207,4 +214,4 @@ async def periodic_provider_auth_evening_loop(machine_loader: Any) -> None:
             log.warning("staff provider auth preflight failed: %s", exc)
             # Keep the previous snapshot available, but retry the failed check promptly.
             report = {}
-        await asyncio.sleep(_next_probe_delay(report))
+        await _wait_for_next_probe(report)
