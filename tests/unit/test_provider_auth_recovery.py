@@ -226,3 +226,26 @@ def test_one_unavailable_seat_does_not_reschedule_healthy_probes(
         asyncio.run(preflight.periodic_provider_auth_evening_loop(lambda: "local"))
 
     assert calls == [("claude", 310), ("claude", 460), ("codex", 460)]
+
+
+@pytest.mark.parametrize("recovery_only", [False, True])
+def test_unreadable_expiry_cannot_block_another_seats_renewal(
+    monkeypatch: pytest.MonkeyPatch, recovery_only: bool
+) -> None:
+    """An out-of-range provider timestamp must not discard a peer's verified renewal."""
+    initial = _report("expired")
+    initial["providers"]["codex"] = {"status": "expired" if recovery_only else "ok"}
+    monkeypatch.setattr(preflight, "_cache", initial)
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("codex", "claude"))
+    monkeypatch.setattr(preflight, "_skip_live_provider_auth_probe", lambda: False)
+    monkeypatch.setattr(preflight, "provider_oauth_session_alive", lambda _: (True, "active"))
+    monkeypatch.setattr(preflight, "oauth_expiry_epoch_for_provider", lambda pid: 1e30 if pid == "codex" else None)
+    monkeypatch.setattr(preflight, "oauth_last_refresh_epoch_for_provider", lambda _: None)
+    monkeypatch.setattr(preflight, "oauth_has_refresh_token_for_provider", lambda _: False)
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
+    monkeypatch.setattr(review_metrics, "_skip_counts", {"codex": 0})
+
+    report = preflight.run_preflight_and_cache("local", recovery_only=recovery_only)
+
+    assert unhealthy_providers(report) == {"codex"}
+    assert review._fail_fast_unhealthy_providers(["codex", "claude"]) == (["claude"], ["codex"])
