@@ -102,3 +102,44 @@ def test_shadow_store_deduplicates_per_source_in_one_run(tmp_path: Path, monkeyp
             log_text=f"backend/v{version}/models.py:{line}:2: F401 unused import",
         )
     assert shadow.shadow_summary()["by_bucket_and_live_type"] == {"lint_format": {"lint": 2}}
+
+
+@pytest.mark.parametrize(
+    "summary",
+    [
+        "FAILED tests/test_math.py::test_add[1 - 2] - AssertionError",
+        "ERROR tests/test_db.py::test_query[pool 12] - fixture unavailable",
+        "ERROR tests/test_import.py - ImportError",
+    ],
+)
+def test_buildkit_pytest_summary_matches_plain_output(summary: str) -> None:
+    plain = shadow.bucket_ci_failure("CI", summary)
+    assert plain.bucket == "test_failure"
+    progress = f"2026-12-27T12:34:56Z #11 16.2 {summary}"
+    assert shadow.bucket_ci_failure("Build", progress) == plain
+    other = "FAILED tests/test_other.py::test_example"
+    assert shadow.bucket_ci_failure("Build", f"{other}\n{progress}") == shadow.bucket_ci_failure(
+        "CI", f"{summary}\n{other}"
+    )
+
+
+@pytest.mark.parametrize("line", ["ERROR cache", "FAILED build", "ERROR: process exited with code 1"])
+def test_buildkit_progress_does_not_turn_build_errors_into_tests(line: str) -> None:
+    assert shadow.bucket_ci_failure("Build", f"#7 0.12 {line}").bucket == shadow.UNCLASSIFIED
+
+
+def test_buildkit_shadow_samples_deduplicate_only_repeated_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CI_FIX_SHADOW_BUCKET_DB", str(tmp_path / "shadow.db"))
+    for prefix, case in [("#11 16.2 ", 1), ("#42 3 ", 2), ("", 1), ("#18 0.12 ", 2)]:
+        shadow.record_shadow_sample(
+            repo="Demo",
+            pr_number=7,
+            head_sha="a" * 40,
+            run_id=11,
+            workflow_name="Build",
+            live_failure_type="test",
+            log_text=f"{prefix}FAILED tests/test_math.py::test_add[case {case}] - assertion failed",
+        )
+    assert shadow.shadow_summary()["by_bucket_and_live_type"] == {"test_failure": {"test": 2}}
