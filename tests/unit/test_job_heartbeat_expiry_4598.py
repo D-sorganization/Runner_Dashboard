@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -217,3 +220,55 @@ def test_heartbeat_with_already_expired_renewal_deadline_is_rejected(
     with pytest.raises(jobs.StaleFenceError):
         beat(row.fence)
     assert store.get_job_lease(REPO, ISSUE) == row
+
+
+@pytest.mark.parametrize("tokened", [True, False], ids=["tokened", "legacy"])
+@pytest.mark.parametrize("renewal_seconds", [7200, 30], ids=["original-deadline", "renewal-deadline"])
+def test_deadline_passing_during_sqlite_lock_wait_is_fenced(
+    store: claim_state.ClaimStateStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tokened: bool,
+    renewal_seconds: int,
+) -> None:
+    """The deadlines are judged once the write lock is held, not when the wait began (#5486)."""
+    row = seed(store, 1 if renewal_seconds == 7200 else 3600)
+    if tokened:
+        token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
+        row = replace(row, lease_token=token)
+        store.put_job_lease(row)
+    claim = store.read(REPO, ISSUE)
+    assert (claim is not None) is tokened
+
+    blocker = sqlite3.connect(tmp_path / "claims.sqlite3", isolation_level=None, check_same_thread=False)
+    waiting = threading.Event()
+
+    def release_after_deadline() -> None:
+        waiting.wait(timeout=10)
+        time.sleep(0.1)  # let the heartbeat block on the held lock
+        Clock.current = NOW + timedelta(seconds=60)
+        blocker.execute("ROLLBACK")
+
+    releaser = threading.Thread(target=release_after_deadline)
+
+    def hold_write_lock() -> None:
+        blocker.execute("BEGIN IMMEDIATE")
+        # The clock moves only after the renewal has issued its own BEGIN IMMEDIATE.
+        store._db.set_trace_callback(lambda sql: waiting.set() if sql.startswith("BEGIN IMMEDIATE") else None)
+        releaser.start()
+
+    renewed_expires = (NOW + timedelta(seconds=renewal_seconds)).isoformat()
+    post = _mutate_during_post(monkeypatch, hold_write_lock, renewed_expires=renewed_expires)
+    try:
+        with pytest.raises(jobs.StaleFenceError, match="expired"):
+            beat(row.fence)
+    finally:
+        store._db.set_trace_callback(None)
+        waiting.set()
+        if releaser.ident is not None:
+            releaser.join(timeout=10)
+        blocker.close()
+
+    post.assert_called_once()
+    assert store.get_job_lease(REPO, ISSUE) == row
+    assert store.read(REPO, ISSUE) == claim

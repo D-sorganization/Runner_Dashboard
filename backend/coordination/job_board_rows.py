@@ -216,27 +216,34 @@ class JobBoardRows:
 
             validate_lease_token(row.lease_token)
 
-    def renew_job_lease(self, expected: JobLeaseRow, replacement: JobLeaseRow, *, now: float) -> None:
+    def renew_job_lease(self, expected: JobLeaseRow, replacement: JobLeaseRow, *, clock: Callable[[], float]) -> None:
         """Replace ``expected`` with ``replacement`` only if the stored row is still ``expected``.
 
         The comparison runs inside the ``BEGIN IMMEDIATE`` write transaction, so a row
         that expired, vanished, or was renewed/replaced while a remote heartbeat call
         was in flight is fenced here (#5486) instead of being blindly overwritten.
         Legacy rows (``lease_token is None``) are fenced by the same snapshot match.
+        ``clock`` returns the current UTC epoch and is read once the write lock is held:
+        a lock wait or busy retry can outlive either deadline.
         """
         self._validate_lease_row(expected, name="expected")
         self._validate_lease_row(replacement, name="replacement")
-        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
-            raise ValueError("now must be a finite number")
+        if not callable(clock):
+            raise TypeError("clock must be callable")
         identity = ("repo", "issue", "agent", "session", "fence", "lease_token")
         if any(getattr(expected, f) != getattr(replacement, f) for f in identity):
             raise ValueError("replacement must keep the expected lease identity")
-        if float(now) >= float(expected.expires_at):
-            raise StaleFenceError(f"lease for {expected.repo}#{expected.issue} expired before the renewal was recorded")
-        if float(now) >= float(replacement.expires_at):
-            raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
 
         def persist() -> None:
+            now = clock()
+            if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+                raise ValueError("clock must return a finite number")
+            if float(now) >= float(expected.expires_at):
+                raise StaleFenceError(
+                    f"lease for {expected.repo}#{expected.issue} expired before the renewal was recorded"
+                )
+            if float(now) >= float(replacement.expires_at):
+                raise StaleFenceError(f"renewal deadline for {replacement.repo}#{replacement.issue} is already expired")
             if self.current_fence(replacement.repo, replacement.issue) != replacement.fence:
                 raise StaleFenceError(f"job fence replaced for {replacement.repo}#{replacement.issue}")
             key = self._job_key(expected.repo, expected.issue)
