@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
+from typing import Self, TypedDict
 from unittest.mock import Mock
 
 import pytest
@@ -20,12 +21,19 @@ NOW = datetime(2026, 11, 22, tzinfo=UTC)
 REPO, ISSUE, AGENT, SESSION = "Runner_Dashboard", 4598, "codex", "epoch-one"
 
 
+class IdentityChange(TypedDict, total=False):
+    repo: str
+    agent: str
+    session: str
+    fence: int
+
+
 class Clock(datetime):
     current = NOW
 
     @classmethod
-    def now(cls, tz: tzinfo | None = None) -> datetime:
-        return cls.current
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        return cls.fromtimestamp(cls.current.timestamp(), tz)
 
 
 @pytest.fixture
@@ -108,7 +116,7 @@ def test_heartbeat_accepts_repo_case_change_only(
 
 
 @pytest.mark.parametrize("other", [{"repo": "other"}, {"agent": AGENT.upper()}, {"session": SESSION.upper()}])
-def test_renewal_rejects_changed_identity(store: claim_state.ClaimStateStore, other: dict[str, str]) -> None:
+def test_renewal_rejects_changed_identity(store: claim_state.ClaimStateStore, other: IdentityChange) -> None:
     row = seed(store, 60)
     with pytest.raises(ValueError, match="identity"):
         store.renew_job_lease(row, replace(row, **other), clock=NOW.timestamp)
@@ -152,7 +160,7 @@ def test_fence_is_checked_after_entering_issue_lock(
 
 @pytest.mark.parametrize("changed", [{"agent": "claude"}, {"session": "epoch-two"}, {"fence": 99}])
 def test_durable_owner_must_match_even_when_remote_claim_is_stale(
-    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, changed: dict[str, object]
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, changed: IdentityChange
 ) -> None:
     row = seed(store, 60)
     replacement = replace(row, **changed)
