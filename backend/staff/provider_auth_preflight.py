@@ -14,6 +14,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from staff.cli_oauth_session import (
+    expire_oauth_probe,
     oauth_expiry_epoch_for_provider,
     oauth_has_refresh_token_for_provider,
     oauth_last_refresh_epoch_for_provider,
@@ -112,11 +113,16 @@ def probe_local_provider_auth(machine: str = "", *, recovery: dict[str, Any] | N
         }
     providers: dict[str, Any] = {}
     previous = recovery["providers"] if recovery else {}
+    unavailable = unhealthy_providers(recovery or provider_auth_cache_snapshot())
     for pid in _PROBE_PROVIDERS:
         if previous.get(pid, {}).get("status") == "ok":
             providers[pid] = previous[pid]
             continue
         try:
+            # A dispatch just before sign-in may have cached a refusal for 60s.
+            # Do not let it suppress a live check for another recovery interval.
+            if pid in unavailable:
+                expire_oauth_probe(pid)
             alive, detail = provider_oauth_session_alive(pid)
             expires = oauth_expiry_epoch_for_provider(pid)
             refreshed = oauth_last_refresh_epoch_for_provider(pid)
