@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -45,15 +46,18 @@ def remember_lease(
     expires_at: str | None,
     lease_token: int | None = None,
     expected: JobLeaseRow | None = None,
+    clock: Callable[[], float] | None = None,
 ) -> None:
     expires = parse_expires(expires_at, ttl_hours=ttl_hours)
     row = JobLeaseRow(repo, issue, agent, session, fence, expires.timestamp(), ttl_hours, lease_token=lease_token)
     store = claim_state_mod.get_store()
+    effective_clock = clock if clock is not None else (lambda: datetime.now(UTC).timestamp())
     if expected is not None:
         # Renewals are fenced against the verified snapshot inside the durable write (#5486).
-        store.renew_job_lease(expected, row, clock=lambda: datetime.now(UTC).timestamp())
+        store.renew_job_lease(expected, row, clock=effective_clock)
     else:
-        store.put_job_lease(row)  # a claim starts with a full retry budget
+        # Initial claims recheck both deadlines inside the publication transaction (#5502).
+        store.put_job_lease(row, clock=effective_clock)  # a claim starts with a full retry budget
 
 
 def validate_ttl(ttl_hours: float) -> None:

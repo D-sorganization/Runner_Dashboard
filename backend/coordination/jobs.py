@@ -10,6 +10,7 @@ from __future__ import annotations
 import importlib
 import logging
 import time
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import quote
@@ -380,8 +381,10 @@ def purge_job_board_claim_state() -> None:
     claim_state_mod.get_store().purge_job_board_rows()
 
 
-def _mint_fence(repo: str, issue: int, *, lease_token: int | None = None) -> int:
-    return claim_state_mod.get_store().mint_fence(repo, issue, lease_token=lease_token)
+def _mint_fence(
+    repo: str, issue: int, *, lease_token: int | None = None, clock: Callable[[], float] | None = None
+) -> int:
+    return claim_state_mod.get_store().mint_fence(repo, issue, lease_token=lease_token, clock=clock)
 
 
 def _current_fence(repo: str, issue: int) -> int:

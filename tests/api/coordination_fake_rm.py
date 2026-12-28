@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -205,7 +206,8 @@ def lease_result(
         "errors": errs,
         "ok": label and comment and not errs,
         "agent": agent,
-        "expires_at": "2026-09-23T12:00:00+00:00",
+        # A live deadline: initial job claims refuse already-expired ones (#5502).
+        "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
     }
 
 

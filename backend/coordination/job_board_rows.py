@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, TypeVar
@@ -121,8 +122,34 @@ class JobBoardRows:
     def _same_lease(self, row: JobLeaseRow) -> tuple[Any, ...]:
         return (*self._job_key(row.repo, row.issue), row.session, row.fence, row.expires_at)
 
-    def mint_fence(self, repo: str, issue: int, *, lease_token: int | None = None) -> int:
-        """The next fence for ``repo#issue``: one more than any fence ever minted for it."""
+    @staticmethod
+    def _validated_now(clock: Callable[[], float] | None) -> float:
+        if clock is None:
+            return time.time()
+        if not callable(clock):
+            raise TypeError("clock must be callable")
+        now = clock()
+        if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
+            raise ValueError("clock must return a finite number")
+        return float(now)
+
+    @staticmethod
+    def _reservation_deadline(row: sqlite3.Row) -> float:
+        if row["expires_at"] is not None:
+            return float(row["expires_at"])
+        from coordination.claim_state import cas_reserve_ttl_seconds
+
+        return float(row["updated_at"]) + cas_reserve_ttl_seconds()
+
+    def mint_fence(
+        self, repo: str, issue: int, *, lease_token: int | None = None, clock: Callable[[], float] | None = None
+    ) -> int:
+        """The next fence for ``repo#issue``: one more than any fence ever minted for it.
+
+        A token-bound mint also requires the issue reservation to still be live
+        when the write lock is held (#5502): the deadline instant itself is dead,
+        and an expired reservation mints no fence.
+        """
         key = self._job_key(repo, issue)
 
         def _work() -> int:
@@ -130,12 +157,14 @@ class JobBoardRows:
                 from coordination.claim_state import validate_lease_token
 
                 current = self._db.execute(
-                    "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? "
+                    "SELECT expires_at, updated_at FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? "
                     "AND state = 'held' AND token = ?",
                     (*key, validate_lease_token(lease_token)),
                 ).fetchone()
                 if current is None:
                     raise StaleFenceError(f"issue lease replaced before fencing {repo}#{issue}")
+                if self._validated_now(clock) >= self._reservation_deadline(current):
+                    raise StaleFenceError(f"issue lease for {repo}#{issue} expired before fencing")
             self._db.execute(
                 "INSERT INTO job_fences (repo, issue, fence) VALUES (?, ?, 1) "
                 "ON CONFLICT (repo, issue) DO UPDATE SET fence = fence + 1",
@@ -154,8 +183,16 @@ class JobBoardRows:
             ).fetchone()
         return int(row["fence"]) if row is not None else 0
 
-    def put_job_lease(self, row: JobLeaseRow) -> None:
-        """Store ``row`` as the lease of its job, with a full release-retry budget."""
+    def put_job_lease(self, row: JobLeaseRow, *, clock: Callable[[], float] | None = None) -> None:
+        """Store ``row`` as the lease of its job, with a full release-retry budget.
+
+        For a token-bound row the publication transaction rechecks, once the
+        write lock is held, both the issue reservation and the proposed job
+        deadline (#5502): either deadline at or past ``clock()`` refuses the
+        publication, leaving no job row and not extending the issue epoch.
+        Legacy rows (``lease_token is None``) keep their tracking-only publish.
+        """
+        self._validate_lease_row(row, name="row")
         values = (
             *self._job_key(row.repo, row.issue),
             row.repo,
@@ -171,6 +208,28 @@ class JobBoardRows:
             if row.lease_token is not None:
                 from coordination.claim_state import validate_lease_token
 
+                # ``clock=None`` is the direct-store legacy call shape (existing
+                # durable-row callers/tests publish snapshots without a deadline
+                # judgement); the claim publication path always supplies one.
+                if clock is not None:
+                    now = self._validated_now(clock)
+                    if float(row.expires_at) <= now:
+                        raise StaleFenceError(f"job deadline for {row.repo}#{row.issue} is already expired")
+                    reservation = self._db.execute(
+                        "SELECT expires_at, updated_at FROM issue_claims "
+                        "WHERE repo = ? AND kind = 'issue' AND issue = ? "
+                        "AND state = 'held' AND agent = ? AND session = ? AND token = ?",
+                        (
+                            *self._job_key(row.repo, row.issue),
+                            row.agent,
+                            row.session,
+                            validate_lease_token(row.lease_token),
+                        ),
+                    ).fetchone()
+                    if reservation is not None and now >= self._reservation_deadline(reservation):
+                        raise StaleFenceError(
+                            f"issue lease for {row.repo}#{row.issue} expired before the job was recorded"
+                        )
                 # Publish the verified job deadline and issue reservation together. A delayed
                 # claim or heartbeat must never overwrite another worker's replacement.
                 if self.current_fence(row.repo, row.issue) != row.fence:
