@@ -13,6 +13,7 @@ import pytest
 from staff.review_metrics import unhealthy_providers
 
 from staff import provider_auth_preflight as preflight
+from staff import review, review_metrics
 
 
 def _report(status: str) -> dict[str, Any]:
@@ -144,3 +145,40 @@ def test_healthy_wait_notices_later_board_refusal(monkeypatch: pytest.MonkeyPatc
 
     assert calls[0] == ("periodic", 10)
     assert calls[-1] == ("periodic", 310 if board_update else 14410)
+
+
+def test_reviewer_selection_tracks_expiry_and_verified_renewal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A previously healthy seat can expire during the four-hour wait."""
+    now = 1_800_000_000.0
+    monkeypatch.setattr(preflight, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(review_metrics, "_skip_counts", {"claude": 0})
+    candidates = ["claude", "codex"]
+    original = _report("ok")
+    original["providers"]["claude"] = preflight._classify(
+        "claude", True, "active", now + 310, None, has_refresh_token=True
+    )
+    monkeypatch.setattr(preflight, "_cache", original)
+    probe = Mock(side_effect=[_report("expired"), _report("ok")])
+    monkeypatch.setattr(preflight, "probe_local_provider_auth", probe)
+    monkeypatch.setattr(preflight, "_seconds_until_next_evening_pt", lambda: 14400)
+    selections = []
+
+    async def sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+        selections.append(review._fail_fast_unhealthy_providers(candidates))
+        if len(selections) == 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(preflight, "asyncio", SimpleNamespace(sleep=sleep, to_thread=asyncio.to_thread))
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(preflight.periodic_provider_auth_evening_loop(lambda: "local"))
+
+    assert selections == [
+        (candidates, []),
+        (["codex"], ["claude"]),
+        (["codex"], ["claude"]),
+        (candidates, []),
+    ]
+    assert probe.call_count == 2
+    assert original["providers"]["claude"]["status"] == "ok"
