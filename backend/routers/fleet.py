@@ -291,6 +291,31 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
         return _offline_peer_rows(peer_pool_name, classify_node_offline(e))
 
 
+async def _read_node_status(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
+    """Keep a reachable dashboard online without treating health as fresh capacity."""
+
+    async def metrics() -> dict[str, Any]:
+        resp = await client.get(f"{url}/api/system", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            reason = classify_node_offline(status_code=resp.status_code)
+            return {"status": "offline", "error": reason["offline_detail"], **reason}
+        data: dict[str, Any] = resp.json()
+        data["_role"] = "node"
+        data.update(resource_offline_reason(data) or {})
+        return data
+
+    async def liveness() -> dict[str, Any] | None:
+        resp = await client.get(f"{url}/api/health", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            return None
+        health = resp.json()
+        if not isinstance(health, dict) or health.get("status") not in ("healthy", "degraded"):
+            return None
+        return {"_role": "node", "status": "online", "dashboard_reachable": True, "metrics_stale": True}
+
+    return await read_peer(metrics, fallback=liveness)
+
+
 async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
     """Build the fleet status aggregate (uncached)."""
     import os
@@ -329,29 +354,10 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
     async def fetch_node(name: str, url: str) -> tuple[str, dict[str, Any]]:
         try:
             async with httpx.AsyncClient() as client:
-                target = f"{url}/api/system"
-                resp = await read_peer(lambda: client.get(target, timeout=_node_probe_timeout()))
-                if resp.status_code == 200:
-                    data = resp.json()
-                    data["_role"] = "node"
-                    res_reason = resource_offline_reason(data)
-                    if res_reason:
-                        data.update(res_reason)
-                    return name, data
-
-                reason = classify_node_offline(status_code=resp.status_code)
-                return name, {
-                    "status": "offline",
-                    "error": reason["offline_detail"],
-                    **reason,
-                }
+                return name, await _read_node_status(client, url)
         except Exception as e:
             reason = classify_node_offline(e)
-            return name, {
-                "status": "offline",
-                "error": reason["offline_detail"],
-                **reason,
-            }
+            return name, {"status": "offline", "error": reason["offline_detail"], **reason}
 
     tasks: list[Awaitable[Any]] = [local_system_metrics_snapshot()]
     node_items = list(nodes_to_query.items()) if not exclude_pools else []
