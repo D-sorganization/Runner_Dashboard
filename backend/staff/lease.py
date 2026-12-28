@@ -231,6 +231,14 @@ def _record_block_diagnostics(
         store.append_event(run_id, "lease", f"block diagnostics skipped: {exc}")
 
 
+def _matching_lease(repo: str, issue: int, *, agent: str, session: str, token: int) -> claim_state_mod.ClaimRow | None:
+    """A malformed or stale recorded epoch authorizes neither launch nor release."""
+    try:
+        return claims_mod.require_lease_token(repo, issue, agent=agent, session=session, token=token)
+    except (ValueError, claims_mod.StaleLeaseTokenError):
+        return None
+
+
 def pre_launch_or_block(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str) -> bool:
     """Admit an unbound run or a live issue epoch. Never renew or replace a lost lease."""
     # The worker's original record predates acquire(). Re-read after slow launch preparation.
@@ -241,17 +249,11 @@ def pre_launch_or_block(store: RunStore, run_id: str, *, repo: str, issue: str, 
         return True
     number = _issue_number(issue)
     if number is not None and current.lease_id == dispatch_self_claim_mod.expected_staff_session(run_id):
-        try:
-            row = claims_mod.require_lease_token(
-                repo, number, agent=agent, session=current.lease_id, token=current.lease_token
-            )
-        except claims_mod.StaleLeaseTokenError:
-            pass
-        else:
-            if not is_expired(row.expires_at, now=time.time()):
-                return True
+        row = _matching_lease(repo, number, agent=agent, session=current.lease_id, token=current.lease_token)
+        if row is not None and not is_expired(row.expires_at, now=time.time()):
+            return True
 
-    reason = "issue lease expired, released or replaced before launch"
+    reason = "issue lease invalid, expired, released or replaced before launch"
     transition_to(store, run_id, RunStatus.BLOCKED, failure_class="lease_blocked", ended_at=_now(), error=reason)
     store.append_event(run_id, "blocked", reason)
     return False
@@ -308,10 +310,8 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         if issue_num is None:
             store.append_event(run_id, "lease", "tokened release skipped: missing issue key")
             return False
-        try:
-            claims_mod.require_lease_token(repo, issue_num, agent=agent, session=session, token=token)
-        except claims_mod.StaleLeaseTokenError:
-            store.append_event(run_id, "lease", "release skipped: stale issue lease")
+        if _matching_lease(repo, issue_num, agent=agent, session=session, token=token) is None:
+            store.append_event(run_id, "lease", "release skipped: invalid or stale issue lease")
             return False
         return True
 

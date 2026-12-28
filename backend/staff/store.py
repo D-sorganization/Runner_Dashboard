@@ -144,7 +144,11 @@ _COLUMNS = tuple(RunRecord.__dataclass_fields__.keys())
 _REDACTED_COLUMNS = frozenset({"prompt", "target_ref", "error", "last_line", "remediation", "verification_detail"})
 
 
-def _redacted(column: str, value: Any) -> Any:
+def _stored_value(column: str, value: Any) -> Any:
+    # SQLite INTEGER affinity turns True, 1.0 and "1" into a valid epoch.
+    # Keep malformed bindings invalid (zero), distinct from unbound runs (NULL).
+    if column == "lease_token" and value is not None and type(value) is not int:
+        return 0
     return redact_value(value) if column in _REDACTED_COLUMNS else value
 
 
@@ -200,7 +204,7 @@ class RunStore:
         with self._lock:
             self._conn.execute(
                 f"INSERT INTO runs ({cols}) VALUES ({marks})",
-                tuple(_redacted(c, getattr(rec, c)) for c in _COLUMNS),
+                tuple(_stored_value(c, getattr(rec, c)) for c in _COLUMNS),
             )  # noqa: S608
         return rec
 
@@ -218,7 +222,7 @@ class RunStore:
                     raise IllegalRunStatusTransitionError(
                         f"illegal run status transition {run_id}: {row[0]!r} → {fields['status']!r}"
                     )
-            values = tuple(_redacted(k, v) for k, v in fields.items())
+            values = tuple(_stored_value(k, v) for k, v in fields.items())
             self._conn.execute(f"UPDATE runs SET {sets} WHERE id = ?", (*values, run_id))  # noqa: S608
 
     def compare_and_set_run_status(
@@ -237,7 +241,7 @@ class RunStore:
         assert not unknown, f"unknown columns: {unknown}"  # noqa: S101
         sets = ", ".join(f"{k} = ?" for k in merged)
         with self._lock:
-            values = tuple(_redacted(k, v) for k, v in merged.items())
+            values = tuple(_stored_value(k, v) for k, v in merged.items())
             cur = self._conn.execute(
                 f"UPDATE runs SET {sets} WHERE id = ? AND status = ?",  # noqa: S608
                 (*values, run_id, expected),
