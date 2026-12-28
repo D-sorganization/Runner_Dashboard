@@ -16,6 +16,7 @@ from staff.plan import RunPlan
 from staff.runner import StaffRunner
 from staff.store import RunRecord, RunStore
 
+from staff import lease
 from staff.roles import RoleSpec
 
 
@@ -26,11 +27,18 @@ def claims(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[claim_st
         yield isolated
 
 
-@pytest.mark.parametrize("scenario", ["expired", "replaced", "released", "live", "unbound"])
+@pytest.mark.parametrize(
+    ("scenario", "bad_token"),
+    [
+        *((scenario, None) for scenario in ("expired", "replaced", "released", "live", "unbound")),
+        *(("malformed", token) for token in ("forged", 0, -1, True, False, 1.0, 1.5, "1")),
+    ],
+)
 def test_launch_checks_the_persisted_lease_after_preparation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     scenario: str,
+    bad_token: object,
     claims: claim_state.ClaimStateStore,
     request: pytest.FixtureRequest,
 ) -> None:
@@ -73,11 +81,17 @@ def test_launch_checks_the_persisted_lease_after_preparation(
         # The worker's original rec predates the lease ritual.
         store.update_run(rec.id, lease_id=session, lease_token=token)
 
+    original = claims.read(repo, issue)
+
     def finish_setup(*args: object, **kwargs: object) -> dict[str, str]:
         if scenario == "expired":
             row = claims.read(repo, issue)
             assert row is not None and row.expires_at is not None
             monkeypatch.setattr(time, "time", lambda: row.expires_at)
+        elif scenario == "malformed":
+            # True, 1.0 and "1" can all become epoch 1 in an INTEGER column.
+            assert original is not None and original.token == 1
+            store.update_run(rec.id, lease_token=bad_token)
         elif scenario in {"replaced", "released"}:
             assert claims.release(repo, issue, agent=agent, session=session, token=token)
             if scenario == "replaced":
@@ -108,3 +122,10 @@ def test_launch_checks_the_persisted_lease_after_preparation(
         if scenario == "replaced":
             replacement = claims.read(repo, issue)
             assert replacement is not None and replacement.token == token + 1
+        if scenario == "malformed":
+            assert updated.ended_at and claims.read(repo, issue) == original
+            # The worker releases in finally, even after a refused launch.
+            with patch("staff.lease.rm_root", return_value=tmp_path), patch("staff.lease.run_module") as remote:
+                lease.release(store, rec.id, repo=repo, issue=str(issue), agent=agent, reason="blocked")
+            remote.assert_not_called()
+            assert claims.read(repo, issue) == original
