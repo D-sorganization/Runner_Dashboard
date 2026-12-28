@@ -116,5 +116,5 @@ async def test_live_node_confirms_only_the_timed_out_endpoint(
         assert remote["online"] and remote["offline_reason"] == "metrics_unavailable"
         assert remote["health"] == payloads["health"]
     else:
-        assert not remote["online"] and remote["offline_reason"] == "timeout"
+        assert not remote["online"] and remote["offline_reason"] == "computer_offline"
     assert calls == {"health": 1, "system": 1, slow: 2}
