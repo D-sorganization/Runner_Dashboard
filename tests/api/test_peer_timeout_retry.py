@@ -20,6 +20,13 @@ _BOARD_ARGS = (_PEER["name"], _PEER["url"])
 def _isolated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "_LAST_GOOD_PEER_METRICS", {})
     monkeypatch.setattr(staff, "_LAST_GOOD_PEER_BOARD", {})
+    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
+    monkeypatch.setattr(fleet, "load_machine_registry", lambda: {})
+    monkeypatch.setattr(fleet, "derive_pool_topology", lambda *a, **kw: (None, []))
+    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
+    monkeypatch.setattr(fleet, "_record_fleet_events", lambda _: None)
+    monkeypatch.setattr(fleet.host_metric_history, "record_fleet_status", lambda _: None)
+    monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
 
 
 @pytest.mark.parametrize("local", [True, False])
@@ -38,21 +45,13 @@ async def test_pool_recovers_capacity_on_second_sample(monkeypatch: pytest.Monke
     assert first.kwargs["headers"] == second.kwargs["headers"] == {"X-Test": "present"}
 
 
-@pytest.mark.parametrize("code", [401, 403, 500])
-async def test_http_response_is_not_a_timeout(monkeypatch: pytest.MonkeyPatch, code: int) -> None:
-    get = AsyncMock(return_value=httpx.Response(code))
+@pytest.mark.parametrize("code,reason", [(401, "auth"), (403, "auth"), (500, "error"), (None, "timeout")])
+async def test_pool_retries_only_timeouts(monkeypatch: pytest.MonkeyPatch, code: int | None, reason: str) -> None:
+    get = AsyncMock(return_value=httpx.Response(code)) if code else AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
     row = (await fleet._fetch_peer_pool(_PEER, local_dashboard_urls=frozenset()))["peer"]
-    assert row["offline_reason"] == ("auth" if code != 500 else "error")
-    get.assert_awaited_once()
-
-
-async def test_two_timeouts_are_offline(monkeypatch: pytest.MonkeyPatch) -> None:
-    get = AsyncMock(side_effect=httpx.ConnectTimeout("slow"))
-    monkeypatch.setattr(httpx.AsyncClient, "get", get)
-    row = (await fleet._fetch_peer_pool(_PEER, local_dashboard_urls=frozenset()))["peer"]
-    assert row["offline_reason"] == "timeout"
-    assert get.await_count == 2
+    assert row["offline_reason"] == reason
+    assert get.await_count == (1 if code else 2)
 
 
 async def test_second_board_read_replaces_stale_capacity(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,9 +93,7 @@ async def test_board_auth_refusal_invalidates_stale_board(monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize("slow", ["health", "system"])
 @pytest.mark.parametrize("recovers", [True, False])
-async def test_live_node_confirms_only_the_timed_out_endpoint(
-    monkeypatch: pytest.MonkeyPatch, slow: str, recovers: bool
-) -> None:
+async def test_live_node_retries_only_slow_endpoint(monkeypatch: pytest.MonkeyPatch, slow: str, recovers: bool) -> None:
     import server
 
     calls = {"health": 0, "system": 0}
@@ -148,17 +145,7 @@ async def test_coordination_budget_leaves_time_to_confirm_a_slow_board(monkeypat
     assert boards == {"peer": {"machine": "peer", "status": "online"}}
 
 
-def _direct_peer(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fleet, "FLEET_NODES", {"peer": _PEER["url"]})
-    monkeypatch.setattr(fleet, "load_machine_registry", lambda: {})
-    monkeypatch.setattr(fleet, "derive_pool_topology", lambda *a, **kw: (None, []))
-    monkeypatch.setattr(fleet, "local_system_metrics_snapshot", AsyncMock(return_value={}))
-    monkeypatch.setattr(fleet, "_record_fleet_events", lambda _: None)
-    monkeypatch.setattr(fleet.host_metric_history, "record_fleet_status", lambda _: None)
-    monkeypatch.setattr(fleet, "_LAST_NODE_SUCCESS", {}, raising=False)
-
-
-async def test_metrics_timeout_uses_local_liveness_when_health_stalls(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_metrics_timeout_uses_local_liveness_without_composite_health(monkeypatch: pytest.MonkeyPatch) -> None:
     import health
     from fastapi import FastAPI
 
@@ -169,10 +156,7 @@ async def test_metrics_timeout_uses_local_liveness_when_health_stalls(monkeypatc
     async def slow_metrics() -> None:
         raise httpx.ReadTimeout("slow metrics")
 
-    async def stalled(*args: object, **kwargs: object) -> None:
-        await asyncio.Event().wait()
-
-    composite = AsyncMock(side_effect=stalled)
+    composite = AsyncMock(side_effect=AssertionError("composite health is not local"))
     monkeypatch.setattr(health, "_health_impl", composite)
     monkeypatch.setattr(health, "should_proxy_fleet_to_hub", lambda request: False)
     monkeypatch.setattr(health, "should_mark_hub_circuit_degraded", lambda request: False)
@@ -195,12 +179,12 @@ async def test_metrics_timeout_uses_local_liveness_when_health_stalls(monkeypatc
 async def test_last_success_and_pressure_require_fresh_metrics(monkeypatch: pytest.MonkeyPatch, pressure: dict) -> None:
     from fleet_events import classify_fleet_events, nodes_from_fleet_status
 
-    _direct_peer(monkeypatch)
     clock = iter(("first", "second", "clear"))
     monkeypatch.setattr(fleet, "utc_now_iso", lambda: next(clock))
     slow, denied = httpx.ReadTimeout("slow"), httpx.Response(403)
     critical = httpx.Response(200, json={**pressure, "last_success_at": "peer-clock"})
     ok = httpx.Response(200, json={"status": "ok"})
+    # Metrics only. Each failed poll consumes two timeouts, but /livez always answers.
     samples = [denied, critical, slow, slow, slow, critical, denied, slow, slow, ok, slow, slow]
     metrics = AsyncMock(side_effect=samples)
 
@@ -263,7 +247,6 @@ async def test_direct_status_confirms_liveness_without_inventing_metrics(
             return httpx.Response(403)
         return httpx.Response(200, json={"status": "online", "runner_capacity": {"installed_runners": 4}})
 
-    _direct_peer(monkeypatch)
     monkeypatch.setattr(httpx.AsyncClient, "get", get)
 
     rows = await asyncio.wait_for(fleet._collect_fleet_status(exclude_pools=False), timeout=2)
