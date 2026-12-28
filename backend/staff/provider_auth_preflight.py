@@ -42,7 +42,24 @@ def _skip_live_provider_auth_probe() -> bool:
 
 
 def provider_auth_cache_snapshot() -> dict[str, Any]:
-    return dict(_cache)
+    """Age known deadlines without probing a seat or changing a published report."""
+    snapshot = dict(_cache)
+    providers = dict(snapshot.get("providers") or {})
+    now = time.time()
+    for pid, row in providers.items():
+        # _classify writes UTC ISO timestamps. A refresh token may still work,
+        # so defer the live verdict to the next background check.
+        if row.get("status") != "ok" or not row.get("expires_at"):
+            continue
+        if datetime.fromisoformat(row["expires_at"]).timestamp() <= now:
+            providers[pid] = {
+                **row,
+                "status": "expiring",
+                "hours_remaining": 0.0,
+                "detail": "Cached OAuth expiry reached, awaiting provider check",
+            }
+    snapshot["providers"] = providers
+    return snapshot
 
 
 def _classify(
