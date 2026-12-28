@@ -42,13 +42,14 @@ import json
 import logging
 import os
 import socket
-import subprocess
+import subprocess  # noqa: F401  # kept for existing monkeypatch seam in tests
 from dataclasses import dataclass
 from typing import Any, cast
 
 from fastapi import Request
 from identity import Principal
 from starlette.types import ASGIApp, Receive, Scope, Send
+from tailnet_wsl_proxy import is_valid_port, run_windows_cli, verify_wsl_serve_peer_port
 
 log = logging.getLogger("dashboard")
 
@@ -117,6 +118,10 @@ def _tailscale_whois_cli_path() -> str:
     return os.environ.get("DASHBOARD_TAILSCALE_WHOIS_CLI", _DEFAULT_WINDOWS_TAILSCALE_CLI)
 
 
+def _format_host_port(host: str, port: int) -> str:
+    return f"[{host}]:{port}" if ":" in host and not host.startswith("[") else f"{host}:{port}"
+
+
 def _whois_identity_from_payload(data: object) -> WhoIsIdentity | None:
     profile = data.get("UserProfile") if isinstance(data, dict) else None
     login = profile.get("LoginName") if isinstance(profile, dict) else None
@@ -131,7 +136,7 @@ def _tailscaled_whois_localapi(host: str, port: int) -> WhoIsIdentity | None:
     try:
         conn = _UnixSocketHTTPConnection(_tailscaled_socket_path())
         try:
-            conn.request("GET", f"/localapi/v0/whois?addr={host}:{port}")
+            conn.request("GET", f"/localapi/v0/whois?addr={_format_host_port(host, port)}")
             resp = conn.getresponse()
             body = resp.read()
             if resp.status != 200:
@@ -148,26 +153,47 @@ def _tailscaled_whois_windows_cli(host: str, port: int) -> WhoIsIdentity | None:
     """Opt-in whois via the Windows ``tailscale.exe`` when RD runs in WSL2 (#4577)."""
     if not (_wsl_windows_whois_enabled() and _running_in_wsl()):
         return None
-    cli = _tailscale_whois_cli_path()
-    if not os.path.isfile(cli):
+    output = run_windows_cli(
+        [_tailscale_whois_cli_path(), "whois", "--json", _format_host_port(host, port)],
+        timeout=_WHOIS_TIMEOUT_SECONDS,
+    )
+    if output is None:
         return None
     try:
-        proc = subprocess.run(
-            [cli, "whois", "--json", f"{host}:{port}"],
-            capture_output=True,
-            text=True,
-            timeout=_WHOIS_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    try:
-        data = json.loads(proc.stdout)
+        data = json.loads(output)
     except json.JSONDecodeError:
         return None
     return _whois_identity_from_payload(data)
+
+
+def _transport_server_port(scope: object) -> int | None:
+    if not isinstance(scope, dict):
+        return None
+    server = scope.get("server")
+    if not isinstance(server, (tuple, list)) or len(server) < 2:
+        return None
+    port = server[1]
+    return port if is_valid_port(port) else None
+
+
+def _wsl_tailscale_serve_whois(
+    *,
+    transport_peer: str | None,
+    transport_port: int | None,
+    server_port: int | None,
+    resolved_host: str | None,
+) -> WhoIsIdentity | None:
+    """Fail-closed WhoIs for Windows ``tailscale serve`` proxying into WSL2 (#5530)."""
+    if not (_wsl_windows_whois_enabled() and _running_in_wsl()):
+        return None
+    peer_port = verify_wsl_serve_peer_port(
+        transport_peer=transport_peer,
+        transport_port=transport_port,
+        server_port=server_port,
+        resolved_host=resolved_host,
+        timeout=_WHOIS_TIMEOUT_SECONDS,
+    )
+    return _tailscaled_whois_windows_cli(str(resolved_host), peer_port) if peer_port is not None else None
 
 
 def _tailscaled_whois(host: str | None, port: int | None) -> WhoIsIdentity | None:
@@ -315,7 +341,21 @@ def tailnet_principal(request: Request) -> Principal | None:
     # proof of identity — any local process can forge it over its own
     # loopback connection. Require tailscaled's own WhoIs record for this
     # exact peer/port to confirm the same login before admitting.
-    verified = _tailscaled_whois(transport_peer, transport_port)
+    if _wsl_windows_whois_enabled() and _running_in_wsl() and is_loopback_peer and login_header:
+        verified = (
+            _tailscaled_whois_localapi(str(transport_peer), transport_port)
+            if transport_peer and is_valid_port(transport_port)
+            else None
+        )
+        if verified is None:
+            verified = _wsl_tailscale_serve_whois(
+                transport_peer=transport_peer,
+                transport_port=transport_port,
+                server_port=_transport_server_port(scope),
+                resolved_host=resolved_host,
+            )
+    else:
+        verified = _tailscaled_whois(transport_peer, transport_port)
     if verified is None or verified.login.lower() != login.lower():
         return None
 
