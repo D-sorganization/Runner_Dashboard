@@ -14,7 +14,7 @@ from typing import Self, TypedDict
 from unittest.mock import Mock
 
 import pytest
-from coordination import claim_state, claims, job_board_lease, jobs
+from coordination import claim_state, claims, job_board_lease, job_board_rows, jobs
 from coordination.job_board_rows import JobLeaseRow
 
 NOW = datetime(2026, 11, 22, tzinfo=UTC)
@@ -42,6 +42,9 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[claim_sta
     monkeypatch.setattr(claim_state, "get_store", lambda: database)
     monkeypatch.setattr(job_board_lease, "datetime", Clock)
     monkeypatch.setattr(Clock, "current", NOW)
+    clock = Mock(time=lambda: Clock.current.timestamp())
+    monkeypatch.setattr(claim_state, "time", clock)
+    monkeypatch.setattr(job_board_rows, "time", clock)
     yield database
     database.close()
 
@@ -263,7 +266,6 @@ def test_legacy_heartbeat_cannot_renew_across_a_new_issue_claim(
 def test_heartbeat_preserves_same_token_issue_renewal(
     store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, ttl: int
 ) -> None:
-    monkeypatch.setattr(claim_state, "time", Mock(time=Mock(return_value=NOW.timestamp())))
     row = seed(store, 60, tokened=True)
 
     def renew_issue() -> None:

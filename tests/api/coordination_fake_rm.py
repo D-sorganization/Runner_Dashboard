@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -121,7 +122,10 @@ def install(
     from staff import store as store_mod  # noqa: PLC0415
 
     fake = FakeRM(tmp_path / "rm")
-    _no_gh = lambda _path: []  # noqa: E731 — no live gh in a unit test (#3274)
+
+    def _no_gh(_path: str) -> list[Any]:
+        return []  # No live gh in a unit test (#3274).
+
     monkeypatch.setattr(claims_mod, "evidence_fetch", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json_all", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json", _no_gh)
@@ -205,7 +209,7 @@ def lease_result(
         "errors": errs,
         "ok": label and comment and not errs,
         "agent": agent,
-        "expires_at": "2026-09-23T12:00:00+00:00",
+        "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
     }
 
 
