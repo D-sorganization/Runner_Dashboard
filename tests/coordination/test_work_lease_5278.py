@@ -434,6 +434,36 @@ def test_lineage_requires_a_durable_row_only_after_mint(tmp_path: Path) -> None:
     assert svc.verify_work_lease_lineage(*key) == ["missing work lease for logged epoch 1"]
 
 
+@pytest.mark.parametrize(("released", "wrong_state"), [(True, "active"), (False, "released"), (False, "unknown")])
+def test_lineage_checks_final_work_lease_state(tmp_path: Path, released: bool, wrong_state: str) -> None:
+    _, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    clock[0] += 31
+    # Expiry alone does not close the stored row. Reclaim abandons it and mints epoch 2 atomically.
+    assert svc.verify_work_lease_lineage(*key) == []
+    second = svc.claim(_b(run_id="run-2"))
+    if released:
+        svc.release({**K, "holder": "cursor", "lease_token": second["lease_token"]})
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute("UPDATE work_leases SET state=?", (wrong_state,))
+    assert svc.verify_work_lease_lineage(*key) == ["work lease row state mismatch epoch=2"]
+
+
+def test_lineage_rejects_terminal_abandonment(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    lease = svc.claim(_b())
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute("UPDATE work_lease_log SET event='abandoned' WHERE event='released'")
+    assert svc.verify_work_lease_lineage(*key) == ["abandoned epoch=1 without successor"]
+
+
 def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
     _, svc, _ = _world(tmp_path)
     svc._db.execute("DROP TABLE work_lease_log")
