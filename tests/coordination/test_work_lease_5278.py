@@ -483,5 +483,7 @@ def test_ambiguous_pre_upgrade_repo_case_never_picks_a_holder(tmp_path: Path) ->
         assert response.status_code == 409 and "ambiguous_repo" in response.json()["detail"]
         assert first["lease_token"] not in response.text
     assert reopened.list_leases() == before
+    history = reopened.work_lease_log("RUNNER_DASHBOARD", "issue", 5278)
+    assert [(r["outcome"], r["reason"]) for r in history[-2:]] == [("rejected", "ambiguous_repo")] * 2
     assert reopened.verify_work_lease_lineage("runner_dashboard", "issue", 5278) == ["ambiguous_repo"]
     assert _c(client, item_number=5279).status_code == 200
