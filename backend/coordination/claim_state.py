@@ -126,20 +126,16 @@ def normalize_kind(kind: object) -> str:
     raise ValueError(f"lease kind must be one of {sorted(CLAIM_KINDS)}, got {kind!r}")
 
 
-def _require_positive_int(value: object, name: str) -> int:
-    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
-
-    ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
-    forged token or issue number match epoch 1 by accident (#5301).
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
-    return value
+class InvalidLeaseTokenError(ValueError):
+    """The supplied epoch cannot represent a durable lease token."""
 
 
 def validate_lease_token(token: object) -> int:
-    """Contract: a lease token is a positive ``int`` epoch (#5301); anything else raises."""
-    return _require_positive_int(token, "lease_token")
+    """Require a positive SQLite INTEGER epoch, without coercion (#5301)."""
+    try:
+        return require_sqlite_int(token, "lease_token")
+    except ValueError as exc:
+        raise InvalidLeaseTokenError(str(exc)) from exc
 
 
 def _require_claim_log_limit(limit: object) -> int:
@@ -764,8 +760,11 @@ class ClaimStateStore(JobBoardRows):
         key = self._key(repo, issue, kind)
         page = _require_claim_log_limit(limit)
         with self._lock:
-            self._db.execute("BEGIN")
+            # BEGIN may be interrupted after SQLite opens the snapshot. A refused
+            # nested BEGIN must still leave the caller's transaction intact.
+            already_in_transaction = self._db.in_transaction
             try:
+                self._db.execute("BEGIN")
                 entries, capped = self._claim_log_scan(key, page=page)
                 # read() intentionally hides released rows. They still carry the epoch
                 # that the next acquisition must advance.
@@ -773,7 +772,7 @@ class ClaimStateStore(JobBoardRows):
                     "SELECT token, state FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
                 ).fetchone()
             finally:
-                if self._db.in_transaction:
+                if not already_in_transaction and self._db.in_transaction:
                     self._db.execute("ROLLBACK")
         return _audit_claim_epochs(entries, row, capped=capped)
 

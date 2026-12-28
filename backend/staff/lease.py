@@ -245,13 +245,13 @@ def pre_launch_or_block(store: RunStore, run_id: str, *, repo: str, issue: str, 
             row = claims_mod.require_lease_token(
                 repo, number, agent=agent, session=current.lease_id, token=current.lease_token
             )
-        except claims_mod.StaleLeaseTokenError:
+        except (claim_state_mod.InvalidLeaseTokenError, claims_mod.StaleLeaseTokenError):
             pass
         else:
             if not is_expired(row.expires_at, now=time.time()):
                 return True
 
-    reason = "issue lease expired, released or replaced before launch"
+    reason = "issue lease invalid, expired, released or replaced before launch"
     transition_to(store, run_id, RunStatus.BLOCKED, failure_class="lease_blocked", ended_at=_now(), error=reason)
     store.append_event(run_id, "blocked", reason)
     return False
@@ -310,6 +310,13 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
             return False
         try:
             claims_mod.require_lease_token(repo, issue_num, agent=agent, session=session, token=token)
+        except claim_state_mod.InvalidLeaseTokenError:
+            # The worker always calls release in finally. Preserve the original
+            # contract error unless launch already recorded this lease refusal.
+            if current.status != RunStatus.BLOCKED or current.failure_class != "lease_blocked":
+                raise
+            store.append_event(run_id, "lease", "release skipped: invalid issue lease")
+            return False
         except claims_mod.StaleLeaseTokenError:
             store.append_event(run_id, "lease", "release skipped: stale issue lease")
             return False

@@ -15,7 +15,7 @@ from activity_producers import record_staff_run_activity
 from staff.dispatcher_metrics import dispatcher_origin
 from staff.redaction import redact_value
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
-from staff.run_schema import _ADDED_COLUMNS, _SCHEMA
+from staff.run_schema import _ADDED_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
 from staff.run_status import (  # noqa: F401 — re-exported for importers
     ACTIVE_STATUSES,
     RUN_STATUSES,
@@ -140,11 +140,10 @@ def _run_from_row(row: sqlite3.Row) -> RunRecord:
 
 _COLUMNS = tuple(RunRecord.__dataclass_fields__.keys())
 
-# Free-text run columns that can carry a pasted secret; redacted on every write (#1489).
-_REDACTED_COLUMNS = frozenset({"prompt", "target_ref", "error", "last_line", "remediation", "verification_detail"})
 
-
-def _redacted(column: str, value: Any) -> Any:
+def _stored_run_value(column: str, value: Any) -> Any:
+    if column == "lease_token":
+        return stored_lease_token(value)
     return redact_value(value) if column in _REDACTED_COLUMNS else value
 
 
@@ -200,7 +199,7 @@ class RunStore:
         with self._lock:
             self._conn.execute(
                 f"INSERT INTO runs ({cols}) VALUES ({marks})",
-                tuple(_redacted(c, getattr(rec, c)) for c in _COLUMNS),
+                tuple(_stored_run_value(c, getattr(rec, c)) for c in _COLUMNS),
             )  # noqa: S608
         return rec
 
@@ -218,7 +217,7 @@ class RunStore:
                     raise IllegalRunStatusTransitionError(
                         f"illegal run status transition {run_id}: {row[0]!r} → {fields['status']!r}"
                     )
-            values = tuple(_redacted(k, v) for k, v in fields.items())
+            values = tuple(_stored_run_value(k, v) for k, v in fields.items())
             self._conn.execute(f"UPDATE runs SET {sets} WHERE id = ?", (*values, run_id))  # noqa: S608
 
     def compare_and_set_run_status(
@@ -237,7 +236,7 @@ class RunStore:
         assert not unknown, f"unknown columns: {unknown}"  # noqa: S101
         sets = ", ".join(f"{k} = ?" for k in merged)
         with self._lock:
-            values = tuple(_redacted(k, v) for k, v in merged.items())
+            values = tuple(_stored_run_value(k, v) for k, v in merged.items())
             cur = self._conn.execute(
                 f"UPDATE runs SET {sets} WHERE id = ? AND status = ?",  # noqa: S608
                 (*values, run_id, expected),
