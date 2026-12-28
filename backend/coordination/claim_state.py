@@ -207,9 +207,9 @@ class LineageAudit:
     ``violations`` is empty exactly when the log satisfies the invariant: one
     accepted mint per predecessor epoch, minted epochs rising by one from the
     lineage's first epoch (1, or one past the baseline a pre-upgrade row was
-    seeded with), and each accepted write naming the current epoch. The durable
-    row must retain the final epoch, even after release. A capped scan is
-    incomplete and cannot establish consistency.
+    seeded with), and each accepted write naming an open current epoch. The
+    durable row must retain the final epoch and its last known state, even
+    after release. A capped scan is incomplete and cannot establish consistency.
     """
 
     consistent: bool
@@ -218,9 +218,12 @@ class LineageAudit:
     entry_count: int
 
 
-def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None, *, capped: bool) -> LineageAudit:
+def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, *, capped: bool) -> LineageAudit:
     """Replay in log order. A later mint cannot validate an earlier decision."""
+    durable_token = int(row["token"]) if row is not None else None
     current = 0
+    # The migration baseline names the epoch but never recorded whether it was held.
+    state: ClaimState | None = None
     minted: list[int] = []
     violations: list[str] = []
     for index, entry in enumerate(entries):
@@ -242,9 +245,16 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None
                 violations.append(f"minted epochs must rise by one from {current}, got {token}")
             minted.append(token)
             current = token
+            state = ClaimState.HELD
         elif not current or token != current:
             reason = "never minted at this point" if token > current or not current else "superseded"
             violations.append(f"accepted {event} names token {token}, {reason} (current {current})")
+        elif state == ClaimState.UNHELD:
+            violations.append(f"accepted {event} on closed epoch {current}")
+        elif event in {"released", "force_released"}:
+            state = ClaimState.UNHELD
+        elif event == "renewed":
+            state = ClaimState.HELD
 
     if capped:
         violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
@@ -254,6 +264,8 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], durable_token: int | None
         violations.append(f"durable row token {durable_token} was never minted")
     elif durable_token is not None and durable_token != current:
         violations.append(f"durable row token {durable_token} differs from final logged token {current}")
+    elif row is not None and state is not None and row["state"] != state:
+        violations.append(f"durable row state differs from logged {state} state for epoch {current}")
     return LineageAudit(
         consistent=not violations,
         violations=tuple(violations),
@@ -791,12 +803,12 @@ class ClaimStateStore(JobBoardRows):
                 # read() intentionally hides released rows. They still carry the epoch
                 # that the next acquisition must advance.
                 row = self._execute(
-                    "SELECT token FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
+                    "SELECT token, state FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
                 ).fetchone()
             finally:
                 if self._db.in_transaction:
                     self._db.execute("ROLLBACK")
-        return _audit_claim_epochs(entries, int(row["token"]) if row is not None else None, capped=capped)
+        return _audit_claim_epochs(entries, row, capped=capped)
 
     def close(self) -> None:
         self._db.close()

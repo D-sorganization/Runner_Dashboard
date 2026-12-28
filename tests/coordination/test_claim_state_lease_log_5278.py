@@ -646,3 +646,58 @@ def test_operator_lineage_rejects_duplicate_baselines(tmp_path: Path) -> None:
     with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
         store._execute(claim_state._BASELINE_INSERT, (2.0,))
         assert not store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("forced", [False, True], ids=["holder", "hub"])
+@pytest.mark.parametrize("event", ["renewed", "released", "force_released"])
+def test_closed_operator_epoch_cannot_accept_another_write(tmp_path: Path, forced: bool, event: str) -> None:
+    """Even a valid successor cannot erase an illegal write on an older epoch."""
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 1
+        if forced:
+            assert store.force_release(REPO, ISSUE, actor="hub") == 1
+        else:
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        assert not store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").token == 2
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").renewed
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        store._execute(
+            "UPDATE claim_decisions SET event = ?, outcome = 'accepted', predecessor_token = 1 "
+            "WHERE event = 'already_released'",
+            (event,),
+        )
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+        assert not audit.consistent
+        assert any("closed epoch 1" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("close", [None, "holder", "hub"])
+def test_operator_lineage_checks_final_state_even_when_token_matches(tmp_path: Path, close: str | None) -> None:
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 1
+        if close == "holder":
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        elif close == "hub":
+            assert store.force_release(REPO, ISSUE, actor="hub") == 1
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        store._execute("UPDATE issue_claims SET state = ?", ("held" if close else "unheld",))
+        audit = store.verify_claim_lineage(REPO, ISSUE)
+        assert not audit.consistent
+        assert any("durable row state" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+def test_upgrade_baseline_has_no_record_of_prior_closure(tmp_path: Path) -> None:
+    path = _pre_upgrade_database(tmp_path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("UPDATE issue_claims SET state = 'unheld'")
+    with closing(claim_state.ClaimStateStore(path)) as store:
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").token == 4
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
