@@ -51,7 +51,11 @@ sys.exit(r.get("rc", 0))
 class FakeRM:
     def __init__(self, root: Path) -> None:
         self.root = root
-        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        # Regular packages on PYTHONPATH would outrank namespace directories in the fake cwd.
+        for package in ("scripts", "shared_scripts"):
+            directory = root / package
+            directory.mkdir(parents=True, exist_ok=True)
+            (directory / "__init__.py").touch()
         for name in SCRIPTS:
             (root / "scripts" / f"{name}.py").write_text(_FAKE, encoding="utf-8")
         self.set_roster(ROSTER)
@@ -67,9 +71,7 @@ class FakeRM:
 
     def set_roster(self, agents: tuple[str, ...] | None) -> None:
         """Write RM ``shared_scripts/agent_identity.py``; ``None`` removes it (roster unavailable)."""
-        pkg = self.root / "shared_scripts"
-        pkg.mkdir(exist_ok=True)
-        module = pkg / "agent_identity.py"
+        module = self.root / "shared_scripts" / "agent_identity.py"
         if agents is None:
             module.unlink(missing_ok=True)
             return
@@ -121,7 +123,10 @@ def install(
     from staff import store as store_mod  # noqa: PLC0415
 
     fake = FakeRM(tmp_path / "rm")
-    _no_gh = lambda _path: []  # noqa: E731 — no live gh in a unit test (#3274)
+
+    def _no_gh(_path: str) -> list[Any]:
+        return []  # No live gh in a unit test (#3274).
+
     monkeypatch.setattr(claims_mod, "evidence_fetch", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json_all", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json", _no_gh)
