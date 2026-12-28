@@ -17,7 +17,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import ci_fix_dispatch
@@ -26,6 +26,10 @@ from time_utils import utc_now_iso
 log = logging.getLogger("dashboard.ci_fix_shadow_buckets")
 
 UNCLASSIFIED = "unclassified"
+_FORMAT_PREFIX = r"^(?:Would reformat:|would reformat )"
+_SOURCE_BUCKETS = frozenset({"lint_format", "type_check"})
+_BUILDKIT_PREFIX = re.compile(r"^\s*#\d+\s+\d+(?:\.\d+)?\s+")
+_SOURCE_LOCATION = re.compile(r"^([^:]+?)(?=:\d+:|\(\d+,\d+\):)")
 # First match wins. Infra precedes tests, as in the live classifier: a runner fault also fails tests.
 _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("merge_conflict", re.compile(r"^CONFLICT \(|Automatic merge failed")),
@@ -37,7 +41,7 @@ _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"No matching distribution found|ResolutionImpossible|npm (?:ERR!|error) code E", re.IGNORECASE),
     ),
     ("type_check", re.compile(r"\berror TS\d+:|^\S+:\d+(?::\d+)?: error: .*\[[a-z-]+\]$")),
-    ("lint_format", re.compile(r"^Would reformat:|^would reformat |^\S+:\d+:\d+: [A-Z]+\d+ ")),
+    ("lint_format", re.compile(_FORMAT_PREFIX + r"|^\S+:\d+:\d+: [A-Z]+\d+ ")),
 )
 BUCKETS: tuple[str, ...] = (*(name for name, _ in _BUCKET_RULES), UNCLASSIFIED)
 
@@ -74,6 +78,23 @@ def _test_evidence(lines: list[str]) -> set[str]:
     return names
 
 
+def _normalized_evidence(bucket: str, line: str) -> str:
+    """Keep relative source paths intact while masking coordinates and run-specific noise."""
+    line = line.strip()
+    if bucket in _SOURCE_BUCKETS:
+        formatter = re.match(_FORMAT_PREFIX, line)
+        if formatter:
+            path = line[formatter.end() :].lstrip()
+        elif location := _SOURCE_LOCATION.match(line):
+            path = location[1]
+        else:
+            path = ""
+        # Absolute paths can contain a different build directory on each run.
+        if path and not PureWindowsPath(path).anchor:
+            return line if formatter else path + _VOLATILE.sub("#", line[len(path) :])
+    return _VOLATILE.sub("#", line)
+
+
 def _fingerprint(bucket: str, evidence: set[str]) -> str:
     return hashlib.sha256("\n".join([bucket, *sorted(evidence)]).encode()).hexdigest()[:16]
 
@@ -86,12 +107,14 @@ def bucket_ci_failure(workflow_name: str, log_text: str) -> FailureBucket:
     """
     lines = _clean_lines(log_text)
     for bucket, rule in _BUCKET_RULES:
-        matched = [line for line in lines if rule.search(line)]
+        # Anchored source rules need the path or formatter at the start of the line.
+        candidates = (_BUILDKIT_PREFIX.sub("", line) for line in lines) if bucket in _SOURCE_BUCKETS else lines
+        matched = [line for line in candidates if rule.search(line)]
         if bucket == "test_failure":
             # Test ids are the cause; their digits are meaningful, so they are not masked.
             evidence = _test_evidence(matched)
         else:
-            evidence = {_VOLATILE.sub("#", line.strip()) for line in matched}
+            evidence = {_normalized_evidence(bucket, line) for line in matched}
         if evidence:
             return FailureBucket(bucket, _fingerprint(bucket, evidence))
     return FailureBucket(UNCLASSIFIED, _fingerprint(UNCLASSIFIED, {workflow_name}))

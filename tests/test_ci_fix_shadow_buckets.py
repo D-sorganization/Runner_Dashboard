@@ -44,3 +44,61 @@ def test_dispatch_stores_remain_isolated_between_tests(monkeypatch: pytest.Monke
     for path in (ci_fix_dispatch.DEFAULT_AUDIT_PATH, shadow.shadow_db_path()):
         assert path.is_relative_to(session_root)
         assert not path.is_relative_to(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "template",
+    [
+        "Would reformat: backend/v{version}/models.py",
+        "would reformat tests/test_api_530{version}.py",
+        "backend/v{version}/models.py:{line}:{column}: F401 unused import",
+        "backend/v{version}/models.py:{line}: error: Missing return  [return]",
+        "src/v{version}/model.ts({line},{column}): error TS2322: Type mismatch",
+    ],
+)
+def test_numbered_sources_are_distinct_despite_location_noise(template: str) -> None:
+    first = shadow.bucket_ci_failure("CI", template.format(version=1, line=18, column=2))
+    moved = template.format(version=1, line=29, column=4)
+    assert first == shadow.bucket_ci_failure("Nightly", f"2026-12-26T12:34:56Z {moved}")
+    assert first != shadow.bucket_ci_failure("CI", template.format(version=2, line=18, column=2))
+    assert first != shadow.bucket_ci_failure("CI", template.format(version="01", line=18, column=2))
+
+
+@pytest.mark.parametrize(
+    ("diagnostic", "bucket"),
+    [
+        ("Would reformat: backend/v1/models.py", "lint_format"),
+        ("would reformat backend/v1/models.py", "lint_format"),
+        ("backend/v1/models.py:18:2: F401 unused import", "lint_format"),
+        ("backend/v1/models.py:18: error: Missing return  [return]", "type_check"),
+        ("src/v1/model.ts(18,2): error TS2322: Type mismatch", "type_check"),
+        ("src/v1/model.ts:18:2: error TS2322: Type mismatch", "type_check"),
+    ],
+)
+def test_buildkit_progress_does_not_hide_or_change_source_paths(diagnostic: str, bucket: str) -> None:
+    first = shadow.bucket_ci_failure("CI", f"2026-12-26T12:34:56Z #14 12.31 {diagnostic}")
+    assert first.bucket == bucket
+    assert first == shadow.bucket_ci_failure("CI", f"#8 0.502 {diagnostic}")
+    assert first == shadow.bucket_ci_failure("CI", diagnostic)
+    assert first != shadow.bucket_ci_failure("CI", "#14 12.31 " + diagnostic.replace("v1", "v2"))
+
+
+@pytest.mark.parametrize("root", ["/tmp", "C:/temp"])
+def test_absolute_build_directories_still_ignore_run_ids(root: str) -> None:
+    first = shadow.bucket_ci_failure("CI", f"Would reformat: {root}/run-123/models.py")
+    assert first == shadow.bucket_ci_failure("CI", f"Would reformat: {root}/run-987/models.py")
+
+
+def test_shadow_store_deduplicates_per_source_in_one_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CI_FIX_SHADOW_BUCKET_DB", str(tmp_path / "shadow.db"))
+    for version, line in [(1, 18), (1, 29), (2, 18)]:
+        shadow.record_shadow_sample(
+            repo="Demo",
+            pr_number=7,
+            head_sha="a" * 40,
+            run_id=11,
+            workflow_name="CI",
+            live_failure_type="lint",
+            log_text=f"backend/v{version}/models.py:{line}:2: F401 unused import",
+        )
+    assert shadow.shadow_summary()["by_bucket_and_live_type"] == {"lint_format": {"lint": 2}}
