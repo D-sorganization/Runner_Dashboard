@@ -12,11 +12,9 @@ from pathlib import Path
 from typing import Any
 
 from activity_producers import record_staff_run_activity
-from coordination.claim_state import InvalidLeaseTokenError, validate_lease_token
 from staff.dispatcher_metrics import dispatcher_origin
-from staff.redaction import redact_value
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
-from staff.run_schema import _ADDED_COLUMNS, _SCHEMA
+from staff.run_schema import _ADDED_COLUMNS, _SCHEMA, stored_run_value
 from staff.run_status import (  # noqa: F401 — re-exported for importers
     ACTIVE_STATUSES,
     RUN_STATUSES,
@@ -141,20 +139,6 @@ def _run_from_row(row: sqlite3.Row) -> RunRecord:
 
 _COLUMNS = tuple(RunRecord.__dataclass_fields__.keys())
 
-# Free-text run columns that can carry a pasted secret; redacted on every write (#1489).
-_REDACTED_COLUMNS = frozenset({"prompt", "target_ref", "error", "last_line", "remediation", "verification_detail"})
-
-
-def _stored_value(column: str, value: Any) -> Any:
-    # SQLite INTEGER affinity turns True, 1.0 and "1" into a valid epoch.
-    # Keep malformed bindings invalid (zero), distinct from unbound runs (NULL).
-    if column == "lease_token" and value is not None:
-        try:
-            return validate_lease_token(value)
-        except InvalidLeaseTokenError:
-            return 0
-    return redact_value(value) if column in _REDACTED_COLUMNS else value
-
 
 class RunStore:
     """Thread-safe SQLite-backed run + event store."""
@@ -208,7 +192,7 @@ class RunStore:
         with self._lock:
             self._conn.execute(
                 f"INSERT INTO runs ({cols}) VALUES ({marks})",
-                tuple(_stored_value(c, getattr(rec, c)) for c in _COLUMNS),
+                tuple(stored_run_value(c, getattr(rec, c)) for c in _COLUMNS),
             )  # noqa: S608
         return rec
 
@@ -226,7 +210,7 @@ class RunStore:
                     raise IllegalRunStatusTransitionError(
                         f"illegal run status transition {run_id}: {row[0]!r} → {fields['status']!r}"
                     )
-            values = tuple(_stored_value(k, v) for k, v in fields.items())
+            values = tuple(stored_run_value(k, v) for k, v in fields.items())
             self._conn.execute(f"UPDATE runs SET {sets} WHERE id = ?", (*values, run_id))  # noqa: S608
 
     def compare_and_set_run_status(
@@ -245,7 +229,7 @@ class RunStore:
         assert not unknown, f"unknown columns: {unknown}"  # noqa: S101
         sets = ", ".join(f"{k} = ?" for k in merged)
         with self._lock:
-            values = tuple(_stored_value(k, v) for k, v in merged.items())
+            values = tuple(stored_run_value(k, v) for k, v in merged.items())
             cur = self._conn.execute(
                 f"UPDATE runs SET {sets} WHERE id = ? AND status = ?",  # noqa: S608
                 (*values, run_id, expected),

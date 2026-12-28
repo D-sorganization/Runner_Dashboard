@@ -33,6 +33,7 @@ from coordination import gh_cli
 from coordination.board import BOARD_COMMENT_LIMIT, RMScriptError
 from coordination.board_pagination import BoardConfigUnavailable, board_config
 from coordination.gh_cli import gh_api_json
+from coordination.issue_bounds import MAX_SQLITE_INTEGER
 from coordination.pr_age_rule import claim_blocked_by_aging_prs
 from coordination.rm_scripts import ScriptResult, run_module
 from staff.claim_guard import closing_pr_for, full_repo
@@ -158,6 +159,10 @@ def require_lease_token(
     repo: str, issue: int, *, agent: str, session: str, token: int, kind: str = "issue"
 ) -> claim_state_mod.ClaimRow:
     """Return the matching epoch or raise. Launch checks its deadline too, while release may close an expired row."""
+    # A positive integer beyond the storage range cannot match any minted epoch.
+    # Refuse it as stale (409) before attempting to validate a SQLite binding.
+    if isinstance(token, int) and token > MAX_SQLITE_INTEGER:
+        raise StaleLeaseTokenError(f"lease token exceeds the epoch range for {repo}#{kind}#{issue}")
     # Contract first: a bool/float/str token must never ``==`` the epoch (#5301).
     expected = claim_state_mod.validate_lease_token(token)
     row = claim_state_mod.get_store().read(repo, issue, kind=kind)
