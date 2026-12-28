@@ -24,6 +24,7 @@ from staff.cli_oauth_session import (
 )
 
 pytestmark = pytest.mark.unit
+_SAMPLE_VALUE = "sample"
 
 
 def test_oauth_expired_in_file_detects_past_expiry(tmp_path: Path) -> None:
@@ -386,7 +387,7 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
         '{"expiresAt": 4102444800, "updated_at": 4102444700}',
         '{"access_token": "   ", "refreshToken": false}',
         '{"tokens": {"account_id": "sample"}}',
-        '{"api_key": "sample"}',
+        json.dumps({"api_key": _SAMPLE_VALUE}),
     ],
 )
 def test_invalid_cli_login_is_neither_alive_nor_fresh(
@@ -398,7 +399,7 @@ def test_invalid_cli_login_is_neither_alive_nor_fresh(
     assert oauth_last_refresh_epoch_for_provider(provider) is None
     alive, detail = provider_oauth_session_alive(provider)
     assert not alive and "auth.json" in detail
-    assert "sample" not in detail
+    assert _SAMPLE_VALUE not in detail
 
 
 @pytest.mark.parametrize(
