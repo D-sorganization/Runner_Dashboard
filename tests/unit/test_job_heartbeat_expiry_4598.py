@@ -38,9 +38,12 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[claim_sta
     database.close()
 
 
-def seed(store: claim_state.ClaimStateStore, seconds_remaining: float) -> JobLeaseRow:
+def seed(store: claim_state.ClaimStateStore, seconds_remaining: float, *, tokened: bool = False) -> JobLeaseRow:
     fence = store.mint_fence(REPO, ISSUE)
     row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, NOW.timestamp() + seconds_remaining, 2)
+    if tokened:
+        token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
+        row = replace(row, lease_token=token)
     store.put_job_lease(row)
     return row
 
@@ -82,6 +85,34 @@ def test_live_heartbeat_renews_same_epoch(store: claim_state.ClaimStateStore, mo
     renewed = store.get_job_lease(REPO, ISSUE)
     assert renewed is not None and renewed.fence == row.fence
     assert renewed.expires_at == (NOW + timedelta(hours=2)).timestamp()
+
+
+@pytest.mark.parametrize("tokened", [True, False], ids=["tokened", "legacy"])
+def test_heartbeat_accepts_repo_case_change_only(
+    store: claim_state.ClaimStateStore, monkeypatch: pytest.MonkeyPatch, tokened: bool
+) -> None:
+    row = seed(store, 60, tokened=tokened)
+    _, post = remote_claim(monkeypatch)
+
+    result = job_board_lease.heartbeat_job(REPO.lower(), ISSUE, agent=AGENT, session=SESSION, fence=row.fence)
+
+    post.assert_called_once()
+    assert result["heartbeated"] is True
+    deadline = (NOW + timedelta(hours=2)).timestamp()
+    assert store.list_job_leases() == [replace(row, expires_at=deadline)]
+    claim = store.read(REPO, ISSUE)
+    if tokened:
+        assert claim is not None and claim.token == row.lease_token and claim.expires_at == deadline
+    else:
+        assert claim is None
+
+
+@pytest.mark.parametrize("other", [{"repo": "other"}, {"agent": AGENT.upper()}, {"session": SESSION.upper()}])
+def test_renewal_rejects_changed_identity(store: claim_state.ClaimStateStore, other: dict[str, str]) -> None:
+    row = seed(store, 60)
+    with pytest.raises(ValueError, match="identity"):
+        store.renew_job_lease(row, replace(row, **other), clock=NOW.timestamp)
+    assert store.get_job_lease(REPO, ISSUE) == row
 
 
 def test_forgotten_lease_cannot_be_recreated_by_heartbeat(
@@ -232,11 +263,7 @@ def test_deadline_passing_during_sqlite_lock_wait_is_fenced(
     renewal_seconds: int,
 ) -> None:
     """The deadlines are judged once the write lock is held, not when the wait began (#5486)."""
-    row = seed(store, 1 if renewal_seconds == 7200 else 3600)
-    if tokened:
-        token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
-        row = replace(row, lease_token=token)
-        store.put_job_lease(row)
+    row = seed(store, 1 if renewal_seconds == 7200 else 3600, tokened=tokened)
     claim = store.read(REPO, ISSUE)
     assert (claim is not None) is tokened
 
