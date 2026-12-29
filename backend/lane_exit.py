@@ -87,7 +87,14 @@ class ContractError(ValueError):
 
 
 class LeaseConflictError(RuntimeError):
-    """Another holder owns the work lease."""
+    """The stored work lease conflicts with the requested operation."""
+
+
+def _work_lease_epoch(value: object) -> int:
+    """A persisted epoch must be a positive SQLite integer, never the absent-row sentinel."""
+    if type(value) is not int or not 1 <= value <= _MAX_SQLITE_INTEGER:
+        raise LeaseConflictError("invalid stored work lease epoch")
+    return value
 
 
 @dataclass(frozen=True)
@@ -522,7 +529,7 @@ class LaneExitService:
         def _body() -> tuple[str, dict[str, object] | None]:
             now = self._clock()
             k, row, ambiguous = self._wl_resolve(key)
-            ep, st = (int(row[10]), str(row[11])) if row else (0, "free")
+            ep, st = (_work_lease_epoch(row[10]), str(row[11])) if row else (0, "free")
             h, exp = (str(row[3]), float(row[7])) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
 
@@ -561,6 +568,8 @@ class LaneExitService:
             ).fetchone() is not None
             if used:
                 return _rej("lease_expired", "run_id_reused")
+            if ep == _MAX_SQLITE_INTEGER:
+                raise LeaseConflictError("work lease epoch exhausted")
             if row is not None and st == "active":
                 self._wl_log((*k, "abandoned", "accepted", ep, None, *row[3:6], row[13], "expired", now))
             new_ep, new_tok, new_exp = ep + 1, f"{ep + 1}:{uuid.uuid4().hex}", now + ttl_sec
@@ -599,23 +608,19 @@ class LaneExitService:
             if ambiguous:
                 self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
                 return f"ambiguous_repo: {lbl} has multiple stored spellings"
+            ep = _work_lease_epoch(row[10]) if row else 0
             # Migration placeholders preserve old rows, but were never issued to a holder.
             if row is None or str(row[11]) != "active" or str(row[12]) != tok or tok.startswith("legacy:"):
-                ep = int(row[10]) if row else 0
                 self._wl_log((*k, "release", "rejected", ep, None, holder, None, None, None, "stale_token", now))
                 return f"stale_token: {lbl} is not active for presented token"
             if str(row[3]) != holder:
-                self._wl_log(
-                    (*k, "release", "rejected", int(row[10]), None, holder, None, None, None, "holder_mismatch", now)
-                )
+                self._wl_log((*k, "release", "rejected", ep, None, holder, None, None, None, "holder_mismatch", now))
                 return f"holder_mismatch: {lbl} is not held by {holder}"
             self._db.execute(
                 f"UPDATE work_leases SET state='released', closed_at=?, close_reason='released' WHERE {_WL_W}",
                 (now, *k),
             )
-            self._wl_log(
-                (*k, "released", "accepted", int(row[10]), None, holder, row[4], row[5], row[13], "released", now)
-            )
+            self._wl_log((*k, "released", "accepted", ep, None, holder, row[4], row[5], row[13], "released", now))
             return ""
 
         with self._mu:
@@ -689,7 +694,7 @@ class LaneExitService:
             if had is None:
                 now = self._clock()
                 for r in self._db.execute(f"SELECT {_WL_COLS} FROM work_leases").fetchall():
-                    ep = int(r[10])
+                    ep = _work_lease_epoch(r[10])
                     self._wl_log((*r[:3], "baseline", "accepted", ep, ep - 1, *r[3:6], r[13], "pre_upgrade", now))
 
         self._wl_tx(_init)
@@ -712,7 +717,7 @@ class LaneExitService:
     @staticmethod
     def _wl_view(r: tuple[Any, ...], *, tok: bool) -> dict[str, object]:
         out: dict[str, object] = dict(zip(_WL_VKEYS, r[:12], strict=True))
-        out.update(started_at=float(r[9]), epoch=int(r[10]), state=str(r[11]), head_sha=r[13])
+        out.update(started_at=float(r[9]), epoch=_work_lease_epoch(r[10]), state=str(r[11]), head_sha=r[13])
         return {**out, "lease_token": str(r[12])} if tok else out
 
     def work_lease_log(
@@ -1306,4 +1311,4 @@ def get_leases(
     service: LaneExitService = _LaneAuth,
     repo: str | None = Query(default=None, min_length=1, max_length=200),
 ) -> dict[str, object]:
-    return {"leases": service.list_leases(repo)}
+    return {"leases": _or_contract(lambda: service.list_leases(repo))}

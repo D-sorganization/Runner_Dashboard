@@ -1,0 +1,96 @@
+"""A damaged SQLite epoch must never confer work lease authority (#5565)."""
+
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from lane_exit import LaneExitConfig, LaneExitService, LeaseConflictError, get_service, router
+
+KEY = ("Project", "issue", 42)
+CLAIM = dict(
+    repo="Project", item_type="issue", item_number=42, holder="agent", lane_id="lane", run_id="one", ttl_sec=30
+)
+MAX_EPOCH = 2**63 - 1
+pytestmark = pytest.mark.unit
+
+
+@pytest.fixture
+def service(tmp_path: Path) -> Iterator[LaneExitService]:
+    store = LaneExitService(tmp_path / "work.db", config=LaneExitConfig("test", "", ""), clock=lambda: 100.0)
+    try:
+        yield store
+    finally:
+        store._db.close()
+
+
+@pytest.mark.parametrize("bad", [1.5, "broken", b"1", float("inf"), 0, -1])
+@pytest.mark.parametrize("action", ["list", "renew", "release", "reject", "expired", "released"])
+def test_invalid_stored_epoch_refuses_operation(service: LaneExitService, bad: object, action: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    release = {**CLAIM, "lease_token": token}
+    if action == "released":
+        service.release(release)
+    if action == "expired":
+        service._db.execute("UPDATE work_leases SET expires_at=99")
+    service._db.execute("UPDATE work_leases SET epoch=?", (bad,))
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        if action == "list":
+            service.list_leases()
+        elif action == "renew":
+            service.claim({**release, "expect_epoch": 1})
+        elif action in {"release", "reject"}:
+            service.release(release if action == "release" else {**release, "lease_token": "wrong"})
+        else:
+            service.claim({**CLAIM, "run_id": "two"})
+
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+    assert "invalid live epoch" in service.verify_work_lease_lineage(*KEY)
+
+
+def test_corrupt_epoch_never_published_as_a_live_lease(service: LaneExitService) -> None:
+    app = FastAPI()
+    app.dependency_overrides[get_service] = lambda: service
+    app.include_router(router)
+    service.claim(CLAIM)
+    service._db.execute("UPDATE work_leases SET epoch=1.5")
+    with TestClient(app) as client:
+        response = client.get("/api/coordination/leases", headers={"Authorization": "Bearer test"})
+    assert response.status_code == 409
+    assert "epoch" in response.json()["detail"]
+
+
+def test_no_truncated_migration_baseline(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute("DROP TABLE work_lease_log")
+    service._db.execute("UPDATE work_leases SET epoch=1.5, lease_token=''")
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        service._init_work_leases()
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT epoch, lease_token FROM work_leases").fetchone() == (1.5, "")
+    assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitService, expired: bool) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute("UPDATE work_leases SET epoch=?", (MAX_EPOCH,))
+    held = {**CLAIM, "lease_token": token, "expect_epoch": MAX_EPOCH}
+    assert service.claim(held)["epoch"] == MAX_EPOCH
+    if expired:
+        service._db.execute("UPDATE work_leases SET expires_at=99")
+    else:
+        service.release(held)
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        service.claim({**CLAIM, "run_id": "two", "expect_epoch": MAX_EPOCH})
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
