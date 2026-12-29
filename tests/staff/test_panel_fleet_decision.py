@@ -64,7 +64,8 @@ def _git_repo(path: Path) -> Path:
     _git(path, "init", "-q", "-b", "main")
     _git(path, "config", "user.email", "t@example.com")
     _git(path, "config", "user.name", "t")
-    (path / "mod.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _git(path, "config", "core.autocrlf", "false")
+    (path / "mod.py").write_bytes(b"VALUE = 1\n")
     _git(path, "add", ".")
     _git(path, "commit", "-q", "-m", "init")
     (path / "untracked.txt").write_text("secret\n", encoding="utf-8")
@@ -283,7 +284,7 @@ def test_unsafe_archive_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPat
         monkeypatch,
         [sys.executable, "-c", "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())", str(archive)],
     )
-    assert not panel_grounding._extract_archive(tmp_path, "main", tmp_path / "dest")
+    assert not panel_grounding._extract_archive(tmp_path, "a" * 40, tmp_path / "dest")
     assert not (tmp_path / "escape").exists()
     assert not (tmp_path / "dest" / "second").is_symlink()
 
@@ -295,7 +296,7 @@ def test_a_stalled_archive_stream_times_out(
     monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.05)
     _replace_archive(monkeypatch, [sys.executable, "-c", "import time; time.sleep(10)"])
     started = time.monotonic()
-    assert not panel_grounding._extract_archive(tmp_path, "main", tmp_path / "dest")
+    assert not panel_grounding._extract_archive(tmp_path, "a" * 40, tmp_path / "dest")
     assert time.monotonic() - started < 0.5
     assert len(processes) == 2
     assert all(child.returncode is not None and child.returncode != 0 for _, child in processes)

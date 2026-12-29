@@ -10,6 +10,7 @@ can neither be written to nor leak credentials from the checkout's git config.
 from __future__ import annotations
 
 import logging
+import re
 import shutil
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from contextvars import ContextVar
 from pathlib import Path
 
 from staff.cli_projects import PANEL_SCRATCH_PREFIX
+from staff.panel_archive_worker import MAX_ARCHIVE_MEMBERS, validate_non_negative_int
 
 log = logging.getLogger("dashboard.staff.panel_grounding")
 
@@ -31,65 +33,148 @@ GROUNDING_REFS: tuple[str, ...] = ("origin/main", "main")
 MAX_SNAPSHOT_BYTES = 400 * 1024 * 1024
 ARCHIVE_TIMEOUT_SECONDS = 120.0
 
+_COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
-def _snapshot_commit(root: Path) -> str | None:
-    """Pin the first available ref before sizing it. Only a missing ref permits fallback."""
+
+def _validate_ref(ref: str) -> str:
+    """Validate a git ref name before passing it to subprocesses.
+
+    Pre: ``ref`` is a non-empty string with no leading ``'-'``, whitespace, or control chars.
+    Post: returns ``ref`` unchanged, or raises ``ValueError``.
+    """
+    if (
+        not isinstance(ref, str)
+        or not ref
+        or ref.startswith("-")
+        or any(ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in ref)
+    ):
+        raise ValueError(f"invalid git ref: {ref!r}")
+    return ref
+
+
+def _validate_commit_sha(ref: str) -> str:
+    """Validate that ``ref`` is a canonical 40- or 64-hex commit SHA (never option-prefixed).
+
+    Pre: ``ref`` is a lowercase 40-char (SHA-1) or 64-char (SHA-256) hex commit SHA.
+    Post: returns ``ref`` unchanged, or raises ``ValueError``.
+    """
+    if not isinstance(ref, str) or ref.startswith("-") or not _COMMIT_SHA_RE.fullmatch(ref):
+        raise ValueError(f"expected full hex commit SHA, got {ref!r}")
+    return ref
+
+
+def _remaining_timeout(deadline: float) -> float:
+    """Return remaining seconds until ``deadline``, clamped at ``0.0``."""
+    return max(0.0, deadline - time.monotonic())
+
+
+def _snapshot_commit(root: Path, deadline: float | None = None) -> str | None:
+    """Pin the first available ref before sizing it. Only a missing ref permits fallback.
+
+    Pre: ``MAX_SNAPSHOT_BYTES`` and ``MAX_ARCHIVE_MEMBERS`` are non-negative integers;
+    every ref in ``GROUNDING_REFS`` is valid and does not start with ``'-'``.
+    Post: returns a validated hex commit SHA whose tracked tree fits within byte and member caps,
+    or ``None`` when no ref resolves, limits are exceeded, or ``deadline`` expires.
+    """
+    max_bytes = validate_non_negative_int(MAX_SNAPSHOT_BYTES, name="MAX_SNAPSHOT_BYTES")
+    max_members = validate_non_negative_int(MAX_ARCHIVE_MEMBERS, name="MAX_ARCHIVE_MEMBERS")
+    effective_deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS if deadline is None else deadline
     git = ["git", "-C", str(root)]
-    for ref in GROUNDING_REFS:
+    for raw_ref in GROUNDING_REFS:
+        ref = _validate_ref(raw_ref)
+        rem = _remaining_timeout(effective_deadline)
+        if rem <= 0:
+            log.warning("panel grounding deadline exceeded before rev-parse for %s", root.name)
+            return None
+        # git rev-parse treats `--` as pathspec separator (breaking --verify); --end-of-options
+        # terminates options before the revision argument.
         resolved = subprocess.run(  # noqa: S603
-            [*git, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            [*git, "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
             capture_output=True,
-            timeout=ARCHIVE_TIMEOUT_SECONDS,
+            timeout=rem,
             check=False,
         )
         if resolved.returncode == 1:
             continue
         resolved.check_returncode()
-        commit = resolved.stdout.strip().decode("ascii")
+        commit = _validate_commit_sha(resolved.stdout.strip().decode("ascii"))
+        rem = _remaining_timeout(effective_deadline)
+        if rem <= 0:
+            log.warning("panel grounding deadline exceeded before ls-tree for %s@%s", root.name, ref)
+            return None
         sizes = subprocess.run(  # noqa: S603
-            [*git, "ls-tree", "-r", "--format=%(objectsize)", commit],
+            [*git, "ls-tree", "-r", "--format=%(objectsize)", "--", commit],
             capture_output=True,
-            timeout=ARCHIVE_TIMEOUT_SECONDS,
+            timeout=rem,
             check=True,
         )
+        entries = sizes.stdout.splitlines()
+        if len(entries) > max_members:
+            log.warning("panel grounding snapshot of %s@%s exceeds %d members; skipped", root.name, ref, max_members)
+            return None
         # Gitlinks have no archived contents and report "-" instead of a size.
-        total = sum(int(size) for size in sizes.stdout.splitlines() if size != b"-")
-        if total > MAX_SNAPSHOT_BYTES:
-            log.warning(
-                "panel grounding snapshot of %s@%s exceeds %d bytes; skipped", root.name, ref, MAX_SNAPSHOT_BYTES
-            )
+        total = sum(int(size) for size in entries if size != b"-")
+        if total > max_bytes:
+            log.warning("panel grounding snapshot of %s@%s exceeds %d bytes; skipped", root.name, ref, max_bytes)
             return None
         return commit
     return None
 
 
-def _extract_archive(root: Path, ref: str, dest: Path) -> bool:
-    """Pipe git directly into a separate interpreter. Both children must exit successfully."""
+def _extract_archive(root: Path, ref: str, dest: Path, deadline: float | None = None) -> bool:
+    """Pipe git directly into a separate interpreter. Both children must exit successfully.
+
+    Pre: ``ref`` is a valid hex commit SHA; ``MAX_SNAPSHOT_BYTES`` and ``MAX_ARCHIVE_MEMBERS``
+    are non-negative integers.
+    Post: returns ``True`` only if both ``git archive`` and the isolated worker exit 0 within
+    ``deadline``; worker stderr is discarded and ``producer.stdout`` is closed in the parent.
+    """
+    commit = _validate_commit_sha(ref)
+    max_bytes = validate_non_negative_int(MAX_SNAPSHOT_BYTES, name="MAX_SNAPSHOT_BYTES")
+    max_members = validate_non_negative_int(MAX_ARCHIVE_MEMBERS, name="MAX_ARCHIVE_MEMBERS")
+    effective_deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS if deadline is None else deadline
+    if _remaining_timeout(effective_deadline) <= 0:
+        log.warning("panel grounding deadline exceeded before archive for %s@%s", root.name, commit)
+        return False
+
     dest.mkdir(parents=True, exist_ok=True)
     worker = Path(__file__).with_name("panel_archive_worker.py")
-    deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
-
-    def remaining() -> float:
-        return max(0.0, deadline - time.monotonic())
 
     with subprocess.Popen(  # noqa: S603
-        ["git", "-C", str(root), "archive", "--format=tar", ref],  # noqa: S607
+        ["git", "-C", str(root), "archive", "--format=tar", "--", commit],  # noqa: S607
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     ) as producer:
+        consumer: subprocess.Popen[bytes] | None = None
         try:
-            # run kills and waits for the extractor on timeout. No Python copy loop in the hub.
-            result = subprocess.run(  # noqa: S603
-                [sys.executable, "-I", "-S", str(worker), str(dest), str(MAX_SNAPSHOT_BYTES)],
+            rem = _remaining_timeout(effective_deadline)
+            if rem <= 0:
+                log.warning("panel grounding deadline exceeded before extract for %s@%s", root.name, commit)
+                return False
+            consumer = subprocess.Popen(
+                [sys.executable, "-I", "-S", str(worker), str(dest), str(max_bytes), str(max_members)],
                 stdin=producer.stdout,
-                timeout=remaining(),
-                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
-            return result.returncode == 0 and producer.wait(timeout=remaining()) == 0
+            # Release parent's pipe read end so producer receives EPIPE if the worker exits early.
+            if producer.stdout is not None:
+                producer.stdout.close()
+            if consumer.wait(timeout=rem) != 0:
+                return False
+            rem = _remaining_timeout(effective_deadline)
+            if rem <= 0:
+                return False
+            return producer.wait(timeout=rem) == 0
         except (OSError, subprocess.TimeoutExpired) as exc:
-            log.warning("panel grounding snapshot of %s@%s failed: %s", root.name, ref, exc)
+            log.warning("panel grounding snapshot of %s@%s failed: %s", root.name, commit, exc)
             return False
         finally:
+            if producer.stdout is not None and not producer.stdout.closed:
+                producer.stdout.close()
+            if consumer is not None and consumer.poll() is None:
+                consumer.kill()
+                consumer.wait()
             if producer.poll() is None:
                 producer.kill()  # Popen.__exit__ waits even if the consumer failed before reading.
 
@@ -105,9 +190,10 @@ def build_snapshot(repos: dict[str, Path]) -> str | None:
     built = 0
     for name, root in repos.items():
         dest = base / name
+        deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
         try:
-            commit = _snapshot_commit(root)
-            if commit and _extract_archive(root, commit, dest):
+            commit = _snapshot_commit(root, deadline=deadline)
+            if commit and _extract_archive(root, commit, dest, deadline=deadline):
                 built += 1
                 continue
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
