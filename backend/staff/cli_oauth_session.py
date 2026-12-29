@@ -490,19 +490,22 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
     if provider_or_credential_id == "antigravity":
         home = resolve_antigravity_home()
         jetski_file = home / "antigravity-cli" / "jetski_state.pbtxt"
+        expiries: list[float] = []
         for oauth_file in _antigravity_oauth_token_paths(home):
             if not oauth_file.is_file():
                 continue
             try:
                 data = json.loads(oauth_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 continue
             exp = _find_expiry_epoch(data)
-            if exp is not None and exp <= time.time() and jetski_file.is_file():
-                return None
             if exp is not None:
-                return exp
-        return None
+                expiries.append(exp)
+        # The freshest token wins: a leftover file must not mask a current one.
+        latest = max(expiries, default=None)
+        if latest is not None and latest <= time.time() and jetski_file.is_file():
+            return None
+        return latest
     if provider_or_credential_id == "codex":
         home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
         auth = home / "auth.json"

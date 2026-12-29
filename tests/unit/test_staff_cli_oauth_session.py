@@ -546,3 +546,18 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
     assert cli_oauth_session.provider_oauth_session_alive(provider)[0]
     assert probe.call_count == 2
     assert cache_utils.cache_get(f"cli_oauth:{other}", 60) == (True, "active")
+
+
+def test_antigravity_expiry_uses_freshest_token_not_first_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Issue #5537: a leftover expired token must not mask a current one."""
+    home = tmp_path / ".gemini"
+    for folder, expiry in (("openbot-acp", "2020-01-01T00:00:00Z"), ("antigravity-cli", "2099-01-01T00:00:00Z")):
+        token = home / folder / "antigravity-oauth-token"
+        token.parent.mkdir(parents=True)
+        payload = {"token": {"access_token": "a", "refresh_token": "r", "expiry": expiry}}
+        token.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(home))
+
+    expiry_epoch = oauth_expiry_epoch_for_provider("antigravity")
+
+    assert expiry_epoch is not None and expiry_epoch > time.time()
