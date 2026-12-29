@@ -47,13 +47,12 @@ export type {
   UsageResponse,
 } from "./api-compat";
 import type { EventsResponse } from "./fleetEvents";
-import { wasUnauthorizedHandled } from "./fetchGuards";
+import { sessionGuard, type GuardedInit } from "./fetchGuards";
 import { fetchWithBrowserCsrf } from "./browserCsrf";
 import {
   emitSessionExpired,
   maybeResetSessionExpiredOnResponse,
-  recordUnauthorizedPath,
-  resetSessionExpiredEpisode,
+  currentSessionEpoch,
   shouldIgnoreUnauthorizedResponse,
   tryRefreshSession,
 } from "./sessionExpired";
@@ -126,7 +125,9 @@ async function request<T>(
   url: string,
   { signal, body, method = body !== undefined ? "POST" : "GET", headers = {} }: FetchOptions = {},
 ): Promise<T> {
-  const init: RequestInit = {
+  const tracking = { handled: false };
+  const init: GuardedInit = {
+    [sessionGuard]: tracking,
     method,
     signal,
     headers: {
@@ -137,25 +138,24 @@ async function request<T>(
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   };
 
+  const epoch = currentSessionEpoch();
   let resp = await fetchWithBrowserCsrf(url, init);
-
-  maybeResetSessionExpiredOnResponse(url, resp);
 
   if (
     resp.status === 401 &&
-    !wasUnauthorizedHandled(resp) &&
+    !tracking.handled &&
     !shouldIgnoreUnauthorizedResponse(url)
   ) {
     const refreshed = await tryRefreshSession();
     if (refreshed) {
-      resetSessionExpiredEpisode();
       resp = await fetchWithBrowserCsrf(url, init);
     }
     if (resp.status === 401) {
-      recordUnauthorizedPath(url);
       emitSessionExpired();
     }
   }
+
+  if (!tracking.handled) maybeResetSessionExpiredOnResponse(url, resp, epoch);
 
   if (!resp.ok) {
     let detail = `HTTP ${resp.status}`;

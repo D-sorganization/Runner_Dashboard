@@ -2,12 +2,10 @@ import {
   isSessionExpiredNotified,
   markSessionExpiredNotified,
   maybeResetSessionExpiredOnResponse,
-  recordUnauthorizedPath,
-  resetSessionExpiredEpisode,
+  currentSessionEpoch,
 } from "./sessionExpired";
 
 type FetchInput = Parameters<typeof fetch>[0];
-type FetchOptions = Parameters<typeof fetch>[1];
 type ToastHost = {
   showToast: (
     message: string,
@@ -18,13 +16,10 @@ type ToastHost = {
 export const SERVICE_WORKER_CACHE_DENYLIST = [/^\/api\/credentials(?:\/|$)/];
 const SESSION_EXPIRED_TOAST_KEY = "session-expired";
 
-// The typed client may receive a final 401 from this guard. It must not
-// refresh and replay the same request a second time.
-const handledUnauthorized = new WeakSet<Response>();
-
-export function wasUnauthorizedHandled(response: Response): boolean {
-  return handledUnauthorized.has(response);
-}
+// The typed client shares this flag across RequestInit spreads. A response
+// clone cannot lose it, and the symbol is never serialized as an HTTP header.
+export const sessionGuard = Symbol("sessionGuard");
+export type GuardedInit = RequestInit & { [sessionGuard]?: { handled: boolean } };
 
 function requestUrl(url: FetchInput): string {
   if (typeof url === "string") return url;
@@ -54,33 +49,28 @@ export type InstallFetchGuardsOptions = {
 /**
  * Installs global fetch guards on `targetWindow.fetch` (#5531).
  * Invariant: emits at most one "Session expired" toast + event per unrecovered
- * expiry episode, resetting only on refresh success or authenticated 2xx API recovery.
+ * expiry episode, resetting only on authenticated recovery from the current episode.
  */
 export function installFetchGuards(options: InstallFetchGuardsOptions): typeof fetch {
   const targetWindow = options.targetWindow ?? window;
   const originalFetch = options.fetchImpl ?? targetWindow.fetch.bind(targetWindow);
 
-  targetWindow.fetch = async function guardedFetch(url: FetchInput, fetchOptions?: FetchOptions) {
+  targetWindow.fetch = async function guardedFetch(url: FetchInput, fetchOptions?: GuardedInit) {
     const guardedOptions = shouldBypassServiceWorkerCache(url)
       ? { ...(fetchOptions || {}), cache: "no-store" as RequestCache }
       : fetchOptions;
+    const tracking = fetchOptions?.[sessionGuard];
+    if (tracking) tracking.handled = true;
+    const epoch = currentSessionEpoch();
     let resp = await originalFetch(url, guardedOptions);
-
-    if (maybeResetSessionExpiredOnResponse(url, resp)) {
-      return resp;
-    }
 
     if (resp.status === 401 && !options.shouldIgnoreUnauthorizedResponse(url)) {
       // eslint-disable-next-line no-console
       console.warn("[auth] 401 Unauthorized from", url);
       if (await options.tryRefreshSession(originalFetch)) {
-        resetSessionExpiredEpisode();
         resp = await originalFetch(url, guardedOptions);
-        if (resp.status !== 401) return resp;
       }
-      recordUnauthorizedPath(url);
-      handledUnauthorized.add(resp);
-      if (!isSessionExpiredNotified()) {
+      if (resp.status === 401 && !isSessionExpiredNotified()) {
         try {
           const toaster = options.getToaster
             ? options.getToaster()
@@ -99,7 +89,7 @@ export function installFetchGuards(options: InstallFetchGuardsOptions): typeof f
         markSessionExpiredNotified();
       }
     }
-
+    maybeResetSessionExpiredOnResponse(url, resp, epoch);
     return resp;
   };
 

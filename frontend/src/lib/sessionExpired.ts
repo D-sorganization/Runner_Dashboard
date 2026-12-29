@@ -3,36 +3,37 @@ export const SESSION_EXPIRED_EVENT = "runner-dashboard:session-expired";
 export type SessionExpiredHandler = () => void;
 
 let sessionExpiredNotified = false;
-const unauthorizedPaths = new Set<string>();
+let episodeEpoch = 0;
+
+export function currentSessionEpoch(): number {
+  return episodeEpoch;
+}
 
 export function isSessionExpiredNotified(): boolean {
   return sessionExpiredNotified;
 }
 
 export function markSessionExpiredNotified(): void {
+  if (!sessionExpiredNotified) episodeEpoch++;
   sessionExpiredNotified = true;
-}
-
-export function recordUnauthorizedPath(input: RequestInfo | URL): void {
-  const path = requestPathname(input);
-  if (path) {
-    unauthorizedPaths.add(path);
-  }
 }
 
 export function resetSessionExpiredEpisode(): void {
   sessionExpiredNotified = false;
-  unauthorizedPaths.clear();
 }
+
+type RecoveryResponse = Pick<Response, "ok"> & Partial<Pick<Response, "url">>;
 
 export function maybeResetSessionExpiredOnResponse(
   input: RequestInfo | URL,
-  response: Pick<Response, "ok">,
-): boolean {
-  if (!sessionExpiredNotified) return false;
-  if (!isAuthenticatedRecoveryResponse(input, response, unauthorizedPaths)) return false;
-  resetSessionExpiredEpisode();
-  return true;
+  response: RecoveryResponse,
+  dispatchEpoch: number,
+): void {
+  // A late success from an older request cannot clear a newer dismissal.
+  if (!sessionExpiredNotified || dispatchEpoch !== episodeEpoch) return;
+  if (isAuthenticatedRecoveryResponse(input, response)) {
+    resetSessionExpiredEpisode();
+  }
 }
 
 export function subscribeSessionExpired(handler: SessionExpiredHandler): () => void {
@@ -42,7 +43,7 @@ export function subscribeSessionExpired(handler: SessionExpiredHandler): () => v
 
 export function emitSessionExpired(): void {
   if (sessionExpiredNotified) return;
-  sessionExpiredNotified = true;
+  markSessionExpiredNotified();
   window.dispatchEvent(new CustomEvent(SESSION_EXPIRED_EVENT));
 }
 
@@ -55,7 +56,9 @@ export function requestPathname(input: RequestInfo | URL): string | null {
           ? input.toString()
           : input.url;
     const origin = typeof window === "undefined" ? "http://localhost" : window.location.origin;
-    return new URL(rawUrl, origin).pathname;
+    const url = new URL(rawUrl, origin);
+    if (url.origin !== origin) return null;
+    return decodeURIComponent(url.pathname).replace(/\/{2,}/g, "/").replace(/\/$/, "");
   } catch {
     return null;
   }
@@ -63,7 +66,7 @@ export function requestPathname(input: RequestInfo | URL): string | null {
 
 export function shouldIgnoreUnauthorizedResponse(input: RequestInfo | URL): boolean {
   const path = requestPathname(input);
-  return path === "/api/auth/me" || path === "/api/health" || path === "/api/auth/refresh";
+  return path === null || path === "/api/auth/me" || path === "/api/health" || path === "/api/auth/refresh";
 }
 
 const AUTH_EXEMPT_RECOVERY_PATHS: ReadonlySet<string> = new Set([
@@ -71,7 +74,11 @@ const AUTH_EXEMPT_RECOVERY_PATHS: ReadonlySet<string> = new Set([
   "/api/system",
   "/api/fleet/status",
   "/api/runners",
+  "/api/auth/refresh",
   "/api/auth/logout",
+  "/api/linear/webhook",
+  "/api/linear/webhook/health",
+  "/api/remediation/ci-fix/webhook",
   "/api/auth/github",
   "/api/auth/callback",
   "/api/client-errors",
@@ -79,21 +86,30 @@ const AUTH_EXEMPT_RECOVERY_PATHS: ReadonlySet<string> = new Set([
   "/api/usage/session-telemetry",
 ]);
 
-/** True iff a 2xx API response proves session recovery (never on unauthenticated probes). */
+// Keep segment boundaries aligned with backend/middleware.py. A peer token
+// or a loopback allowance can satisfy these routes without a browser session.
+const ALT_AUTH_ROOTS = [
+  "/api/fleet/dispatch",
+  "/api/orchestrator",
+  "/api/credentials",
+  "/api/staff",
+  "/api/coordination",
+  "/api/v1/agent",
+  "/api/priorities",
+  "/api/proposals",
+];
+
 export function isAuthenticatedRecoveryResponse(
   input: RequestInfo | URL,
-  response: Pick<Response, "ok">,
-  unauthorizedPaths?: ReadonlySet<string>,
+  response: RecoveryResponse,
+  _previouslyRejected?: ReadonlySet<string>,
 ): boolean {
   if (!response.ok) return false;
-  const path = requestPathname(input);
-  if (!path || !path.startsWith("/api/")) return false;
-  // These fleet-peer reads can succeed without an operator session, even
-  // after a previous rejection. Match the middleware's segment boundaries.
-  if (path.startsWith("/api/staff/") || /^\/api\/(priorities|proposals)(\/|$)/.test(path)) {
-    return false;
-  }
-  return unauthorizedPaths?.has(path) ? true : !AUTH_EXEMPT_RECOVERY_PATHS.has(path);
+  const requested = requestPathname(input);
+  if (!requested) return false;
+  const path = response.url ? requestPathname(response.url) : requested;
+  if (!path?.startsWith("/api/") || AUTH_EXEMPT_RECOVERY_PATHS.has(path)) return false;
+  return !ALT_AUTH_ROOTS.some((root) => path === root || path.startsWith(root + "/"));
 }
 
 const REFRESH_FAILURE_COOLDOWN_MS = 3_000;
