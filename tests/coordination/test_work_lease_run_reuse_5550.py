@@ -194,3 +194,52 @@ def test_live_epoch_must_be_an_integer(tmp_path: Path, epoch: object) -> None:
     _claim(svc, "run-1")
     svc._db.row_factory = lambda cur, row: (epoch, *row[1:]) if cur.description[0][0] == "epoch" else row
     assert svc.verify_work_lease_lineage(*KEY) == ["invalid live epoch"]
+
+
+def test_reuse_dedup_key_includes_run_id(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-a"))
+    # Seed run-b with the same first epoch as run-a via a forged duplicate mint.
+    _forge_mint(svc, epoch=1, run_id="run-b")
+    _forge_mint(svc, epoch=3, run_id="run-a")
+    _forge_mint(svc, epoch=3, run_id="run-b")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    # Same (first, later) epoch pair for two distinct runs must report twice.
+    assert violations.count("run_id reused epoch=1 epoch=3") == 2
+
+
+def test_duplicate_epoch_for_same_run_is_regression(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-reused"))
+    _forge_mint(svc, epoch=1, run_id="run-reused")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert any("regression" in v for v in violations)
+
+
+def test_regressing_epoch_for_same_run_is_regression(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-reused"))
+    _forge_mint(svc, epoch=3, run_id="run-reused")
+    _forge_mint(svc, epoch=2, run_id="run-reused")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert any("regression" in v for v in violations)
+
+
+def test_verify_is_snapshot_only_on_violation_paths(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-reused"))
+    _forge_mint(svc, epoch=2, run_id="run-reused")
+    _forge_mint(svc, epoch=2, run_id="   ")
+    before_changes = svc._db.total_changes
+    counts_before = (
+        svc._db.execute("SELECT COUNT(*) FROM work_leases").fetchone()[0],
+        svc._db.execute("SELECT COUNT(*) FROM work_lease_log").fetchone()[0],
+    )
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert violations
+    assert svc._db.total_changes == before_changes
+    counts_after = (
+        svc._db.execute("SELECT COUNT(*) FROM work_leases").fetchone()[0],
+        svc._db.execute("SELECT COUNT(*) FROM work_lease_log").fetchone()[0],
+    )
+    assert counts_after == counts_before

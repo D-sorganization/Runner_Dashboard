@@ -70,6 +70,10 @@ _WL_COLS = (
     "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
 )
 _WL_IDENTITY = "holder, lane_id, run_id, head_sha"
+_WL_IDENTITY_COLS = tuple(_WL_IDENTITY.split(", "))
+_WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch")
+_WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
+_WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
@@ -198,6 +202,24 @@ def _require_int(value: object, field: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise ContractError(f"{field} must be an integer")
     return value
+
+
+def _normalize_run_id(value: object) -> str | None:
+    """Return the stripped run id, or None when invalid/absent.
+
+    Valid iff ``type(value) is str`` and non-empty after stripping; this
+    rejects ``bool``, ``bytes``, ``int`` and whitespace-only values.
+    Length is enforced by callers (claim contract caps run_id at 128).
+    """
+    if type(value) is not str:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def _is_valid_epoch(value: object) -> bool:
+    """Valid iff a genuine ``int`` (``type`` check rejects ``bool``)."""
+    return type(value) is int
 
 
 def _parse_exit(payload: Mapping[str, object]) -> _Exit:
@@ -743,14 +765,16 @@ class LaneExitService:
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
         run_epochs: dict[str, int] = {}
-        reported: set[tuple[int, int]] = set()
+        run_last_epoch: dict[str, int] = {}
+        seen_reuse_pairs: set[tuple[str, int, int]] = set()
+        seen_regressions: set[tuple[str, int, int]] = set()
         for decision, r in enumerate(rows[:cap], start=1):
-            if len(r) != 8:  # Four decision fields followed by the four _WL_IDENTITY fields.
+            if len(r) != _WL_LOG_ROW_LEN:
                 bad.append(f"invalid claim row at decision {decision}")
                 continue
-            ev, out, epoch, prev = r[:4]
-            valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
-            valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
+            ev, out, epoch, prev = r[: len(_WL_LOG_PREFIX_COLS)]
+            valid_epoch = _is_valid_epoch(epoch) and 1 <= epoch <= _MAX_SQLITE_INTEGER
+            valid_pair = valid_epoch and _is_valid_epoch(prev) and prev == epoch - 1
             if ev == "baseline":
                 # Only the initial migration can seed history. Never replace a trusted identity.
                 if decision != 1 or out != "accepted" or not valid_pair:
@@ -767,17 +791,26 @@ class LaneExitService:
                 if not valid_pair:
                     bad.append(f"invalid mint at decision {decision}")
                     continue
-                try:
-                    # Match claim(): strip surrounding whitespace but preserve case.
-                    run_id = _require_text(identity[2], "run_id", 128)
-                except ContractError:
+                # Match claim(): strip surrounding whitespace but preserve case.
+                # _WL_RUN_ID_INDEX is derived from _WL_IDENTITY order, not a bare r[6].
+                run_id = _normalize_run_id(r[_WL_RUN_ID_INDEX])
+                if run_id is None or len(run_id) > 128:
                     # Retain the raw identity for comparisons, never as a run-history key.
                     bad.append(f"invalid {ev} actor epoch={ep}")
                 else:
+                    prior_last = run_last_epoch.get(run_id)
                     first = run_epochs.setdefault(run_id, ep)
-                    if first != ep and (first, ep) not in reported:
-                        reported.add((first, ep))
-                        bad.append(f"run_id reused epoch={first} epoch={ep}")
+                    if first != ep:
+                        pair = (run_id, first, ep)
+                        if pair not in seen_reuse_pairs:
+                            seen_reuse_pairs.add(pair)
+                            bad.append(f"run_id reused epoch={first} epoch={ep}")
+                    if prior_last is not None and ep <= prior_last:
+                        regression = (run_id, first, ep)
+                        if regression not in seen_regressions:
+                            seen_regressions.add(regression)
+                            bad.append(f"epoch regression epoch={ep} first_epoch={first}")
+                    run_last_epoch[run_id] = ep if prior_last is None else max(prior_last, ep)
                 minted_identity = identity
                 if ev == "baseline":
                     known.add(ep)
