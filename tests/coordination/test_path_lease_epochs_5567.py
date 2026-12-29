@@ -63,6 +63,29 @@ def test_corrupt_generation_cannot_authorize_a_decision(
     assert _snapshot(store) == before
 
 
+@pytest.mark.parametrize("bad", [-1, 32_535_216_000])
+@pytest.mark.parametrize("field", ["expires_at", "acquired_at"])
+def test_nonportable_path_time_cannot_authorize_reclaim(store: PathLeaseStore, field: str, bad: int) -> None:
+    store.acquire(*KEY, "a", 60)
+    if field == "expires_at":
+        store._db.execute("UPDATE path_leases SET expires_at=?", (bad,))
+    else:
+        store._db.execute("UPDATE path_leases SET acquired_at=?, expires_at=0", (bad,))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match=field):
+        store.check(*KEY)
+    with pytest.raises(LeaseConflictError, match=field):
+        store.acquire(*KEY, "b", 60)
+    assert _snapshot(store) == before
+
+
+def test_path_deadline_outside_portable_utc_range_never_persists(store: PathLeaseStore) -> None:
+    before = _snapshot(store)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        store.acquire(*KEY, "a", 32_535_216_000)
+    assert _snapshot(store) == before
+
+
 @pytest.mark.parametrize("expired", [True, False])
 def test_last_epoch_can_renew_and_release_but_has_no_successor(store: PathLeaseStore, expired: bool) -> None:
     lease = store.acquire(*KEY, "a", 60)

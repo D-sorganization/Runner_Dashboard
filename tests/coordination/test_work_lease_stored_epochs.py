@@ -177,6 +177,29 @@ def test_bad_deadline_is_neither_vacancy_nor_renewable(service: LaneExitService,
     assert service.work_lease_log(*KEY) == history
 
 
+@pytest.mark.parametrize("bad", [-1, 32_535_216_000, "NaN", b"1", float("inf")])
+@pytest.mark.parametrize("field", ["expires_at", "started_at", "claimed_at"])
+def test_corrupt_work_time_blocks_listing_and_replacement(service: LaneExitService, field: str, bad: object) -> None:
+    service.claim(CLAIM)
+    service._db.execute(f"UPDATE work_leases SET {field}=?", (bad,))
+    before = service._db.execute("SELECT * FROM work_leases").fetchall()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match=field):
+        service.list_leases()
+    with pytest.raises(LeaseConflictError, match=field):
+        service.claim({**CLAIM, "run_id": "two"})
+    assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_work_deadline_crossing_utc_limit_never_persists(service: LaneExitService) -> None:
+    service._clock = lambda: 32_535_215_999.0
+    with pytest.raises(LeaseConflictError, match="deadline"):
+        service.claim(CLAIM)
+    assert not service.work_lease_log(*KEY)
+    assert service.list_leases() == []
+
+
 def test_invalid_deadline_rolls_back_legacy_migration(service: LaneExitService) -> None:
     service.claim(CLAIM)
     service._db.execute("DROP TABLE work_lease_log")
