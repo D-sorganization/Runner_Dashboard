@@ -204,24 +204,6 @@ def _require_int(value: object, field: str) -> int:
     return value
 
 
-def _normalize_run_id(value: object) -> str | None:
-    """Return the stripped run id, or None when invalid/absent.
-
-    Valid iff ``type(value) is str`` and non-empty after stripping; this
-    rejects ``bool``, ``bytes``, ``int`` and whitespace-only values.
-    Length is enforced by callers (claim contract caps run_id at 128).
-    """
-    if type(value) is not str:
-        return None
-    stripped = value.strip()
-    return stripped or None
-
-
-def _is_valid_epoch(value: object) -> bool:
-    """Valid iff a genuine ``int`` (``type`` check rejects ``bool``)."""
-    return type(value) is int
-
-
 def _parse_exit(payload: Mapping[str, object]) -> _Exit:
     if "prompt" in payload:
         raise ContractError("prompt is not accepted")
@@ -773,8 +755,8 @@ class LaneExitService:
                 bad.append(f"invalid claim row at decision {decision}")
                 continue
             ev, out, epoch, prev = r[: len(_WL_LOG_PREFIX_COLS)]
-            valid_epoch = _is_valid_epoch(epoch) and 1 <= epoch <= _MAX_SQLITE_INTEGER
-            valid_pair = valid_epoch and _is_valid_epoch(prev) and prev == epoch - 1
+            valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
+            valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
             if ev == "baseline":
                 # Only the initial migration can seed history. Never replace a trusted identity.
                 if decision != 1 or out != "accepted" or not valid_pair:
@@ -791,9 +773,10 @@ class LaneExitService:
                 if not valid_pair:
                     bad.append(f"invalid mint at decision {decision}")
                     continue
-                # Match claim(): strip surrounding whitespace but preserve case.
-                run_id = _normalize_run_id(r[_WL_RUN_ID_INDEX])
-                if run_id is not None and len(run_id) > 128:
+                # Apply the writer's length check before trimming, preserving case.
+                try:
+                    run_id = _require_text(r[_WL_RUN_ID_INDEX], "run_id", 128)
+                except ContractError:
                     run_id = None
                 if run_id is None or not all(isinstance(part, str) and part.strip() for part in identity[:2]):
                     bad.append(f"invalid {ev} actor epoch={ep}")
