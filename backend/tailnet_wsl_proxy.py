@@ -8,6 +8,7 @@ from __future__ import annotations
 import csv
 import io
 import ipaddress
+import math
 import os
 import struct
 import subprocess
@@ -22,8 +23,14 @@ _PROC_NET_TCP_PATHS: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
 IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
+def _is_valid_timeout(timeout: object) -> bool:
+    return (
+        isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0
+    )
+
+
 def normalize_ip(host: str | None) -> IPAddr | None:
-    if not host:
+    if not isinstance(host, str) or not host.strip():
         return None
     try:
         addr = ipaddress.ip_address(host.strip())
@@ -42,11 +49,13 @@ def is_tailnet_ip(addr: IPAddr) -> bool:
 
 def run_windows_cli(argv: list[str], *, timeout: float) -> str | None:
     """Run a Windows executable from WSL2, failing closed (``None``) on any error."""
-    if not argv or not os.path.isfile(argv[0]):
+    if not argv or not all(isinstance(arg, str) for arg in argv) or not _is_valid_timeout(timeout):
+        return None
+    if not os.path.isfile(argv[0]):
         return None
     try:
         proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
         return None
     return proc.stdout if proc.returncode == 0 and proc.stdout.strip() else None
 
@@ -181,6 +190,8 @@ def verify_wsl_serve_peer_port(
     Pre: loopback ``transport_peer``, valid ``transport_port != server_port``, tailnet ``resolved_host``.
     Post: returns corroborated inbound peer port (``1..65535``) bound to this exact request, or ``None``.
     """
+    if not _is_valid_timeout(timeout):
+        return None
     peer_ip, target_ip = normalize_ip(transport_peer), normalize_ip(resolved_host)
     if not (
         peer_ip is not None
