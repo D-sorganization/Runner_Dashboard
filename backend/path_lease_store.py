@@ -302,13 +302,35 @@ class PathLeaseStore:
         rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE {_KEY} LIMIT 2", (repo, scope)).fetchall()
         if len(rows) > 1:
             raise _AmbiguousRepoError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
-        if rows:
-            return rows[0]
-        # A rejected first attempt leaves history but does not establish a generation.
-        sql = f"SELECT 1 FROM path_lease_log WHERE {_KEY} AND outcome='accepted' LIMIT 1"
-        if self._execute(sql, (repo, scope)).fetchone() is not None:
-            raise LeaseConflictError(f"missing path lease for accepted history at {repo}:{scope}")
-        return None
+        row = rows[0] if rows else None
+        self._check_history(repo, scope, row)
+        return row
+
+    def _check_history(self, repo: str, scope: str, row: tuple[Any, ...] | None, *, exact: bool = False) -> None:
+        """Compare one generation with its last accepted decision in the caller's snapshot."""
+        # Only a release of colliding legacy aliases uses the original case-sensitive key.
+        key = "repo = ? AND scope = ?" if exact else _KEY
+        latest = self._execute(
+            f"SELECT event, epoch, owner, lease_id FROM path_lease_log WHERE {key} "
+            "AND outcome='accepted' ORDER BY id DESC LIMIT 1",
+            (repo, scope),
+        ).fetchone()
+        if row is None:
+            if latest is not None:
+                raise LeaseConflictError(f"missing path lease for accepted history at {repo}:{scope}")
+            return
+        held = _is_held(row)
+        epoch = _stored_epoch(row[6])
+        if latest is None:
+            # Pre-#5278 rows migrate as held at epoch one without a baseline event.
+            if held and epoch == 1:
+                return
+            raise LeaseConflictError("missing accepted history for path lease")
+        event, logged_epoch, owner, lease_id = latest
+        mint = "minted" if epoch == 1 else "reclaimed"
+        events = ("renewed", mint) if held else ("released",)
+        if event not in events or _stored_epoch(logged_epoch) != epoch or (owner, lease_id) != (row[3], row[0]):
+            raise LeaseConflictError("path lease conflicts with accepted history")
 
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
         """Return the live lease or None. Refuse ambiguous keys and unknown states."""
@@ -469,6 +491,14 @@ class PathLeaseStore:
 
             held = _is_held(raw)
             rec = self._row_to_record(raw)
+            try:
+                self._lookup(rec.repo, rec.scope)
+            except _AmbiguousRepoError as exc:
+                if deadline is not None:
+                    self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
+                    return str(exc), None
+                self._check_history(rec.repo, rec.scope, raw, exact=True)
+
             reason = None
             if rec.owner != owner:
                 reason = "conflicting_owner"
@@ -485,13 +515,6 @@ class PathLeaseStore:
                 self._db.execute("UPDATE path_leases SET state = 'released' WHERE lease_id = ?", (lease_id,))
                 event = "released"
             else:
-                # A token can retire its own row even if a legacy writer created
-                # an alias. Extending a grant requires an unambiguous key.
-                try:
-                    self._lookup(rec.repo, rec.scope)
-                except _AmbiguousRepoError as exc:
-                    self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
-                    return str(exc), None
                 self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (deadline, lease_id))
                 rec = replace(rec, expires_at=deadline)
                 event = "renewed"
