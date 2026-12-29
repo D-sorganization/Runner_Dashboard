@@ -14,8 +14,9 @@ from typing import Any
 from activity_producers import record_staff_run_activity
 from coordination.claim_state import validate_lease_token
 from staff.dispatcher_metrics import dispatcher_origin
+from staff.redaction import redact_value
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
-from staff.run_schema import _ADDED_COLUMNS, _SCHEMA, _stored_run_value
+from staff.run_schema import _ADDED_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
 from staff.run_status import (  # noqa: F401 — re-exported for importers
     ACTIVE_STATUSES,
     RUN_STATUSES,
@@ -135,6 +136,12 @@ _COLUMNS = tuple(RunRecord.__dataclass_fields__)
 def _run_from_row(row: sqlite3.Row) -> RunRecord:
     """Exclude storage-only columns such as card_version from the API record (#1800)."""
     return RunRecord(**{k: row[k] for k in row.keys() if k in RunRecord.__dataclass_fields__})
+
+
+def _stored_run_value(column: str, value: Any) -> Any:
+    if column == "lease_token":
+        return stored_lease_token(value)
+    return redact_value(value) if column in _REDACTED_COLUMNS else value
 
 
 class RunStore:
@@ -458,15 +465,8 @@ class RunStore:
 _store: RunStore | None = None
 _store_lock = threading.Lock()
 
-# ── first-touch init serialization (issue #1765 / CI run 36524561683) ──
-# RunStore, ConversationStore and StaffAuditStore can all first-touch the same
-# fresh staff_runs.sqlite3 file from different threads (a leaked staff-run
-# worker lazily building a store while another component builds one). SQLite
-# returns SQLITE_BUSY immediately for ``PRAGMA journal_mode=WAL`` — without
-# invoking the busy handler — when the conversion races another connection's
-# first-touch of the same file, and concurrent ``ALTER TABLE`` migrations are
-# not idempotent either. Constructors therefore serialize their first-touch
-# init (connect, WAL pragma, schema/migrations) per database path.
+# Serialize WAL setup and ALTER TABLE across all stores sharing a path (#1765).
+# Concurrent WAL conversions can return SQLITE_BUSY without invoking the busy handler.
 _first_touch_locks: dict[str, threading.RLock] = {}
 _first_touch_locks_guard = threading.Lock()
 
