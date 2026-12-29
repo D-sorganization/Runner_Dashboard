@@ -732,3 +732,20 @@ def test_cursor_staff_binding_controls_launch(tmp_path: Path, monkeypatch: pytes
     else:
         assert claims.read(repo, 101) == before
         assert not any(d["event"] in {"renewed", "reclaimed"} for d in claims.claim_log(repo, 101))
+
+
+def test_missing_staff_run_cannot_use_the_pre_acquisition_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absent run record is not evidence that the staff ritual was skipped."""
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    with patch.object(store, "get_run", return_value=None):
+        try:
+            assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
+        finally:
+            cursor_finalize_on_publish(store, rec.id)
+    assert claim_state_mod.get_store().claim_log("Runner_Dashboard", 101) == []
