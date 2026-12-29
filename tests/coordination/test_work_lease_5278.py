@@ -364,7 +364,37 @@ def test_lineage_rejects_superseded_epoch_at_decision_time(tmp_path: Path, event
         "UPDATE work_lease_log SET epoch=1 WHERE epoch=2 AND event=? AND outcome='accepted'", (event,)
     )
     assert changed.rowcount == 1
-    assert svc.verify_work_lease_lineage(*key) == [f"superseded {event} epoch=1 current=2"]
+    expected = [f"superseded {event} epoch=1 current=2"]
+    if event != "renewed":
+        expected.append("mint epoch=3 without closure of epoch=2")
+    assert svc.verify_work_lease_lineage(*key) == expected
+
+
+@pytest.mark.parametrize("origin", ["released", "expired", "migrated"])
+@pytest.mark.parametrize("damage", ["missing", "rejected"])
+def test_lineage_requires_closure_before_successor(tmp_path: Path, origin: str, damage: str) -> None:
+    if origin == "migrated":
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, clock = _world(tmp_path)
+    key = ("runner_dashboard", "issue", 77)
+    if origin != "migrated":
+        first = svc.claim(_b(item_number=77))
+        if origin == "released":
+            svc.release({**K, "item_number": 77, "holder": "cursor", "lease_token": first["lease_token"]})
+    clock[0] += 31
+    svc.claim(_b(item_number=77, run_id="run-2", expect_epoch=1))
+    clock[0] += 31
+    svc.claim(_b(item_number=77, run_id="run-3", expect_epoch=2))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # The final row and the later reclaim still agree. Only the first boundary is broken.
+    where = "WHERE epoch=1 AND event IN ('released', 'abandoned')"
+    if damage == "missing":
+        changed = svc._db.execute(f"DELETE FROM work_lease_log {where}")
+    else:
+        changed = svc._db.execute(f"UPDATE work_lease_log SET outcome='rejected' {where}")
+    assert changed.rowcount == 1
+    assert svc.verify_work_lease_lineage(*key) == ["mint epoch=2 without closure of epoch=1"]
 
 
 @pytest.mark.parametrize("closure", ["released", "abandoned"])
