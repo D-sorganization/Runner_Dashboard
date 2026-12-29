@@ -147,3 +147,86 @@ def test_unknown_state_rolls_back_migration_baseline(service: LaneExitService) -
     assert not service._db.in_transaction
     assert service._db.execute("SELECT state, lease_token FROM work_leases").fetchone() == ("unknown", "")
     assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
+
+
+@pytest.mark.parametrize("bad", [float("-inf"), float("inf"), "broken", "2020-01-01", b"99"])
+def test_bad_deadline_is_neither_vacancy_nor_renewable(service: LaneExitService, bad: object) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute("UPDATE work_leases SET expires_at=?", (bad,))
+    service.claim({**CLAIM, "repo": "Other"})
+    before = service._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall()
+    history = service.work_lease_log(*KEY)
+    app = FastAPI()
+    app.dependency_overrides[get_service] = lambda: service
+    app.include_router(router)
+    url = "/api/coordination/leases"
+    with TestClient(app, headers={"Authorization": "Bearer test"}, raise_server_exceptions=False) as client:
+        assert [r["repo"] for r in client.get(url, params={"repo": "other"}).json()["leases"]] == ["Other"]
+        release = dict(repo="Project", item_type="issue", item_number=42, holder="agent", lease_token=token)
+        responses = (
+            client.get(url),
+            client.get(url, params={"repo": "PROJECT"}),
+            client.post(url + "/claim", json={**CLAIM, "run_id": "two", "expect_epoch": 1}),
+            client.post(url + "/claim", json={**CLAIM, "lease_token": token}),
+            client.post(url + "/release", json=release),
+        )
+        assert [r.status_code for r in responses] == [409] * len(responses)
+        assert all("expires_at" in r.json()["detail"] for r in responses)
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_invalid_deadline_rolls_back_legacy_migration(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute("DROP TABLE work_lease_log")
+    service._db.execute("UPDATE work_leases SET expires_at='broken', lease_token=''")
+    with pytest.raises(LeaseConflictError, match="expires_at"):
+        service._init_work_leases()
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT expires_at, lease_token FROM work_leases").fetchone() == ("broken", "")
+    assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
+
+
+@pytest.mark.parametrize(
+    "now", [float("nan"), float("inf"), float("-inf"), 1e30, True, pytest.param(10**400, id="huge-int")]
+)
+@pytest.mark.parametrize("renew", [False, True])
+def test_clock_must_produce_a_future_deadline(service: LaneExitService, now: float, renew: bool) -> None:
+    payload = dict(CLAIM)
+    if renew:
+        payload["lease_token"] = service.claim(CLAIM)["lease_token"]
+        service._db.execute("UPDATE work_leases SET expires_at=1e31")
+    before = service._db.execute("SELECT * FROM work_leases").fetchall()
+    history = service.work_lease_log(*KEY)
+    service._clock = lambda: now
+    with pytest.raises(LeaseConflictError, match="clock|deadline"):
+        service.claim(payload)
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_exact_deadline_still_allows_reclaim(service: LaneExitService) -> None:
+    first = service.claim(CLAIM)
+    service._clock = lambda: first["expires_at"]
+    assert service.list_leases() == []
+    second = service.claim({**CLAIM, "run_id": "two", "expect_epoch": 1})
+    assert second["epoch"] == 2
+    assert second["lease_token"] != first["lease_token"]
+    assert service.verify_work_lease_lineage(*KEY) == []
+
+
+@pytest.mark.parametrize("action", ["list", "release"])
+def test_unusable_clock_never_hides_or_closes_live_work(service: LaneExitService, action: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    history = service.work_lease_log(*KEY)
+    service._clock = lambda: float("inf")
+    with pytest.raises(LeaseConflictError, match="clock"):
+        if action == "list":
+            service.list_leases()
+        else:
+            service.release({**CLAIM, "lease_token": token})
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT state FROM work_leases").fetchone() == ("active",)
+    assert service.work_lease_log(*KEY) == history
