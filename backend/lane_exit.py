@@ -72,7 +72,7 @@ _WL_COLS = (
 )
 _WL_IDENTITY = "holder, lane_id, run_id, head_sha"
 _WL_IDENTITY_COLS = tuple(_WL_IDENTITY.split(", "))
-_WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch")
+_WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
@@ -116,6 +116,21 @@ def _work_lease_epoch(value: object) -> int:
     if type(value) is not int or not 1 <= value <= _MAX_SQLITE_INTEGER:
         raise LeaseConflictError("invalid stored work lease epoch")
     return value
+
+
+def _valid_rejected_epochs(event: str, reason: str, epoch: object, expected: object, current: int) -> bool:
+    """A rejection observes the current epoch without advancing it."""
+    if type(epoch) is not int:
+        return False
+    # A historical collision may have been reconciled since the refusal.
+    if reason == "ambiguous_repo" and event in ("ambiguous_repo", "release"):
+        return epoch == 0 and expected is None
+    if epoch != current:
+        return False
+    if event == "stale_read":
+        # For a stale read prev_epoch is the caller's expectation, not a predecessor.
+        return type(expected) is int and 0 <= expected <= _MAX_SQLITE_INTEGER and expected != epoch
+    return expected is None and (epoch > 0 or event in ("release", "stale_token"))
 
 
 @dataclass(frozen=True)
@@ -771,7 +786,7 @@ class LaneExitService:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
             self._db.execute("BEGIN")
             sql = (
-                f"SELECT event, outcome, epoch, prev_epoch, {_WL_IDENTITY} "
+                f"SELECT {', '.join(_WL_LOG_PREFIX_COLS)}, {_WL_IDENTITY} "
                 f"FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
             )
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
@@ -792,7 +807,7 @@ class LaneExitService:
             if len(r) != _WL_LOG_ROW_LEN:
                 bad.append(f"invalid claim row at decision {decision}")
                 continue
-            ev, out, epoch, prev = r[: len(_WL_LOG_PREFIX_COLS)]
+            ev, out, epoch, prev, reason = r[: len(_WL_LOG_PREFIX_COLS)]
             valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
             valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
             if ev == "baseline":
@@ -801,6 +816,8 @@ class LaneExitService:
                     bad.append(f"invalid baseline at decision {decision}")
                     continue
             if out != "accepted":
+                if not _valid_rejected_epochs(ev, reason, epoch, prev, last_ep):
+                    bad.append(f"invalid rejected epoch at decision {decision}")
                 continue
             if not valid_epoch:
                 bad.append(f"invalid {ev} epoch at decision {decision}")
