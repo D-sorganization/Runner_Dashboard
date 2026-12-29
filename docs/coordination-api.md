@@ -347,6 +347,9 @@ with the latest accepted decision in the same transaction. A mismatch returns **
 the row and log intact. Reconcile both before retrying. Rejected attempts alone still permit a first
 claim. A legacy held row at epoch 1 may predate the log.
 
+Acquisition and renewal use the time after the history check. At the deadline, renewal by ID
+fails and acquisition issues a new ID and epoch, even for the same owner.
+
 If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
 **409** with `ambiguous_repo`. Cursor blocks dispatch and publication. Each holder can still release its
 own lease ID. Release and expiry preserve both histories, so neither clears the conflict. Stop older

@@ -90,6 +90,9 @@ def _require_positive_ttl(ttl_seconds: float) -> None:
         finite = False
     if not finite or ttl_seconds <= 0:
         raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    # Reject unusable input before even a stale-token refusal can enter the log.
+    # The write transaction computes its own deadline after reading history.
+    _lease_deadline(time.time(), ttl_seconds)
 
 
 def _lease_deadline(now: float, ttl_seconds: float) -> float:
@@ -394,13 +397,13 @@ class PathLeaseStore:
         requested_repo = repo
 
         def _body() -> tuple[str, PathLeaseRecord | None]:
-            now = time.time()
-            expires_at = _lease_deadline(now, ttl_seconds)
             try:
                 raw = self._lookup(requested_repo, scope)
             except _AmbiguousRepoError as exc:
                 self._log(requested_repo, scope, "acquire", "rejected", owner, None, None, "ambiguous_repo")
                 return str(exc), None
+            now = time.time()
+            expires_at = _lease_deadline(now, ttl_seconds)
             # Reclaim and audit the original key without rewriting historical rows.
             repo = raw[1] if raw is not None else requested_repo
             held = raw is not None and _is_held(raw)
@@ -480,8 +483,6 @@ class PathLeaseStore:
         operation = "release" if ttl_seconds is None else "renew"
 
         def _body() -> tuple[str, PathLeaseRecord | None]:
-            now = time.time()
-            deadline = None if ttl_seconds is None else _lease_deadline(now, ttl_seconds)
             raw = self._db.execute(
                 f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE lease_id = ?", (lease_id,)
             ).fetchone()
@@ -494,11 +495,13 @@ class PathLeaseStore:
             try:
                 self._lookup(rec.repo, rec.scope)
             except _AmbiguousRepoError as exc:
-                if deadline is not None:
+                if ttl_seconds is not None:
                     self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
                     return str(exc), None
                 self._check_history(rec.repo, rec.scope, raw, exact=True)
 
+            now = time.time()
+            deadline = None if ttl_seconds is None else _lease_deadline(now, ttl_seconds)
             reason = None
             if rec.owner != owner:
                 reason = "conflicting_owner"
