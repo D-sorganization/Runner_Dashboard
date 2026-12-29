@@ -809,14 +809,24 @@ def test_missing_work_lease_only_blocks_its_own_key_with_accepted_history(tmp_pa
 
 
 @pytest.mark.parametrize("operation", ["reclaim", "renew", "release"])
-def test_restored_work_lease_cannot_overrule_newer_decisions(tmp_path: Path, operation: str) -> None:
-    client, svc, _ = _world(tmp_path)
+@pytest.mark.parametrize("same_epoch_renewal", [False, True])
+def test_restored_work_lease_cannot_overrule_newer_decisions(
+    tmp_path: Path, operation: str, same_epoch_renewal: bool
+) -> None:
+    client, svc, clock = _world(tmp_path)
     key = ("Runner_Dashboard", "issue", 5278)
     token = _c(client).json()["lease_token"]
-    if operation == "reclaim":
+    if operation == "reclaim" and not same_epoch_renewal:
         assert _r(client, token).status_code == 204
     svc._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
-    if operation == "reclaim":
+    if same_epoch_renewal:
+        # A restore can erase an extension or bring back a longer deadline on the same token.
+        clock[0] += 10
+        extend = operation == "reclaim"
+        renewed = _c(client, lease_token=token, ttl_sec=60 if extend else 5)
+        assert renewed.json()["lease_token"] == token
+        clock[0] += 20 if extend else 5
+    elif operation == "reclaim":
         assert _c(client, run_id="second").json()["epoch"] == 2
     else:
         assert _r(client, token).status_code == 204
