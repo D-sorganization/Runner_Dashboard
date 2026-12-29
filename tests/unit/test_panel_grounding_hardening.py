@@ -365,3 +365,20 @@ def test_invalid_deadline_cannot_launch_git(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("unexpected archive invocation"))
     assert panel_grounding._snapshot_commit(tmp_path, deadline=deadline) is None
     assert not panel_grounding._extract_archive(tmp_path, _VALID_SHA, tmp_path / "dest", deadline=deadline)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tail", [b"", bytes(512), b"broken".ljust(512, b"!") + bytes(1024)])
+def test_archive_requires_a_complete_end_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail: bytes) -> None:
+    data = _tar_bytes([(tarfile.TarInfo("first"), b"")])
+    assert not _extract(monkeypatch, tmp_path, data[:512] + tail, 0)
+
+
+@pytest.mark.unit
+def test_worker_accepts_an_ordinary_nested_git_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tarfile.TarInfo("src/")
+    directory.type = tarfile.DIRTYPE
+    file = tarfile.TarInfo("src/point.py")
+    file.size = 2
+    assert _extract(monkeypatch, tmp_path, _tar_bytes([(directory, b""), (file, b"ok")]), 2, max_members=2)
+    assert (tmp_path / "src/point.py").read_bytes() == b"ok"
