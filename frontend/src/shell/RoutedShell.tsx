@@ -43,6 +43,7 @@ import { useProviderRegistry } from "../lib/useProviderRegistry";
 import { useBreakpoint } from "../hooks/useBreakpoint";
 import { ShellDensityControl } from "./ShellDensityControl";
 import { ShellThemeControl } from "./ShellThemeControl";
+import { AppUpdateBadge } from "./AppUpdateBadge";
 import type { InFlightDispatch } from "../pages/Remediation/Mobile";
 import { TabErrorBoundary } from "../primitives/TabErrorBoundary";
 import { SkeletonCard } from "../primitives/Skeleton";
@@ -497,6 +498,7 @@ export function AppShell({
       intro={introNode}
       headerExtra={
         <>
+          <AppUpdateBadge />
           <SessionIdentity session={session} />
           <ShellDensityControl />
           <ShellThemeControl />

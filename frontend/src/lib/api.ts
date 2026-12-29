@@ -50,6 +50,9 @@ import type { EventsResponse } from "./fleetEvents";
 import { fetchWithBrowserCsrf } from "./browserCsrf";
 import {
   emitSessionExpired,
+  maybeResetSessionExpiredOnResponse,
+  recordUnauthorizedPath,
+  resetSessionExpiredEpisode,
   shouldIgnoreUnauthorizedResponse,
   tryRefreshSession,
 } from "./sessionExpired";
@@ -135,9 +138,13 @@ async function request<T>(
 
   let resp = await fetchWithBrowserCsrf(url, init);
 
+  maybeResetSessionExpiredOnResponse(url, resp);
+
   if (resp.status === 401 && !shouldIgnoreUnauthorizedResponse(url)) {
+    recordUnauthorizedPath(url);
     const refreshed = await tryRefreshSession();
     if (refreshed) {
+      resetSessionExpiredEpisode();
       resp = await fetchWithBrowserCsrf(url, init);
     } else {
       emitSessionExpired();

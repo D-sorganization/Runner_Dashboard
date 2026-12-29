@@ -18,6 +18,8 @@
 import React, { useState, ReactNode, useCallback, useEffect, useRef } from 'react'
 import { useBreakpoint } from '../hooks/useBreakpoint'
 import { AskSheet } from './AskSheet'
+import { AppUpdateBadge } from './AppUpdateBadge'
+import { useAppUpdateAvailable } from '../hooks/useAppUpdateAvailable'
 
 const LazyBarbSidebar = React.lazy(() =>
   import('./BarbSidebar').then(({ BarbSidebar }) => ({ default: BarbSidebar })),
@@ -98,6 +100,7 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
   const [askOpen, setAskOpen] = useState(false)
   const [barbMounted, setBarbMounted] = useState(false)
   const [barbOpen, setBarbOpen] = useState(false)
+  const updateAvailable = useAppUpdateAvailable()
   const barbToggleRef = useRef<HTMLButtonElement>(null)
   const [drawerAnnouncement, setDrawerAnnouncement] = useState('')
   const drawerRef = useRef<HTMLDivElement>(null)
@@ -288,7 +291,12 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
                 >
                   <span className="mobile-shell__tab-accent" aria-hidden="true" />
                   <Icon className="mobile-shell__tab-icon" />
-                  <span className="mobile-shell__tab-label">{tab.label}</span>
+                  <span className="mobile-shell__tab-label">
+                    {tab.label}
+                    {tab.isMore && updateAvailable ? (
+                      <span className="shell-update-dot shell-update-dot--inline" aria-hidden="true" />
+                    ) : null}
+                  </span>
                 </button>
               )
             })}
@@ -372,6 +380,7 @@ export function MobileShell({ children, currentTab, onTabChange, onThreadSelecte
                 onClick={() => handleDrawerTabClick('queue', 'Work')}>Action queue</button>
             </div>
             <div className="mobile-shell__drawer-content">
+              <AppUpdateBadge variant="drawer" />
               {DRAWER_ITEMS.map((item) => {
                 const Icon = item.Icon
                 const isActive = currentTab === item.tabId

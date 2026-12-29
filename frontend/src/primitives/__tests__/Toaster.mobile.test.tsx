@@ -58,4 +58,19 @@ describe("Toaster — mobile placement (#3751)", () => {
     expect(region.style.top).toContain("safe-area-inset-top");
     expect(region.style.bottom).toBe("auto");
   });
+
+  it("deduplicates repeated toasts sharing a dedupeKey (#5531)", () => {
+    function DedupeTrigger() {
+      const { showToast } = useToast();
+      return (
+        <button type="button" onClick={() => showToast("Expired", { variant: "error", title: "Session expired", dedupeKey: "session-expired" })}>
+          fire-auth
+        </button>
+      );
+    }
+    render(<Toaster><DedupeTrigger /></Toaster>);
+    const btn = screen.getByRole("button", { name: "fire-auth" });
+    act(() => { btn.click(); btn.click(); btn.click(); });
+    expect(screen.getAllByText("Session expired")).toHaveLength(1);
+  });
 });

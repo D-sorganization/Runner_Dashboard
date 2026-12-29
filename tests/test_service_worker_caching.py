@@ -8,6 +8,8 @@ from pathlib import Path
 _FRONTEND_DIR = Path(__file__).parent.parent / "frontend"
 _SW = _FRONTEND_DIR / "public" / "sw.js"
 _MAIN = _FRONTEND_DIR / "src" / "main.tsx"
+_SW_UPDATE = _FRONTEND_DIR / "src" / "lib" / "swUpdate.ts"
+_UPDATE_BADGE = _FRONTEND_DIR / "src" / "shell" / "AppUpdateBadge.tsx"
 
 
 def _read_sw() -> str:
@@ -59,10 +61,22 @@ def test_static_assets_are_cached_but_api_and_navigation_are_not() -> None:
     assert "caches.match(OFFLINE_URL)" in content
 
 
-def test_main_shows_reload_toast_on_controllerchange() -> None:
+def test_main_installs_quiet_sw_update_monitor_on_controllerchange() -> None:
     main_tsx = _MAIN.read_text(encoding="utf-8")
+    sw_update_ts = _SW_UPDATE.read_text(encoding="utf-8")
+    badge_tsx = _UPDATE_BADGE.read_text(encoding="utf-8")
 
-    assert "navigator.serviceWorker.addEventListener('controllerchange'" in main_tsx
-    assert "title: 'New version'" in main_tsx
-    assert "actionLabel: 'Reload'" in main_tsx
-    assert "onAction: () => window.location.reload()" in main_tsx
+    assert "installServiceWorkerUpdateMonitor(" in main_tsx
+    assert "serviceWorker: navigator.serviceWorker" in main_tsx
+    assert "A dashboard update is ready." not in main_tsx
+    assert "title: 'New version'" not in main_tsx
+
+    assert 'serviceWorker.addEventListener("controllerchange", onControllerChange)' in sw_update_ts
+    assert "if (pendingUpdate) return;" in sw_update_ts
+    assert "markUpdateAvailable()" in sw_update_ts
+    assert "isSafeToAutoReload(targetDocument)" in sw_update_ts
+    assert "showToast" not in sw_update_ts
+
+    assert 'data-testid="app-update-badge"' in badge_tsx
+    assert 'aria-label="Reload to apply dashboard update"' in badge_tsx
+    assert "() => window.location.reload()" in badge_tsx

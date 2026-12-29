@@ -42,15 +42,19 @@ export interface ToastOptions {
   assertive?: boolean;
   actionLabel?: string;
   onAction?: () => void;
+  /** Optional key to deduplicate concurrent/repeated visible toasts (#5531). */
+  dedupeKey?: string;
 }
 
-export interface ToastRecord extends Required<Omit<ToastOptions, "title" | "actionLabel" | "onAction">> {
+export interface ToastRecord
+  extends Required<Omit<ToastOptions, "title" | "actionLabel" | "onAction" | "dedupeKey">> {
   id: number;
   message: string;
   title: string;
   createdAt: number;
   actionLabel?: string;
   onAction?: () => void;
+  dedupeKey?: string;
 }
 
 export interface ToastApi {
@@ -181,6 +185,7 @@ export function Toaster({ children }: ToasterProps = {}) {
           ? DEFAULT_DURATION_MS[variant]
           : Math.max(0, options.durationMs);
       const assertive = options.assertive ?? variant === "error";
+      const dedupeKey = options.dedupeKey;
       idRef.current += 1;
       const id = idRef.current;
       const record: ToastRecord = {
@@ -193,9 +198,19 @@ export function Toaster({ children }: ToasterProps = {}) {
         createdAt: Date.now(),
         actionLabel: options.actionLabel,
         onAction: options.onAction,
+        dedupeKey,
       };
       setToasts((current) => {
-        const next = [...current, record];
+        const filtered = dedupeKey
+          ? current.filter((existing) => {
+              if (existing.dedupeKey !== dedupeKey) return true;
+              const existingTimer = timersRef.current.get(existing.id);
+              if (existingTimer) clearTimeout(existingTimer);
+              timersRef.current.delete(existing.id);
+              return false;
+            })
+          : current;
+        const next = [...filtered, record];
         while (next.length > MAX_VISIBLE_TOASTS) {
           const evicted = next.shift();
           if (evicted) {

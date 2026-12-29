@@ -1,13 +1,22 @@
+import {
+  isSessionExpiredNotified,
+  markSessionExpiredNotified,
+  maybeResetSessionExpiredOnResponse,
+  recordUnauthorizedPath,
+  resetSessionExpiredEpisode,
+} from "./sessionExpired";
+
 type FetchInput = Parameters<typeof fetch>[0];
 type FetchOptions = Parameters<typeof fetch>[1];
 type ToastHost = {
   showToast: (
     message: string,
-    options: { variant: "error"; title: string },
+    options: { variant: "error"; title: string; dedupeKey?: string },
   ) => void;
 };
 
 export const SERVICE_WORKER_CACHE_DENYLIST = [/^\/api\/credentials(?:\/|$)/];
+const SESSION_EXPIRED_TOAST_KEY = "session-expired";
 
 function requestUrl(url: FetchInput): string {
   if (typeof url === "string") return url;
@@ -34,6 +43,11 @@ export type InstallFetchGuardsOptions = {
   targetWindow?: Window & typeof globalThis;
 };
 
+/**
+ * Installs global fetch guards on `targetWindow.fetch` (#5531).
+ * Invariant: emits at most one "Session expired" toast + event per unrecovered
+ * expiry episode, resetting only on refresh success or authenticated 2xx API recovery.
+ */
 export function installFetchGuards(options: InstallFetchGuardsOptions): typeof fetch {
   const targetWindow = options.targetWindow ?? window;
   const originalFetch = options.fetchImpl ?? targetWindow.fetch.bind(targetWindow);
@@ -44,28 +58,36 @@ export function installFetchGuards(options: InstallFetchGuardsOptions): typeof f
       : fetchOptions;
     const resp = await originalFetch(url, guardedOptions);
 
+    if (maybeResetSessionExpiredOnResponse(url, resp)) {
+      return resp;
+    }
+
     if (resp.status === 401 && !options.shouldIgnoreUnauthorizedResponse(url)) {
+      recordUnauthorizedPath(url);
       // eslint-disable-next-line no-console
       console.warn("[auth] 401 Unauthorized from", url);
       if (await options.tryRefreshSession(originalFetch)) {
+        resetSessionExpiredEpisode();
         return originalFetch(url, guardedOptions);
       }
-
-      try {
-        const toaster = options.getToaster
-          ? options.getToaster()
-          : ((targetWindow as unknown as { __toaster?: ToastHost }).__toaster);
-        if (toaster && typeof toaster.showToast === "function") {
-          toaster.showToast(
-            "Your session has expired. Please log in again to continue.",
-            { variant: "error", title: "Session expired" },
-          );
+      if (!isSessionExpiredNotified()) {
+        try {
+          const toaster = options.getToaster
+            ? options.getToaster()
+            : ((targetWindow as unknown as { __toaster?: ToastHost }).__toaster);
+          toaster?.showToast?.("Your session has expired. Please log in again to continue.", {
+            variant: "error",
+            title: "Session expired",
+            dedupeKey: SESSION_EXPIRED_TOAST_KEY,
+          });
+        } catch (toastErr) {
+          // eslint-disable-next-line no-console
+          console.warn("[auth] Failed to emit 401 toast:", toastErr);
         }
-      } catch (toastErr) {
-        // eslint-disable-next-line no-console
-        console.warn("[auth] Failed to emit 401 toast:", toastErr);
+        options.emitSessionExpired();
+        // Ensure the shared latch is marked even when a test injects a mock emitter.
+        markSessionExpiredNotified();
       }
-      options.emitSessionExpired();
     }
 
     return resp;

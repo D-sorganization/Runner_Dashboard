@@ -16,6 +16,7 @@ import {
   tryRefreshSession,
 } from './lib/sessionExpired'
 import { installWheelValueGuard } from './lib/wheelValueGuard'
+import { installServiceWorkerUpdateMonitor } from './lib/swUpdate'
 import { loadFonts } from './lib/loadFonts'
 const DemoOverview = React.lazy(() =>
   import('./pages/DemoOverview').then((m) => ({ default: m.DemoOverview })),
@@ -41,19 +42,10 @@ if (!DEMO_MODE) {
 // Service Worker Registration
 // Provides offline support, caching, and PWA installability.
 if (!DEMO_MODE && 'serviceWorker' in navigator) {
-  navigator.serviceWorker.addEventListener('controllerchange', () => {
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const toaster = (window as any).__toaster
-    if (toaster && typeof toaster.showToast === 'function') {
-      toaster.showToast('A dashboard update is ready.', {
-        title: 'New version',
-        durationMs: 0,
-        actionLabel: 'Reload',
-        onAction: () => window.location.reload(),
-      })
-    } else {
-      window.location.reload()
-    }
+  installServiceWorkerUpdateMonitor({
+    serviceWorker: navigator.serviceWorker,
+    targetWindow: window,
+    targetDocument: document,
   })
 
   window.addEventListener('load', () => {
