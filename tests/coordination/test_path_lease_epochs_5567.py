@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -27,6 +28,15 @@ def _snapshot(store: PathLeaseStore) -> tuple[object, ...]:
     )
 
 
+def _corrupt_epoch(store: PathLeaseStore, bad: object) -> None:
+    # Reproduce existing databases whose epoch column predates the CHECK.
+    store._db.execute("PRAGMA ignore_check_constraints=ON")
+    try:
+        store._db.execute("UPDATE path_leases SET epoch=?", (bad,))
+    finally:
+        store._db.execute("PRAGMA ignore_check_constraints=OFF")
+
+
 @pytest.mark.parametrize("bad", [0, -1, 1.5, "broken", b"1"])
 @pytest.mark.parametrize("op", ["check", "list", "acquire", "cas", "renew", "release", "expired", "released"])
 def test_corrupt_generation_cannot_authorize_a_decision(store: PathLeaseStore, bad: object, op: str) -> None:
@@ -35,7 +45,7 @@ def test_corrupt_generation_cannot_authorize_a_decision(store: PathLeaseStore, b
         store.release(lease.lease_id, "a")
     elif op == "expired":
         store._db.execute("UPDATE path_leases SET expires_at=0")
-    store._db.execute("UPDATE path_leases SET epoch=?", (bad,))
+    _corrupt_epoch(store, bad)
     before = _snapshot(store)
     with pytest.raises(LeaseConflictError, match="invalid stored path lease epoch"):
         if op == "check":
@@ -118,3 +128,84 @@ def test_unknown_state_cannot_hide_or_replace_a_generation(
             store.acquire(*KEY, "second", 60, expect_epoch=lease.epoch if operation == "takeover" else 0)
     assert _snapshot(store) == before
     assert [entry["event"] for entry in store.claim_log(*KEY)] == ["minted"]
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "broken", b"1"])
+def test_new_table_rejects_invalid_epoch_at_write(store: PathLeaseStore, bad: object) -> None:
+    store.acquire(*KEY, "a", 60)
+    before = _snapshot(store)
+    with pytest.raises(sqlite3.IntegrityError):
+        store._db.execute("UPDATE path_leases SET epoch=?", (bad,))
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("released", [True, False])
+@pytest.mark.parametrize("bad", [1.5, "broken", b"1"])
+@pytest.mark.parametrize("list_all", [True, False])
+def test_vacancy_requires_valid_epoch(store: PathLeaseStore, released: bool, bad: object, list_all: bool) -> None:
+    lease = store.acquire(*KEY, "a", 60)
+    if released:
+        store.release(lease.lease_id, "a")
+    else:
+        store._db.execute("UPDATE path_leases SET expires_at=0")
+    _corrupt_epoch(store, bad)
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        store.read_all() if list_all else store.check(*KEY)
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("bad", ["broken", float("-inf"), float("inf"), b"1"])
+@pytest.mark.parametrize("list_all", [True, False])
+def test_released_deadline_still_requires_validation(store: PathLeaseStore, bad: object, list_all: bool) -> None:
+    lease = store.acquire(*KEY, "a", 60)
+    store.release(lease.lease_id, "a")
+    store._db.execute("UPDATE path_leases SET expires_at=?", (bad,))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="expires_at"):
+        store.read_all() if list_all else store.check(*KEY)
+    assert _snapshot(store) == before
+
+
+class _IntSubclass(int):
+    pass
+
+
+@pytest.mark.parametrize(
+    "bad", [0.0, -0.0, False, True, None, float("nan"), float("inf"), float("-inf"), 1.0, 2**63, _IntSubclass(1)]
+)
+def test_stale_read_log_needs_plain_integer(store: PathLeaseStore, bad: object) -> None:
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        store.acquire(*KEY, "a", 60, expect_epoch=1)
+    before = _snapshot(store)
+    # SQLite normally coerces False and 0.0 to integer zero before retrieval.
+    store._db.row_factory = lambda _cursor, row: (*row[:4], bad, *row[5:])
+    try:
+        with pytest.raises(LeaseConflictError, match="epoch"):
+            store.claim_log(*KEY)
+    finally:
+        store._db.row_factory = None
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("operation", ["renew", "release"])
+@pytest.mark.parametrize("defect", ["duplicate", "blank_repo", "empty_scope", "blob_repo", "blob_scope"])
+def test_invalid_successor_cannot_attribute_rejection(store: PathLeaseStore, operation: str, defect: str) -> None:
+    first = store.acquire(*KEY, "a", 60)
+    store.release(first.lease_id, "a")
+    second = store.acquire(*KEY, "b", 60)
+    if defect == "duplicate":
+        store.release(second.lease_id, "b")
+        store.acquire(*KEY, "c", 60)
+        store._db.execute("UPDATE path_lease_log SET abandoned_lease_id=? WHERE event='reclaimed'", (first.lease_id,))
+    else:
+        repo = {"blank_repo": "  ", "blob_repo": b"repo"}.get(defect, KEY[0])
+        scope = {"empty_scope": "", "blob_scope": b"scope"}.get(defect, KEY[1])
+        store._db.execute("UPDATE path_lease_log SET repo=?, scope=? WHERE event='reclaimed'", (repo, scope))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="successor"):
+        if operation == "renew":
+            store.renew(first.lease_id, "a", 60)
+        else:
+            store.release(first.lease_id, "a")
+    assert _snapshot(store) == before

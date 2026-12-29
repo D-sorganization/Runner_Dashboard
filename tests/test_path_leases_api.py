@@ -278,10 +278,16 @@ def test_request_closes_path_lease_store(
             store.close()
 
 
-def test_malformed_path_epoch_is_a_conflict_not_a_response_error(client: Any, tmp_path: Path) -> None:
+@pytest.mark.parametrize("state", ["live", "expired", "released"])
+def test_malformed_path_epoch_is_a_conflict_not_a_response_error(client: Any, tmp_path: Path, state: str) -> None:
     lease = _acquire(client)
     with closing(sqlite3.connect(tmp_path / "path_leases.sqlite3")) as db, db:
-        db.execute("UPDATE path_leases SET epoch=1.5")
+        # Simulate an old database without the epoch constraint.
+        db.execute("PRAGMA ignore_check_constraints=ON")
+        db.execute(
+            "UPDATE path_leases SET epoch=1.5, state=?, expires_at=?",
+            ("released" if state == "released" else "held", 0 if state == "expired" else lease["expires_at"]),
+        )
     key = {"repo": lease["repo"], "scope": lease["scope"]}
     assert client.get("/api/v1/path-leases/check", params=key).status_code == 409
     assert (
