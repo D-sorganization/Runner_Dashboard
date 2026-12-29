@@ -743,34 +743,49 @@ class LaneExitService:
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
         run_epochs: dict[str, int] = {}
+        reported: set[tuple[int, int]] = set()
         for decision, r in enumerate(rows[:cap], start=1):
+            if len(r) != 8:  # Four decision fields followed by the four _WL_IDENTITY fields.
+                bad.append(f"invalid claim row at decision {decision}")
+                continue
             ev, out, epoch, prev = r[:4]
+            valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
+            valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
             if ev == "baseline":
                 # Only the initial migration can seed history. Never replace a trusted identity.
-                if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
+                if decision != 1 or out != "accepted" or not valid_pair:
                     bad.append(f"invalid baseline at decision {decision}")
                     continue
-                minted_identity = r[4:]
-                known.add(epoch)
-                last_ep = epoch
-                if isinstance(r[6], str) and r[6]:
-                    run_epochs.setdefault(r[6], epoch)
-                continue
             if out != "accepted":
                 continue
-            ep = int(epoch)
+            if not valid_epoch:
+                bad.append(f"invalid epoch at decision {decision}")
+                continue
+            ep = epoch
             identity = r[4:]
-            if ev == "minted":
+            if ev in {"baseline", "minted"}:
+                if not valid_pair:
+                    bad.append(f"invalid mint at decision {decision}")
+                    continue
+                try:
+                    # Match claim(): strip surrounding whitespace but preserve case.
+                    run_id = _require_text(identity[2], "run_id", 128)
+                except ContractError:
+                    # Retain the raw identity for comparisons, never as a run-history key.
+                    bad.append(f"invalid {ev} actor epoch={ep}")
+                else:
+                    first = run_epochs.setdefault(run_id, ep)
+                    if first != ep and (first, ep) not in reported:
+                        reported.add((first, ep))
+                        bad.append(f"run_id reused epoch={first} epoch={ep}")
                 minted_identity = identity
-                run_id = identity[2] if len(identity) > 2 else None
-                if isinstance(run_id, str) and run_id:
-                    first_epoch = run_epochs.setdefault(run_id, ep)
-                    if first_epoch != ep:
-                        bad.append(f"run_id reused epoch={first_epoch} epoch={ep}")
-                if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
+                if ev == "baseline":
+                    known.add(ep)
+                    last_ep = ep
+                    continue
+                if ep != last_ep + 1 or prev in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
-                if prev is not None:
-                    prevs.add(int(prev))
+                prevs.add(prev)
                 known.add(ep)
                 last_ep = ep
                 closed_by = ""
@@ -788,7 +803,9 @@ class LaneExitService:
                         closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
-        elif live is not None and int(live[0]) != last_ep:
+        elif live is not None and (type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER):
+            bad.append("invalid live epoch")
+        elif live is not None and live[0] != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
         elif live is not None:
             if live[2:] != minted_identity:
