@@ -723,7 +723,7 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
-        """Check epoch order, identity and final state against the decision log in one snapshot."""
+        """Check epoch order, run uniqueness, identity and final state in one decision-log snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
         with self._mu, self._db:
             # Autocommit SELECTs otherwise see separate snapshots across hub processes.
@@ -741,24 +741,31 @@ class LaneExitService:
         live = epochs[0] if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
+        first_run_epoch: dict[str, int] = {}
         minted_identity: tuple[object, ...] | None = None
         for decision, r in enumerate(rows[:cap], start=1):
             ev, out, epoch, prev = r[:4]
+            identity = r[4:]
+            _, _, run_id, _ = identity
             if ev == "baseline":
                 # Only the initial migration can seed history. Never replace a trusted identity.
                 if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
                     bad.append(f"invalid baseline at decision {decision}")
                     continue
-                minted_identity = r[4:]
+                minted_identity = identity
+                first_run_epoch[run_id] = epoch
                 known.add(epoch)
                 last_ep = epoch
                 continue
             if out != "accepted":
                 continue
             ep = int(epoch)
-            identity = r[4:]
             if ev == "minted":
                 minted_identity = identity
+                # Only a baseline or mint consumes a run ID. Renewals keep the original binding.
+                first = first_run_epoch.setdefault(run_id, ep)
+                if first != ep:
+                    bad.append(f"run_id reused epoch={ep} first_epoch={first}")
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 if prev is not None:
