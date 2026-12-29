@@ -100,6 +100,7 @@ def test_path_deadline_outside_portable_utc_range_never_persists(store: PathLeas
 def test_last_epoch_can_renew_and_release_but_has_no_successor(store: PathLeaseStore, expired: bool) -> None:
     lease = store.acquire(*KEY, "a", 60)
     store._db.execute("UPDATE path_leases SET epoch=?", (MAX_SQLITE_INTEGER,))
+    store._db.execute("UPDATE path_lease_log SET event='reclaimed', epoch=?", (MAX_SQLITE_INTEGER,))
     assert store.renew(lease.lease_id, "a", 120).epoch == MAX_SQLITE_INTEGER
     if expired:
         store._db.execute("UPDATE path_leases SET expires_at=0")
@@ -267,4 +268,18 @@ def test_path_generation_must_match_latest_accepted_decision(store: PathLeaseSto
     before = _snapshot(store)
     with pytest.raises(LeaseConflictError, match="history|epoch"):
         store.check(*KEY)
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("operation", ["renew", "release"])
+def test_conflicting_path_history_cannot_authorize_a_rejection(store: PathLeaseStore, operation: str) -> None:
+    lease = store.acquire(*KEY, "a", 60)
+    store.release(lease.lease_id, "a")
+    store._db.execute("UPDATE path_leases SET state='held'")
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="history"):
+        if operation == "renew":
+            store.renew(lease.lease_id, "other", 60)
+        else:
+            store.release(lease.lease_id, "other")
     assert _snapshot(store) == before
