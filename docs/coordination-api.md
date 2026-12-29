@@ -397,6 +397,8 @@ key in the same write transaction. The epoch, state, holder, lane, run and bound
 If they differ, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
 Rejected attempts do not override an accepted decision or prevent a first lease at epoch 1.
+The writer reads the hub clock after checking history. If the lease expires during the lookup,
+the old token cannot renew and a new run can claim the next epoch.
 
 To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
 renewal keeps the epoch, token and original start time.

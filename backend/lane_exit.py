@@ -569,11 +569,22 @@ class LaneExitService:
         actor, lbl = (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
 
         def _body() -> tuple[str, dict[str, object] | None]:
+            k, row, ambiguous = self._wl_resolve(key)
+            # A missing row has no accepted history. Only a new mint can reuse a run.
+            used = False
+            if row is not None and tok_in is None:
+                used = (
+                    str(row[5]) == run_id
+                    or self._db.execute(
+                        f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' AND run_id=? LIMIT 1",
+                        (*k, run_id),
+                    ).fetchone()
+                    is not None
+                )
             now = _work_lease_time(self._clock(), "clock")
             new_exp = now + ttl_sec
             if portable_lease_seconds(new_exp) is None or new_exp <= now:
                 raise LeaseConflictError("work lease deadline must be finite and later than the clock")
-            k, row, ambiguous = self._wl_resolve(key)
             ep, st = (_work_lease_epoch(row[10]), str(row[11])) if row else (0, "free")
             h, exp = (str(row[3]), row[7]) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
@@ -607,9 +618,6 @@ class LaneExitService:
             if tok_in is not None:
                 is_exp = row is not None and st == "active" and tok_in == str(row[12])
                 return _rej("lease_expired" if is_exp else "stale_token", "non_live_token")
-            used = (row is not None and str(row[5]) == run_id) or self._db.execute(
-                f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' AND run_id=? LIMIT 1", (*k, run_id)
-            ).fetchone() is not None
             if used:
                 return _rej("lease_expired", "run_id_reused")
             if ep == _MAX_SQLITE_INTEGER:
@@ -647,8 +655,8 @@ class LaneExitService:
         lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
-            now = _work_lease_time(self._clock(), "clock")
             k, row, ambiguous = self._wl_resolve(key)
+            now = _work_lease_time(self._clock(), "clock")
             if ambiguous:
                 self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
                 return f"ambiguous_repo: {lbl} has multiple stored spellings"
