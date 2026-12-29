@@ -72,7 +72,7 @@ def _git_repo(path: Path) -> Path:
 
 
 class _Runner:
-    async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str) -> TurnOutcome:
+    async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str | None) -> TurnOutcome:
         if speaker.name == "Moderator":
             return TurnOutcome(ok=True, text="**Consensus:** yes.")
         return TurnOutcome(ok=True, text=f"{speaker.name} ok\nSTANCE: agree\nPOSITION: yes")
@@ -133,8 +133,13 @@ async def test_seats_run_in_the_snapshot_with_read_tools_only_and_it_is_removed(
         return ["cli"]
 
     adapter.chat_argv.side_effect = chat_argv
+
+    def spawn(**kw: Any) -> MagicMock:
+        spawned.append(kw)
+        return proc
+
     monkeypatch.setattr("staff.panel.get_adapter", lambda _p: adapter)
-    monkeypatch.setattr("staff.panel.spawn_cli_process", lambda **kw: spawned.append(kw) or proc)
+    monkeypatch.setattr("staff.panel.spawn_cli_process", spawn)
     monkeypatch.setattr("staff.panel.stream_turn_output", fake_stream)
     monkeypatch.setattr("staff.panel.record_panel_turnover", lambda *a, **k: None)
 
@@ -174,15 +179,18 @@ def test_completion_appends_a_barb_turnover_note(tmp_path: Path, monkeypatch: py
     assert "consensus reached" in notes[0]["summary"] and thread.id in notes[0]["summary"]
 
 
+_Processes = list[tuple[list[str], subprocess.Popen[bytes]]]
+
+
 @pytest.fixture
-def processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
+def processes(monkeypatch: pytest.MonkeyPatch) -> _Processes:
     """Observe real children and optionally substitute a test producer for git archive."""
-    children: list[subprocess.Popen[bytes]] = []
+    children: _Processes = []
     spawn = subprocess.Popen
 
     def record(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
         child = spawn(argv, **kwargs)
-        children.append(child)
+        children.append((argv, child))
         return child
 
     monkeypatch.setattr(subprocess, "Popen", record)
@@ -191,7 +199,7 @@ def processes(monkeypatch: pytest.MonkeyPatch) -> list[subprocess.Popen[bytes]]:
 
 @pytest.mark.unit
 def test_oversized_remote_skips_archive_and_local_fallback(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: list[subprocess.Popen[bytes]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
 ) -> None:
     repo = _git_repo(tmp_path / "Repo")
     _git(repo, "switch", "-c", "remote")
@@ -203,23 +211,44 @@ def test_oversized_remote_skips_archive_and_local_fallback(
     processes.clear()
     snapshot = panel_grounding.build_snapshot({"Repo": repo})
     try:
-        assert not any("archive" in child.args for child in processes)
+        assert not any("archive" in argv for argv, _ in processes)
         assert snapshot is None  # local main fits but must not be substituted
-        assert not any("main" in child.args for child in processes)
+        assert not any("main^{commit}" in argv for argv, _ in processes)
     finally:
         panel_grounding.remove_snapshot(snapshot)
 
 
 @pytest.mark.unit
 def test_at_limit_snapshot_uses_external_extractor(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: list[subprocess.Popen[bytes]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
 ) -> None:
     repo = _git_repo(tmp_path / "Repo")
     monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", (repo / "mod.py").stat().st_size)
     snapshot = panel_grounding.build_snapshot({"Repo": repo})
     try:
         assert snapshot and (Path(snapshot) / "Repo" / "mod.py").is_file()
-        assert any(child.args[0] == sys.executable and child.returncode == 0 for child in processes)
+        assert any(argv[0] == sys.executable and child.returncode == 0 for argv, child in processes)
+    finally:
+        panel_grounding.remove_snapshot(snapshot)
+
+
+@pytest.mark.unit
+def test_expanded_archive_is_discarded_without_losing_other_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
+) -> None:
+    repo = _git_repo(tmp_path / "Repo")
+    good = _git_repo(tmp_path / "Good")
+    (repo / ".gitattributes").write_bytes(b"mod.py export-subst\n")
+    (repo / "mod.py").write_bytes(b"$Format:%H$")
+    _git(repo, "add", ".gitattributes", "mod.py")
+    _git(repo, "commit", "-m", "expand commit id on export")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", 40)
+    snapshot = panel_grounding.build_snapshot({"Repo": repo, "Good": good})
+    try:
+        assert snapshot and (Path(snapshot) / "Good" / "mod.py").is_file()
+        assert not (Path(snapshot) / "Repo").exists()
+        assert sum("archive" in argv and str(repo) in argv for argv, _ in processes) == 1
     finally:
         panel_grounding.remove_snapshot(snapshot)
 
@@ -261,7 +290,7 @@ def test_unsafe_archive_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPat
 
 @pytest.mark.unit
 def test_a_stalled_archive_stream_times_out(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: list[subprocess.Popen[bytes]]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
 ) -> None:
     monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.05)
     _replace_archive(monkeypatch, [sys.executable, "-c", "import time; time.sleep(10)"])
@@ -269,7 +298,7 @@ def test_a_stalled_archive_stream_times_out(
     assert not panel_grounding._extract_archive(tmp_path, "main", tmp_path / "dest")
     assert time.monotonic() - started < 0.5
     assert len(processes) == 2
-    assert all(child.returncode is not None and child.returncode != 0 for child in processes)
+    assert all(child.returncode is not None and child.returncode != 0 for _, child in processes)
 
 
 @pytest.mark.asyncio
