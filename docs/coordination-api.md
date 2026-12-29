@@ -355,7 +355,10 @@ numeric strings, floats and out-of-range integers return **422** before any leas
 Only `active` and `released` are valid stored states. Expiry is calculated from the deadline.
 An unknown state returns **409** on claim, renewal, release or a list that includes the affected
 repository, even after the deadline. The lease and decision log stay unchanged. A list filtered
-to an unaffected repository still works.
+to an unaffected repository still works. If multiple repository spellings match, an unknown
+state takes precedence over `ambiguous_repo` and prevents a rejection log entry. Startup checks
+every stored state before repairing legacy tokens. An invalid state blocks startup until the
+row is reconciled. Lineage checks report invalid states even when the history is incomplete.
 
 Stored epochs must be integers from 1 through 2⁶³ − 1. If a claim, renewal, release or list
 would use an invalid epoch, the request returns **409** and leaves the lease and log unchanged.
