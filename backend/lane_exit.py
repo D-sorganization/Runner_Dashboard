@@ -70,6 +70,10 @@ _WL_COLS = (
     "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
 )
 _WL_IDENTITY = "holder, lane_id, run_id, head_sha"
+_WL_IDENTITY_COLS = tuple(_WL_IDENTITY.split(", "))
+_WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch")
+_WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
+_WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
@@ -742,8 +746,15 @@ class LaneExitService:
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
+        run_epochs: dict[str, int] = {}
+        run_last_epoch: dict[str, int] = {}
+        seen_reuse_pairs: set[tuple[str, int, int]] = set()
+        seen_regressions: set[tuple[str, int, int]] = set()
         for decision, r in enumerate(rows[:cap], start=1):
-            ev, out, epoch, prev = r[:4]
+            if len(r) != _WL_LOG_ROW_LEN:
+                bad.append(f"invalid claim row at decision {decision}")
+                continue
+            ev, out, epoch, prev = r[: len(_WL_LOG_PREFIX_COLS)]
             valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
             valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
             if ev == "baseline":
@@ -757,22 +768,43 @@ class LaneExitService:
                 bad.append(f"invalid {ev} epoch at decision {decision}")
                 continue
             ep = epoch
-            identity = r[4:]
+            identity = r[len(_WL_LOG_PREFIX_COLS) :]
             if ev in {"baseline", "minted"}:
-                if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
+                if not valid_pair:
+                    bad.append(f"invalid mint at decision {decision}")
+                    continue
+                # Apply the writer's length check before trimming, preserving case.
+                try:
+                    run_id = _require_text(r[_WL_RUN_ID_INDEX], "run_id", 128)
+                except ContractError:
+                    run_id = None
+                if run_id is None or not all(isinstance(part, str) and part.strip() for part in identity[:2]):
                     bad.append(f"invalid {ev} actor epoch={ep}")
+                if run_id is not None:
+                    prior_last = run_last_epoch.get(run_id)
+                    first = run_epochs.setdefault(run_id, ep)
+                    if first != ep:
+                        pair = (run_id, first, ep)
+                        if pair not in seen_reuse_pairs:
+                            seen_reuse_pairs.add(pair)
+                            bad.append(f"run_id reused epoch={first} epoch={ep}")
+                    if prior_last is not None and ep <= prior_last:
+                        regression = (run_id, first, ep)
+                        if regression not in seen_regressions:
+                            seen_regressions.add(regression)
+                            bad.append(f"epoch regression epoch={ep} first_epoch={first}")
+                    run_last_epoch[run_id] = ep if prior_last is None else max(prior_last, ep)
                 minted_identity = identity
                 if ev == "baseline":
                     known.add(ep)
                     last_ep = ep
                     continue
-                if not valid_pair or ep != last_ep + 1 or prev in prevs:
+                if ep != last_ep + 1 or prev in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 elif last_ep and not closed_by:
                     # Expired leases also need a logged abandonment before reclaim.
                     bad.append(f"mint epoch={ep} without closure of epoch={last_ep}")
-                if valid_pair:
-                    prevs.add(prev)
+                prevs.add(prev)
                 known.add(ep)
                 last_ep = ep
                 closed_by = ""
@@ -789,7 +821,7 @@ class LaneExitService:
                     closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
-        elif live is not None and (type(live[0]) is not int or live[0] < 1):
+        elif live is not None and (type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER):
             bad.append("invalid live epoch")
         elif live is not None and live[0] != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
