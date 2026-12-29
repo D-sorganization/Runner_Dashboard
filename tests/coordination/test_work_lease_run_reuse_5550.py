@@ -243,3 +243,14 @@ def test_verify_is_snapshot_only_on_violation_paths(tmp_path: Path) -> None:
         svc._db.execute("SELECT COUNT(*) FROM work_lease_log").fetchone()[0],
     )
     assert counts_after == counts_before
+
+
+def test_run_reuse_does_not_mask_missing_predecessor_closure(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _claim(svc, "private-run")
+    _forge_mint(svc, epoch=2, run_id="private-run")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert sorted(violations) == [
+        "mint epoch=2 without closure of epoch=1",
+        "run_id reused epoch=1 epoch=2",
+    ]
