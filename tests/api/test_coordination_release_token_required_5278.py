@@ -80,3 +80,22 @@ def test_force_is_not_client_selectable(rm: FakeRM, client: TestClient) -> None:
     )
     assert smuggled.status_code == 422, smuggled.text
     assert "release_agent_lease" not in _release_scripts(rm)
+
+
+@pytest.mark.parametrize("operation", ["claim", "release", "force"])
+def test_lost_operator_row_blocks_mirror_writes(rm: FakeRM, client: TestClient, operation: str) -> None:
+    token = _claim(client)
+    store = claim_state_mod.get_store()
+    store._execute("DELETE FROM issue_claims")
+    before = store.claim_log("Tools", 12)
+    if operation == "claim":
+        result = client.post("/api/coordination/claims", json=_KEY, headers=_HEADERS)
+    elif operation == "force":
+        result = client.post(_RELEASE, json={**_KEY, "reason": "cleanup"}, headers=_OP_HEADERS)
+    else:
+        result = client.post(_RELEASE, json={**_KEY, "reason": "done", "lease_token": token}, headers=_HEADERS)
+    assert result.status_code == 409, result.text
+    assert result.json()["detail"]["reason"] == "missing durable claim row"
+    assert _release_scripts(rm).count("post_agent_lease") == 1
+    assert "release_agent_lease" not in _release_scripts(rm)
+    assert store.claim_log("Tools", 12) == before
