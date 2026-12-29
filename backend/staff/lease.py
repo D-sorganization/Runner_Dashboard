@@ -299,10 +299,12 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
     if root is None or current is None or not current.lease_id:
         return
     token = current.lease_token
-    # A rejected Cursor launch must never fall back to a legacy identity-only release.
-    if current.failure_class == "cursor_path_lease_blocked" and not token:
-        return
     session = current.lease_id
+    # A rejected binding may contain another run's valid session and token.
+    if current.failure_class == "cursor_path_lease_blocked" and (
+        not token or session != dispatch_self_claim_mod.expected_staff_session(run_id)
+    ):
+        return
     issue_num = _issue_number(issue)
 
     def still_owned() -> bool:
