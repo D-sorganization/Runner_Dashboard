@@ -58,6 +58,39 @@ def test_unreadable_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     assert oauth_expiry_epoch_for_provider("claude") is None
 
 
+@pytest.mark.parametrize(
+    "contents",
+    [
+        '{"a":' * 2000 + "1" + "}" * 2000,
+        '{"arr":' + "[" * 2000 + "1" + "]" * 2000 + "}",
+        '{"arr":' + "[" * 5000 + "1" + "]" * 5000 + "}",
+    ],
+    ids=["deep-dict", "deep-array", "very-deep-array"],
+)
+def test_deeply_nested_credentials_do_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: str) -> None:
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+    cred = tmp_path / ".credentials.json"
+    cred.write_text(contents, encoding="utf-8")
+    auth = tmp_path / "auth.json"
+    auth.write_text(contents, encoding="utf-8")
+    assert oauth_expired_in_file(cred) is False
+    assert _file_expiry_or_zero(cred) == 0.0
+    assert _has_refresh_token(cred) is False
+    # Claude freshness falls back to file mtime when the JSON parses but
+    # carries no refresh hint; the contract here is only that nothing raises.
+    claude_refresh = oauth_last_refresh_epoch_for_provider("claude")
+    assert claude_refresh is None or isinstance(claude_refresh, float)
+    assert oauth_expiry_epoch_for_provider("claude") is None
+    assert oauth_last_refresh_epoch_for_provider("codex") is None
+    assert oauth_last_refresh_epoch_for_provider("grok") is None
+    assert oauth_expiry_epoch_for_provider("codex") is None
+    assert oauth_expiry_epoch_for_provider("grok") is None
+    assert provider_oauth_session_alive("codex")[0] is False
+    assert provider_oauth_session_alive("grok")[0] is False
+
+
 def test_resolve_claude_config_dir_prefers_runner_dashboard_seat(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
