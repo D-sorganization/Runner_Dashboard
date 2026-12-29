@@ -29,6 +29,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
@@ -48,8 +49,9 @@ _LOG_COLUMNS = "event, outcome, owner, lease_id, epoch, reason, abandoned_lease_
 # #5278 fence columns. ALTER (not CREATE) migrates pre-#5278 databases in
 # place: SQLite backfills existing rows with the DEFAULT, so a legacy live
 # lease lands at epoch 1 / state 'held' and its lineage can never rewind.
+_EPOCH_COLUMN = "epoch INTEGER NOT NULL DEFAULT 1 CHECK (typeof(epoch) = 'integer' AND epoch >= 1)"
 _MIGRATIONS = (
-    "ALTER TABLE path_leases ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1",
+    f"ALTER TABLE path_leases ADD COLUMN {_EPOCH_COLUMN}",
     "ALTER TABLE path_leases ADD COLUMN run_id TEXT",
     "ALTER TABLE path_leases ADD COLUMN state TEXT NOT NULL DEFAULT 'held'",
 )
@@ -160,7 +162,7 @@ class PathLeaseStore:
             "CREATE TABLE IF NOT EXISTS path_leases ("
             "  lease_id TEXT PRIMARY KEY, repo TEXT NOT NULL, scope TEXT NOT NULL, owner TEXT NOT NULL,"
             "  acquired_at REAL NOT NULL, expires_at REAL NOT NULL,"
-            "  epoch INTEGER NOT NULL DEFAULT 1, run_id TEXT, state TEXT NOT NULL DEFAULT 'held',"
+            f"  {_EPOCH_COLUMN}, run_id TEXT, state TEXT NOT NULL DEFAULT 'held',"
             "  UNIQUE (repo, scope)"
             ")"
         )
@@ -248,27 +250,43 @@ class PathLeaseStore:
         """Recover the submitted generation from the reclaim that replaced it."""
         # A reclaim records the replaced ID and raises its epoch by exactly one.
         # Never infer a key from the caller or the current holder for an unknown ID.
-        prior = self._db.execute(
+        matches = self._db.execute(
             "SELECT repo, scope, epoch FROM path_lease_log"
-            " WHERE abandoned_lease_id = ? AND event = 'reclaimed' AND outcome = 'accepted'",
+            " WHERE abandoned_lease_id = ? AND event = 'reclaimed' AND outcome = 'accepted' LIMIT 2",
             (lease_id,),
-        ).fetchone()
-        if prior is not None:
-            repo, scope, successor = prior
-            epoch = _stored_epoch(successor, reclaimed=True) - 1
-            self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
+        ).fetchall()
+        if not matches:
+            return
+        if len(matches) > 1:
+            raise LeaseConflictError("multiple path lease successors")
+        repo, scope, successor = matches[0]
+        try:
+            _require_text("repo", repo)
+            _require_text("scope", scope)
+        except ValueError as exc:
+            raise LeaseConflictError("invalid path lease successor key") from exc
+        epoch = _stored_epoch(successor, reclaimed=True) - 1
+        self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
 
     # -- reads ----------------------------------------------------------------
 
     def prune_expired(self) -> None:
         """Compatibility no-op. Reads derive expiry and retain every generation's lineage (#5278)."""
 
+    def _active_record(self, row: tuple[Any, ...], now: float) -> PathLeaseRecord | None:
+        """A vacant key still needs a valid generation for its next claim."""
+        record = self._row_to_record(row)
+        if type(record.expires_at) not in (int, float) or not math.isfinite(record.expires_at):
+            raise LeaseConflictError("invalid stored path lease expires_at")
+        if not _is_held(row[8]) or is_expired(record.expires_at, now=now):
+            return None
+        return record
+
     def read_all(self) -> list[PathLeaseRecord]:
-        """Active (unexpired, unreleased) leases; history stays in the row and the log."""
-        with self._lock:
-            rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state IS NOT 'released'").fetchall()
-        now = time.time()
-        return [self._row_to_record(row) for row in rows if _is_held(row[8]) and not is_expired(row[5], now=now)]
+        """Return active leases only after validating every retained generation."""
+        with self._lock, closing(self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases")) as rows:
+            now = time.time()
+            return [record for row in rows if (record := self._active_record(row, now)) is not None]
 
     def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
         """Under the caller's lock, never choose between colliding legacy histories."""
@@ -283,9 +301,7 @@ class PathLeaseStore:
         _require_text("scope", scope)
         with self._lock:
             raw = self._lookup(repo, scope)
-        if raw is None or not _is_held(raw[8]) or is_expired(raw[5], now=time.time()):
-            return None
-        return self._row_to_record(raw[:8])
+        return None if raw is None else self._active_record(raw, time.time())
 
     def claim_log(self, repo: str, scope: str, *, limit: int = 200) -> list[dict[str, Any]]:
         """Append-only claim-log entries for one key, oldest first (#5278)."""
@@ -302,7 +318,7 @@ class PathLeaseStore:
         for entry in entries:
             epoch = entry["epoch"]
             if entry["outcome"] == "rejected":
-                if entry["event"] == "stale_read" and epoch == 0:
+                if entry["event"] == "stale_read" and type(epoch) is int and epoch == 0:
                     continue
                 if entry["reason"] == "ambiguous_repo" and epoch is None:
                     continue
