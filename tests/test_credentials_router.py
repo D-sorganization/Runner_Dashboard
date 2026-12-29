@@ -258,11 +258,22 @@ def test_probe_grok_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     assert probe_not_installed["status"] == "not_installed"
 
 
-def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "login",
+    [
+        '{"access_token":"sample"}',
+        '{"https://auth.x.ai::client":{"key":"sample","refresh_token":"sample","expires_at":"4102444800"}}',
+        '{"https://auth.x.ai::client":{"key":"sample"}}',
+    ],
+)
+def test_probe_grok_cli_login_file_counts_as_authenticated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, login: str
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text('{"access_token":"sample"}', encoding="utf-8")
+    (grok_home / "auth.json").write_text(login, encoding="utf-8")
     monkeypatch.setenv("GROK_HOME", str(grok_home))
 
     probe = _probe_grok_cli()
@@ -271,34 +282,6 @@ def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.M
     assert probe["status"] == "ready"
     assert probe["detail"] == "Ready (grok login)"
     assert probe["key_status"] == "oauth"
-
-
-def test_probe_grok_cli_issuer_keyed_login_file_counts_as_authenticated(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
-    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
-    grok_home = tmp_path / ".grok"
-    grok_home.mkdir()
-    (grok_home / "auth.json").write_text(
-        json.dumps(
-            {
-                "https://auth.x.ai::client-sample": {
-                    "key": "jwt-sample",
-                    "refresh_token": "refresh-sample",
-                    "expires_at": "4102444800",
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setenv("GROK_HOME", str(grok_home))
-
-    probe = _probe_grok_cli()
-    assert probe["authenticated"] is True
-    assert probe["usable"] is True
-    assert probe["status"] == "ready"
-    assert probe["detail"] == "Ready (grok login)"
 
 
 def test_probe_claude_code_cli_api_key_env_ignored(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -712,15 +695,12 @@ def test_empty_cli_auth_is_not_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     assert probe["key_status"] == "missing"
 
 
-def test_issuer_and_nested_token_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
+def test_nested_antigravity_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
     monkeypatch.setattr(credentials, "_find_binary", lambda name: name)
     monkeypatch.setattr("staff.cli_oauth_session.antigravity_oauth_session_alive", lambda _: (True, "checked"))
     monkeypatch.setattr("staff.quota_reader.credential_probe_quota", lambda _: ("unknown", None, ""))
-    (tmp_path / "auth.json").write_text('{"https://auth.x.ai::client":{"key":"sample"}}', encoding="utf-8")
     active = tmp_path / "antigravity-cli" / "antigravity-oauth-token"
     active.parent.mkdir()
     active.write_text('{"token":{"access_token":"sample","refresh_token":"sample"}}', encoding="utf-8")
-    assert _probe_grok_cli()["usable"] is True
     assert credentials._probe_antigravity_cli()["usable"] is True

@@ -70,27 +70,18 @@ def resolve_grok_home() -> Path:
 
 
 def _expiry_epoch_from_value(raw: Any) -> float | None:
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, (int, float)):
-        ts = float(raw)
-        if not math.isfinite(ts) or ts <= 0:
-            return None
-        if ts > 1e12:  # milliseconds
-            ts /= 1000.0
-        return ts
-    if isinstance(raw, str):
-        if raw.strip().isdigit():
-            return _expiry_epoch_from_value(int(raw.strip()))
-        try:
+    try:
+        if isinstance(raw, str) and not raw.strip().isdigit():
             stamp = datetime.fromisoformat(raw.strip())
-            if stamp.tzinfo is None:
-                return None
-            parsed = stamp.timestamp()
-            return parsed if math.isfinite(parsed) and parsed > 0 else None
-        except (ValueError, OSError, OverflowError):
+            return _expiry_epoch_from_value(stamp.timestamp()) if stamp.tzinfo is not None else None
+        if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
             return None
-    return None
+        ts = float(raw)
+    except (ValueError, OSError, OverflowError):
+        return None
+    if not math.isfinite(ts) or ts <= 0:
+        return None
+    return ts / 1000.0 if ts > 1e12 else ts
 
 
 def _find_refresh_epoch(data: Any) -> float | None:
@@ -119,20 +110,20 @@ def _find_refresh_epoch(data: Any) -> float | None:
     return None
 
 
-def _find_expiry_epoch(data: Any) -> float | None:
+def _find_expiry_epoch(data: Any, *, invalid: float | None = None) -> float | None:
     if isinstance(data, dict):
         for key in ("expiresAt", "expires_at", "expiry", "expiration", "expirationTime"):
             if key in data:
                 found = _expiry_epoch_from_value(data[key])
-                if found is not None:
-                    return found
+                if found is not None or invalid is not None:
+                    return found if found is not None else invalid
         for value in data.values():
-            found = _find_expiry_epoch(value)
+            found = _find_expiry_epoch(value, invalid=invalid)
             if found is not None:
                 return found
     elif isinstance(data, list):
         for item in data:
-            found = _find_expiry_epoch(item)
+            found = _find_expiry_epoch(item, invalid=invalid)
             if found is not None:
                 return found
     return None
@@ -185,7 +176,8 @@ def _read_oauth_json(path: Path, provider: str) -> dict[str, Any] | None:
 
 
 def _token_expired(data: dict[str, Any], *, allow_refresh: bool, skew_seconds: float = 0) -> bool:
-    expiry = _find_expiry_epoch(data)
+    # An explicit, unreadable deadline cannot establish a current access token.
+    expiry = _find_expiry_epoch(data, invalid=0.0)
     return (
         expiry is not None
         and expiry <= time.time() + skew_seconds
