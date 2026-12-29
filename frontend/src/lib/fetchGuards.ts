@@ -18,6 +18,14 @@ type ToastHost = {
 export const SERVICE_WORKER_CACHE_DENYLIST = [/^\/api\/credentials(?:\/|$)/];
 const SESSION_EXPIRED_TOAST_KEY = "session-expired";
 
+// The typed client may receive a final 401 from this guard. It must not
+// refresh and replay the same request a second time.
+const handledUnauthorized = new WeakSet<Response>();
+
+export function wasUnauthorizedHandled(response: Response): boolean {
+  return handledUnauthorized.has(response);
+}
+
 function requestUrl(url: FetchInput): string {
   if (typeof url === "string") return url;
   if (url instanceof URL) return url.toString();
@@ -56,20 +64,22 @@ export function installFetchGuards(options: InstallFetchGuardsOptions): typeof f
     const guardedOptions = shouldBypassServiceWorkerCache(url)
       ? { ...(fetchOptions || {}), cache: "no-store" as RequestCache }
       : fetchOptions;
-    const resp = await originalFetch(url, guardedOptions);
+    let resp = await originalFetch(url, guardedOptions);
 
     if (maybeResetSessionExpiredOnResponse(url, resp)) {
       return resp;
     }
 
     if (resp.status === 401 && !options.shouldIgnoreUnauthorizedResponse(url)) {
-      recordUnauthorizedPath(url);
       // eslint-disable-next-line no-console
       console.warn("[auth] 401 Unauthorized from", url);
       if (await options.tryRefreshSession(originalFetch)) {
         resetSessionExpiredEpisode();
-        return originalFetch(url, guardedOptions);
+        resp = await originalFetch(url, guardedOptions);
+        if (resp.status !== 401) return resp;
       }
+      recordUnauthorizedPath(url);
+      handledUnauthorized.add(resp);
       if (!isSessionExpiredNotified()) {
         try {
           const toaster = options.getToaster

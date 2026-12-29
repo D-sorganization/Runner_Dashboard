@@ -47,6 +47,7 @@ export type {
   UsageResponse,
 } from "./api-compat";
 import type { EventsResponse } from "./fleetEvents";
+import { wasUnauthorizedHandled } from "./fetchGuards";
 import { fetchWithBrowserCsrf } from "./browserCsrf";
 import {
   emitSessionExpired,
@@ -140,13 +141,18 @@ async function request<T>(
 
   maybeResetSessionExpiredOnResponse(url, resp);
 
-  if (resp.status === 401 && !shouldIgnoreUnauthorizedResponse(url)) {
-    recordUnauthorizedPath(url);
+  if (
+    resp.status === 401 &&
+    !wasUnauthorizedHandled(resp) &&
+    !shouldIgnoreUnauthorizedResponse(url)
+  ) {
     const refreshed = await tryRefreshSession();
     if (refreshed) {
       resetSessionExpiredEpisode();
       resp = await fetchWithBrowserCsrf(url, init);
-    } else {
+    }
+    if (resp.status === 401) {
+      recordUnauthorizedPath(url);
       emitSessionExpired();
     }
   }
