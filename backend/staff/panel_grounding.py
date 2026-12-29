@@ -10,6 +10,7 @@ can neither be written to nor leak credentials from the checkout's git config.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import shutil
 import subprocess
@@ -29,7 +30,8 @@ __all__ = ["GROUNDING_DIR", "GROUNDING_REFS", "GROUNDING_TOOLS", "build_snapshot
 # Per-panel snapshot directory; set by ``run_panel`` so ``default_turn_runner`` keeps its signature.
 GROUNDING_DIR: ContextVar[str | None] = ContextVar("panel_grounding_dir", default=None)
 GROUNDING_TOOLS: tuple[str, ...] = ("view_file", "search_code", "list_files")  # keys of CHAT_READ_ONLY_TOOLS
-GROUNDING_REFS: tuple[str, ...] = ("origin/main", "main")
+_BRANCH_REFS = {"origin/main": "refs/remotes/origin/main", "main": "refs/heads/main"}
+GROUNDING_REFS: tuple[str, ...] = tuple(_BRANCH_REFS)
 MAX_SNAPSHOT_BYTES = 400 * 1024 * 1024
 ARCHIVE_TIMEOUT_SECONDS = 120.0
 
@@ -37,19 +39,10 @@ _COMMIT_SHA_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 
 
 def _validate_ref(ref: str) -> str:
-    """Validate a git ref name before passing it to subprocesses.
-
-    Pre: ``ref`` is a non-empty string with no leading ``'-'``, whitespace, or control chars.
-    Post: returns ``ref`` unchanged, or raises ``ValueError``.
-    """
-    if (
-        not isinstance(ref, str)
-        or not ref
-        or ref.startswith("-")
-        or any(ord(ch) < 0x20 or ch == "\x7f" or ch.isspace() for ch in ref)
-    ):
+    """Expand only the two snapshot branches so Git cannot prefer a same-named tag."""
+    if not isinstance(ref, str) or ref not in _BRANCH_REFS:
         raise ValueError(f"invalid git ref: {ref!r}")
-    return ref
+    return _BRANCH_REFS[ref]
 
 
 def _validate_commit_sha(ref: str) -> str:
@@ -65,6 +58,8 @@ def _validate_commit_sha(ref: str) -> str:
 
 def _remaining_timeout(deadline: float) -> float:
     """Return remaining seconds until ``deadline``, clamped at ``0.0``."""
+    if isinstance(deadline, bool) or not isinstance(deadline, (int, float)) or not math.isfinite(deadline):
+        return 0.0
     return max(0.0, deadline - time.monotonic())
 
 
@@ -72,7 +67,7 @@ def _snapshot_commit(root: Path, deadline: float | None = None) -> str | None:
     """Pin the first available ref before sizing it. Only a missing ref permits fallback.
 
     Pre: ``MAX_SNAPSHOT_BYTES`` and ``MAX_ARCHIVE_MEMBERS`` are non-negative integers;
-    every ref in ``GROUNDING_REFS`` is valid and does not start with ``'-'``.
+    every ref in ``GROUNDING_REFS`` names a supported snapshot branch.
     Post: returns a validated hex commit SHA whose tracked tree fits within byte and member caps,
     or ``None`` when no ref resolves, limits are exceeded, or ``deadline`` expires.
     """
@@ -117,7 +112,7 @@ def _snapshot_commit(root: Path, deadline: float | None = None) -> str | None:
         if total > max_bytes:
             log.warning("panel grounding snapshot of %s@%s exceeds %d bytes; skipped", root.name, ref, max_bytes)
             return None
-        return commit
+        return commit if _remaining_timeout(effective_deadline) > 0 else None
     return None
 
 
@@ -160,12 +155,14 @@ def _extract_archive(root: Path, ref: str, dest: Path, deadline: float | None = 
             # Release parent's pipe read end so producer receives EPIPE if the worker exits early.
             if producer.stdout is not None:
                 producer.stdout.close()
-            if consumer.wait(timeout=rem) != 0:
+            # Starting the worker can consume the remaining budget.
+            rem = _remaining_timeout(effective_deadline)
+            if rem <= 0 or consumer.wait(timeout=rem) != 0:
                 return False
             rem = _remaining_timeout(effective_deadline)
             if rem <= 0:
                 return False
-            return producer.wait(timeout=rem) == 0
+            return producer.wait(timeout=rem) == 0 and _remaining_timeout(effective_deadline) > 0
         except (OSError, subprocess.TimeoutExpired) as exc:
             log.warning("panel grounding snapshot of %s@%s failed: %s", root.name, commit, exc)
             return False

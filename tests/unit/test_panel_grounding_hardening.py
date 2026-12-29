@@ -368,7 +368,9 @@ def test_invalid_deadline_cannot_launch_git(tmp_path: Path, monkeypatch: pytest.
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("tail", [b"", bytes(512), b"broken".ljust(512, b"!") + bytes(1024)])
+@pytest.mark.parametrize(
+    "tail", [b"", bytes(512), b"broken".ljust(512, b"!") + bytes(1024)], ids=["missing", "one-block", "bad-header"]
+)
 def test_archive_requires_a_complete_end_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail: bytes) -> None:
     data = _tar_bytes([(tarfile.TarInfo("first"), b"")])
     assert not _extract(monkeypatch, tmp_path, data[:512] + tail, 0)
