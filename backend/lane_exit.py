@@ -700,14 +700,32 @@ class LaneExitService:
             _validate_work_lease_row(match)
             ambiguous = row is not None
             row = match
+        if ambiguous:
+            return key, None, True
+        self._check_work_lease_history(key, row)
         if row is None:
-            # Rejections can precede the first mint. Any accepted decision requires a durable row.
-            sql = f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' LIMIT 1"
-            if self._db.execute(sql, key).fetchone() is not None:
-                raise LeaseConflictError("missing work lease for accepted history")
-        if ambiguous or row is None:
-            return key, None, ambiguous
+            return key, None, False
         return (row[0], key[1], key[2]), row, False
+
+    def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
+        """Fence writes against partial restores using the last accepted decision in this transaction."""
+        latest = self._db.execute(
+            f"SELECT event, epoch, {_WL_IDENTITY} FROM work_lease_log "
+            f"WHERE {_WL_W} AND outcome='accepted' ORDER BY id DESC LIMIT 1",
+            key,
+        ).fetchone()
+        if row is None:
+            # Rejections can precede the first mint.
+            if latest is not None:
+                raise LeaseConflictError("missing work lease for accepted history")
+            return
+        epoch = _work_lease_epoch(row[10])
+        if latest is None:
+            raise LeaseConflictError("missing accepted history for work lease")
+        # Abandonment and its successor mint always commit together.
+        events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
+        if latest[0] not in events or _work_lease_epoch(latest[1]) != epoch or latest[2:] != (*row[3:6], row[13]):
+            raise LeaseConflictError("work lease conflicts with accepted history")
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):

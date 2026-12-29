@@ -82,6 +82,8 @@ def test_no_truncated_migration_baseline(service: LaneExitService) -> None:
 def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitService, expired: bool) -> None:
     token = service.claim(CLAIM)["lease_token"]
     service._db.execute("UPDATE work_leases SET epoch=?", (MAX_EPOCH,))
+    service._db.execute("UPDATE work_lease_log SET event='baseline', epoch=?, prev_epoch=?", (MAX_EPOCH, MAX_EPOCH - 1))
+    assert service.verify_work_lease_lineage(*KEY) == []
     held = {**CLAIM, "lease_token": token, "expect_epoch": MAX_EPOCH}
     assert service.claim(held)["epoch"] == MAX_EPOCH
     if expired:
