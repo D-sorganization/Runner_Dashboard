@@ -163,7 +163,7 @@ def test_unknown_state_rolls_back_migration_baseline(service: LaneExitService) -
     assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
 
 
-@pytest.mark.parametrize("bad", [float("-inf"), float("inf"), "broken", "2020-01-01", b"99"])
+@pytest.mark.parametrize("bad", [float("-inf"), float("inf"), 1e31, "broken", "2020-01-01", b"99"])
 def test_bad_deadline_is_neither_vacancy_nor_renewable(service: LaneExitService, bad: object) -> None:
     token = service.claim(CLAIM)["lease_token"]
     service._db.execute("UPDATE work_leases SET expires_at=?", (bad,))
@@ -244,11 +244,10 @@ def test_clock_must_produce_a_future_deadline(service: LaneExitService, now: flo
     payload = dict(CLAIM)
     if renew:
         payload["lease_token"] = service.claim(CLAIM)["lease_token"]
-        service._db.execute("UPDATE work_leases SET expires_at=1e31")
     before = service._db.execute("SELECT * FROM work_leases").fetchall()
     history = service.work_lease_log(*KEY)
     service._clock = lambda: now
-    with pytest.raises(LeaseConflictError, match="clock|deadline"):
+    with pytest.raises(LeaseConflictError, match="clock"):
         service.claim(payload)
     assert not service._db.in_transaction
     assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
