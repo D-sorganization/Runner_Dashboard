@@ -120,3 +120,46 @@ def test_ttl_must_advance_the_lease_clock(
     valid = store.acquire(*key, "host-a", ttl_seconds=tick)
     assert valid.expires_at == now + tick
     assert valid.epoch == (2 if operation == "reclaim" else 1)
+
+
+@pytest.mark.parametrize("action", ["first", "same_owner", "other_owner", "renew"])
+def test_path_lease_expiring_during_history_read(
+    store: PathLeaseStore, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    now = 100.0
+    monkeypatch.setattr(path_lease_store, "time", SimpleNamespace(time=lambda: now))
+    key = (_REPO, "pr:5604")
+    previous = None if action == "first" else store.acquire(*key, "a", 60)
+    now = 159.0
+
+    def delay(sql: str) -> None:
+        nonlocal now
+        if sql.startswith("SELECT") and "FROM path_lease_log" in sql:
+            now = 160.0
+
+    store._db.set_trace_callback(delay)
+    try:
+        if action == "renew":
+            assert previous is not None
+            with pytest.raises(LeaseConflictError):
+                store.renew(previous.lease_id, "a", 60)
+            assert store.check(*key) is None
+            assert store.claim_log(*key)[-1]["reason"] == "lease_expired"
+        else:
+            lease = store.acquire(*key, "b" if action == "other_owner" else "a", 60)
+            assert lease.acquired_at == 160.0 and lease.expires_at == 220.0
+            if previous is not None:
+                assert lease.epoch == 2 and lease.lease_id != previous.lease_id
+    finally:
+        store._db.set_trace_callback(None)
+
+
+def test_unrepresentable_ttl_is_rejected_even_for_a_replaced_id(store: PathLeaseStore) -> None:
+    key = (_REPO, "pr:5604")
+    first = store.acquire(*key, "a", 60)
+    store.release(first.lease_id, "a")
+    store.acquire(*key, "b", 60)
+    before = store.claim_log(*key)
+    with pytest.raises(ValueError, match="ttl_seconds"):
+        store.renew(first.lease_id, "a", 1e31)
+    assert store.claim_log(*key) == before
