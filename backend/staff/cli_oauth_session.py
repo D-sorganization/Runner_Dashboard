@@ -457,7 +457,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
         if cred.is_file():
             try:
                 data = json.loads(cred.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 return None
             return _find_expiry_epoch(data)
     if provider_or_credential_id == "antigravity":
