@@ -78,7 +78,8 @@ _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
-    "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|state TEXT NOT NULL DEFAULT 'active'|"
+    "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|"
+    "state TEXT NOT NULL DEFAULT 'active' CHECK (typeof(state) = 'text' AND state IN ('active', 'released'))|"
     "lease_token TEXT NOT NULL DEFAULT ''|head_sha TEXT|closed_at REAL|close_reason TEXT"
 ).split("|")
 
@@ -89,6 +90,16 @@ class ContractError(ValueError):
 
 class LeaseConflictError(RuntimeError):
     """The stored work lease conflicts with the requested operation."""
+
+
+def _valid_work_lease_state(value: object) -> bool:
+    return type(value) is str and value in ("active", "released")
+
+
+def _validate_work_lease_state(value: object) -> None:
+    """Only an explicit release or expiry of an active row permits a successor."""
+    if not _valid_work_lease_state(value):
+        raise LeaseConflictError("invalid stored work lease state")
 
 
 def _work_lease_time(value: object, field: str) -> float:
@@ -106,8 +117,7 @@ def _work_lease_time(value: object, field: str) -> float:
 
 def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
     """Only a known state and a valid deadline can establish occupancy or vacancy."""
-    if row[11] not in ("active", "released"):
-        raise LeaseConflictError("invalid stored work lease state")
+    _validate_work_lease_state(row[11])
     _work_lease_time(row[7], "expires_at")
 
 
@@ -671,12 +681,16 @@ class LaneExitService:
         The primary key is case-sensitive. Reuse an existing spelling for the
         whole epoch history, and never choose between two pre-upgrade rows.
         """
-        sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W} LIMIT 2"
-        matches = self._db.execute(sql, key).fetchall()
-        if len(matches) != 1:
-            return key, None, bool(matches)
-        row = matches[0]
-        _validate_work_lease_row(row)
+        sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}"
+        row = None
+        ambiguous = False
+        for match in self._db.execute(sql, key):
+            # A corrupt alias must abort the transaction before we log a rejection.
+            _validate_work_lease_row(match)
+            ambiguous = row is not None
+            row = match
+        if ambiguous or row is None:
+            return key, None, ambiguous
         return (row[0], key[1], key[2]), row, False
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
@@ -721,6 +735,9 @@ class LaneExitService:
                 "CREATE INDEX IF NOT EXISTS idx_wl_log_repo ON work_lease_log "
                 "(repo COLLATE NOCASE, item_type, item_number, id)"
             )
+            # Existing state columns predate the CHECK. Validate before any token repair.
+            for (state,) in self._db.execute("SELECT state FROM work_leases"):
+                _validate_work_lease_state(state)
             upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
             self._db.execute(f"{upd} WHERE lease_token=''")
             if had is None:
@@ -857,21 +874,29 @@ class LaneExitService:
                     bad.append(f"{ev} identity mismatch epoch={ep}")
                 elif ev in {"released", "abandoned"}:
                     closed_by = ev
-        if live is None and known:
-            bad.append(f"missing work lease for logged epoch {last_ep}")
-        elif live is not None and (type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER):
+        if live is None:
+            if known:
+                bad.append(f"missing work lease for logged epoch {last_ep}")
+            return bad
+
+        valid_state = _valid_work_lease_state(live[1])
+        if type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER:
             bad.append("invalid live epoch")
-        elif live is not None and live[0] != last_ep:
+            if not valid_state:
+                bad.append("invalid live state")
+            return bad
+
+        # A partial log cannot predict the final state, but the stored value must still be valid.
+        complete = live[0] == last_ep and len(rows) <= cap
+        if live[0] != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
-        elif live is not None:
-            if live[2:] != minted_identity:
-                bad.append(f"work lease row identity mismatch epoch={last_ep}")
-            if len(rows) <= cap:
-                # Expiry alone leaves the row active. Abandonment and its successor mint commit together.
-                if closed_by == "abandoned":
-                    bad.append(f"abandoned epoch={last_ep} without successor")
-                elif live[1] != (closed_by or "active"):
-                    bad.append(f"work lease row state mismatch epoch={last_ep}")
+        elif live[2:] != minted_identity:
+            bad.append(f"work lease row identity mismatch epoch={last_ep}")
+        if complete and closed_by == "abandoned":
+            # Abandonment and its successor mint commit together.
+            bad.append(f"abandoned epoch={last_ep} without successor")
+        if not valid_state or (complete and closed_by != "abandoned" and live[1] != (closed_by or "active")):
+            bad.append(f"work lease row state mismatch epoch={live[0]}")
         return bad
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:

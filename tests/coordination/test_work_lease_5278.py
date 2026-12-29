@@ -483,7 +483,12 @@ def test_lineage_checks_final_work_lease_state(tmp_path: Path, released: bool, w
         svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
     assert svc.verify_work_lease_lineage(*key) == []
 
-    svc._db.execute("UPDATE work_leases SET state=?", (wrong_state,))
+    # Inject pre-constraint data without bypassing the lineage reader.
+    svc._db.execute("PRAGMA ignore_check_constraints=ON")
+    try:
+        svc._db.execute("UPDATE work_leases SET state=?", (wrong_state,))
+    finally:
+        svc._db.execute("PRAGMA ignore_check_constraints=OFF")
     assert svc.verify_work_lease_lineage(*key) == ["work lease row state mismatch epoch=2"]
 
 

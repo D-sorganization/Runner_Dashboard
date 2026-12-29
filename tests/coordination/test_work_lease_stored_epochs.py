@@ -1,5 +1,6 @@
 """A damaged SQLite epoch must never confer work lease authority (#5565)."""
 
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -96,11 +97,20 @@ def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitServic
     assert service.work_lease_log(*KEY) == history
 
 
+def _damage_state(service: LaneExitService, state: object, repo: str = "Project") -> None:
+    # Simulate a legacy database without the new column constraint.
+    service._db.execute("PRAGMA ignore_check_constraints=ON")
+    try:
+        service._db.execute("UPDATE work_leases SET state=? WHERE repo=?", (state, repo))
+    finally:
+        service._db.execute("PRAGMA ignore_check_constraints=OFF")
+
+
 @pytest.mark.parametrize("state", ["reserved", "released ", "", b"active"])
 @pytest.mark.parametrize("action", ["takeover", "renew", "release", "list"])
 def test_unknown_state_cannot_confer_authority(service: LaneExitService, state: object, action: str) -> None:
     token = service.claim(CLAIM)["lease_token"]
-    service._db.execute("UPDATE work_leases SET state=?", (state,))
+    _damage_state(service, state)
     before = service._db.execute("SELECT * FROM work_leases").fetchone()
     history = service.work_lease_log(*KEY)
     held = {**CLAIM, "lease_token": token}
@@ -123,7 +133,8 @@ def test_unknown_state_cannot_confer_authority(service: LaneExitService, state: 
 
 def test_unknown_state_blocks_only_lists_including_that_repo(service: LaneExitService) -> None:
     service.claim(CLAIM)
-    service._db.execute("UPDATE work_leases SET state='unsupported', expires_at=99")
+    _damage_state(service, "unsupported")
+    service._db.execute("UPDATE work_leases SET expires_at=99")
     service.claim({**CLAIM, "repo": "Other"})
     app = FastAPI()
     app.dependency_overrides[get_service] = lambda: service
@@ -141,7 +152,8 @@ def test_unknown_state_blocks_only_lists_including_that_repo(service: LaneExitSe
 def test_unknown_state_rolls_back_migration_baseline(service: LaneExitService) -> None:
     service.claim(CLAIM)
     service._db.execute("DROP TABLE work_lease_log")
-    service._db.execute("UPDATE work_leases SET state='unknown', lease_token=''")
+    _damage_state(service, "unknown")
+    service._db.execute("UPDATE work_leases SET lease_token=''")
     with pytest.raises(LeaseConflictError, match="state"):
         service._init_work_leases()
     assert not service._db.in_transaction
@@ -230,3 +242,89 @@ def test_unusable_clock_never_hides_or_closes_live_work(service: LaneExitService
     assert not service._db.in_transaction
     assert service._db.execute("SELECT state FROM work_leases").fetchone() == ("active",)
     assert service.work_lease_log(*KEY) == history
+
+
+@pytest.mark.parametrize("state", ["unknown", "active ", b"released"])
+def test_new_state_column_rejects_bad_writes(service: LaneExitService, state: object) -> None:
+    service.claim(CLAIM)
+    with pytest.raises(sqlite3.IntegrityError, match="CHECK"):
+        service._db.execute("UPDATE work_leases SET state=?", (state,))
+    assert service.verify_work_lease_lineage(*KEY) == []
+
+
+@pytest.mark.parametrize("existing_log", [True, False])
+def test_validate_all_states_before_backfilling_any_token(service: LaneExitService, existing_log: bool) -> None:
+    service.claim(CLAIM)
+    service.claim({**CLAIM, "repo": "Other"})
+    service._db.execute("UPDATE work_leases SET lease_token='' WHERE repo='Project'")
+    _damage_state(service, "unknown", "Other")
+    if not existing_log:
+        service._db.execute("DROP TABLE work_lease_log")
+    before = service._db.execute("SELECT * FROM work_leases").fetchall()
+    trace: list[str] = []
+    service._db.set_trace_callback(trace.append)
+    try:
+        with pytest.raises(LeaseConflictError, match="state"):
+            service._init_work_leases()
+    finally:
+        service._db.set_trace_callback(None)
+    assert not any(sql.upper().startswith("UPDATE WORK_LEASES") for sql in trace)
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
+
+
+@pytest.mark.parametrize("repo", ["Project", "project", "PROJECT"])
+@pytest.mark.parametrize("action", ["claim", "release"])
+def test_bad_alias_precedes_ambiguity_without_logging(service: LaneExitService, repo: str, action: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    for alias in ("project", "PROJECT"):
+        service._db.execute(
+            "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,claimed_at) "
+            "VALUES (?, 'issue',42,'other','lane','two',30,130,100)",
+            (alias,),
+        )
+    _damage_state(service, "unknown", repo)
+    before = service._db.execute("SELECT * FROM work_leases").fetchall()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="state"):
+        if action == "claim":
+            service.claim(CLAIM)
+        else:
+            service.release({**CLAIM, "lease_token": token})
+    assert service.work_lease_log(*KEY) == history
+    assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
+    assert not service._db.in_transaction
+
+
+@pytest.mark.parametrize("history", ["missing", "different_epoch", "capped"])
+def test_invalid_state_is_independent_of_history(service: LaneExitService, history: str) -> None:
+    service.claim(CLAIM)
+    _damage_state(service, b"active")
+    if history == "missing":
+        service._db.execute("DELETE FROM work_lease_log")
+    elif history == "different_epoch":
+        service._db.execute("UPDATE work_leases SET epoch=2")
+    else:
+        service._db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<100000) "
+            "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,at) "
+            "SELECT 'Project','issue',42,'held','rejected',1,100 FROM n"
+        )
+    errors = service.verify_work_lease_lineage(*KEY)
+    assert any("state" in error for error in errors)
+    assert any(("exceeded" if history == "capped" else "!= logged") in error for error in errors)
+
+
+def test_state_requires_exact_text_type(service: LaneExitService) -> None:
+    class Alias(str):
+        pass
+
+    service.claim(CLAIM)
+
+    def convert(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+        return tuple(Alias(str(v)) if col[0] == "state" else v for col, v in zip(cursor.description, row, strict=True))
+
+    service._db.row_factory = convert
+    with pytest.raises(LeaseConflictError, match="state"):
+        service.list_leases()
+    assert any("state" in error for error in service.verify_work_lease_lineage(*KEY))
