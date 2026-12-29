@@ -179,13 +179,13 @@ def pre_launch_lease_recheck(
                 with _registry_lock:
                     if record.lease_id not in _claim_bindings:
                         rollback.callback(_release_mirror_quietly, record)
+                if not cas.renewed and persist_reclaim is not None and not persist_reclaim(cas.token):
+                    return None
                 live = mirror.check(repo, scope)
             except LeaseConflictError:
                 return None
 
         if live is None or live.lease_id != record.lease_id:
-            return None
-        if not cas.renewed and persist_reclaim is not None and not persist_reclaim(cas.token):
             return None
         # Both the mirror and the run-store write may block. Check the authority last.
         hook_releases = owned_by_hook or (not cas.renewed and persist_reclaim is None)
