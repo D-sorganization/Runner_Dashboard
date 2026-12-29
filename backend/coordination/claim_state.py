@@ -145,6 +145,10 @@ class InvalidLeaseTokenError(ValueError):
     """The supplied epoch cannot represent a durable lease token."""
 
 
+class MalformedClaimEpochError(ValueError):
+    """A held durable row carries a malformed epoch; it must never look absent (#5561)."""
+
+
 def validate_lease_token(token: object) -> int:
     """Require a positive SQLite INTEGER epoch, without coercion (#5301)."""
     try:
@@ -408,7 +412,11 @@ class ClaimStateStore(JobBoardRows):
             return None
         token = _stored_epoch(row["token"], allow_zero=False)
         if token is None:
-            return None  # Fail closed: never surface a truncated epoch (#5561).
+            # Fail closed (#5561): a held row with a malformed epoch is still
+            # held. Returning None would make lease gates treat it as free.
+            raise MalformedClaimEpochError(
+                f"malformed stored epoch {row['token']!r} for held claim {repo_key}#{kind_key}#{issue_num}"
+            )
         expires_raw = row["expires_at"]
         expires_at = float(expires_raw) if expires_raw is not None else None
         if expires_at is None:

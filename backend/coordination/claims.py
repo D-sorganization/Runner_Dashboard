@@ -165,7 +165,10 @@ def require_lease_token(
         raise StaleLeaseTokenError(f"lease token exceeds the epoch range for {repo}#{kind}#{issue}")
     # Contract first: a bool/float/str token must never ``==`` the epoch (#5301).
     expected = claim_state_mod.validate_lease_token(token)
-    row = claim_state_mod.get_store().read(repo, issue, kind=kind)
+    try:
+        row = claim_state_mod.get_store().read(repo, issue, kind=kind)
+    except claim_state_mod.MalformedClaimEpochError as exc:
+        raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{kind}#{issue}: {exc}") from exc
     if row is None or (row.agent, row.session, row.token) != (agent, session, expected):
         raise StaleLeaseTokenError(f"lease token {token} is not current for {repo}#{kind}#{issue}")
     return row
@@ -611,7 +614,13 @@ def release(
             # successor now holds the lease, log the refusal and stop before
             # any GitHub write (#5278 reviewer finding).
             store = claim_state_mod.get_store()
-            current = store.read(repo, issue, kind=kind)
+            try:
+                current = store.read(repo, issue, kind=kind)
+            except claim_state_mod.MalformedClaimEpochError as exc:
+                raise StaleLeaseTokenError(
+                    f"force release for {agent}/{session} cannot close {repo}#{kind}#{issue} "
+                    f"with a malformed held epoch (#5561): {exc}"
+                ) from exc
             if current is not None and (current.agent, current.session) != (agent, session):
                 store.force_release(
                     repo,

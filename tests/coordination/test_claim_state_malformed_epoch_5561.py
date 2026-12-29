@@ -51,8 +51,41 @@ def _setup_malformed(tmp_path, value: object) -> claim_state.ClaimStateStore:
 @pytest.mark.unit
 @pytest.mark.parametrize("value", MALFORMED_TOKENS)
 def test_read_never_returns_a_truncated_epoch(tmp_path, value: object) -> None:
+    """A held row with a malformed epoch must not look absent to read() callers."""
     store = _setup_malformed(tmp_path, value)
-    assert store.read(REPO, ISSUE) is None
+    with pytest.raises(claim_state.MalformedClaimEpochError):
+        store.read(REPO, ISSUE)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("value", [True, False, float("nan"), float("inf"), float("-inf"), b"1", "1", None, 2**63])
+def test_stored_epoch_rejects_non_plain_ints(value: object) -> None:
+    assert claim_state._stored_epoch(value, allow_zero=True) is None
+    assert claim_state._stored_epoch(value, allow_zero=False) is None
+
+
+@pytest.mark.unit
+def test_pre_publish_recheck_stays_closed_on_malformed_held_epoch(tmp_path, monkeypatch) -> None:
+    """Fail-open regression: a held malformed row must block publish admission."""
+    monkeypatch.setenv("CLAIM_STATE_DB", str(tmp_path / "claim_state.sqlite3"))
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    claim_state.reset_claim_state_store()
+    try:
+        from coordination import cursor_dispatch_lease
+
+        store = claim_state.get_store()
+        assert store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token == 1
+        assert (
+            cursor_dispatch_lease.pre_publish_lease_recheck(REPO, ISSUE, None, "cursor-agent", claim_session="cursor-1")
+            is False
+        )
+        _corrupt_durable_token(store, 1.5)
+        assert (
+            cursor_dispatch_lease.pre_publish_lease_recheck(REPO, ISSUE, None, "cursor-agent", claim_session="cursor-1")
+            is False
+        )
+    finally:
+        claim_state.reset_claim_state_store()
 
 
 @pytest.mark.unit

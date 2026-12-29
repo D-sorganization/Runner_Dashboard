@@ -46,12 +46,18 @@ class _ClaimBinding:
     ) -> bool:
         """Check the launch token and all known deadlines after the last read."""
         started = time.time() if confirm_expiry else None
-        row = claims.read(self.bare_repo, self.number, kind=self.kind)
+        try:
+            row = claims.read(self.bare_repo, self.number, kind=self.kind)
+        except claim_state_mod.MalformedClaimEpochError:
+            return False  # A malformed held epoch can never prove this binding (#5561).
         now = time.time()
         # During finalization a concurrent renewal can keep the token alive
         # beyond the observed deadline. Confirm once if it passed during the read.
         if started is not None and row is not None and row.expires_at is not None and started < row.expires_at <= now:
-            row = claims.read(self.bare_repo, self.number, kind=self.kind)
+            try:
+                row = claims.read(self.bare_repo, self.number, kind=self.kind)
+            except claim_state_mod.MalformedClaimEpochError:
+                return False
             now = time.time()
         return (
             row is not None
@@ -216,7 +222,10 @@ def pre_publish_lease_recheck(
     clean_owner = _require_non_blank("owner", owner)
     session = _require_non_blank("claim_session", claim_session) if claim_session is not None else clean_owner
 
-    row = claim_state_mod.get_store().read(bare, number, kind=kind)
+    try:
+        row = claim_state_mod.get_store().read(bare, number, kind=kind)
+    except claim_state_mod.MalformedClaimEpochError:
+        return False  # Held but unreadable: publish admission stays closed (#5561).
     if row is not None and (row.expires_at is None or not is_expired(row.expires_at, now=time.time())):
         if (row.agent, row.session) != (CURSOR_LEASE_AGENT, session):
             return False
@@ -285,7 +294,10 @@ def _reserve_launch_lease(plan: Any, rec: Any, wall_clock_timeout: float) -> Pat
             ritual_holds_claim = True
         else:
             bare, kind, number, _ = _target_key(plan.repo, issue_number, None)
-            row = claim_state_mod.get_store().read(bare, number, kind=kind)
+            try:
+                row = claim_state_mod.get_store().read(bare, number, kind=kind)
+            except claim_state_mod.MalformedClaimEpochError:
+                return None  # Cannot prove the ritual epoch; block launch (#5561).
             if (
                 row is not None
                 and (row.expires_at is None or not is_expired(row.expires_at, now=time.time()))
