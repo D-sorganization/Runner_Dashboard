@@ -535,8 +535,9 @@ def test_deleting_the_log_does_not_re_seed_a_clean_baseline(tmp_path: Path) -> N
 
 @pytest.mark.unit
 @pytest.mark.parametrize("holder", [CALLER, ("cursor", "cursor-1"), None], ids=["same", "other", "fresh"])
+@pytest.mark.parametrize("wait_at", ["begin", "lookup"])
 def test_claim_clock_starts_after_writer_wait(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: tuple[str, str] | None
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: tuple[str, str] | None, wait_at: str
 ) -> None:
     """A writer waiting across expiry cannot renew a dead token or spend its new TTL in the queue."""
     with closing(_store(tmp_path)) as blocker, closing(_store(tmp_path)) as store:
@@ -550,8 +551,9 @@ def test_claim_clock_starts_after_writer_wait(
 
         def trace(sql: str) -> None:
             nonlocal now
-            if sql == "BEGIN IMMEDIATE" and now == 109.0:
-                now = 110.0  # the successful attempt reaches the exact deadline during BEGIN
+            lookup = sql.startswith("SELECT") and "issue_claims" in sql
+            if now == 109.0 and (sql == "BEGIN IMMEDIATE" if wait_at == "begin" else lookup):
+                now = 110.0  # expire exactly as the writer acquires its lock or reads the claim and history
 
         monkeypatch.setattr(claim_state, "time", SimpleNamespace(time=lambda: now, sleep=unblock_writer))
         if holder:
