@@ -161,6 +161,76 @@ def validate_lease_token(token: object) -> int:
         raise InvalidLeaseTokenError(str(exc)) from exc
 
 
+class ClaimInputValidationError(ValueError):
+    """A caller-supplied claim input is malformed (#5601).
+
+    ``code`` names the rejected class (``"INVALID_KEY"``,
+    ``"CYCLIC_OR_DEEP_PAYLOAD"``) so a caller can branch without parsing the
+    message. Subclasses ``ValueError`` so existing callers keep working.
+    """
+
+    def __init__(self, code: str, message: str | None = None) -> None:
+        self.code = code
+        super().__init__(message or code)
+
+
+class ClaimStateIntegrityError(RuntimeError):
+    """The durable claim row contradicts the accepted decision history (#5601).
+
+    Raised instead of minting token 1 again when a partial restore lost the
+    ``issue_claims`` row for a key whose log already records an accepted epoch.
+    """
+
+    def __init__(self, code: str, key: tuple[str, str, int], last_accepted_token: int | None) -> None:
+        self.code = code
+        self.key = key
+        self.last_accepted_token = last_accepted_token
+        super().__init__(
+            f"{code}: no durable claim row for {key[0]} {key[1]}#{key[2]}"
+            f" but the decision log holds an accepted epoch (last token {last_accepted_token})"
+        )
+
+
+#: Depth bound for caller metadata; deeper nesting is refused, not traversed.
+_MAX_PAYLOAD_DEPTH = 16
+_CONTAINER_TYPES = (dict, list, tuple, set, frozenset)
+
+
+def _payload_children(value: Any) -> Any:
+    """Yield every value reachable in one step from a supported container."""
+    if isinstance(value, dict):
+        for item in value.items():
+            yield item[0]
+            yield item[1]
+    else:
+        yield from value
+
+
+def _guard_acyclic_payload(obj: Any, *, max_depth: int = _MAX_PAYLOAD_DEPTH) -> None:
+    """DbC: metadata is a finite, acyclic structure no deeper than ``max_depth``.
+
+    Iterative DFS keeps an id() set of the active ancestors, so a self-reference
+    is a clean refusal instead of a ``RecursionError``, and a shared (diamond)
+    reference is not mistaken for a cycle.
+    """
+    if isinstance(max_depth, bool) or not isinstance(max_depth, int) or max_depth < 1:
+        raise ClaimInputValidationError(
+            "CYCLIC_OR_DEEP_PAYLOAD", f"max_depth must be a positive int, got {max_depth!r}"
+        )
+    stack: list[tuple[Any, int, frozenset[int]]] = [(obj, 0, frozenset())]
+    while stack:
+        value, depth, ancestors = stack.pop()
+        if not isinstance(value, _CONTAINER_TYPES):
+            continue
+        if id(value) in ancestors:
+            raise ClaimInputValidationError("CYCLIC_OR_DEEP_PAYLOAD", "metadata payload is cyclic")
+        if depth >= max_depth:
+            raise ClaimInputValidationError("CYCLIC_OR_DEEP_PAYLOAD", f"metadata payload is deeper than {max_depth}")
+        child_ancestors = ancestors | {id(value)}
+        for child in _payload_children(value):
+            stack.append((child, depth + 1, child_ancestors))
+
+
 def _require_claim_log_limit(limit: object) -> int:
     """Contract: a claim-log page size is a plain ``int`` in ``1..1000`` (#5278), never coerced."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _LINEAGE_SCAN_LIMIT:
@@ -413,18 +483,61 @@ class ClaimStateStore(JobBoardRows):
 
     @staticmethod
     def _key(repo: str, issue: int, kind: str = "issue") -> tuple[str, str, int]:
-        if not isinstance(repo, str) or not repo.strip():
-            raise ValueError(f"repo must be a non-empty string, got {repo!r}")
+        """Contract: a key is a non-blank printable ``repo`` text, a known kind and a positive int id."""
+        if not isinstance(repo, str):
+            raise ClaimInputValidationError("INVALID_KEY", f"repo must be a string, got {repo!r}")
+        if not repo.strip():
+            raise ClaimInputValidationError("INVALID_KEY", f"repo must be non-blank, got {repo!r}")
+        if any(ord(char) < 0x20 or ord(char) == 0x7F for char in repo):
+            raise ClaimInputValidationError("INVALID_KEY", f"repo must not contain control characters, got {repo!r}")
         return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
+
+    def _accepted_history(self, key: tuple[str, str, int]) -> int | None:
+        """Last accepted epoch in the decision log for ``key``, or None when it never accepted one (#5601).
+
+        Only an explicit ``rejected`` row proves an attempt minted nothing. A
+        corrupt or ambiguous outcome (case drift, NULL) counts as accepted, so
+        unreadable history fails closed instead of admitting a fresh token 1.
+        """
+        row = self._execute(
+            "SELECT MAX(token), COUNT(*) FROM claim_decisions"
+            " WHERE repo = ? AND kind = ? AND issue = ? AND lower(coalesce(outcome, '')) != 'rejected'",
+            key,
+        ).fetchone()
+        if row is None or not row[1]:
+            return None
+        return int(row[0] or 0)
+
+    def _refuse_missing_row_with_history(self, key: tuple[str, str, int]) -> None:
+        """DbC: an absent row is a vacancy only when the log never accepted an epoch.
+
+        Reads and mutations call this while holding the same transaction that read
+        the row, so a partial restore cannot mint token 1 over an old epoch. It
+        writes nothing: the fail-closed path leaves the decision log untouched.
+        """
+        last_accepted = self._accepted_history(key)
+        if last_accepted is not None:
+            raise ClaimStateIntegrityError("CORRUPT_OR_MISSING_ROW", key, last_accepted)
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = (repo_key, kind_key, issue_num)
         with self._lock:
-            row = self._execute(
-                "SELECT repo, kind, issue, agent, session, state, expires_at, updated_at, token "
-                "FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?",
-                (repo_key, kind_key, issue_num),
-            ).fetchone()
+            # One snapshot: a concurrent first mint cannot land between the row and
+            # the history read and make a lost row look like a vacancy (#5601).
+            already_in_transaction = self._db.in_transaction
+            try:
+                self._db.execute("BEGIN")
+                row = self._execute(
+                    "SELECT repo, kind, issue, agent, session, state, expires_at, updated_at, token "
+                    "FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?",
+                    key,
+                ).fetchone()
+                if row is None:
+                    self._refuse_missing_row_with_history(key)
+            finally:
+                if not already_in_transaction and self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
         if row is None or str(row["state"]) == ClaimState.UNHELD:
             return None
         return ClaimRow(
@@ -520,6 +633,10 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    if row is None:
+                        # Before any decision is logged: a lost row with accepted
+                        # history is corruption, not a fresh key (#5601).
+                        self._refuse_missing_row_with_history(key)
                     token = validate_lease_token(row["token"]) if row is not None else 0
                     if expected_token is not None and (
                         row is None
@@ -636,6 +753,7 @@ class ClaimStateStore(JobBoardRows):
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
                     if row is None:
+                        self._refuse_missing_row_with_history(key)
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
                         return False
                     row_token = validate_lease_token(row["token"])

@@ -251,6 +251,12 @@ with `expires_at: null`. Only a legacy null deadline can use the last heartbeat 
 TTL. If that calculation fails, expiry stays unknown. Claim, path and work lease timestamps use
 Unix seconds from 1970-01-01 UTC up to, but excluding, 3001-01-01 UTC on all platforms.
 
+If the claim decision log holds an accepted event for a key but its `issue_claims` row is missing
+(for example after a partial restore), the durable claim store refuses claim, read and release for
+that key with an integrity error and changes nothing: the decision log is not appended to and the
+row is not recreated. Reconcile the row with its history before retrying. A key with only rejected
+attempts can still receive its first lease at epoch 1 (#5601).
+
 ### `POST /api/coordination/claims/release`
 
 Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
