@@ -806,3 +806,36 @@ def test_missing_work_lease_only_blocks_its_own_key_with_accepted_history(tmp_pa
     assert _c(client, expect_epoch=0).json()["epoch"] == 1
     assert _c(client, item_type="pr", head_sha=SHA_A, repo="other").json()["epoch"] == 1
     assert _c(client, item_type="pr", head_sha=SHA_A, item_number=1).json()["epoch"] == 1
+
+
+@pytest.mark.parametrize("operation", ["reclaim", "renew", "release"])
+def test_restored_work_lease_cannot_overrule_newer_decisions(tmp_path: Path, operation: str) -> None:
+    client, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    token = _c(client).json()["lease_token"]
+    if operation == "reclaim":
+        assert _r(client, token).status_code == 204
+    svc._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    if operation == "reclaim":
+        assert _c(client, run_id="second").json()["epoch"] == 2
+    else:
+        assert _r(client, token).status_code == 204
+    assert _c(client, expect_epoch=99).status_code == 409
+    svc._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = svc._db.execute("SELECT * FROM work_leases").fetchone()
+    history = svc.work_lease_log(*key)
+
+    alias = "runner_dashboard"
+    if operation == "reclaim":
+        result = _c(client, repo=alias, run_id="third", expect_epoch=1)
+    elif operation == "renew":
+        result = _c(client, repo=alias, lease_token=token)
+    else:
+        result = _r(client, token, repo=alias)
+    assert result.status_code == 409, result.text
+    assert "history" in result.json()["detail"]
+    assert token not in result.text
+    assert not svc._db.in_transaction
+    assert svc._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert svc.work_lease_log(*key) == history
+    assert _c(client, item_type="pr", head_sha=SHA_A).status_code == 200

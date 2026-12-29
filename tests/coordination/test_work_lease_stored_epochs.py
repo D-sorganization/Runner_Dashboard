@@ -362,3 +362,34 @@ def test_state_requires_exact_text_type(service: LaneExitService) -> None:
     with pytest.raises(LeaseConflictError, match="state"):
         service.list_leases()
     assert any("state" in error for error in service.verify_work_lease_lineage(*KEY))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE work_leases SET epoch=2",
+        "UPDATE work_leases SET state='released'",
+        "UPDATE work_leases SET holder='other'",
+        "UPDATE work_leases SET lane_id='other'",
+        "UPDATE work_leases SET run_id='other'",
+        "UPDATE work_leases SET head_sha='other'",
+        "DELETE FROM work_lease_log",
+        "UPDATE work_lease_log SET event='abandoned'",
+        "UPDATE work_lease_log SET event='unrecognized'",
+        "UPDATE work_lease_log SET epoch=1.5",
+    ],
+)
+def test_work_lease_writer_requires_consistent_history(service: LaneExitService, damage: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    held = {**CLAIM, "lease_token": token}
+    assert service.claim(held)["epoch"] == 1
+    with pytest.raises(LeaseConflictError, match="held"):
+        service.claim({**CLAIM, "holder": "other"})
+    service._db.execute(damage)
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history|epoch"):
+        service.release(held)
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
