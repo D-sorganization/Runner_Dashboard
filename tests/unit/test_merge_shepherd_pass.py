@@ -1518,6 +1518,197 @@ def test_shepherd_cache_main_allows_empty_restored_key_on_cold_start(
     assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
 
 
+def _shepherd_resp(status: int, payload: object = None, headers: dict[str, str] | None = None) -> MagicMock:
+    import requests
+
+    resp = MagicMock(status_code=status, headers=dict(headers or {}))
+    resp.json.return_value = payload
+    resp.raise_for_status.side_effect = requests.HTTPError(f"HTTP {status}", response=resp) if status >= 400 else None
+    return resp
+
+
+def _two_shepherd_slots() -> tuple[dict[str, object], dict[str, object]]:
+    return (
+        _shepherd_slot("slot-b", 202, "2026-12-28T12:00:00Z"),
+        _shepherd_slot("slot-a", 201, "2026-12-28T11:00:00Z"),
+    )
+
+
+def test_shepherd_cache_retries_transient_429_and_5xx_with_bounded_backoff(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    current, older = _two_shepherd_slots()
+    get_resps = iter(
+        [
+            _shepherd_resp(429, headers={"Retry-After": "999"}),
+            _shepherd_resp(503),
+            _shepherd_resp(200, _shepherd_inv(current, older)),
+            _shepherd_resp(502),
+            _shepherd_resp(200, _shepherd_inv(current)),
+        ]
+    )
+    del_resps = iter([_shepherd_resp(500), _shepherd_resp(204)])
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: next(get_resps)
+    session.delete.side_effect = lambda *_a, **_kw: next(del_resps)
+    sleeps: list[float] = []
+    target = rotate(
+        session, "owner/repo", str(current["key"]), state_dir=_write_valid_shepherd_state(tmp_path), sleep=sleeps.append
+    )
+    assert target == older["key"] and session.get.call_count == 5 and session.delete.call_count == 2
+    assert len(sleeps) == 4 and all(0.0 < s <= 8.0 for s in sleeps)
+
+
+@pytest.mark.parametrize(
+    ("status_code", "op", "expected_calls"),
+    [
+        (429, "get", 3),
+        (500, "get", 3),
+        (503, "get", 3),
+        (429, "delete", 3),
+        (500, "delete", 3),
+        (503, "delete", 3),
+        (401, "get", 1),
+        (403, "get", 1),
+        (422, "get", 1),
+        (404, "get", 1),
+        (401, "delete", 1),
+        (403, "delete", 1),
+        (422, "delete", 1),
+    ],
+)
+def test_shepherd_cache_http_error_retry_and_fail_closed_matrix(
+    status_code: int, op: str, expected_calls: int, tmp_path: Path
+) -> None:
+    import requests
+
+    from scripts.shepherd_cache import rotate
+
+    current, older = _two_shepherd_slots()
+    session = MagicMock()
+    if op == "get":
+        session.get.side_effect = lambda *_a, **_kw: _shepherd_resp(status_code)
+    else:
+        session.get.return_value = _shepherd_resp(200, _shepherd_inv(current, older))
+        session.delete.side_effect = lambda *_a, **_kw: _shepherd_resp(status_code)
+    sleeps: list[float] = []
+    with pytest.raises(requests.HTTPError):
+        rotate(
+            session,
+            "owner/repo",
+            str(current["key"]),
+            state_dir=_write_valid_shepherd_state(tmp_path),
+            sleep=sleeps.append,
+        )
+    assert len(sleeps) == expected_calls - 1
+    assert (session.get.call_count if op == "get" else session.delete.call_count) == expected_calls
+    if op == "get":
+        session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("post_delete", ["consistent", "still-present", "surviving-gone"])
+def test_shepherd_cache_delete_404_tolerated_only_when_inventory_consistent(post_delete: str, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    current, older = _two_shepherd_slots()
+    follow_up = {
+        "consistent": _shepherd_inv(current),
+        "still-present": _shepherd_inv(current, older),
+        "surviving-gone": _shepherd_inv(),
+    }[post_delete]
+    responses = iter(
+        [
+            _shepherd_resp(200, _shepherd_inv(current, older)),
+            _shepherd_resp(200, follow_up),
+            _shepherd_resp(200, follow_up),
+        ]
+    )
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: next(responses)
+    session.delete.return_value = _shepherd_resp(404)
+    kwargs = dict(state_dir=_write_valid_shepherd_state(tmp_path), delete_poll_attempts=2, sleep=lambda _: None)
+    if post_delete == "consistent":
+        assert rotate(session, "owner/repo", str(current["key"]), **kwargs) == older["key"]
+        assert session.get.call_count == 2 and session.delete.call_count == 1
+    else:
+        exc_type, pattern = (
+            (TimeoutError, "still present") if post_delete == "still-present" else (ValueError, "disappeared")
+        )
+        with pytest.raises(exc_type, match=pattern):
+            rotate(session, "owner/repo", str(current["key"]), **kwargs)
+
+
+@pytest.mark.parametrize("bad_interval", [float("nan"), float("inf"), float("-inf"), -0.1, True, "1.0"])
+def test_shepherd_cache_rejects_non_finite_delete_poll_interval_before_io(bad_interval: object, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    with pytest.raises(ValueError, match="delete_poll_interval_s"):
+        rotate(
+            session,
+            "owner/repo",
+            "merge-shepherd-scan-v1-slot-b",
+            state_dir=tmp_path / "missing",
+            delete_poll_interval_s=bad_interval,  # type: ignore[arg-type]
+        )
+    session.get.assert_not_called()
+    session.delete.assert_not_called()
+
+
+def test_shepherd_cache_inventory_enforces_explicit_pagination_and_total_count(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    state_dir = _write_valid_shepherd_state(tmp_path)
+    slot_a = _shepherd_slot("slot-a", 101, "2026-12-28T10:00:00Z")
+    session = MagicMock()
+    session.get.return_value = _shepherd_resp(200, _shepherd_inv(slot_a))
+    assert rotate(session, "owner/repo", str(slot_a["key"]), state_dir=state_dir) == "merge-shepherd-scan-v1-slot-b"
+    params = session.get.call_args.kwargs["params"]
+    assert type(params.get("per_page")) is int and params["per_page"] >= 2 and params.get("page") == 1
+
+    for resp, pattern in (
+        (
+            _shepherd_resp(
+                200,
+                _shepherd_inv(slot_a),
+                headers={"Link": '<https://api.github.com/repos/o/r/actions/caches?page=2>; rel="next"'},
+            ),
+            "paginat|next",
+        ),
+        (_shepherd_resp(200, {"total_count": 2, "actions_caches": [slot_a]}), "total_count|Incomplete"),
+    ):
+        bad = MagicMock()
+        bad.get.return_value = resp
+        with pytest.raises(ValueError, match=pattern):
+            rotate(bad, "owner/repo", str(slot_a["key"]), state_dir=state_dir)
+        bad.delete.assert_not_called()
+
+
+def test_shepherd_cache_validate_state_files_enforces_max_state_bytes_before_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    real_limit = getattr(shepherd_cache, "MAX_STATE_BYTES", None)
+    monkeypatch.setattr(shepherd_cache, "MAX_STATE_BYTES", 64, raising=False)
+    state_file = tmp_path / ".merge-shepherd-scan-history.json"
+    state_file.write_text('{"k":"' + ("a" * 56) + '"}', encoding="utf-8")
+    assert len(state_file.read_bytes()) == 64 and shepherd_cache.validate_state_files(tmp_path) == [state_file]
+
+    state_file.write_text('{"k":"' + ("a" * 57) + '"}', encoding="utf-8")
+    assert len(state_file.read_bytes()) == 65
+    for obj, attr in ((shepherd_cache.json, "loads"), (Path, "read_text")):
+        monkeypatch.setattr(
+            obj, attr, lambda *_a, _n=attr, **_kw: (_ for _ in ()).throw(AssertionError(f"{_n} must not run"))
+        )
+    session = MagicMock()
+    with pytest.raises(ValueError, match="exceeds|size|bytes"):
+        shepherd_cache.rotate(session, "owner/repo", "merge-shepherd-scan-v1-slot-a", state_dir=tmp_path)
+    session.get.assert_not_called()
+    session.delete.assert_not_called()
+    assert type(real_limit) is int and real_limit > 0
+
+
 def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
     """A pass needs a trusted clock, so the scheduled job must opt in to the lookup.
 
