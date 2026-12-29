@@ -69,3 +69,44 @@ def test_zero_sentinels_require_integers_even_on_rejections(store: ClaimStateSto
     assert store.verify_claim_lineage(*other).consistent
     store._execute("UPDATE claim_decisions SET token = 0.5 WHERE event = 'absent'")
     assert not store.verify_claim_lineage(*other).consistent
+
+
+@pytest.mark.parametrize("history", ["held", "released", "baseline"])
+@pytest.mark.parametrize("action", ["read", "acquire", "fenced", "release", "force"])
+def test_lost_claim_row_cannot_reset_a_logged_epoch(store: ClaimStateStore, history: str, action: str) -> None:
+    if history == "released":
+        assert store.release(*KEY, agent="codex", session="codex-1", token=1)
+    elif history == "baseline":
+        store._execute("DROP TABLE claim_decisions")
+        store._ensure_claim_decisions()
+        assert store.claim_log(*KEY)[0]["event"] == "baseline"
+    store._execute("DELETE FROM issue_claims")
+    before = store.claim_log(*KEY)
+    alias = ("TOOLS", 77)
+
+    with pytest.raises(InvalidLeaseTokenError, match="missing durable claim row"):
+        if action == "read":
+            store.read(*alias)
+        elif action == "release":
+            store.release(*alias, agent="codex", session="codex-1", token=1)
+        elif action == "force":
+            store.force_release(*alias, actor="hub")
+        else:
+            store.try_acquire(
+                *alias, agent="codex", session="codex-1", expected_token=1 if action == "fenced" else None
+            )
+
+    assert not store._db.in_transaction
+    assert store._execute("SELECT * FROM issue_claims").fetchone() is None
+    assert store.claim_log(*KEY) == before
+    assert not store.verify_claim_lineage(*KEY).consistent
+
+
+def test_absence_checks_are_scoped_to_the_typed_key(store: ClaimStateStore) -> None:
+    store._execute("DELETE FROM issue_claims")
+    assert not store.release(*KEY, kind="pr", agent="codex", session="s", token=1)
+    assert store.read(*KEY, kind="pr") is None
+    assert store.try_acquire(*KEY, kind="pr", agent="codex", session="s").token == 1
+    assert store.try_acquire("Other", 77, agent="codex", session="s").token == 1
+    assert store.try_acquire("Tools", 78, agent="codex", session="s").token == 1
+    assert store.verify_claim_lineage(*KEY, kind="pr").consistent
