@@ -214,9 +214,32 @@ class LineageAudit:
     entry_count: int
 
 
+def _decision_epoch(value: object, *, allow_zero: bool) -> int:
+    """Only a missing epoch can use the integer zero sentinel in the log."""
+    if allow_zero and type(value) is int and value == 0:
+        return 0
+    return validate_lease_token(value)
+
+
+def _durable_claim_violation(row: sqlite3.Row | None, current: int, state: ClaimState | None) -> str | None:
+    """Compare the retained claim against a complete replay, including closed epochs."""
+    if row is None:
+        return f"missing durable claim row for logged token {current}" if current else None
+    try:
+        token = validate_lease_token(row["token"])
+    except InvalidLeaseTokenError:
+        return "invalid durable row token"
+    if not current:
+        return f"durable row token {token} was never minted"
+    if token != current:
+        return f"durable row token {token} differs from final logged token {current}"
+    if state is not None and row["state"] != state:
+        return f"durable row state differs from logged {state} state for epoch {current}"
+    return None
+
+
 def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, *, capped: bool) -> LineageAudit:
     """Replay in log order. A later mint cannot validate an earlier decision."""
-    durable_token = int(row["token"]) if row is not None else None
     current = 0
     # The migration baseline names the epoch but never recorded whether it was held.
     state: ClaimState | None = None
@@ -225,9 +248,14 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, 
     for index, entry in enumerate(entries):
         event = entry["event"]
         accepted = entry["outcome"] == "accepted"
-        token, predecessor = int(entry["token"]), int(entry["predecessor_token"])
+        try:
+            token = _decision_epoch(entry["token"], allow_zero=not accepted and current == 0)
+            predecessor = _decision_epoch(entry["predecessor_token"], allow_zero=True)
+        except InvalidLeaseTokenError:
+            violations.append(f"invalid token or predecessor at decision {index + 1}")
+            continue
         if event == _BASELINE_EVENT:
-            if index != 0 or not accepted or token <= 0 or predecessor != 0:
+            if index != 0 or not accepted or predecessor != 0:
                 violations.append(f"invalid baseline at decision {index + 1}")
             else:
                 current = token
@@ -254,14 +282,8 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, 
 
     if capped:
         violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
-    elif durable_token is None and current:
-        violations.append(f"missing durable claim row for logged token {current}")
-    elif durable_token is not None and not current:
-        violations.append(f"durable row token {durable_token} was never minted")
-    elif durable_token is not None and durable_token != current:
-        violations.append(f"durable row token {durable_token} differs from final logged token {current}")
-    elif row is not None and state is not None and row["state"] != state:
-        violations.append(f"durable row state differs from logged {state} state for epoch {current}")
+    elif violation := _durable_claim_violation(row, current, state):
+        violations.append(violation)
     return LineageAudit(
         consistent=not violations,
         violations=tuple(violations),
@@ -276,7 +298,11 @@ def _default_db_path() -> Path:
 
 
 class ClaimStateStore(JobBoardRows):
-    """SQLite WAL store: one row per ``repo#kind#issue`` with CAS acquire, plus job-board fences and leases."""
+    """SQLite WAL store: one row per ``repo#kind#issue`` with CAS acquire, plus job-board fences and leases.
+
+    Claim operations raise InvalidLeaseTokenError before using a malformed
+    stored epoch. The read-only lineage audit reports it as a violation.
+    """
 
     _ISSUE_CLAIMS_COLUMNS = (
         "  repo TEXT NOT NULL,"
@@ -389,7 +415,7 @@ class ClaimStateStore(JobBoardRows):
             session=str(row["session"]),
             state=ClaimState(str(row["state"])),
             expires_at=expires_at,
-            token=int(row["token"]),
+            token=validate_lease_token(row["token"]),
             kind=str(row["kind"]),
         )
 
@@ -479,14 +505,14 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    token = validate_lease_token(row["token"]) if row is not None else 0
                     if expected_token is not None and (
                         row is None
                         or row["state"] != ClaimState.HELD
-                        or row["token"] != expected_token
+                        or token != expected_token
                         or (row["agent"], row["session"]) != caller
                     ):
-                        current = int(row["token"]) if row is not None else 0
-                        self._log(key, "stale_token", "rejected", caller, current, reason=f"sent {expected_token}")
+                        self._log(key, "stale_token", "rejected", caller, token, reason=f"sent {expected_token}")
                         return AcquireResult(acquired=False)
                     if row is None:
                         if not is_legal_transition(ClaimState.UNHELD, ClaimState.HELD):
@@ -500,7 +526,6 @@ class ClaimStateStore(JobBoardRows):
                         self._log(key, "minted", "accepted", caller, 1, reason="unclaimed")
                         return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
-                    token = int(row["token"])
                     holder_agent, holder_session = str(row["agent"]), str(row["session"])
                     prev = (holder_agent, holder_session)
                     if state == ClaimState.UNHELD:
@@ -598,7 +623,8 @@ class ClaimStateStore(JobBoardRows):
                     if row is None:
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
                         return False
-                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    row_token = validate_lease_token(row["token"])
+                    row_agent, row_session = str(row["agent"]), str(row["session"])
                     prev = (row_agent, row_session)
                     if row_agent != agent or row_session != session:
                         self._log(key, "foreign_holder", "rejected", caller, row_token, prev, "not the holder")
@@ -666,17 +692,18 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    row_token = validate_lease_token(row["token"]) if row is not None else 0
                     if row is None or str(row["state"]) == ClaimState.UNHELD:
                         self._log(
                             key,
                             "force_released",
                             "rejected",
                             caller,
-                            int(row["token"]) if row is not None else 0,
+                            row_token,
                             reason="no live epoch to force",
                         )
                         return None
-                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    row_agent, row_session = str(row["agent"]), str(row["session"])
                     if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
                         self._log(
                             key,
