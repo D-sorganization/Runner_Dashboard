@@ -30,6 +30,7 @@ _CLAUDE_REFRESH_SKEW_S = 1800.0
 _CLAUDE_REFRESH_TIMEOUT_S = 25.0
 # Model discovery can refresh Google OAuth and perform network I/O on cold start.
 _ANTIGRAVITY_PROBE_TIMEOUT_S = 30.0
+_MAX_CREDENTIAL_JSON_DEPTH = 100
 _AUTH_EXPIRED_MARKERS = (
     "authentication required",
     "authentication timed out",
@@ -84,7 +85,9 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
     return ts / 1000.0 if ts > 1e12 else ts
 
 
-def _find_refresh_epoch(data: Any) -> float | None:
+def _find_refresh_epoch(data: Any, _depth: int = 0) -> float | None:
+    if _depth >= _MAX_CREDENTIAL_JSON_DEPTH:
+        return None
     if isinstance(data, dict):
         for key in (
             "lastRefresh",
@@ -99,18 +102,20 @@ def _find_refresh_epoch(data: Any) -> float | None:
                 if found is not None:
                     return found
         for value in data.values():
-            found = _find_refresh_epoch(value)
+            found = _find_refresh_epoch(value, _depth + 1)
             if found is not None:
                 return found
     elif isinstance(data, list):
         for item in data:
-            found = _find_refresh_epoch(item)
+            found = _find_refresh_epoch(item, _depth + 1)
             if found is not None:
                 return found
     return None
 
 
-def _find_expiry_epoch(data: Any, *, invalid: float | None = None) -> float | None:
+def _find_expiry_epoch(data: Any, *, invalid: float | None = None, _depth: int = 0) -> float | None:
+    if _depth >= _MAX_CREDENTIAL_JSON_DEPTH:
+        return invalid
     if isinstance(data, dict):
         for key in ("expiresAt", "expires_at", "expiry", "expiration", "expirationTime"):
             if key in data:
@@ -118,26 +123,28 @@ def _find_expiry_epoch(data: Any, *, invalid: float | None = None) -> float | No
                 if found is not None or invalid is not None:
                     return found if found is not None else invalid
         for value in data.values():
-            found = _find_expiry_epoch(value, invalid=invalid)
+            found = _find_expiry_epoch(value, invalid=invalid, _depth=_depth + 1)
             if found is not None:
                 return found
     elif isinstance(data, list):
         for item in data:
-            found = _find_expiry_epoch(item, invalid=invalid)
+            found = _find_expiry_epoch(item, invalid=invalid, _depth=_depth + 1)
             if found is not None:
                 return found
     return None
 
 
-def _find_refresh_token(data: Any) -> bool:
+def _find_refresh_token(data: Any, _depth: int = 0) -> bool:
+    if _depth >= _MAX_CREDENTIAL_JSON_DEPTH:
+        return False
     if isinstance(data, dict):
         for key in ("refreshToken", "refresh_token"):
             val = data.get(key)
             if isinstance(val, str) and val.strip():
                 return True
-        return any(_find_refresh_token(v) for v in data.values())
+        return any(_find_refresh_token(v, _depth + 1) for v in data.values())
     if isinstance(data, list):
-        return any(_find_refresh_token(item) for item in data)
+        return any(_find_refresh_token(item, _depth + 1) for item in data)
     return False
 
 
@@ -163,7 +170,7 @@ def _read_oauth_json(path: Path, provider: str) -> dict[str, Any] | None:
     """Accept known OAuth records only. A bare key is never proof of a login."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(data, dict):
         return None
@@ -209,7 +216,7 @@ def _has_refresh_token(path: Path) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     return _find_refresh_token(data)
 
@@ -220,7 +227,7 @@ def oauth_expired_in_file(path: Path, *, skew_seconds: float = 120.0) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return False
     expiry = _find_expiry_epoch(data)
     if expiry is None:
@@ -231,7 +238,7 @@ def oauth_expired_in_file(path: Path, *, skew_seconds: float = 120.0) -> bool:
 def _file_expiry_or_zero(path: Path) -> float:
     try:
         return _find_expiry_epoch(json.loads(path.read_text(encoding="utf-8"))) or 0.0
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return 0.0
 
 
@@ -443,7 +450,7 @@ def oauth_last_refresh_epoch_for_provider(provider_or_credential_id: str) -> flo
                 if data is None or _token_expired(data, allow_refresh=provider_or_credential_id != "codex"):
                     continue
                 parsed = _find_refresh_epoch(data)
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             continue
         refreshed = max(mtime, parsed) if parsed is not None else mtime
         best = refreshed if best is None else max(best, refreshed)
@@ -457,7 +464,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
         if cred.is_file():
             try:
                 data = json.loads(cred.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return None
             return _find_expiry_epoch(data)
     if provider_or_credential_id == "antigravity":
@@ -467,7 +474,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
         if oauth_file.is_file():
             try:
                 data = json.loads(oauth_file.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return None
             exp = _find_expiry_epoch(data)
             if exp is not None and exp <= time.time() and (jetski_file.is_file() or antigravity_has_token_file(home)):
@@ -481,7 +488,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
                 if provider_or_credential_id == "grok" and isinstance(data, dict):
                     data = _grok_issuer_record(data) or data
                 return _find_expiry_epoch(data)
-            except (OSError, ValueError):
+            except (OSError, ValueError, RecursionError):
                 return None
     return None
 
