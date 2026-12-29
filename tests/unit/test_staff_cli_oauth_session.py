@@ -398,6 +398,10 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
         '{"access_token": "   ", "refreshToken": false}',
         '{"tokens": {"account_id": "sample"}}',
         json.dumps({"api_key": _SAMPLE_VALUE}),
+        '{"access_token":"sample","expires_at":0}',
+        '{"access_token":"sample","expires_at":"1970-01-01T00:00:00Z"}',
+        '{"access_token":"sample","expires_at":"bad-date"}',
+        json.dumps({"access_token": _SAMPLE_VALUE, "expires_at": "9" * 400}),
     ],
 )
 def test_invalid_cli_login_is_neither_alive_nor_fresh(
