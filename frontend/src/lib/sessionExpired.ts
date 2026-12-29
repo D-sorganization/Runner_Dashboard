@@ -88,15 +88,15 @@ const AUTH_EXEMPT_RECOVERY_PATHS: ReadonlySet<string> = new Set([
 
 // Keep segment boundaries aligned with backend/middleware.py. A peer token
 // or a loopback allowance can satisfy these routes without a browser session.
-const ALT_AUTH_ROOTS = [
-  "/api/fleet/dispatch",
-  "/api/orchestrator",
-  "/api/credentials",
-  "/api/staff",
-  "/api/coordination",
-  "/api/v1/agent",
-  "/api/priorities",
-  "/api/proposals",
+const ALT_AUTH_PREFIXES = [
+  "/api/fleet/dispatch/",
+  "/api/orchestrator/",
+  "/api/credentials/",
+  "/api/staff/",
+  "/api/coordination/",
+  "/api/v1/agent/",
+  "/api/priorities/",
+  "/api/proposals/",
 ];
 
 export function isAuthenticatedRecoveryResponse(
@@ -109,7 +109,10 @@ export function isAuthenticatedRecoveryResponse(
   if (!requested) return false;
   const path = response.url ? requestPathname(response.url) : requested;
   if (!path?.startsWith("/api/") || AUTH_EXEMPT_RECOVERY_PATHS.has(path)) return false;
-  return !ALT_AUTH_ROOTS.some((root) => path === root || path.startsWith(root + "/"));
+  // Append "/" so both exact roots (e.g. "/api/priorities") and nested paths
+  // match the trailing-slash prefixes in _ALT_AUTH_EXEMPT_PREFIXES.
+  const normalized = path + "/";
+  return !ALT_AUTH_PREFIXES.some((prefix) => normalized.startsWith(prefix));
 }
 
 const REFRESH_FAILURE_COOLDOWN_MS = 3_000;
