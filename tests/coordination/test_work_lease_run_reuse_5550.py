@@ -5,7 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
-from lane_exit import LaneExitConfig, LaneExitService
+import pytest
+from lane_exit import LaneExitConfig, LaneExitService, LeaseConflictError
 
 KEY = ("Runner_Dashboard", "issue", 5550)
 
@@ -92,9 +93,12 @@ def test_run_reused_from_migrated_baseline_is_reported(tmp_path: Path) -> None:
     )
     conn.commit()
     conn.close()
-    svc, _ = _svc(tmp_path)
+    svc, now = _svc(tmp_path)
     assert svc.verify_work_lease_lineage(*KEY) == []
-    _forge_mint(svc, epoch=2, run_id="run-baseline")
+    now[0] += 31
+    _claim(svc, "run-new")
+    for table in ("work_lease_log", "work_leases"):
+        svc._db.execute(f"UPDATE {table} SET run_id='run-baseline' WHERE epoch=2")
     violations = svc.verify_work_lease_lineage(*KEY)
     assert violations == ["run_id reused epoch=1 epoch=2"]
     assert "run-baseline" not in " ".join(violations)
@@ -107,10 +111,8 @@ def test_valid_renewals_and_rejected_reuse_stay_clean(tmp_path: Path) -> None:
     assert renewed["epoch"] == 1
     _release(svc, renewed)
     # The writer rejects this reuse; a rejected row is not an accepted reuse.
-    try:
+    with pytest.raises(LeaseConflictError, match="lease_expired"):
         _claim(svc, "run-1")
-    except Exception:
-        pass
     assert svc.verify_work_lease_lineage(*KEY) == []
 
 
@@ -122,3 +124,73 @@ def test_same_run_on_independent_keys_stays_clean(tmp_path: Path) -> None:
     assert svc.verify_work_lease_lineage(*KEY) == []
     assert svc.verify_work_lease_lineage(KEY[0], "pr", KEY[2]) == []
     assert svc.verify_work_lease_lineage(KEY[0], "issue", 5551) == []
+
+
+def test_replayed_mints_report_each_reuse_pair_once(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "sensitive-id"))
+    for epoch in (2, 2, 3, 2):
+        _forge_mint(svc, epoch=epoch, run_id="sensitive-id")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert [v for v in violations if v.startswith("run_id reused")] == [
+        "run_id reused epoch=1 epoch=2",
+        "run_id reused epoch=1 epoch=3",
+    ]
+    assert "invalid mint epoch=2 prev=1" in violations
+    assert "sensitive-id" not in " ".join(violations)
+
+
+@pytest.mark.parametrize("origin", ["baseline", "minted"])
+def test_run_comparison_trims_whitespace_and_preserves_writer_case(tmp_path: Path, origin: str) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "Run-A"))
+    _release(svc, _claim(svc, "run-a"))
+    assert svc.verify_work_lease_lineage(*KEY) == []
+    svc._db.execute("UPDATE work_lease_log SET event=? WHERE event='minted' AND epoch=1", (origin,))
+    _forge_mint(svc, epoch=3, run_id="  Run-A\t")
+    assert "run_id reused epoch=1 epoch=3" in svc.verify_work_lease_lineage(*KEY)
+
+
+@pytest.mark.parametrize("origin", ["baseline", "minted"])
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("run_id", True),
+        ("run_id", b"hidden"),
+        ("run_id", "  "),
+        ("run_id", "x" * 129),
+        ("epoch", True),
+        ("epoch", 1.5),
+        ("epoch", "hidden"),
+        ("prev_epoch", False),
+        ("prev_epoch", "hidden"),
+        ("truncated", None),
+    ],
+)
+def test_invalid_history_cannot_seed_run_tracking(tmp_path: Path, origin: str, field: str, value: object) -> None:
+    svc, _ = _svc(tmp_path)
+    _claim(svc, "hidden")
+    svc._db.execute("UPDATE work_lease_log SET event=?", (origin,))
+
+    # SQLite coerces booleans to integers. Corrupt the selected columns at the read boundary.
+    def damaged(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+        names = [col[0] for col in cursor.description]
+        if "event" not in names:
+            return row
+        if field == "truncated":
+            return row[:6]
+        pos = names.index(field)
+        return (*row[:pos], value, *row[pos + 1 :])
+
+    svc._db.row_factory = damaged
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert any(v.startswith("invalid ") for v in violations)
+    assert "hidden" not in " ".join(violations)
+
+
+@pytest.mark.parametrize("epoch", [True, 1.5, "hidden"])
+def test_live_epoch_must_be_an_integer(tmp_path: Path, epoch: object) -> None:
+    svc, _ = _svc(tmp_path)
+    _claim(svc, "run-1")
+    svc._db.row_factory = lambda cur, row: (epoch, *row[1:]) if cur.description[0][0] == "epoch" else row
+    assert svc.verify_work_lease_lineage(*KEY) == ["invalid live epoch"]
