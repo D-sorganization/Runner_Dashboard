@@ -319,3 +319,37 @@ def test_invalid_path_lease_blocks_only_the_affected_scope(
     assert _claim_log(client).json() == history
     other = _acquire(client, scope="issue:5278")
     assert client.get("/api/v1/path-leases/check", params={**key, "scope": other["scope"]}).json()["lease"] == other
+
+
+@pytest.mark.parametrize("released", [False, True])
+@pytest.mark.parametrize("operation", ["check", "acquire", "cas", "stale"])
+def test_missing_path_row_cannot_restart_an_epoch(client: Any, tmp_path: Path, released: bool, operation: str) -> None:
+    lease = _acquire_raw(client).json()
+    if released:
+        token = {"lease_id": lease["lease_id"], "owner": lease["owner"]}
+        assert client.post("/api/v1/path-leases/release", json=token).status_code == 204
+    history = _claim_log(client).json()
+    path = tmp_path / "path_leases.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM path_leases")
+
+    key = {"repo": lease["repo"].lower(), "scope": lease["scope"]}
+    if operation == "check":
+        response = client.get("/api/v1/path-leases/check", params=key)
+    else:
+        expected = {"acquire": None, "cas": 0, "stale": 1}[operation]
+        response = _acquire_raw(client, **key, owner="host-b", expect_epoch=expected)
+    assert response.status_code == 409
+    assert "missing path lease" in response.json()["detail"]
+    assert _claim_log(client).json() == history
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT * FROM path_leases").fetchall() == []
+    assert _acquire_raw(client, scope=lease["scope"].upper()).status_code == 200
+    assert _acquire_raw(client, repo="Other").status_code == 200
+
+
+def test_rejected_path_history_allows_the_first_mint(client: Any) -> None:
+    assert _acquire_raw(client, expect_epoch=1).status_code == 409
+    key = {"repo": "runner_dashboard", "scope": "pr:5278"}
+    assert client.get("/api/v1/path-leases/check", params=key).json() == {"held": False, "lease": None}
+    assert _acquire_raw(client, **key, expect_epoch=0).json()["epoch"] == 1

@@ -70,6 +70,10 @@ class LeaseConflictError(RuntimeError):
     """Another owner holds the lease, or the caller's lease id/ownership is stale."""
 
 
+class _AmbiguousRepoError(LeaseConflictError):
+    """Legacy case aliases have separate rows and require a logged rejection."""
+
+
 def _require_text(field: str, value: str) -> None:
     """A claim-key/identity text field is a non-blank ``str``; anything else raises before any write."""
     if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
@@ -209,15 +213,15 @@ class PathLeaseStore:
     def _execute(self, sql: str, parameters: tuple[Any, ...] = ()) -> sqlite3.Cursor:
         return self._retry_sqlite_busy(lambda: self._db.execute(sql, parameters))
 
-    def _in_transaction(self, body: Callable[[], _T]) -> _T:
-        """Run *body* under ``BEGIN IMMEDIATE``, committing on success and rolling back on any error."""
+    def _in_transaction(self, body: Callable[[], _T], *, read_only: bool = False) -> _T:
+        """Take a writer lock before decisions, or a deferred snapshot for a read-only check."""
 
-        def _mutate() -> _T:
+        def _run() -> _T:
             # Cancellation can surface as BEGIN returns with the writer lock.
             # A refused nested BEGIN must leave the caller's transaction alone.
             already_in_transaction = self._db.in_transaction
             try:
-                self._db.execute("BEGIN IMMEDIATE")
+                self._db.execute("BEGIN" if read_only else "BEGIN IMMEDIATE")
                 result = body()
                 self._db.execute("COMMIT")
                 return result
@@ -227,7 +231,7 @@ class PathLeaseStore:
                 raise
 
         with self._lock:
-            return self._retry_sqlite_busy(_mutate)
+            return self._retry_sqlite_busy(_run)
 
     @staticmethod
     def _row_to_record(row: tuple[Any, ...]) -> PathLeaseRecord:
@@ -297,15 +301,21 @@ class PathLeaseStore:
         """Under the caller's lock, never choose between colliding legacy histories."""
         rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE {_KEY} LIMIT 2", (repo, scope)).fetchall()
         if len(rows) > 1:
-            raise LeaseConflictError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
-        return rows[0] if rows else None
+            raise _AmbiguousRepoError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
+        if rows:
+            return rows[0]
+        # A rejected first attempt leaves history but does not establish a generation.
+        sql = f"SELECT 1 FROM path_lease_log WHERE {_KEY} AND outcome='accepted' LIMIT 1"
+        if self._execute(sql, (repo, scope)).fetchone() is not None:
+            raise LeaseConflictError(f"missing path lease for accepted history at {repo}:{scope}")
+        return None
 
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
         """Return the live lease or None. Refuse ambiguous keys and unknown states."""
         _require_text("repo", repo)
         _require_text("scope", scope)
-        with self._lock:
-            raw = self._lookup(repo, scope)
+        # A concurrent first mint must not appear between the row and history reads.
+        raw = self._in_transaction(lambda: self._lookup(repo, scope), read_only=True)
         return None if raw is None else self._active_record(raw, time.time())
 
     def claim_log(self, repo: str, scope: str, *, limit: int = 200) -> list[dict[str, Any]]:
@@ -366,7 +376,7 @@ class PathLeaseStore:
             expires_at = _lease_deadline(now, ttl_seconds)
             try:
                 raw = self._lookup(requested_repo, scope)
-            except LeaseConflictError as exc:
+            except _AmbiguousRepoError as exc:
                 self._log(requested_repo, scope, "acquire", "rejected", owner, None, None, "ambiguous_repo")
                 return str(exc), None
             # Reclaim and audit the original key without rewriting historical rows.
@@ -479,7 +489,7 @@ class PathLeaseStore:
                 # an alias. Extending a grant requires an unambiguous key.
                 try:
                     self._lookup(rec.repo, rec.scope)
-                except LeaseConflictError as exc:
+                except _AmbiguousRepoError as exc:
                     self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
                     return str(exc), None
                 self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (deadline, lease_id))

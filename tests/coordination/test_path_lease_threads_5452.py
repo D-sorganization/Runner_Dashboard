@@ -130,3 +130,23 @@ def test_nested_begin_preserves_path_lease_callers_transaction(tmp_path: Path) -
             assert store._db.in_transaction
         finally:
             store._db.rollback()
+
+
+def test_concurrent_first_mint_cannot_look_like_a_missing_row(tmp_path: Path) -> None:
+    """Commit on another WAL connection after the vacancy read but before the log read."""
+    path = tmp_path / "leases.db"
+    key = ("repo", "src/Widget.py")
+    with closing(PathLeaseStore(path)) as reader, closing(PathLeaseStore(path)) as writer:
+
+        def mint_before_history_read(sql: str) -> None:
+            if "FROM path_lease_log" in sql:
+                writer.acquire(*key, "first", 600)
+
+        reader._db.set_trace_callback(mint_before_history_read)
+        try:
+            assert reader.check(*key) is None
+        finally:
+            reader._db.set_trace_callback(None)
+        assert not reader._db.in_transaction
+        current = reader.check(*key)
+        assert current is not None and current.owner == "first"
