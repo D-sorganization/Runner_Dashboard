@@ -1,5 +1,6 @@
 """Stored operator claim epochs must survive a round trip without coercion (#5561)."""
 
+import sqlite3
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -18,6 +19,17 @@ def store(tmp_path: Path) -> Iterator[ClaimStateStore]:
         yield claims
 
 
+def _attempt(store: ClaimStateStore, key: tuple[str, int], action: str) -> None:
+    if action == "read":
+        store.read(*key)
+    elif action == "release":
+        store.release(*key, agent="codex", session="codex-1", token=1)
+    elif action == "force":
+        store.force_release(*key, actor="hub")
+    else:
+        store.try_acquire(*key, agent="codex", session="codex-1", expected_token=1 if action == "fenced" else None)
+
+
 @pytest.mark.parametrize("bad", [1.5, "broken", float("inf"), 0, -1])
 @pytest.mark.parametrize("action", ["read", "renew", "fenced", "release", "force", "expired", "closed"])
 def test_invalid_epoch_never_authorizes_a_claim_operation(store: ClaimStateStore, bad: object, action: str) -> None:
@@ -30,14 +42,7 @@ def test_invalid_epoch_never_authorizes_a_claim_operation(store: ClaimStateStore
     log = store.claim_log(*KEY)
 
     with pytest.raises(InvalidLeaseTokenError):
-        if action == "read":
-            store.read(*KEY)
-        elif action == "release":
-            store.release(*KEY, agent="codex", session="codex-1", token=1)
-        elif action == "force":
-            store.force_release(*KEY, actor="hub")
-        else:
-            store.try_acquire(*KEY, agent="codex", session="codex-1", expected_token=1 if action == "fenced" else None)
+        _attempt(store, KEY, action)
 
     assert store._execute("SELECT * FROM issue_claims").fetchone() == before
     assert store.claim_log(*KEY) == log
@@ -85,16 +90,7 @@ def test_lost_claim_row_cannot_reset_a_logged_epoch(store: ClaimStateStore, hist
     alias = ("TOOLS", 77)
 
     with pytest.raises(InvalidLeaseTokenError, match="missing durable claim row"):
-        if action == "read":
-            store.read(*alias)
-        elif action == "release":
-            store.release(*alias, agent="codex", session="codex-1", token=1)
-        elif action == "force":
-            store.force_release(*alias, actor="hub")
-        else:
-            store.try_acquire(
-                *alias, agent="codex", session="codex-1", expected_token=1 if action == "fenced" else None
-            )
+        _attempt(store, alias, action)
 
     assert not store._db.in_transaction
     assert store._execute("SELECT * FROM issue_claims").fetchone() is None
@@ -110,3 +106,23 @@ def test_absence_checks_are_scoped_to_the_typed_key(store: ClaimStateStore) -> N
     assert store.try_acquire("Other", 77, agent="codex", session="s").token == 1
     assert store.try_acquire("Tools", 78, agent="codex", session="s").token == 1
     assert store.verify_claim_lineage(*KEY, kind="pr").consistent
+
+
+def test_first_mint_during_read_does_not_look_like_lost_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "race.db"
+    with closing(ClaimStateStore(path)) as reader, closing(ClaimStateStore(path)) as writer:
+        execute = reader._execute
+
+        def mint_after_lookup(sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
+            cursor = execute(sql, parameters)
+            if "issue_claims" in sql:
+                assert writer.try_acquire(*KEY, agent="codex", session="s").token == 1
+            return cursor
+
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "_execute", mint_after_lookup)
+            assert reader.read(*KEY) is None
+        row = reader.read(*KEY)
+        assert row is not None and row.token == 1

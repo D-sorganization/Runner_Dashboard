@@ -153,6 +153,10 @@ class InvalidLeaseTokenError(ValueError):
     """The supplied epoch cannot represent a durable lease token."""
 
 
+class MissingClaimRowError(InvalidLeaseTokenError):
+    """An accepted epoch has no durable row to fence its successor."""
+
+
 def validate_lease_token(token: object) -> int:
     """Require a positive SQLite INTEGER epoch, without coercion (#5301)."""
     try:
@@ -324,7 +328,8 @@ class ClaimStateStore(JobBoardRows):
     """SQLite WAL store: one row per ``repo#kind#issue`` with CAS acquire, plus job-board fences and leases.
 
     Claim operations raise InvalidLeaseTokenError before using a malformed
-    stored epoch. The read-only lineage audit reports it as a violation.
+    stored epoch or treating a missing row with accepted history as vacant.
+    The read-only lineage audit reports either condition as a violation.
     """
 
     _ISSUE_CLAIMS_COLUMNS = (
@@ -417,14 +422,29 @@ class ClaimStateStore(JobBoardRows):
             raise ValueError(f"repo must be a non-empty string, got {repo!r}")
         return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
 
+    def _claim_row(self, key: tuple[str, str, int]) -> sqlite3.Row | None:
+        """Return None only for a key with neither a row nor an accepted decision.
+
+        Keep the row and the conditional history probe in one SQLite snapshot.
+        A concurrent first mint must not look like a lost row to a reader.
+        """
+        row = self._execute(
+            "SELECT c.*, CASE WHEN c.repo IS NULL THEN EXISTS ("
+            " SELECT 1 FROM claim_decisions AS d"
+            " WHERE d.repo = k.repo AND d.kind = k.kind AND d.issue = k.issue AND d.outcome = 'accepted'"
+            ") END AS lost_epoch"
+            " FROM (SELECT ? AS repo, ? AS kind, ? AS issue) AS k"
+            " LEFT JOIN issue_claims AS c USING (repo, kind, issue)",
+            key,
+        ).fetchone()
+        if row["lost_epoch"]:
+            raise MissingClaimRowError("missing durable claim row")
+        return None if row["repo"] is None else row
+
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
-        repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = self._key(repo, issue, kind)
         with self._lock:
-            row = self._execute(
-                "SELECT repo, kind, issue, agent, session, state, expires_at, updated_at, token "
-                "FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?",
-                (repo_key, kind_key, issue_num),
-            ).fetchone()
+            row = self._claim_row(key)
         if row is None or str(row["state"]) == ClaimState.UNHELD:
             return None
         return ClaimRow(
@@ -515,11 +535,7 @@ class ClaimStateStore(JobBoardRows):
                     # A lock wait or busy retry can outlive the previous epoch.
                     now = time.time()
                     expires = _reservation_deadline(now, ttl, explicit=explicit_ttl)
-                    row = self._db.execute(
-                        "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
-                        "WHERE repo = ? AND kind = ? AND issue = ?",
-                        (repo_key, kind_key, issue_num),
-                    ).fetchone()
+                    row = self._claim_row(key)
                     token = validate_lease_token(row["token"]) if row is not None else 0
                     if expected_token is not None and (
                         row is None
@@ -630,11 +646,7 @@ class ClaimStateStore(JobBoardRows):
 
             def _mutate() -> bool:
                 with self._write_transaction():
-                    row = self._db.execute(
-                        "SELECT agent, session, state, token FROM issue_claims "
-                        "WHERE repo = ? AND kind = ? AND issue = ?",
-                        (repo_key, kind_key, issue_num),
-                    ).fetchone()
+                    row = self._claim_row(key)
                     if row is None:
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
                         return False
@@ -702,11 +714,7 @@ class ClaimStateStore(JobBoardRows):
 
             def _mutate() -> int | None:
                 with self._write_transaction():
-                    row = self._db.execute(
-                        "SELECT agent, session, state, token FROM issue_claims "
-                        "WHERE repo = ? AND kind = ? AND issue = ?",
-                        (repo_key, kind_key, issue_num),
-                    ).fetchone()
+                    row = self._claim_row(key)
                     row_token = validate_lease_token(row["token"]) if row is not None else 0
                     if row is None or str(row["state"]) == ClaimState.UNHELD:
                         self._log(
