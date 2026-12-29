@@ -111,6 +111,25 @@ def cas_reserve_ttl_seconds() -> float:
     return _FALLBACK_CAS_RESERVE_TTL_S
 
 
+def _utc_deadline(seconds: float) -> dt.datetime | None:
+    """Use the conflict response's UTC conversion as the platform-specific range check."""
+    try:
+        return dt.datetime.fromtimestamp(seconds, dt.UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _reservation_deadline(start: float, ttl: float, *, explicit: bool) -> float:
+    """Require a reportable future instant. Only configuration may fall back to the default."""
+    durations = (ttl,) if explicit else (ttl, _FALLBACK_CAS_RESERVE_TTL_S)
+    for duration in durations:
+        deadline = start + duration
+        # Equality is expired, including when a small TTL rounds back to start (#5454).
+        if deadline > start and _utc_deadline(deadline) is not None:
+            return deadline
+    raise ValueError(f"reserve_ttl_s must produce a finite future deadline representable in UTC, got {ttl!r}")
+
+
 _store_lock = threading.Lock()
 _store: ClaimStateStore | None = None
 
@@ -404,27 +423,23 @@ class ClaimStateStore(JobBoardRows):
             ).fetchone()
         if row is None or str(row["state"]) == ClaimState.UNHELD:
             return None
-        expires_raw = row["expires_at"]
-        expires_at = float(expires_raw) if expires_raw is not None else None
-        if expires_at is None:
-            expires_at = float(row["updated_at"]) + cas_reserve_ttl_seconds()
         return ClaimRow(
             repo=str(row["repo"]),
             issue=int(row["issue"]),
             agent=str(row["agent"]),
             session=str(row["session"]),
             state=ClaimState(str(row["state"])),
-            expires_at=expires_at,
+            expires_at=self._row_expires_at(row),
             token=validate_lease_token(row["token"]),
             kind=str(row["kind"]),
         )
 
     @staticmethod
-    def _row_expires_at(row: sqlite3.Row, *, now: float) -> float:
+    def _row_expires_at(row: sqlite3.Row) -> float:
         raw = row["expires_at"]
         if raw is not None:
             return float(raw)
-        return float(row["updated_at"]) + cas_reserve_ttl_seconds()
+        return _reservation_deadline(float(row["updated_at"]), cas_reserve_ttl_seconds(), explicit=False)
 
     def _log(
         self,
@@ -460,7 +475,8 @@ class ClaimStateStore(JobBoardRows):
         With expected_token, only the named holder's still-open epoch can be
         renewed or reclaimed after expiry. Check under the same writer lock.
         Every outcome appends one claim-log entry (#5278). Raises ``ValueError``
-        before any write unless *issue* is a positive ``int`` and *kind* is valid.
+        before any write unless *issue* is a positive ``int``, *kind* is valid and
+        an explicit TTL produces a future deadline representable in UTC.
         """
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
@@ -471,7 +487,10 @@ class ClaimStateStore(JobBoardRows):
         if explicit_ttl:
             if isinstance(reserve_ttl_s, bool) or not isinstance(reserve_ttl_s, (int, float)):
                 raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
-            ttl = float(reserve_ttl_s)
+            try:
+                ttl = float(reserve_ttl_s)
+            except OverflowError as exc:
+                raise ValueError("reserve_ttl_s exceeds the supported numeric range") from exc
         else:
             ttl = cas_reserve_ttl_seconds()
         if not math.isfinite(ttl) or ttl <= 0:
@@ -483,23 +502,7 @@ class ClaimStateStore(JobBoardRows):
                 with self._write_transaction():
                     # A lock wait or busy retry can outlive the previous epoch.
                     now = time.time()
-                    expires = now + ttl
-                    if not math.isfinite(expires) or expires <= now:
-                        # #5454: at a large clock a tiny TTL rounds back to ``now``
-                        # (expiry includes equality), minting an instantly
-                        # reclaimable lease — or replacing a live one with a dead
-                        # one on renewal. An explicit TTL is refused before any
-                        # write; a TTL from the environment keeps the safe
-                        # fallback instead.
-                        if explicit_ttl:
-                            raise ValueError(
-                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
-                            )
-                        expires = now + _FALLBACK_CAS_RESERVE_TTL_S
-                        if not math.isfinite(expires) or expires <= now:
-                            raise ValueError(
-                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
-                            )
+                    expires = _reservation_deadline(now, ttl, explicit=explicit_ttl)
                     row = self._db.execute(
                         "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -537,7 +540,7 @@ class ClaimStateStore(JobBoardRows):
                         )
                         self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "released", token)
                         return AcquireResult(acquired=True, token=token + 1)
-                    holder_expires = self._row_expires_at(row, now=now)
+                    holder_expires = self._row_expires_at(row)
                     same_holder = holder_agent == agent and holder_session == session
                     if same_holder and not is_expired(holder_expires, now=now):
                         if not is_legal_transition(ClaimState.HELD, ClaimState.HELD, same_holder=True):
@@ -588,7 +591,7 @@ class ClaimStateStore(JobBoardRows):
                             acquired=False,
                             holder_agent=str(fresh["agent"]),
                             holder_session=str(fresh["session"]),
-                            holder_expires_at=self._row_expires_at(fresh, now=now),
+                            holder_expires_at=self._row_expires_at(fresh),
                         )
                     self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "expired", token)
                     return AcquireResult(acquired=True, token=token + 1)
@@ -858,14 +861,13 @@ def keep_authoritative_claim(repo: str, issue: int, *, agent: str, session: str,
 
 def holder_status_from_row(repo: str, issue: int, result: AcquireResult) -> dict[str, Any]:
     """Shape a ``ClaimHeldError``-compatible status dict from a failed CAS."""
-    expires_iso: str | None = None
-    if result.holder_expires_at is not None:
-        expires_iso = dt.datetime.fromtimestamp(result.holder_expires_at, dt.UTC).isoformat()
+    # Older rows may outlive the UTC calendar. Preserve the refusal and omit only the time.
+    deadline = _utc_deadline(result.holder_expires_at) if result.holder_expires_at is not None else None
     return {
         "available": True,
         "held": True,
         "agent": result.holder_agent,
         "session": result.holder_session,
         "reason": f"durable claim held by {result.holder_agent or 'another agent'}",
-        "expires_at": expires_iso,
+        "expires_at": deadline.isoformat() if deadline is not None else None,
     }
