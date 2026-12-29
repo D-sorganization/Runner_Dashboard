@@ -135,6 +135,8 @@ def _fake_contention(server: _FakeGitHub, winner: str = "host-a") -> Contention:
                     rc=done.returncode,
                     sha=shas[worker] if done.returncode == 0 else "",
                     killed=worker == winner,
+                    started_ns=100,
+                    finished_ns=200,
                 )
             )
         return outcomes
@@ -335,8 +337,19 @@ def test_receipt_requires_explicit_contender_status(detail: str, expected: bool)
             env=dict(env),
         )
         return [
-            CreateOutcome(worker="host-a", hostname="h", pid=1, rc=0, sha=shas["host-a"], killed=True),
-            CreateOutcome(worker="host-b", hostname="h", pid=2, rc=1, sha="", detail=detail),
+            CreateOutcome(
+                worker="host-a",
+                hostname="h",
+                pid=1,
+                rc=0,
+                sha=shas["host-a"],
+                killed=True,
+                started_ns=10,
+                finished_ns=30,
+            ),
+            CreateOutcome(
+                worker="host-b", hostname="h", pid=2, rc=1, sha="", detail=detail, started_ns=20, finished_ns=40
+            ),
         ]
 
     receipt = run_receipt(

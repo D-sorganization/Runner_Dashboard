@@ -9,8 +9,9 @@ fleet reservation slots. Takeover uses deterministic generation refs because a l
 probe on 2026-12-11 proved GitHub's REST ref update accepts non-fast-forward writes
 even with ``force=false`` -- an in-place PATCH is not a compare-and-swap:
 
-1. contention -- two worker processes race to create the same slot ref; exactly one
-   may win, the loser must be refused server-side (422 already exists);
+1. contention -- two local workers must have overlapping ref-create calls, one winner
+   and one conflict. This measures client calls on a shared monotonic clock, not server
+   execution or two-host acceptance;
 2. kill/reacquire -- the winning worker is terminated while holding the ref; the ref
    survives it, and a reacquirer reclaims the slot by creating its generation ref;
 3. interval -- an interleaver creates the generation ref between our read and our
@@ -84,6 +85,17 @@ class CreateOutcome:
     sha: str
     killed: bool = False
     detail: str = ""
+    started_ns: int | None = None
+    finished_ns: int | None = None
+
+
+def _creates_overlap(first: CreateOutcome, second: CreateOutcome) -> bool:
+    """The two local calls must share a positive interval on the same monotonic clock."""
+    if type(first.started_ns) is not int or type(first.finished_ns) is not int:
+        return False
+    if type(second.started_ns) is not int or type(second.finished_ns) is not int:
+        return False
+    return max(first.started_ns, second.started_ns) < min(first.finished_ns, second.finished_ns)
 
 
 # A contention callable races two workers to create ``ref`` from ``shas`` and reports
@@ -256,6 +268,7 @@ def _worker_create(args: argparse.Namespace) -> int:
     if not _wait_for(Path(args.barrier)):
         return 3
     env = dict(os.environ)
+    started_ns = time.monotonic_ns()
     done = _api(
         args.gh,
         subprocess.run,
@@ -265,6 +278,7 @@ def _worker_create(args: argparse.Namespace) -> int:
         method="POST",
         fields=[f"ref={args.ref}", f"sha={args.sha}"],
     )
+    finished_ns = time.monotonic_ns()
     detail = (done.stderr or "").strip()
     if len(detail) > 200:
         # Truncation can hide a conflict or a second, contradictory status.
@@ -277,6 +291,8 @@ def _worker_create(args: argparse.Namespace) -> int:
         "rc": done.returncode,
         "sha": args.sha if done.returncode == 0 else "",
         "detail": detail,
+        "started_ns": started_ns,
+        "finished_ns": finished_ns,
     }
     # The coordinator treats the first appearance of this path as a complete report.
     atomic_write_json(Path(args.out), outcome)
@@ -348,6 +364,8 @@ def _process_contention(
                     rc=int(data.get("rc", -1)),
                     sha=str(data.get("sha", "")),
                     detail=str(data.get("detail", "")),
+                    started_ns=data.get("started_ns"),
+                    finished_ns=data.get("finished_ns"),
                 )
             )
         # A termination request can race a normal exit. Keep the release barrier
@@ -526,7 +544,11 @@ def _run_phases(
     winners = [o for o in outcomes if o.rc == 0]
     losers = [o for o in outcomes if o.rc != 0]
     passed = (
-        len(winners) == 1 and len(losers) == 1 and _is_ref_race(losers[0]) and winners[0].sha == shas[winners[0].worker]
+        len(winners) == 1
+        and len(losers) == 1
+        and _creates_overlap(winners[0], losers[0])
+        and _is_ref_race(losers[0])
+        and winners[0].sha == shas[winners[0].worker]
     )
     receipt.event("contention", "one_winner" if passed else "failed", outcomes=[o.__dict__ for o in outcomes])
     if not passed:
