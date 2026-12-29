@@ -41,12 +41,13 @@ class _GitMember(tarfile.TarInfo):
     """Reject damaged headers that tarfile otherwise treats as the end of a partial archive."""
 
     @classmethod
-    def frombuf(cls, buf: bytes, encoding: str, errors: str) -> Self:
-        if buf == bytes(tarfile.BLOCKSIZE):
-            # Preserve tarfile's normal end-of-archive signal for a zero block.
-            return super().frombuf(buf, encoding, errors)
+    def fromtarfile(cls, archive: tarfile.TarFile) -> Self:
+        # Some tarfile releases parse headers internally without calling frombuf.
+        # Catch corruption before TarFile.next can treat it as a clean stop.
         try:
-            return super().frombuf(buf, encoding, errors)
+            return super().fromtarfile(archive)
+        except tarfile.EOFHeaderError:  # type: ignore[attr-defined]  # Missing from typeshed.
+            raise  # First zero block. extract checks the second.
         except tarfile.HeaderError as exc:
             raise tarfile.ReadError("invalid archive header") from exc
 
