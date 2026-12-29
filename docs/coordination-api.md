@@ -394,7 +394,10 @@ Rejections never advance the stored generation.
 
 Claim, renewal and release compare the stored row with the latest accepted decision for that
 key in the same write transaction. The epoch, state, holder, lane, run and bound head must agree.
-If they differ, or if only one of the row and its accepted history exists, the request returns
+For a mint or renewal, `claimed_at` must match the decision time. This catches a restored
+deadline from before a renewal even when the epoch and token stayed the same. The log does
+not store the TTL, so it cannot distinguish renewals with identical timestamps.
+If any check fails, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
 Rejected attempts do not override an accepted decision or prevent a first lease at epoch 1.
 The writer reads the hub clock after checking history. If the lease expires during the lookup,

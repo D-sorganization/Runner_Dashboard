@@ -718,7 +718,7 @@ class LaneExitService:
     def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
         """Fence writes against partial restores using the last accepted decision in this transaction."""
         latest = self._db.execute(
-            f"SELECT event, epoch, {_WL_IDENTITY} FROM work_lease_log "
+            f"SELECT event, epoch, at, {_WL_IDENTITY} FROM work_lease_log "
             f"WHERE {_WL_W} AND outcome='accepted' ORDER BY id DESC LIMIT 1",
             key,
         ).fetchone()
@@ -732,7 +732,15 @@ class LaneExitService:
             raise LeaseConflictError("missing accepted history for work lease")
         # Abandonment and its successor mint always commit together.
         events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
-        if latest[0] not in events or _work_lease_epoch(latest[1]) != epoch or latest[2:] != (*row[3:6], row[13]):
+        event, logged_epoch, decided_at, *identity = latest
+        # Mint and renewal write the same clock sample to claimed_at and the log.
+        # A migration baseline records import time instead of the original claim time.
+        if (
+            event not in events
+            or _work_lease_epoch(logged_epoch) != epoch
+            or identity != [*row[3:6], row[13]]
+            or (event in ("minted", "renewed") and decided_at != row[8])
+        ):
             raise LeaseConflictError("work lease conflicts with accepted history")
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
