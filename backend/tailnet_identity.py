@@ -209,7 +209,7 @@ def _tailscaled_whois(host: str | None, port: int | None) -> WhoIsIdentity | Non
     ``DASHBOARD_TAILSCALE_WSL_WHOIS=1``, falls back to the Windows-hosted
     ``tailscale.exe whois`` transport (still fail-closed on any mismatch).
     """
-    if not host or not port:
+    if not isinstance(host, str) or not host.strip() or not is_valid_port(port):
         return None
     verified = _tailscaled_whois_localapi(host, port)
     if verified is not None:
