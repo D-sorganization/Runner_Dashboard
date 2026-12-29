@@ -1,0 +1,96 @@
+"""SQLite affinity must not weaken path lease fencing (#5567)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+from coordination.issue_bounds import MAX_SQLITE_INTEGER
+from path_lease_store import LeaseConflictError, PathLeaseStore
+
+KEY = ("Runner_Dashboard", "issue:5567")
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[PathLeaseStore]:
+    with closing(PathLeaseStore(tmp_path / "leases.db")) as leases:
+        yield leases
+
+
+def _snapshot(store: PathLeaseStore) -> tuple[object, ...]:
+    assert not store._db.in_transaction
+    return (
+        store._db.execute("SELECT * FROM path_leases").fetchall(),
+        store._db.execute("SELECT * FROM path_lease_log ORDER BY id").fetchall(),
+    )
+
+
+@pytest.mark.parametrize("bad", [0, -1, 1.5, "broken", b"1"])
+@pytest.mark.parametrize("op", ["check", "list", "acquire", "cas", "renew", "release", "expired", "released"])
+def test_corrupt_generation_cannot_authorize_a_decision(store: PathLeaseStore, bad: object, op: str) -> None:
+    lease = store.acquire(*KEY, "a", 60, expect_epoch=0)
+    if op == "released":
+        store.release(lease.lease_id, "a")
+    elif op == "expired":
+        store._db.execute("UPDATE path_leases SET expires_at=0")
+    store._db.execute("UPDATE path_leases SET epoch=?", (bad,))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="invalid stored path lease epoch"):
+        if op == "check":
+            store.check(*KEY)
+        elif op == "list":
+            store.read_all()
+        elif op == "renew":
+            store.renew(lease.lease_id, "a", 120)
+        elif op == "release":
+            store.release(lease.lease_id, "a")
+        else:
+            store.acquire(*KEY, "a", 120, expect_epoch=0 if op == "cas" else None)
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("expired", [True, False])
+def test_last_epoch_can_renew_and_release_but_has_no_successor(store: PathLeaseStore, expired: bool) -> None:
+    lease = store.acquire(*KEY, "a", 60)
+    store._db.execute("UPDATE path_leases SET epoch=?", (MAX_SQLITE_INTEGER,))
+    assert store.renew(lease.lease_id, "a", 120).epoch == MAX_SQLITE_INTEGER
+    if expired:
+        store._db.execute("UPDATE path_leases SET expires_at=0")
+    else:
+        store.release(lease.lease_id, "a")
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="epoch exhausted"):
+        store.acquire(*KEY, "b", 60, expect_epoch=MAX_SQLITE_INTEGER)
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("bad", [None, 1, 2.5, "broken", b"2"])
+def test_stale_id_cannot_invent_a_predecessor(store: PathLeaseStore, bad: object) -> None:
+    first = store.acquire(*KEY, "a", 60)
+    store.release(first.lease_id, "a")
+    store.acquire(*KEY, "b", 60)
+    store._db.execute("UPDATE path_lease_log SET epoch=? WHERE event='reclaimed'", (bad,))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        store.release(first.lease_id, "a")
+    assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize("bad", [None, 0, -1, 1.5, "broken", b"1"])
+def test_claim_log_checks_only_requested_epochs(store: PathLeaseStore, bad: object) -> None:
+    lease = store.acquire(*KEY, "a", 60)
+    store.renew(lease.lease_id, "a", 120)
+    store._db.execute("UPDATE path_lease_log SET epoch=? WHERE event='minted'", (bad,))
+    before = _snapshot(store)
+    assert store.claim_log(*KEY, limit=1)[0]["epoch"] == 1
+    with pytest.raises(LeaseConflictError, match="epoch"):
+        store.claim_log(*KEY)
+    assert _snapshot(store) == before
+
+
+def test_absent_row_stale_read_preserves_zero_in_log(store: PathLeaseStore) -> None:
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        store.acquire(*KEY, "a", 60, expect_epoch=1)
+    assert store.claim_log(*KEY)[0]["epoch"] == 0
