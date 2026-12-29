@@ -21,7 +21,7 @@ def require_sqlite_int(value: object, name: str) -> int:
         ValueError: when ``value`` is not a plain positive ``int`` or exceeds
             the SQLite signed 64-bit range; callers map this to HTTP 422.
     """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+    if type(value) is not int or value <= 0:
         raise ValueError(f"{name} must be a positive int, got {value!r}")
     if value > MAX_SQLITE_INTEGER:
         raise ValueError(f"{name} must be at most {MAX_SQLITE_INTEGER} (SQLite signed 64-bit), got {value!r}")
