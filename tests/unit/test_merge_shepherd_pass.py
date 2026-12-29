@@ -1209,40 +1209,88 @@ def test_shepherd_rotates_only_scheduled_state_after_restore() -> None:
     assert save["with"]["key"] == "${{ steps.rotate.outputs.key }}"
 
 
-def test_shepherd_cache_rotation_keeps_last_copy_until_next_save() -> None:
+def _shepherd_slot(
+    slot: str, cache_id: object, created_at: str = "2026-12-28T10:00:00Z", ref: str = "refs/heads/main"
+) -> dict[str, object]:
+    return {"id": cache_id, "ref": ref, "key": f"merge-shepherd-scan-v1-{slot}", "created_at": created_at}
+
+
+def _shepherd_inv(*rows: dict[str, object]) -> dict[str, object]:
+    return {"total_count": len(rows), "actions_caches": [dict(r) for r in rows]}
+
+
+def _write_valid_shepherd_state(state_dir: Path) -> Path:
+    (state_dir / ".merge-shepherd-scan-history.json").write_text('{"o/r": "2026-12-28T10:00:00Z"}', encoding="utf-8")
+    (state_dir / ".merge-shepherd-holds-snapshot.json").write_text(
+        '{"version": 1, "fetched_at": "2026-12-28T10:00:00Z", "holds": []}', encoding="utf-8"
+    )
+    (state_dir / ".merge-shepherd-removal-receipts.json").write_text("[]", encoding="utf-8")
+    return state_dir
+
+
+def _set_shepherd_cache_env(
+    monkeypatch: pytest.MonkeyPatch,
+    state_dir: Path,
+    output: Path,
+    *,
+    restored: str = "merge-shepherd-scan-v1-slot-b",
+    omit: str | None = None,
+) -> None:
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "D-sorganization/Runner_Dashboard",
+        "GITHUB_TOKEN": "test-only",
+        "RESTORED_KEY": restored,
+        "GITHUB_OUTPUT": str(output),
+        "GITHUB_WORKSPACE": str(state_dir),
+    }.items():
+        monkeypatch.delenv(key, raising=False) if key == omit else monkeypatch.setenv(key, value)
+
+
+def _mock_shepherd_session(slots: list[dict[str, object]]) -> MagicMock:
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: MagicMock(json=MagicMock(return_value=_shepherd_inv(*slots)))
+    session.delete.side_effect = lambda url, **_kw: (
+        slots.__setitem__(slice(None), [r for r in slots if r["id"] != int(url.rsplit("/", 1)[-1])]) or MagicMock()
+    )
+    return session
+
+
+def test_shepherd_cache_rotation_keeps_last_copy_until_next_save(tmp_path: Path) -> None:
     from scripts.shepherd_cache import rotate
 
-    session = MagicMock()
+    state_dir = _write_valid_shepherd_state(tmp_path)
     prefix = "merge-shepherd-scan-v1-"
     restored = prefix + "1234-1"
     slots: list[dict[str, object]] = []
+    session = _mock_shepherd_session(slots)
     for generation in range(10):
-        session.get.return_value.json.return_value = {"total_count": len(slots), "actions_caches": slots.copy()}
         session.delete.reset_mock()
-        target = rotate(session, "owner/repo", restored)
-        assert target == prefix + ("slot-a" if generation % 2 == 0 else "slot-b")
-        assert target != restored
-        if len(slots) == 2:
-            oldest = slots.pop()
+        had_two, oldest_id = len(slots) == 2, (slots[-1]["id"] if len(slots) == 2 else None)
+        target = rotate(session, "owner/repo", restored, state_dir=state_dir, sleep=lambda _: None)
+        slot_name = "slot-a" if generation % 2 == 0 else "slot-b"
+        assert target == prefix + slot_name and target != restored
+        if had_two:
             session.delete.assert_called_once_with(
-                f"https://api.github.com/repos/owner/repo/actions/caches/{oldest['id']}", timeout=15
+                f"https://api.github.com/repos/owner/repo/actions/caches/{oldest_id}", timeout=15
             )
-            assert slots[0]["key"] == restored
+            assert len(slots) == 1 and slots[0]["key"] == restored
         else:
             session.delete.assert_not_called()
-        slots.insert(0, {"key": target, "id": generation + 1, "ref": "refs/heads/main"})
+        slots.insert(0, _shepherd_slot(slot_name, generation + 1, f"2026-12-28T10:{generation:02d}:00Z"))
         restored = target
     assert session.get.call_args.kwargs["params"]["ref"] == "refs/heads/main"
     assert session.get.call_args.kwargs["params"]["key"] == prefix + "slot-"
 
 
 @pytest.mark.parametrize("problem", ["miss", "stale", "foreign", "duplicate", "truncated", "invalid-id"])
-def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
+def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str, tmp_path: Path) -> None:
     from scripts.shepherd_cache import rotate
 
     session = MagicMock()
-    newest = {"key": "merge-shepherd-scan-v1-slot-a", "id": 2, "ref": "refs/heads/main"}
-    older = dict(newest, key="merge-shepherd-scan-v1-slot-b", id=1)
+    newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
+    older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
     restored = {"miss": "", "stale": str(older["key"])}.get(problem, str(newest["key"]))
     if problem == "foreign":
         older["ref"] = "refs/heads/feature"
@@ -1255,7 +1303,7 @@ def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
         "actions_caches": [newest, older],
     }
     with pytest.raises(ValueError):
-        rotate(session, "owner/repo", restored)
+        rotate(session, "owner/repo", restored, state_dir=_write_valid_shepherd_state(tmp_path), sleep=lambda _: None)
     session.delete.assert_not_called()
 
 
@@ -1264,33 +1312,208 @@ def test_shepherd_rotation_never_publishes_a_key_on_failed_delete(
 ) -> None:
     from scripts import shepherd_cache
 
-    current = "merge-shepherd-scan-v1-slot-b"
     output = tmp_path / "outputs"
-    for key, value in {
-        "GITHUB_EVENT_NAME": "schedule",
-        "GITHUB_REF": "refs/heads/main",
-        "GITHUB_REPOSITORY": "owner/repo",
-        "GITHUB_TOKEN": "test-only",
-        "RESTORED_KEY": current,
-        "GITHUB_OUTPUT": str(output),
-    }.items():
-        monkeypatch.setenv(key, value)
-    factory = MagicMock()
-    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
-    session = factory.return_value.__enter__.return_value
-    session.get.return_value.json.return_value = {
-        "total_count": 2,
-        "actions_caches": [
-            {"key": current, "id": 2, "ref": "refs/heads/main"},
-            {"key": "merge-shepherd-scan-v1-slot-a", "id": 1, "ref": "refs/heads/main"},
-        ],
-    }
+    _set_shepherd_cache_env(monkeypatch, _write_valid_shepherd_state(tmp_path), output)
+    slots = [_shepherd_slot("slot-b", 2, "2026-12-28T10:05:00Z"), _shepherd_slot("slot-a", 1, "2026-12-28T10:00:00Z")]
+    session = _mock_shepherd_session(slots)
+    saved_delete = session.delete.side_effect
+    session.delete.side_effect = None
     session.delete.return_value.raise_for_status.side_effect = shepherd_cache.requests.HTTPError
+    factory = MagicMock()
+    factory.return_value.__enter__.return_value = session
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
     with pytest.raises(shepherd_cache.requests.HTTPError):
         shepherd_cache.main()
     assert not output.exists()
 
     session.delete.return_value.raise_for_status.side_effect = None
+    session.delete.side_effect = saved_delete
+    shepherd_cache.main()
+    assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
+
+
+def test_shepherd_rotation_polls_until_deleted_slot_disappears(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    current, older = (
+        _shepherd_slot("slot-b", 202, "2026-12-28T12:00:00Z"),
+        _shepherd_slot("slot-a", 201, "2026-12-28T11:00:00Z"),
+    )
+    responses = iter([_shepherd_inv(current, older), _shepherd_inv(current, older), _shepherd_inv(current)])
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: MagicMock(json=MagicMock(return_value=next(responses)))
+    sleeps: list[float] = []
+    target = rotate(
+        session,
+        "D-sorganization/Runner_Dashboard",
+        "merge-shepherd-scan-v1-slot-b",
+        state_dir=_write_valid_shepherd_state(tmp_path),
+        delete_poll_attempts=4,
+        delete_poll_interval_s=0.25,
+        sleep=sleeps.append,
+    )
+    assert target == "merge-shepherd-scan-v1-slot-a" and session.get.call_count == 3 and sleeps == [0.25]
+    session.delete.assert_called_once_with(
+        "https://api.github.com/repos/D-sorganization/Runner_Dashboard/actions/caches/201", timeout=15
+    )
+
+
+def test_shepherd_rotation_fails_closed_when_deleted_slot_persists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    output = tmp_path / "outputs"
+    _set_shepherd_cache_env(monkeypatch, _write_valid_shepherd_state(tmp_path), output)
+    factory = MagicMock()
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
+    monkeypatch.setattr(shepherd_cache.time, "sleep", lambda _: None)
+    factory.return_value.__enter__.return_value.get.return_value.json.return_value = _shepherd_inv(
+        _shepherd_slot("slot-b", 202, "2026-12-28T12:00:00Z"), _shepherd_slot("slot-a", 201, "2026-12-28T11:00:00Z")
+    )
+    with pytest.raises(TimeoutError, match="still present"):
+        shepherd_cache.main()
+    assert not output.exists()
+
+
+@pytest.mark.parametrize(
+    "files",
+    [
+        {},
+        {".merge-shepherd-scan-history.json": ""},
+        {".merge-shepherd-holds-snapshot.json": "   \n"},
+        {".merge-shepherd-scan-history.json": '{"repo":'},
+        {".merge-shepherd-scan-history.json": "[]"},
+        {".merge-shepherd-holds-snapshot.json": "[]"},
+        {".merge-shepherd-removal-receipts.json": "{}"},
+        {
+            ".merge-shepherd-scan-history.json": '{"o/r": "2026-12-28T10:00:00Z"}',
+            ".merge-shepherd-holds-snapshot.json": "",
+        },
+    ],
+)
+def test_shepherd_rotation_does_not_delete_older_slot_on_invalid_state(files: dict[str, str], tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    for name, content in files.items():
+        (tmp_path / name).write_text(content, encoding="utf-8")
+    session = MagicMock()
+    with pytest.raises(ValueError, match="state|json|empty"):
+        rotate(session, "owner/repo", "merge-shepherd-scan-v1-slot-b", state_dir=tmp_path, sleep=lambda _: None)
+    session.delete.assert_not_called()
+    session.get.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "bad_repo",
+    ["", "noslash", "D-sorganization/../evil", "D-sorganization/..", "./Runner_Dashboard", "o/r?x=1", "o/r b"],
+)
+def test_shepherd_rotation_rejects_invalid_repository_slug(bad_repo: str, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    with pytest.raises(ValueError, match="repository"):
+        rotate(session, bad_repo, "", state_dir=_write_valid_shepherd_state(tmp_path), sleep=lambda _: None)
+    session.get.assert_not_called()
+    session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        [],
+        "not-a-dict",
+        {},
+        {"actions_caches": []},
+        {"total_count": 0},
+        {"total_count": 1, "actions_caches": {}},
+        {"total_count": False, "actions_caches": []},
+        {"total_count": True, "actions_caches": [_shepherd_slot("slot-a", 1)]},
+        {"total_count": 1, "actions_caches": ["bad-row"]},
+        {"total_count": 1, "actions_caches": [{}]},
+        {"total_count": 1, "actions_caches": [_shepherd_slot("slot-a", True)]},
+        {"total_count": 1, "actions_caches": [_shepherd_slot("slot-a", 10, "2026-12-28T10:00:00")]},
+    ],
+)
+def test_shepherd_rotation_raises_value_error_on_malformed_inventory(payload: object, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    session.get.return_value.json.return_value = payload
+    with pytest.raises(ValueError):
+        rotate(session, "owner/repo", "merge-shepherd-scan-v1-slot-a", state_dir=_write_valid_shepherd_state(tmp_path))
+    session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("ts_a", "ts_b"),
+    [("2026-12-28T10:00:00Z", "2026-12-28T10:00:00Z"), ("2026-12-28T10:00:00Z", "2026-12-28T10:00:00+00:00")],
+)
+def test_shepherd_rotation_refuses_to_delete_when_created_at_ties(ts_a: str, ts_b: str, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    session.get.return_value.json.return_value = _shepherd_inv(
+        _shepherd_slot("slot-b", 102, ts_a), _shepherd_slot("slot-a", 101, ts_b)
+    )
+    with pytest.raises(ValueError, match="order|timestamp|tie"):
+        rotate(session, "owner/repo", "merge-shepherd-scan-v1-slot-b", state_dir=_write_valid_shepherd_state(tmp_path))
+    session.delete.assert_not_called()
+
+
+def test_shepherd_rotation_orders_distinct_timestamps_deterministically(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    older = _shepherd_slot("slot-a", 101, "2026-12-28T10:00:00Z")
+    newer = _shepherd_slot("slot-b", 102, "2026-12-28T11:00:00Z")
+    responses = iter([_shepherd_inv(older, newer), _shepherd_inv(newer)])
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: MagicMock(json=MagicMock(return_value=next(responses)))
+    target = rotate(
+        session, "owner/repo", "merge-shepherd-scan-v1-slot-b", state_dir=_write_valid_shepherd_state(tmp_path)
+    )
+    assert target == "merge-shepherd-scan-v1-slot-a"
+    session.delete.assert_called_once_with("https://api.github.com/repos/owner/repo/actions/caches/101", timeout=15)
+
+
+@pytest.mark.parametrize(
+    "missing_var",
+    ["GITHUB_EVENT_NAME", "GITHUB_REF", "GITHUB_TOKEN", "GITHUB_REPOSITORY", "RESTORED_KEY", "GITHUB_OUTPUT"],
+)
+def test_shepherd_cache_main_raises_value_error_on_missing_env(
+    missing_var: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    output = tmp_path / "outputs"
+    _set_shepherd_cache_env(monkeypatch, _write_valid_shepherd_state(tmp_path), output, restored="", omit=missing_var)
+    with pytest.raises(ValueError, match=missing_var):
+        shepherd_cache.main()
+    assert not output.exists()
+
+
+def test_shepherd_rotation_fails_closed_if_surviving_slot_vanishes_during_poll(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    current = _shepherd_slot("slot-b", 202, "2026-12-28T12:00:00Z")
+    older = _shepherd_slot("slot-a", 201, "2026-12-28T11:00:00Z")
+    responses = iter([_shepherd_inv(current, older), _shepherd_inv()])
+    session = MagicMock()
+    session.get.side_effect = lambda *_a, **_kw: MagicMock(json=MagicMock(return_value=next(responses)))
+    with pytest.raises(ValueError, match="disappeared"):
+        rotate(session, "owner/repo", "merge-shepherd-scan-v1-slot-b", state_dir=_write_valid_shepherd_state(tmp_path))
+
+
+def test_shepherd_cache_main_allows_empty_restored_key_on_cold_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    output = tmp_path / "outputs"
+    _set_shepherd_cache_env(monkeypatch, _write_valid_shepherd_state(tmp_path), output, restored="")
+    factory = MagicMock()
+    factory.return_value.__enter__.return_value.get.return_value.json.return_value = _shepherd_inv()
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
     shepherd_cache.main()
     assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
 

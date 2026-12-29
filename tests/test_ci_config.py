@@ -874,6 +874,10 @@ def test_ci_standard_records_visible_failure_on_main_schedule_and_merge_group() 
 
 def test_ci_standard_pip_cache_is_main_only() -> None:
     jobs = _workflow_yaml(CI_WORKFLOW)["jobs"]
+    expected = (
+        "${{ github.ref == 'refs/heads/main' && github.event_name != 'pull_request'"
+        " && github.event_name != 'merge_group' && 'pip' || '' }}"
+    )
     for name in ("lint", "security-scan"):
         setup = next(step for step in jobs[name]["steps"] if step.get("uses", "").startswith("actions/setup-python@"))
-        assert setup["with"]["cache"] == "${{ github.ref == 'refs/heads/main' && 'pip' || '' }}"
+        assert setup["with"]["cache"] == expected
