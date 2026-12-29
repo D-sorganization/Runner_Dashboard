@@ -1,0 +1,124 @@
+"""Run ID reuse across work-lease epochs must fail the lineage audit (#5550)."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from lane_exit import LaneExitConfig, LaneExitService
+
+KEY = ("Runner_Dashboard", "issue", 5550)
+
+
+def _svc(tmp_path: Path) -> tuple[LaneExitService, list[float]]:
+    now = [1_700_000_000.0]
+    cfg = LaneExitConfig("tok", "http://127.0.0.1:9/openbot", "sec", True, False, 0.0)
+    return LaneExitService(tmp_path / "le.sqlite3", config=cfg, clock=lambda: now[0], sender=lambda *_a: 202), now
+
+
+def _claim(svc: LaneExitService, run_id: str, **kw: object) -> dict[str, object]:
+    body: dict[str, object] = {
+        "repo": KEY[0],
+        "item_type": KEY[1],
+        "item_number": KEY[2],
+        "holder": "cursor",
+        "lane_id": "lane-a",
+        "run_id": run_id,
+        "ttl_sec": 30,
+    }
+    body.update(kw)
+    return svc.claim(body)
+
+
+def _forge_mint(svc: LaneExitService, *, epoch: int, run_id: str, holder: str = "cursor") -> None:
+    """Append a forged accepted mint reusing ``run_id`` and align the live row to it."""
+    svc._db.execute(
+        "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
+        "holder, lane_id, run_id, head_sha, reason, at) VALUES "
+        "(?, ?, ?, 'minted', 'accepted', ?, ?, ?, ?, ?, NULL, 'fresh', 1700000000.0)",
+        (*KEY, epoch, epoch - 1, holder, "lane-a", run_id),
+    )
+    svc._db.execute(
+        "UPDATE work_leases SET holder=?, lane_id='lane-a', run_id=?, epoch=?, "
+        "state='active' WHERE repo=? AND item_type=? AND item_number=?",
+        (holder, run_id, epoch, *KEY),
+    )
+
+
+def _release(svc: LaneExitService, rec: dict[str, object]) -> None:
+    svc.release(
+        {
+            "repo": KEY[0],
+            "item_type": KEY[1],
+            "item_number": KEY[2],
+            "holder": str(rec["holder"]),
+            "lease_token": rec["lease_token"],
+        }
+    )
+
+
+def test_adjacent_run_reuse_across_epochs_is_reported(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-reused"))
+    assert svc.verify_work_lease_lineage(*KEY) == []
+    _forge_mint(svc, epoch=2, run_id="run-reused", holder="claude")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert violations == ["run_id reused epoch=1 epoch=2"]
+    assert "run-reused" not in " ".join(violations)
+
+
+def test_nonadjacent_run_reuse_is_reported(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _release(svc, _claim(svc, "run-reused"))
+    _release(svc, _claim(svc, "run-other"))
+    assert svc.verify_work_lease_lineage(*KEY) == []
+    _forge_mint(svc, epoch=3, run_id="run-reused")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert violations == ["run_id reused epoch=1 epoch=3"]
+    assert "run-reused" not in " ".join(violations)
+
+
+def test_run_reused_from_migrated_baseline_is_reported(tmp_path: Path) -> None:
+    db = tmp_path / "le.sqlite3"
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
+        " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
+        " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
+    )
+    conn.execute(
+        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (KEY[0], KEY[1], KEY[2], "cursor", "lane-a", "run-baseline", 30, 1700000030.0, 1700000000.0),
+    )
+    conn.commit()
+    conn.close()
+    svc, _ = _svc(tmp_path)
+    assert svc.verify_work_lease_lineage(*KEY) == []
+    _forge_mint(svc, epoch=2, run_id="run-baseline")
+    violations = svc.verify_work_lease_lineage(*KEY)
+    assert violations == ["run_id reused epoch=1 epoch=2"]
+    assert "run-baseline" not in " ".join(violations)
+
+
+def test_valid_renewals_and_rejected_reuse_stay_clean(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    rec = _claim(svc, "run-1")
+    renewed = _claim(svc, "run-1", lease_token=rec["lease_token"])
+    assert renewed["epoch"] == 1
+    _release(svc, renewed)
+    # The writer rejects this reuse; a rejected row is not an accepted reuse.
+    try:
+        _claim(svc, "run-1")
+    except Exception:
+        pass
+    assert svc.verify_work_lease_lineage(*KEY) == []
+
+
+def test_same_run_on_independent_keys_stays_clean(tmp_path: Path) -> None:
+    svc, _ = _svc(tmp_path)
+    _claim(svc, "run-1")
+    _claim(svc, "run-1", item_type="pr", head_sha="a" * 40)
+    _claim(svc, "run-1", item_number=5551)
+    assert svc.verify_work_lease_lineage(*KEY) == []
+    assert svc.verify_work_lease_lineage(KEY[0], "pr", KEY[2]) == []
+    assert svc.verify_work_lease_lineage(KEY[0], "issue", 5551) == []

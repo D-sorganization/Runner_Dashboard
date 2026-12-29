@@ -742,6 +742,7 @@ class LaneExitService:
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
+        run_epochs: dict[str, int] = {}
         for decision, r in enumerate(rows[:cap], start=1):
             ev, out, epoch, prev = r[:4]
             if ev == "baseline":
@@ -752,6 +753,8 @@ class LaneExitService:
                 minted_identity = r[4:]
                 known.add(epoch)
                 last_ep = epoch
+                if isinstance(r[6], str) and r[6]:
+                    run_epochs.setdefault(r[6], epoch)
                 continue
             if out != "accepted":
                 continue
@@ -759,6 +762,11 @@ class LaneExitService:
             identity = r[4:]
             if ev == "minted":
                 minted_identity = identity
+                run_id = identity[2] if len(identity) > 2 else None
+                if isinstance(run_id, str) and run_id:
+                    first_epoch = run_epochs.setdefault(run_id, ep)
+                    if first_epoch != ep:
+                        bad.append(f"run_id reused epoch={first_epoch} epoch={ep}")
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 if prev is not None:
