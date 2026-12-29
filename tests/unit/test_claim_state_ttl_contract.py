@@ -170,3 +170,57 @@ def test_existing_far_future_deadline_keeps_holder_and_reports_unknown_expiry(
     assert status["held"] and status["expires_at"] is None
     assert (status["agent"], status["session"]) == ("a", "s1")
     assert store.read("o/r", 18) == before
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.parametrize("bad", [-1, 1e12, 1e100, "NaN", "broken", b"x", float("inf"), float("-inf")])
+def test_unreadable_time_preserves_holder_without_publishing_an_expiry(
+    store: ClaimStateStore, clock: list[float], legacy: bool, bad: object
+) -> None:
+    import json
+
+    first = store.try_acquire("o/r", 19, agent="a", session="s1")
+    if legacy:
+        store._execute("UPDATE issue_claims SET expires_at=NULL, updated_at=?", (bad,))
+    else:
+        store._execute("UPDATE issue_claims SET expires_at=?", (bad,))
+    before = store.read("o/r", 19)
+    rival = store.try_acquire("o/r", 19, agent="b", session="s2")
+    assert not rival.acquired
+    assert before is not None and before.token == first.token and before.expires_at is None
+    assert rival.holder_expires_at is None
+    status = holder_status_from_row("o/r", 19, rival)
+    assert (status["agent"], status["session"], status["expires_at"]) == ("a", "s1", None)
+    json.dumps(status, allow_nan=False)
+    assert store.read("o/r", 19) == before
+
+
+@pytest.mark.parametrize("bad", [True, False, None, "1", b"1", -0.01, 32_535_216_000, float("nan"), 10**400])
+def test_utc_deadline_rejects_nonportable_seconds(bad: object) -> None:
+    from coordination.claim_state import _utc_deadline
+
+    assert _utc_deadline(bad) is None
+
+
+def test_utc_deadline_includes_epoch_and_last_second_of_year_3000() -> None:
+    from coordination.claim_state import _utc_deadline
+
+    assert str(_utc_deadline(0)) == "1970-01-01 00:00:00+00:00"
+    assert str(_utc_deadline(32_535_215_999)) == "3000-12-31 23:59:59+00:00"
+
+
+@pytest.mark.parametrize("ttl", [2.5e-7, 9e-7, 32_535_216_000 - _FROZEN_NOW])
+def test_claim_requires_a_portable_deadline_distinct_at_iso_precision(
+    store: ClaimStateStore, clock: list[float], ttl: float
+) -> None:
+    with pytest.raises(ValueError, match="reserve_ttl_s"):
+        store.try_acquire("o/r", 20, agent="a", session="s1", reserve_ttl_s=ttl)
+    assert store.read("o/r", 20) is None
+    assert not store.claim_log("o/r", 20)
+
+
+def test_legacy_deadline_crossing_utc_limit_keeps_the_claim(store: ClaimStateStore, clock: list[float]) -> None:
+    store.try_acquire("o/r", 21, agent="a", session="s1")
+    store._execute("UPDATE issue_claims SET expires_at=NULL, updated_at=32535215999")
+    rival = store.try_acquire("o/r", 21, agent="b", session="s2")
+    assert not rival.acquired and rival.holder_expires_at is None

@@ -13,7 +13,6 @@ import hashlib
 import hmac
 import json
 import logging
-import math
 import os
 import sqlite3
 import threading
@@ -28,7 +27,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from activity_sessions import LIVE_WINDOW_SECONDS
-from coordination.lease_expiry import is_expired
+from coordination.lease_expiry import is_expired, portable_lease_seconds
 from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
@@ -103,22 +102,19 @@ def _validate_work_lease_state(value: object) -> None:
 
 
 def _work_lease_time(value: object, field: str) -> float:
-    """Require finite numeric seconds without coercing text, blobs or booleans."""
-    if type(value) is int or type(value) is float:
-        try:
-            seconds = float(value)
-        except OverflowError:
-            pass
-        else:
-            if math.isfinite(seconds):
-                return seconds
-    raise LeaseConflictError(f"invalid work lease {field}")
+    """Reject timestamps that cannot be represented consistently across the fleet."""
+    seconds = portable_lease_seconds(value)
+    if seconds is None:
+        raise LeaseConflictError(f"invalid work lease {field}")
+    return seconds
 
 
 def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
     """Only a known state and a valid deadline can establish occupancy or vacancy."""
     _validate_work_lease_state(row[11])
     _work_lease_time(row[7], "expires_at")
+    _work_lease_time(row[8], "claimed_at")
+    _work_lease_time(row[9], "started_at")
 
 
 def _work_lease_epoch(value: object) -> int:
@@ -575,7 +571,7 @@ class LaneExitService:
         def _body() -> tuple[str, dict[str, object] | None]:
             now = _work_lease_time(self._clock(), "clock")
             new_exp = now + ttl_sec
-            if not math.isfinite(new_exp) or new_exp <= now:
+            if portable_lease_seconds(new_exp) is None or new_exp <= now:
                 raise LeaseConflictError("work lease deadline must be finite and later than the clock")
             k, row, ambiguous = self._wl_resolve(key)
             ep, st = (_work_lease_epoch(row[10]), str(row[11])) if row else (0, "free")
@@ -759,6 +755,9 @@ class LaneExitService:
             for (state,) in self._db.execute("SELECT state FROM work_leases"):
                 _validate_work_lease_state(state)
             upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
+            # A log may already exist. Check legacy rows before overwriting their start time.
+            for row in self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE lease_token=''"):
+                _validate_work_lease_row(row)
             self._db.execute(f"{upd} WHERE lease_token=''")
             if had is None:
                 now = _work_lease_time(self._clock(), "clock")

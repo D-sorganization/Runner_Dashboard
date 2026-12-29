@@ -32,7 +32,7 @@ from typing import Any
 
 from coordination.issue_bounds import require_sqlite_int
 from coordination.job_board_rows import JobBoardRows
-from coordination.lease_expiry import is_expired
+from coordination.lease_expiry import is_expired, portable_lease_seconds
 
 log = logging.getLogger("dashboard.coordination.claim_state")
 
@@ -111,22 +111,26 @@ def cas_reserve_ttl_seconds() -> float:
     return _FALLBACK_CAS_RESERVE_TTL_S
 
 
-def _utc_deadline(seconds: float) -> dt.datetime | None:
-    """Use the conflict response's UTC conversion as the platform-specific range check."""
-    try:
-        return dt.datetime.fromtimestamp(seconds, dt.UTC)
-    except (OverflowError, OSError, ValueError):
-        return None
+_EPOCH = dt.datetime(1970, 1, 1, tzinfo=dt.UTC)
+
+
+def _utc_deadline(seconds: object) -> dt.datetime | None:
+    """Avoid platform-specific gmtime limits when building the holder response."""
+    value = portable_lease_seconds(seconds)
+    return None if value is None else _EPOCH + dt.timedelta(seconds=value)
 
 
 def _reservation_deadline(start: float, ttl: float, *, explicit: bool) -> float:
-    """Require a reportable future instant. Only configuration may fall back to the default."""
-    durations = (ttl,) if explicit else (ttl, _FALLBACK_CAS_RESERVE_TTL_S)
-    for duration in durations:
-        deadline = start + duration
-        # Equality is expired, including when a small TTL rounds back to start (#5454).
-        if deadline > start and _utc_deadline(deadline) is not None:
-            return deadline
+    """Only configuration may fall back when the ISO timestamp would not advance."""
+    origin = _utc_deadline(start)
+    if origin is not None:
+        for duration in (ttl,) if explicit else (ttl, _FALLBACK_CAS_RESERVE_TTL_S):
+            if duration < 1e-6:
+                continue
+            deadline = start + duration
+            instant = _utc_deadline(deadline)
+            if instant is not None and instant > origin:
+                return deadline
     raise ValueError(f"reserve_ttl_s must produce a finite future deadline representable in UTC, got {ttl!r}")
 
 
@@ -435,11 +439,19 @@ class ClaimStateStore(JobBoardRows):
         )
 
     @staticmethod
-    def _row_expires_at(row: sqlite3.Row) -> float:
+    def _row_expires_at(row: sqlite3.Row) -> float | None:
+        """An unreadable deadline is unknown, never evidence that a rival may take over."""
         raw = row["expires_at"]
         if raw is not None:
-            return float(raw)
-        return _reservation_deadline(float(row["updated_at"]), cas_reserve_ttl_seconds(), explicit=False)
+            return portable_lease_seconds(raw)
+        # Only legacy NULL expiries may be reconstructed from the last heartbeat.
+        updated = portable_lease_seconds(row["updated_at"])
+        if updated is None:
+            return None
+        try:
+            return _reservation_deadline(updated, cas_reserve_ttl_seconds(), explicit=False)
+        except ValueError:
+            return None
 
     def _log(
         self,
@@ -862,7 +874,7 @@ def keep_authoritative_claim(repo: str, issue: int, *, agent: str, session: str,
 def holder_status_from_row(repo: str, issue: int, result: AcquireResult) -> dict[str, Any]:
     """Shape a ``ClaimHeldError``-compatible status dict from a failed CAS."""
     # Older rows may outlive the UTC calendar. Preserve the refusal and omit only the time.
-    deadline = _utc_deadline(result.holder_expires_at) if result.holder_expires_at is not None else None
+    deadline = _utc_deadline(result.holder_expires_at)
     return {
         "available": True,
         "held": True,
