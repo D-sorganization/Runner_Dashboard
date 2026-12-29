@@ -424,18 +424,23 @@ class ClaimStateStore(JobBoardRows):
         session: str,
         kind: str = "issue",
         reserve_ttl_s: float | None = None,
+        expected_token: int | None = None,
     ) -> AcquireResult:
         """Atomically mint or renew the lease on ``(repo, kind, issue)`` for one agent+session.
 
         A fresh key mints epoch 1; a live lease renews idempotently for its own
         agent+session; a released or expired generation is reclaimed only by
         minting ``token + 1``; a live lease of anyone else is refused unchanged.
+        With expected_token, only the named holder's still-open epoch can be
+        renewed or reclaimed after expiry. Check under the same writer lock.
         Every outcome appends one claim-log entry (#5278). Raises ``ValueError``
         before any write unless *issue* is a positive ``int`` and *kind* is valid.
         """
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
         caller = (agent, session)
+        if expected_token is not None:
+            validate_lease_token(expected_token)
         explicit_ttl = reserve_ttl_s is not None
         if explicit_ttl:
             if isinstance(reserve_ttl_s, bool) or not isinstance(reserve_ttl_s, (int, float)):
@@ -474,6 +479,15 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    if expected_token is not None and (
+                        row is None
+                        or row["state"] != ClaimState.HELD
+                        or row["token"] != expected_token
+                        or (row["agent"], row["session"]) != caller
+                    ):
+                        current = int(row["token"]) if row is not None else 0
+                        self._log(key, "stale_token", "rejected", caller, current, reason=f"sent {expected_token}")
+                        return AcquireResult(acquired=False)
                     if row is None:
                         if not is_legal_transition(ClaimState.UNHELD, ClaimState.HELD):
                             raise AssertionError("unheld->held must be legal")

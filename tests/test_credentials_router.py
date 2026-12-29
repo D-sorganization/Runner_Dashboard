@@ -19,8 +19,7 @@ _BACKEND = Path(__file__).resolve().parent.parent / "backend"
 if str(_BACKEND) not in sys.path:
     sys.path.insert(0, str(_BACKEND))
 
-from cache_utils import cache_clear, cache_get, cache_set  # noqa: E402
-from dashboard_config import CacheTtl  # noqa: E402
+from cache_utils import cache_clear, cache_set  # noqa: E402
 from routers import credentials  # noqa: E402
 from routers.credentials import (  # noqa: E402
     LaunchAuthRequest,
@@ -34,11 +33,11 @@ from routers.credentials import (  # noqa: E402
     _probe_gemini_cli,
     _probe_github_cli,
     _probe_grok_cli,
-    _probe_qwen_cli,
     _probe_jules_api,
     _probe_jules_cli,
     _probe_linear_workspaces,
     _probe_ollama,
+    _probe_qwen_cli,
     _resolve_cline_detail,
     _vscode_extension_installed,
     _vscode_has_extension,
@@ -208,7 +207,7 @@ def test_probe_codex_cli_login_file_counts_as_authenticated(monkeypatch: pytest.
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     codex_home = tmp_path / ".codex"
     codex_home.mkdir()
-    (codex_home / "auth.json").write_text("{}", encoding="utf-8")
+    (codex_home / "auth.json").write_text('{"tokens":{"access_token":"sample"}}', encoding="utf-8")
     monkeypatch.setenv("CODEX_HOME", str(codex_home))
 
     probe = _probe_codex_cli()
@@ -259,11 +258,22 @@ def test_probe_grok_cli(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None
     assert probe_not_installed["status"] == "not_installed"
 
 
-def test_probe_grok_cli_login_file_counts_as_authenticated(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "login",
+    [
+        '{"access_token":"sample"}',
+        '{"https://auth.x.ai::client":{"key":"sample","refresh_token":"sample","expires_at":"4102444800"}}',
+        '{"https://auth.x.ai::client":{"key":"sample"}}',
+    ],
+)
+def test_probe_grok_cli_login_file_counts_as_authenticated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, login: str
+) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.setattr(credentials, "_find_binary", lambda name: "/usr/bin/grok" if name == "grok" else None)
     grok_home = tmp_path / ".grok"
     grok_home.mkdir()
-    (grok_home / "auth.json").write_text("{}", encoding="utf-8")
+    (grok_home / "auth.json").write_text(login, encoding="utf-8")
     monkeypatch.setenv("GROK_HOME", str(grok_home))
 
     probe = _probe_grok_cli()
@@ -671,3 +681,26 @@ def test_all_functions_in_credentials_router_under_50_lines() -> None:
                 violating_functions.append(f"{node.name} ({length} lines)")
 
     assert not violating_functions, f"Functions exceeding 50 lines: {violating_functions}"
+
+
+@pytest.mark.parametrize("provider", ["grok", "codex"])
+def test_empty_cli_auth_is_not_ready(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str) -> None:
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+    (tmp_path / "auth.json").write_text("{}", encoding="utf-8")
+    probe = _probe_grok_cli() if provider == "grok" else _probe_codex_cli()
+    assert probe["authenticated"] is False
+    assert probe["usable"] is False
+    assert probe["status"] == "missing_key"
+    assert probe["key_status"] == "missing"
+
+
+def test_nested_antigravity_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setattr(credentials, "_find_binary", lambda name: name)
+    monkeypatch.setattr("staff.cli_oauth_session.antigravity_oauth_session_alive", lambda _: (True, "checked"))
+    monkeypatch.setattr("staff.quota_reader.credential_probe_quota", lambda _: ("unknown", None, ""))
+    active = tmp_path / "antigravity-cli" / "antigravity-oauth-token"
+    active.parent.mkdir()
+    active.write_text('{"token":{"access_token":"sample","refresh_token":"sample"}}', encoding="utf-8")
+    assert credentials._probe_antigravity_cli()["usable"] is True

@@ -783,21 +783,21 @@ class LaneExitService:
             if out != "accepted":
                 continue
             if not valid_epoch:
-                bad.append(f"invalid epoch at decision {decision}")
+                bad.append(f"invalid {ev} epoch at decision {decision}")
                 continue
             ep = epoch
-            identity = r[4:]
+            identity = r[len(_WL_LOG_PREFIX_COLS) :]
             if ev in {"baseline", "minted"}:
                 if not valid_pair:
                     bad.append(f"invalid mint at decision {decision}")
                     continue
                 # Match claim(): strip surrounding whitespace but preserve case.
-                # _WL_RUN_ID_INDEX is derived from _WL_IDENTITY order, not a bare r[6].
                 run_id = _normalize_run_id(r[_WL_RUN_ID_INDEX])
-                if run_id is None or len(run_id) > 128:
-                    # Retain the raw identity for comparisons, never as a run-history key.
+                if run_id is not None and len(run_id) > 128:
+                    run_id = None
+                if run_id is None or not all(isinstance(part, str) and part.strip() for part in identity[:2]):
                     bad.append(f"invalid {ev} actor epoch={ep}")
-                else:
+                if run_id is not None:
                     prior_last = run_last_epoch.get(run_id)
                     first = run_epochs.setdefault(run_id, ep)
                     if first != ep:
@@ -818,6 +818,9 @@ class LaneExitService:
                     continue
                 if ep != last_ep + 1 or prev in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
+                elif last_ep and not closed_by:
+                    # Expired leases also need a logged abandonment before reclaim.
+                    bad.append(f"mint epoch={ep} without closure of epoch={last_ep}")
                 prevs.add(prev)
                 known.add(ep)
                 last_ep = ep
@@ -829,11 +832,10 @@ class LaneExitService:
                     bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
                 elif closed_by:
                     bad.append(f"{ev} on closed epoch={ep} ({closed_by})")
-                else:
-                    if identity != minted_identity:
-                        bad.append(f"{ev} identity mismatch epoch={ep}")
-                    if ev in {"released", "abandoned"}:
-                        closed_by = ev
+                elif identity != minted_identity:
+                    bad.append(f"{ev} identity mismatch epoch={ep}")
+                elif ev in {"released", "abandoned"}:
+                    closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
         elif live is not None and (type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER):

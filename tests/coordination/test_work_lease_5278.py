@@ -367,7 +367,37 @@ def test_lineage_rejects_superseded_epoch_at_decision_time(tmp_path: Path, event
         "UPDATE work_lease_log SET epoch=1 WHERE epoch=2 AND event=? AND outcome='accepted'", (event,)
     )
     assert changed.rowcount == 1
-    assert svc.verify_work_lease_lineage(*key) == [f"superseded {event} epoch=1 current=2"]
+    expected = [f"superseded {event} epoch=1 current=2"]
+    if event != "renewed":
+        expected.append("mint epoch=3 without closure of epoch=2")
+    assert svc.verify_work_lease_lineage(*key) == expected
+
+
+@pytest.mark.parametrize("origin", ["released", "expired", "migrated"])
+@pytest.mark.parametrize("damage", ["missing", "rejected"])
+def test_lineage_requires_closure_before_successor(tmp_path: Path, origin: str, damage: str) -> None:
+    if origin == "migrated":
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, clock = _world(tmp_path)
+    key = ("runner_dashboard", "issue", 77)
+    if origin != "migrated":
+        first = svc.claim(_b(item_number=77))
+        if origin == "released":
+            svc.release({**K, "item_number": 77, "holder": "cursor", "lease_token": first["lease_token"]})
+    clock[0] += 31
+    svc.claim(_b(item_number=77, run_id="run-2", expect_epoch=1))
+    clock[0] += 31
+    svc.claim(_b(item_number=77, run_id="run-3", expect_epoch=2))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # The final row and the later reclaim still agree. Only the first boundary is broken.
+    where = "WHERE epoch=1 AND event IN ('released', 'abandoned')"
+    if damage == "missing":
+        changed = svc._db.execute(f"DELETE FROM work_lease_log {where}")
+    else:
+        changed = svc._db.execute(f"UPDATE work_lease_log SET outcome='rejected' {where}")
+    assert changed.rowcount == 1
+    assert svc.verify_work_lease_lineage(*key) == ["mint epoch=2 without closure of epoch=1"]
 
 
 @pytest.mark.parametrize("closure", ["released", "abandoned"])
@@ -611,3 +641,49 @@ def test_ambiguous_pre_upgrade_repo_case_never_picks_a_holder(tmp_path: Path) ->
     assert [(r["outcome"], r["reason"]) for r in history[-2:]] == [("rejected", "ambiguous_repo")] * 2
     assert reopened.verify_work_lease_lineage("runner_dashboard", "issue", 5278) == ["ambiguous_repo"]
     assert _c(client, item_number=5279).status_code == 200
+
+
+@pytest.mark.parametrize("origin", ["baseline", "minted"])
+@pytest.mark.parametrize("column", ["epoch", "prev_epoch", "live"])
+def test_boolean_is_not_a_logged_epoch(tmp_path: Path, origin: str, column: str) -> None:
+    if origin == "baseline":
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    if origin == "minted":
+        svc.claim(_b(item_number=77))
+
+    # SQLite stores booleans as integers. Exercise typed rows at the read boundary.
+    def typed_row(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+        names = [field[0] for field in cursor.description]
+        if column == "live" and "state" in names:
+            return (True, *row[1:])
+        if column != "live" and "event" in names:
+            index = names.index(column)
+            return (*row[:index], bool(row[index]), *row[index + 1 :])
+        return row
+
+    svc._db.row_factory = typed_row
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77)
+
+
+@pytest.mark.parametrize("field", ["holder", "lane_id", "run_id"])
+@pytest.mark.parametrize("migrated", [False, True])
+def test_lineage_rejects_matching_blank_actors(tmp_path: Path, field: str, migrated: bool) -> None:
+    if migrated:
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    if not migrated:
+        svc.claim(_b(item_number=77))
+    for table in ("work_lease_log", "work_leases"):
+        svc._db.execute(f"UPDATE {table} SET {field}='  '")
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77)
+
+
+@pytest.mark.parametrize("damage", ["epoch=2.5", "epoch='broken'", "run_id='run-1'", "epoch=1"])
+def test_previous_closure_cannot_authorize_another_successor(tmp_path: Path, damage: str) -> None:
+    _, svc, clock = _world(tmp_path)
+    for run in ("run-1", "run-2", "run-3"):
+        svc.claim(_b(run_id=run))
+        clock[0] += 31
+    svc._db.execute(f"UPDATE work_lease_log SET {damage} WHERE event='abandoned' AND epoch=2")
+    assert "mint epoch=3 without closure of epoch=2" in svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
