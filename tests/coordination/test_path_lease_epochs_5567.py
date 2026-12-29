@@ -94,3 +94,27 @@ def test_absent_row_stale_read_preserves_zero_in_log(store: PathLeaseStore) -> N
     with pytest.raises(LeaseConflictError, match="stale_read"):
         store.acquire(*KEY, "a", 60, expect_epoch=1)
     assert store.claim_log(*KEY)[0]["epoch"] == 0
+
+
+@pytest.mark.parametrize("state", ["pending", "HELD", "", b"released"])
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("operation", ["check", "list", "takeover", "stale", "renew", "release"])
+def test_unknown_state_cannot_hide_or_replace_a_generation(
+    store: PathLeaseStore, state: object, expired: bool, operation: str
+) -> None:
+    lease = store.acquire(*KEY, "first", 60)
+    store._db.execute("UPDATE path_leases SET state=?, expires_at=?", (state, 0 if expired else lease.expires_at))
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="invalid stored path lease state"):
+        if operation == "check":
+            store.check(*KEY)
+        elif operation == "list":
+            store.read_all()
+        elif operation == "renew":
+            store.renew(lease.lease_id, "first", 120)
+        elif operation == "release":
+            store.release(lease.lease_id, "first")
+        else:
+            store.acquire(*KEY, "second", 60, expect_epoch=lease.epoch if operation == "takeover" else 0)
+    assert _snapshot(store) == before
+    assert [entry["event"] for entry in store.claim_log(*KEY)] == ["minted"]

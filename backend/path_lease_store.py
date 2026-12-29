@@ -101,6 +101,13 @@ def _require_expect_epoch(expect_epoch: int | None) -> None:
     require_sqlite_int(expect_epoch, "expect_epoch")
 
 
+def _is_held(state: object) -> bool:
+    """Only an explicit release can make a stored lease vacant before expiry."""
+    if state not in ("held", "released"):
+        raise LeaseConflictError("invalid stored path lease state")
+    return state == "held"
+
+
 def _stored_epoch(value: object, *, reclaimed: bool = False) -> int:
     """Reject corrupt evidence as a conflict before using it for fencing or arithmetic."""
     try:
@@ -254,19 +261,14 @@ class PathLeaseStore:
     # -- reads ----------------------------------------------------------------
 
     def prune_expired(self) -> None:
-        """Compatibility no-op: expiry is derived on read, rows are never deleted (#5278).
-
-        The pre-#5278 implementation deleted expired rows during every read,
-        destroying the claim lineage the shared table exists to keep. The
-        signature stays so existing callers and reapers are unaffected.
-        """
+        """Compatibility no-op. Reads derive expiry and retain every generation's lineage (#5278)."""
 
     def read_all(self) -> list[PathLeaseRecord]:
         """Active (unexpired, unreleased) leases; history stays in the row and the log."""
         with self._lock:
-            rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
+            rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state IS NOT 'released'").fetchall()
         now = time.time()
-        return [self._row_to_record(row) for row in rows if not is_expired(row[5], now=now)]
+        return [self._row_to_record(row) for row in rows if _is_held(row[8]) and not is_expired(row[5], now=now)]
 
     def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
         """Under the caller's lock, never choose between colliding legacy histories."""
@@ -276,12 +278,12 @@ class PathLeaseStore:
         return rows[0] if rows else None
 
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
-        """Return the live lease or None. Raise LeaseConflictError for colliding legacy keys."""
+        """Return the live lease or None. Refuse ambiguous keys and unknown states."""
         _require_text("repo", repo)
         _require_text("scope", scope)
         with self._lock:
             raw = self._lookup(repo, scope)
-        if raw is None or raw[8] != "held" or is_expired(raw[5], now=time.time()):
+        if raw is None or not _is_held(raw[8]) or is_expired(raw[5], now=time.time()):
             return None
         return self._row_to_record(raw[:8])
 
@@ -321,15 +323,10 @@ class PathLeaseStore:
     ) -> PathLeaseRecord:
         """Atomically mint or renew the lease on ``(repo, scope)`` for *owner*.
 
-        A live lease renews idempotently for its owner (same ``lease_id`` and
-        ``epoch``) only when *run_id* equals the lease's own, ``None`` matching
-        only ``None``; any other value is refused as ``held``. A released or expired
-        generation is reclaimed only by a mint
-        at ``epoch + 1`` with a fresh ``lease_id``. When *expect_epoch* is
-        given it must equal the row's current epoch, else the call is refused
-        as ``stale_read`` -- a decision made from a stale read never mints.
-        Every decision appends one claim-log entry (accepted or rejected);
-        rejections change no lease state.
+        Only matching owner and run IDs renew a live generation. Reclaim after
+        expiry or release mints a fresh ID at the next epoch. A stale expected
+        epoch rejects the claim. Each decision is logged, but an invalid stored
+        state or epoch raises LeaseConflictError before any decision.
 
         Raises ``ValueError``, writing nothing, unless *repo*/*scope*/*owner*
         are non-blank strings, *ttl_seconds* yields a finite future deadline, and
@@ -353,6 +350,7 @@ class PathLeaseStore:
                 return str(exc), None
             # Reclaim and audit the original key without rewriting historical rows.
             repo = raw[1] if raw is not None else requested_repo
+            held = raw is not None and _is_held(raw[8])
             epoch = _stored_epoch(raw[6]) if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
@@ -361,7 +359,7 @@ class PathLeaseStore:
                     f"stale_read: {repo}:{scope} row epoch is {epoch}, not the presented {expect_epoch} (no write)",
                     None,
                 )
-            if raw is not None and raw[8] == "held" and not is_expired(raw[5], now=now):
+            if raw is not None and held and not is_expired(raw[5], now=now):
                 held_by, held_run = str(raw[3]), raw[7]
                 if held_by != owner:
                     self._log(repo, scope, "conflicting_owner", "rejected", owner, raw[0], epoch)
@@ -388,7 +386,7 @@ class PathLeaseStore:
             if epoch == MAX_SQLITE_INTEGER:
                 raise LeaseConflictError("path lease epoch exhausted")
             event = "minted" if raw is None else "reclaimed"
-            reason = None if raw is None else ("released" if raw[8] == "released" else "expired")
+            reason = None if raw is None else ("expired" if held else "released")
             lease_id, new_epoch = str(uuid.uuid4()), epoch + 1
             if raw is None:
                 self._db.execute(
@@ -438,11 +436,12 @@ class PathLeaseStore:
                 self._log_superseded(lease_id, owner, operation)
                 return f"no lease with id {lease_id!r}", None
 
+            held = _is_held(raw[8])
             rec = self._row_to_record(raw)
             reason = None
             if rec.owner != owner:
                 reason = "conflicting_owner"
-            elif raw[8] != "held":
+            elif not held:
                 reason = "released"
             elif deadline is not None and is_expired(rec.expires_at, now=now):
                 reason = "lease_expired"

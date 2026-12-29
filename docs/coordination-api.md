@@ -324,6 +324,10 @@ and `src/app.py` remain distinct. A renewal keeps the original repository spelli
 A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
 accepted and rejected decisions in order.
 
+The only stored states are `held` and `released`. An unknown state returns **409** on check,
+acquire, renew and release, even after the deadline. The row and claim log stay unchanged.
+Use `GET /claim-log` to inspect the history before reconciling the affected scope.
+
 If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
 **409** with `ambiguous_repo`. Cursor blocks dispatch and publication. Each holder can still release its
 own lease ID. Release and expiry preserve both histories, so neither clears the conflict. Stop older
