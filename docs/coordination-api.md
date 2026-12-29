@@ -341,6 +341,10 @@ A stale lease ID can be traced back only through one accepted reclaim with a val
 scope and successor epoch. If that evidence is ambiguous or malformed, the store leaves the
 log unchanged.
 
+If the lease row is missing but the log records an accepted decision for that key, `GET /check`
+and acquisition return **409**. Both leave the log unchanged. Reconcile the missing row with its
+history before retrying. Rejected attempts alone still permit a first claim at epoch 1.
+
 If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
 **409** with `ambiguous_repo`. Cursor blocks dispatch and publication. Each holder can still release its
 own lease ID. Release and expiry preserve both histories, so neither clears the conflict. Stop older
