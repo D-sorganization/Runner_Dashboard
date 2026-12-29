@@ -692,3 +692,74 @@ def test_previous_closure_cannot_authorize_another_successor(tmp_path: Path, dam
         clock[0] += 31
     svc._db.execute(f"UPDATE work_lease_log SET {damage} WHERE event='abandoned' AND epoch=2")
     assert "mint epoch=3 without closure of epoch=2" in svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
+
+
+@pytest.mark.parametrize("event", ["held", "stale_read", "release"])
+@pytest.mark.parametrize("bad", [-1, 0, 1.5, 2, "broken", b"1", float("inf")])
+def test_rejection_must_record_the_epoch_at_decision_time(tmp_path: Path, event: str, bad: object) -> None:
+    _, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    svc.claim(_b())
+    with pytest.raises(LeaseConflictError):
+        if event == "release":
+            svc.release(_b(lease_token="stale"))
+        else:
+            svc.claim(_b(holder="other", expect_epoch=0 if event == "stale_read" else 1))
+    clock[0] += 31
+    svc.claim(_b(run_id="run-2"))
+    assert svc.verify_work_lease_lineage(*key) == []
+    assert svc._db.execute("UPDATE work_lease_log SET epoch=? WHERE event=?", (bad, event)).rowcount == 1
+    before = svc._db.total_changes
+    assert svc.verify_work_lease_lineage(*key) == ["invalid rejected epoch at decision 2"]
+    assert svc._db.total_changes == before
+    assert not svc._db.in_transaction
+
+
+@pytest.mark.parametrize("bad", [None, -1, 0, 1.5, "broken", b"1", float("-inf")])
+def test_absent_key_stale_read_requires_a_different_valid_expectation(tmp_path: Path, bad: object) -> None:
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        svc.claim(_b(expect_epoch=2**63 - 1))
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.claim(_b(lease_token="old"))
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.release(_b(lease_token="old"))
+    svc.claim(_b())
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_lease_log SET prev_epoch=? WHERE event='stale_read'", (bad,))
+    assert svc.verify_work_lease_lineage(*key) == ["invalid rejected epoch at decision 1"]
+
+
+@pytest.mark.parametrize("column", ["epoch", "prev_epoch"])
+@pytest.mark.parametrize("bad", [True, False, 1.0, 0.0, 2**63])
+def test_rejected_epoch_requires_sqlite_integer(tmp_path: Path, column: str, bad: object) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc.claim(_b())
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        svc.claim(_b(expect_epoch=0))
+
+    def typed_row(cursor: sqlite3.Cursor, row: tuple[object, ...]) -> tuple[object, ...]:
+        fields = [col[0] for col in cursor.description]
+        if "event" in fields and row[fields.index("event")] == "stale_read":
+            i = fields.index(column)
+            return (*row[:i], bad, *row[i + 1 :])
+        return row
+
+    svc._db.row_factory = typed_row
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == ["invalid rejected epoch at decision 2"]
+
+
+def test_reconciled_alias_rejections_keep_the_unresolved_zero_sentinel(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc.claim(_b())
+    svc._db.execute(
+        "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,claimed_at) "
+        "VALUES ('runner_dashboard','issue',5278,'other','b','rival',30,130,100)"
+    )
+    with pytest.raises(LeaseConflictError, match="ambiguous_repo"):
+        svc.claim(_b())
+    with pytest.raises(LeaseConflictError, match="ambiguous_repo"):
+        svc.release(_b(lease_token="old"))
+    svc._db.execute("DELETE FROM work_leases WHERE repo='runner_dashboard'")
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []

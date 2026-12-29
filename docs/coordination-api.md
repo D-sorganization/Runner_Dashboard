@@ -377,6 +377,11 @@ would use an invalid epoch, the request returns **409** and leaves the lease and
 A failed list is not evidence of vacancy. At the maximum epoch the holder can still renew or
 release, but a claim that would mint a successor returns **409**.
 
+The lineage audit checks rejected decisions against the epoch at the time of refusal.
+A missing or ambiguous key can record zero. On a stale read, `prev_epoch` records the
+caller's expected epoch, which must be a different nonnegative SQLite integer.
+Rejections never advance the stored generation.
+
 To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
 renewal keeps the epoch, token and original start time.
 
