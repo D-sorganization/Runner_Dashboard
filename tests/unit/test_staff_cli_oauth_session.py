@@ -561,3 +561,39 @@ def test_antigravity_expiry_uses_freshest_token_not_first_path(tmp_path: Path, m
     expiry_epoch = oauth_expiry_epoch_for_provider("antigravity")
 
     assert expiry_epoch is not None and expiry_epoch > time.time()
+
+
+def test_oversized_integer_expiry_is_no_expiry_evidence_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #5537: a credential expiry too large for float must not crash the probe."""
+    codex_home = tmp_path / ".codex"
+    codex_home.mkdir()
+    oversized = "1" + "0" * 400
+    (codex_home / "auth.json").write_text(
+        '{"tokens": {"access_token": "sample"}, "expiresAt": ' + oversized + "}", encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+
+    assert _find_expiry_epoch({"expiresAt": 10**400}) is None
+    assert _find_expiry_epoch({"expiresAt": "9" * 400}) is None
+    alive, _detail = provider_oauth_session_alive("codex")
+    assert alive is True
+
+
+def test_oversized_integer_refresh_is_no_freshness_evidence_not_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    oversized = "1" + "0" * 400
+    (grok_home / "auth.json").write_text(
+        '{"access_token": "sample", "refreshed_at": ' + oversized + "}", encoding="utf-8"
+    )
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+
+    refreshed = oauth_last_refresh_epoch_for_provider("grok")
+
+    # mtime still counts; the oversized hint must be ignored, not crash.
+    assert refreshed is not None and refreshed < time.time() + 60

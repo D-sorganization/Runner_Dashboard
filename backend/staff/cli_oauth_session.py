@@ -74,7 +74,10 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        ts = float(raw)
+        try:
+            ts = float(raw)
+        except OverflowError:
+            return None
         if not math.isfinite(ts) or ts <= 0:
             return None
         if ts > 1e12:  # milliseconds
@@ -83,14 +86,20 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
     if isinstance(raw, str):
         text = raw.strip()
         if text.isdigit():
-            return _expiry_epoch_from_value(int(text))
+            try:
+                return _expiry_epoch_from_value(int(text))
+            except (OverflowError, ValueError):
+                return None
         try:
             stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
         except ValueError:
             return None
         if stamp.tzinfo is None:
             return None
-        parsed = stamp.timestamp()
+        try:
+            parsed = stamp.timestamp()
+        except (OverflowError, OSError, ValueError):
+            return None
         return parsed if math.isfinite(parsed) and parsed > 0 else None
     return None
 
