@@ -204,6 +204,7 @@ def test_staff_lease_ritual_run_does_not_self_block_or_drop_ritual_lease_early(t
     ritual_session = expected_staff_session(rec.id)
     ritual_cas = store.try_acquire(BARE_REPO, ITEM_NUM, agent="cursor-agent", session=ritual_session, kind="issue")
     assert ritual_cas.acquired and ritual_cas.token == 1
+    run_store.update_run(rec.id, lease_id=ritual_session, lease_token=ritual_cas.token)
 
     assert cursor_lease_mod.cursor_pre_launch_or_block(run_store, plan, rec, 600.0) is True
     row = store.read(BARE_REPO, ITEM_NUM, kind="issue")
