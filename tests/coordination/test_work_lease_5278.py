@@ -839,3 +839,33 @@ def test_restored_work_lease_cannot_overrule_newer_decisions(tmp_path: Path, ope
     assert svc._db.execute("SELECT * FROM work_leases").fetchone() == before
     assert svc.work_lease_log(*key) == history
     assert _c(client, item_type="pr", head_sha=SHA_A).status_code == 200
+
+
+@pytest.mark.parametrize("action", ["first", "renew", "reclaim", "release"])
+def test_work_decision_uses_clock_after_history_lookup(tmp_path: Path, action: str) -> None:
+    """The previous grant reaches its exact deadline while the writer reads history."""
+    client, svc, clock = _world(tmp_path)
+    previous = _c(client).json() if action != "first" else {}
+    clock[0] += 29
+
+    def delay(sql: str) -> None:
+        if sql.startswith("SELECT") and "FROM work_lease_log" in sql:
+            clock[0] += 1
+
+    svc._db.set_trace_callback(delay)
+    try:
+        if action == "release":
+            assert _r(client, previous["lease_token"]).status_code == 204
+        elif action == "renew":
+            refused = _c(client, lease_token=previous["lease_token"])
+            assert refused.status_code == 409 and "lease_expired" in refused.json()["detail"]
+            assert svc.list_leases() == []
+        else:
+            minted = _c(client, run_id="next")
+            assert minted.status_code == 200, minted.text
+            assert minted.json()["epoch"] == (2 if previous else 1)
+            assert minted.json()["expires_at"] == clock[0] + 30
+    finally:
+        svc._db.set_trace_callback(None)
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 5278)[-1]["at"] == clock[0]
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
