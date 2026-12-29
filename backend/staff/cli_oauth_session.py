@@ -87,7 +87,7 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
 
 def _find_refresh_epoch(data: Any, _depth: int = 0) -> float | None:
     if _depth >= _MAX_CREDENTIAL_JSON_DEPTH:
-        return None
+        raise ValueError("Credential nesting exceeds the refresh scan limit")
     if isinstance(data, dict):
         for key in (
             "lastRefresh",
@@ -185,11 +185,8 @@ def _read_oauth_json(path: Path, provider: str) -> dict[str, Any] | None:
 def _token_expired(data: dict[str, Any], *, allow_refresh: bool, skew_seconds: float = 0) -> bool:
     # An explicit, unreadable deadline cannot establish a current access token.
     expiry = _find_expiry_epoch(data, invalid=0.0)
-    return (
-        expiry is not None
-        and expiry <= time.time() + skew_seconds
-        and not (allow_refresh and _find_refresh_token(data))
-    )
+    expired = expiry is not None and expiry <= time.time() + skew_seconds
+    return expired and not (allow_refresh and _find_refresh_token(data))
 
 
 def _agy_token_paths(home: Path) -> tuple[Path, ...]:
@@ -413,12 +410,16 @@ def _credential_json_paths(provider_or_credential_id: str) -> list[Path]:
         candidates = (
             home / "antigravity-cli" / "jetski_state.pbtxt",
             *_agy_token_paths(home),
-            home / "oauth_creds.json",
             home / "settings.json",
+            home / "oauth_creds.json",
         )
         return [p for p in candidates if p.is_file()]
-    if provider_or_credential_id in ("codex", "grok"):
-        auth = _auth_json_path(provider_or_credential_id)
+    if provider_or_credential_id == "codex":
+        home = Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser()
+        auth = home / "auth.json"
+        return [auth] if auth.is_file() else []
+    if provider_or_credential_id == "grok":
+        auth = resolve_grok_home() / "auth.json"
         return [auth] if auth.is_file() else []
     return []
 
@@ -481,33 +482,27 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
                 return None
             return exp
     if provider_or_credential_id in ("codex", "grok"):
-        auth = _auth_json_path(provider_or_credential_id)
-        if auth.is_file():
+        if paths := _credential_json_paths(provider_or_credential_id):
+            auth = paths[0]
             try:
                 data = json.loads(auth.read_text(encoding="utf-8"))
-                if provider_or_credential_id == "grok" and isinstance(data, dict):
-                    data = _grok_issuer_record(data) or data
-                return _find_expiry_epoch(data)
             except (OSError, ValueError, RecursionError):
                 return None
+            if provider_or_credential_id == "grok" and isinstance(data, dict):
+                data = _grok_issuer_record(data) or data
+            return _find_expiry_epoch(data)
     return None
-
-
-def _auth_json_path(provider: str) -> Path:
-    if provider == "grok":
-        return resolve_grok_home() / "auth.json"
-    if provider == "codex":
-        return Path(os.environ.get("CODEX_HOME") or "~/.codex").expanduser() / "auth.json"
-    raise ValueError("Expected a provider using auth.json")
 
 
 def auth_json_session_alive(provider: str) -> tuple[bool, str]:
     """Validate Grok or Codex subscription login and expiry from the same snapshot."""
-    auth = _auth_json_path(provider)
+    if provider not in ("codex", "grok"):
+        raise ValueError("Expected a provider using auth.json")
+    paths = _credential_json_paths(provider)
     name = provider.capitalize()
-    if not auth.is_file():
+    if not paths:
         return False, f"no {name} auth.json"
-    data = _read_oauth_json(auth, provider)
+    data = _read_oauth_json(paths[0], provider)
     if data is None:
         return False, f"no {name} OAuth token in auth.json"
     if _token_expired(data, allow_refresh=provider == "grok", skew_seconds=120):

@@ -49,9 +49,9 @@ def test_oauth_expired_in_file_false_when_future(tmp_path: Path) -> None:
         b'{"expiresAt":' + b"9" * 5000 + b"}",
         b"\xff\xfe",
         b'{"a":' * 2000 + b"1" + b"}" * 2000,
-        *(b'{"arr":' + b"[" * n + b"1" + b"]" * n + b"}" for n in (2000, 5000)),
+        *(b'{"arr":' + b"[" * n + b"1" + b"]" * n + b"}" for n in (110, 2000, 5000)),
     ],
-    ids=["huge-integer", "invalid-encoding", "deep-dict", "deep-array", "very-deep-array"],
+    ids=["huge-integer", "invalid-encoding", "deep-dict", "over-limit", "deep-array", "very-deep-array"],
 )
 def test_unreadable_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes) -> None:
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
