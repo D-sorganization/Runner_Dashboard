@@ -301,6 +301,60 @@ def test_antigravity_live_oauth_token_path_supplies_freshest_credential(
     assert expiry is not None and expiry > time.time()
 
 
+def test_grok_issuer_keyed_login_is_alive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(
+        json.dumps({"https://auth.x.ai::client-1": {"key": "tok", "expires_at": "2100-01-01T00:00:00Z"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, _detail = provider_oauth_session_alive("grok")
+    assert alive is True
+    assert oauth_last_refresh_epoch_for_provider("grok") is not None
+
+
+def test_grok_expired_client_does_not_mask_current_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    (grok_home / "auth.json").write_text(
+        json.dumps(
+            {
+                "https://auth.x.ai::old": {"key": "old-tok", "expires_at": "2000-01-01T00:00:00Z"},
+                "https://auth.x.ai::new": {"key": "new-tok", "expires_at": "2100-01-01T00:00:00Z"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, detail = provider_oauth_session_alive("grok")
+    assert alive is True, detail
+
+
+def test_oversized_integer_timestamp_does_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    grok_home = tmp_path / ".grok"
+    grok_home.mkdir()
+    auth = grok_home / "auth.json"
+    auth.write_text('{"access_token": "tok", "expiresAt": ' + "9" * 5000 + "}", encoding="utf-8")
+    monkeypatch.setenv("GROK_HOME", str(grok_home))
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
+    alive, _detail = provider_oauth_session_alive("grok")
+    assert alive is False
+    assert oauth_last_refresh_epoch_for_provider("grok") is None
+    assert oauth_expiry_epoch_for_provider("grok") is None
+    assert oauth_expired_in_file(auth) is False
+
+
+def test_antigravity_settings_json_alone_is_not_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / ".gemini"
+    home.mkdir()
+    (home / "settings.json").write_text(json.dumps({"theme": "dark"}), encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(home))
+    assert oauth_last_refresh_epoch_for_provider("antigravity") is None
+
+
 def test_antigravity_empty_oauth_token_file_is_not_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     home = tmp_path / ".gemini"
     token_path = home / "openbot-acp" / "antigravity-oauth-token"
@@ -512,6 +566,7 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, provider: str, filename: str, recovery_only: bool
 ) -> None:
     """A dispatch just before login can cache a refusal across the next scheduled check."""
+    import importlib
     from unittest.mock import Mock
 
     import cache_utils
@@ -519,8 +574,16 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
     from staff import cli_oauth_session, probe_swr
     from staff import provider_auth_preflight as preflight
 
+    # A prior server-importing test can leave the conftest OAuth stub bound in
+    # preflight's globals; reload so this test exercises the real probe chain.
+    cli_oauth_session = importlib.reload(cli_oauth_session)
+    monkeypatch.setattr(preflight, "provider_oauth_session_alive", cli_oauth_session.provider_oauth_session_alive)
+
     monkeypatch.setattr(cache_utils, "_main_cache", cache_utils.Cache())
     monkeypatch.setattr(probe_swr, "_last_known", {})
+    probe_swr.forget("cli_oauth:claude")
+    probe_swr.forget("cli_oauth:antigravity")
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))

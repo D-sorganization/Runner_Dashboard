@@ -69,7 +69,7 @@ def test_codex_probe_requires_chatgpt_login_not_api_key(monkeypatch: pytest.Monk
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.delenv("CODEX_HOME", raising=False)
     with patch("routers.credentials._find_binary", return_value="/usr/bin/codex"):
-        with patch("routers.credentials._cli_login_file_present", return_value=False):
+        with patch("staff.cli_oauth_session.auth_json_session_alive", return_value=(False, "no Codex auth.json")):
             probe = _probe_codex_cli()
     assert probe["authenticated"] is False
 
