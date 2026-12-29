@@ -178,3 +178,13 @@ describe("expiry episode boundaries", () => {
     expect(showToast).toHaveBeenCalledTimes(1);
   });
 });
+
+it("does not refresh the dashboard or replay another origin's rejected request", async () => {
+  const network = vi.fn(async () => new Response(null, { status: 401 }));
+  const refresh = vi.fn(async () => true);
+  const toast = guard(network, refresh);
+  await expect(apiRequest("https://other.invalid/api/queue")).rejects.toMatchObject({ status: 401 });
+  expect(refresh).not.toHaveBeenCalled();
+  expect(network).toHaveBeenCalledTimes(1);
+  expect(toast).not.toHaveBeenCalled();
+});
