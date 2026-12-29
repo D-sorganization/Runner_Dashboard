@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -99,6 +100,25 @@ def _validate_work_lease_state(value: object) -> None:
     """Only an explicit release or expiry of an active row permits a successor."""
     if not _valid_work_lease_state(value):
         raise LeaseConflictError("invalid stored work lease state")
+
+
+def _work_lease_time(value: object, field: str) -> float:
+    """Require finite numeric seconds without coercing text, blobs or booleans."""
+    if type(value) is int or type(value) is float:
+        try:
+            seconds = float(value)
+        except OverflowError:
+            pass
+        else:
+            if math.isfinite(seconds):
+                return seconds
+    raise LeaseConflictError(f"invalid work lease {field}")
+
+
+def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
+    """Only a known state and a valid deadline can establish occupancy or vacancy."""
+    _validate_work_lease_state(row[11])
+    _work_lease_time(row[7], "expires_at")
 
 
 def _work_lease_epoch(value: object) -> int:
@@ -538,10 +558,13 @@ class LaneExitService:
         actor, lbl = (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
 
         def _body() -> tuple[str, dict[str, object] | None]:
-            now = self._clock()
+            now = _work_lease_time(self._clock(), "clock")
+            new_exp = now + ttl_sec
+            if not math.isfinite(new_exp) or new_exp <= now:
+                raise LeaseConflictError("work lease deadline must be finite and later than the clock")
             k, row, ambiguous = self._wl_resolve(key)
             ep, st = (_work_lease_epoch(row[10]), str(row[11])) if row else (0, "free")
-            h, exp = (str(row[3]), float(row[7])) if row else ("", 0.0)
+            h, exp = (str(row[3]), row[7]) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
 
             def _rej(ev: str, why: str, prev: int | None = None) -> tuple[str, None]:
@@ -562,7 +585,6 @@ class LaneExitService:
                     return _rej("head_mismatch", "head_mismatch")
                 if tok_in is None:
                     return _rej("token_required", "token_required")
-                new_exp = now + ttl_sec
                 self._db.execute(
                     f"UPDATE work_leases SET ttl_sec=?, expires_at=?, claimed_at=? WHERE {_WL_W}",
                     (ttl_sec, new_exp, now, *k),
@@ -583,7 +605,7 @@ class LaneExitService:
                 raise LeaseConflictError("work lease epoch exhausted")
             if row is not None and st == "active":
                 self._wl_log((*k, "abandoned", "accepted", ep, None, *row[3:6], row[13], "expired", now))
-            new_ep, new_tok, new_exp = ep + 1, f"{ep + 1}:{uuid.uuid4().hex}", now + ttl_sec
+            new_ep, new_tok = ep + 1, f"{ep + 1}:{uuid.uuid4().hex}"
             why = "fresh" if row is None else ("reclaim_released" if st == "released" else "reclaim_expired")
             self._db.execute(
                 f"INSERT INTO work_leases ({_WL_COLS}) VALUES "
@@ -614,7 +636,7 @@ class LaneExitService:
         lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
-            now = self._clock()
+            now = _work_lease_time(self._clock(), "clock")
             k, row, ambiguous = self._wl_resolve(key)
             if ambiguous:
                 self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
@@ -640,7 +662,7 @@ class LaneExitService:
 
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
         with self._mu:
-            now = self._clock()
+            now = _work_lease_time(self._clock(), "clock")
             # Unknown states must surface as conflicts, even when their deadlines have passed.
             sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state IS NOT 'released'" + (
                 f" AND {_WL_REPO}" if repo else ""
@@ -648,7 +670,7 @@ class LaneExitService:
             rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
         leases = []
         for row in rows:
-            _validate_work_lease_state(row[11])
+            _validate_work_lease_row(row)
             if not is_expired(row[7], now=now):
                 leases.append(self._wl_view(row, tok=False))
         return leases
@@ -664,7 +686,7 @@ class LaneExitService:
         ambiguous = False
         for match in self._db.execute(sql, key):
             # A corrupt alias must abort the transaction before we log a rejection.
-            _validate_work_lease_state(match[11])
+            _validate_work_lease_row(match)
             ambiguous = row is not None
             row = match
         if ambiguous or row is None:
@@ -719,8 +741,9 @@ class LaneExitService:
             upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
             self._db.execute(f"{upd} WHERE lease_token=''")
             if had is None:
-                now = self._clock()
+                now = _work_lease_time(self._clock(), "clock")
                 for r in self._db.execute(f"SELECT {_WL_COLS} FROM work_leases").fetchall():
+                    _validate_work_lease_row(r)
                     ep = _work_lease_epoch(r[10])
                     self._wl_log((*r[:3], "baseline", "accepted", ep, ep - 1, *r[3:6], r[13], "pre_upgrade", now))
 

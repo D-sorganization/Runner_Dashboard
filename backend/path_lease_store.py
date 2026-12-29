@@ -101,10 +101,13 @@ def _require_expect_epoch(expect_epoch: int | None) -> None:
     require_sqlite_int(expect_epoch, "expect_epoch")
 
 
-def _is_held(state: object) -> bool:
-    """Only an explicit release can make a stored lease vacant before expiry."""
+def _is_held(row: tuple[Any, ...]) -> bool:
+    """Validate the stored state and numeric deadline before deciding ownership."""
+    state, expires_at = row[8], row[5]
     if state not in ("held", "released"):
         raise LeaseConflictError("invalid stored path lease state")
+    if type(expires_at) not in (int, float) or not math.isfinite(expires_at):
+        raise LeaseConflictError("invalid stored path lease expires_at")
     return state == "held"
 
 
@@ -268,7 +271,7 @@ class PathLeaseStore:
         with self._lock:
             rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state IS NOT 'released'").fetchall()
         now = time.time()
-        return [self._row_to_record(row) for row in rows if _is_held(row[8]) and not is_expired(row[5], now=now)]
+        return [self._row_to_record(row) for row in rows if _is_held(row) and not is_expired(row[5], now=now)]
 
     def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
         """Under the caller's lock, never choose between colliding legacy histories."""
@@ -283,7 +286,7 @@ class PathLeaseStore:
         _require_text("scope", scope)
         with self._lock:
             raw = self._lookup(repo, scope)
-        if raw is None or not _is_held(raw[8]) or is_expired(raw[5], now=time.time()):
+        if raw is None or not _is_held(raw) or is_expired(raw[5], now=time.time()):
             return None
         return self._row_to_record(raw[:8])
 
@@ -350,7 +353,7 @@ class PathLeaseStore:
                 return str(exc), None
             # Reclaim and audit the original key without rewriting historical rows.
             repo = raw[1] if raw is not None else requested_repo
-            held = raw is not None and _is_held(raw[8])
+            held = raw is not None and _is_held(raw)
             epoch = _stored_epoch(raw[6]) if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
@@ -436,7 +439,7 @@ class PathLeaseStore:
                 self._log_superseded(lease_id, owner, operation)
                 return f"no lease with id {lease_id!r}", None
 
-            held = _is_held(raw[8])
+            held = _is_held(raw)
             rec = self._row_to_record(raw)
             reason = None
             if rec.owner != owner:

@@ -324,8 +324,9 @@ and `src/app.py` remain distinct. A renewal keeps the original repository spelli
 A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
 accepted and rejected decisions in order.
 
-The only stored states are `held` and `released`. An unknown state returns **409** on check,
-acquire, renew and release, even after the deadline. The row and claim log stay unchanged.
+The only stored states are `held` and `released`. The stored `expires_at` must be a finite number
+of seconds since the Unix epoch. An unknown state or an invalid deadline returns **409** on
+check, acquire, renew and release. Neither counts as expiry. The row and claim log stay unchanged.
 Use `GET /claim-log` to inspect the history before reconciling the affected scope.
 
 If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
@@ -359,6 +360,11 @@ to an unaffected repository still works. If multiple repository spellings match,
 state takes precedence over `ambiguous_repo` and prevents a rejection log entry. Startup checks
 every stored state before repairing legacy tokens. An invalid state blocks startup until the
 row is reconciled. Lineage checks report invalid states even when the history is incomplete.
+
+The stored `expires_at` must be a finite number of seconds since the Unix epoch. An invalid
+deadline returns **409** on claim, renewal, release or a list that reads the row. The lease and
+decision log stay unchanged. A claim or renewal also returns **409** if the hub clock cannot
+produce a finite deadline later than the current time. A valid lease expires at the deadline.
 
 Stored epochs must be integers from 1 through 2⁶³ − 1. If a claim, renewal, release or list
 would use an invalid epoch, the request returns **409** and leaves the lease and log unchanged.
