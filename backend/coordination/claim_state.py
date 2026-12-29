@@ -30,7 +30,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
-from coordination.issue_bounds import require_sqlite_int
+from coordination.issue_bounds import MAX_SQLITE_INTEGER, require_sqlite_int
 from coordination.job_board_rows import JobBoardRows
 from coordination.lease_expiry import is_expired
 
@@ -87,6 +87,21 @@ _MINT_EVENTS = frozenset({"minted", "reclaimed"})
 _LINEAGE_SCAN_LIMIT = 1000
 #: Hard bound on one lineage scan, so a corrupted or hostile log cannot pin memory.
 _LINEAGE_MAX_ENTRIES = 100_000
+
+
+def _stored_epoch(value: object, *, allow_zero: bool) -> int | None:
+    """A stored epoch, or ``None`` when the durable value is malformed (#5561).
+
+    SQLite INTEGER affinity can retain a REAL or nonnumeric TEXT value, and
+    ``int()`` would truncate 1.5 to a usable epoch 1. Only a plain ``int``
+    (never bool/float/str/NaN/bytes) inside the signed 64-bit range counts;
+    zero is accepted only where it is the absent/initial sentinel.
+    """
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if value < 0 or value > MAX_SQLITE_INTEGER or (value == 0 and not allow_zero):
+        return None
+    return value
 
 
 def _parse_ttl(raw: str | None) -> float | None:
@@ -216,16 +231,27 @@ class LineageAudit:
 
 def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, *, capped: bool) -> LineageAudit:
     """Replay in log order. A later mint cannot validate an earlier decision."""
-    durable_token = int(row["token"]) if row is not None else None
+    violations: list[str] = []
+    durable_token: int | None = None
+    durable_malformed = False
+    if row is not None:
+        durable_token = _stored_epoch(row["token"], allow_zero=False)
+        durable_malformed = durable_token is None
+        if durable_malformed:
+            violations.append(f"malformed durable token {row['token']!r}")
     current = 0
     # The migration baseline names the epoch but never recorded whether it was held.
     state: ClaimState | None = None
     minted: list[int] = []
-    violations: list[str] = []
     for index, entry in enumerate(entries):
         event = entry["event"]
         accepted = entry["outcome"] == "accepted"
-        token, predecessor = int(entry["token"]), int(entry["predecessor_token"])
+        token = _stored_epoch(entry["token"], allow_zero=True)
+        predecessor = _stored_epoch(entry["predecessor_token"], allow_zero=True)
+        if token is None or predecessor is None:
+            # Malformed evidence is reported, never truncated into a mint.
+            violations.append(f"malformed epoch at decision {index + 1}")
+            continue
         if event == _BASELINE_EVENT:
             if index != 0 or not accepted or token <= 0 or predecessor != 0:
                 violations.append(f"invalid baseline at decision {index + 1}")
@@ -254,6 +280,8 @@ def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, 
 
     if capped:
         violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
+    elif durable_malformed:
+        pass  # Already reported above; no comparison can be trusted against it.
     elif durable_token is None and current:
         violations.append(f"missing durable claim row for logged token {current}")
     elif durable_token is not None and not current:
@@ -378,6 +406,9 @@ class ClaimStateStore(JobBoardRows):
             ).fetchone()
         if row is None or str(row["state"]) == ClaimState.UNHELD:
             return None
+        token = _stored_epoch(row["token"], allow_zero=False)
+        if token is None:
+            return None  # Fail closed: never surface a truncated epoch (#5561).
         expires_raw = row["expires_at"]
         expires_at = float(expires_raw) if expires_raw is not None else None
         if expires_at is None:
@@ -389,7 +420,7 @@ class ClaimStateStore(JobBoardRows):
             session=str(row["session"]),
             state=ClaimState(str(row["state"])),
             expires_at=expires_at,
-            token=int(row["token"]),
+            token=token,
             kind=str(row["kind"]),
         )
 
@@ -479,13 +510,17 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    if row is not None and _stored_epoch(row["token"], allow_zero=False) is None:
+                        # Fail closed (#5561): no renewal, takeover or log entry
+                        # may act on a truncated/malformed durable epoch.
+                        return AcquireResult(acquired=False)
                     if expected_token is not None and (
                         row is None
                         or row["state"] != ClaimState.HELD
                         or row["token"] != expected_token
                         or (row["agent"], row["session"]) != caller
                     ):
-                        current = int(row["token"]) if row is not None else 0
+                        current = _stored_epoch(row["token"], allow_zero=False) or 0 if row is not None else 0
                         self._log(key, "stale_token", "rejected", caller, current, reason=f"sent {expected_token}")
                         return AcquireResult(acquired=False)
                     if row is None:
@@ -500,7 +535,9 @@ class ClaimStateStore(JobBoardRows):
                         self._log(key, "minted", "accepted", caller, 1, reason="unclaimed")
                         return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
-                    token = int(row["token"])
+                    validated_token = _stored_epoch(row["token"], allow_zero=False)
+                    assert validated_token is not None  # Guarded above (#5561).
+                    token = validated_token
                     holder_agent, holder_session = str(row["agent"]), str(row["session"])
                     prev = (holder_agent, holder_session)
                     if state == ClaimState.UNHELD:
@@ -598,7 +635,10 @@ class ClaimStateStore(JobBoardRows):
                     if row is None:
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
                         return False
-                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    validated_token = _stored_epoch(row["token"], allow_zero=False)
+                    if validated_token is None:
+                        return False  # Fail closed; row and log untouched (#5561).
+                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), validated_token
                     prev = (row_agent, row_session)
                     if row_agent != agent or row_session != session:
                         self._log(key, "foreign_holder", "rejected", caller, row_token, prev, "not the holder")
@@ -666,17 +706,21 @@ class ClaimStateStore(JobBoardRows):
                         "WHERE repo = ? AND kind = ? AND issue = ?",
                         (repo_key, kind_key, issue_num),
                     ).fetchone()
+                    if row is not None and _stored_epoch(row["token"], allow_zero=False) is None:
+                        return None  # Fail closed; row and log untouched (#5561).
                     if row is None or str(row["state"]) == ClaimState.UNHELD:
                         self._log(
                             key,
                             "force_released",
                             "rejected",
                             caller,
-                            int(row["token"]) if row is not None else 0,
+                            (_stored_epoch(row["token"], allow_zero=False) or 0) if row is not None else 0,
                             reason="no live epoch to force",
                         )
                         return None
-                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    validated_token = _stored_epoch(row["token"], allow_zero=False)
+                    assert validated_token is not None  # Guarded above (#5561).
+                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), validated_token
                     if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
                         self._log(
                             key,
