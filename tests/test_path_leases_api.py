@@ -353,3 +353,38 @@ def test_rejected_path_history_allows_the_first_mint(client: Any) -> None:
     key = {"repo": "runner_dashboard", "scope": "pr:5278"}
     assert client.get("/api/v1/path-leases/check", params=key).json() == {"held": False, "lease": None}
     assert _acquire_raw(client, **key, expect_epoch=0).json()["epoch"] == 1
+
+
+@pytest.mark.parametrize("operation", ["check", "reclaim", "reacquire", "renew", "release"])
+def test_restored_path_row_cannot_override_a_newer_decision(client: Any, tmp_path: Path, operation: str) -> None:
+    lease = _acquire_raw(client).json()
+    token = {"lease_id": lease["lease_id"], "owner": lease["owner"]}
+    key = {"repo": lease["repo"].lower(), "scope": lease["scope"]}
+    prefix = "/api/v1/path-leases"
+    if operation == "reclaim":
+        assert client.post(f"{prefix}/release", json=token).status_code == 204
+    with closing(sqlite3.connect(tmp_path / "path_leases.sqlite3", isolation_level=None)) as db:
+        before = db.execute("SELECT * FROM path_leases").fetchall()
+        db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM path_leases")
+        if operation == "reclaim":
+            assert _acquire_raw(client, owner="host-b").json()["epoch"] == 2
+        else:
+            assert client.post(f"{prefix}/release", json=token).status_code == 204
+        assert _acquire_raw(client, expect_epoch=99).status_code == 409
+        history = _claim_log(client).json()
+        db.execute("INSERT OR REPLACE INTO path_leases SELECT * FROM snapshot")
+
+        if operation == "check":
+            response = client.get(f"{prefix}/check", params=key)
+        elif operation in ("reclaim", "reacquire"):
+            response = _acquire_raw(client, **key, expect_epoch=1)
+        elif operation == "renew":
+            response = client.post(f"{prefix}/renew", json={**token, "ttl_seconds": 60})
+        else:
+            response = client.post(f"{prefix}/release", json=token)
+        assert response.status_code == 409, response.text
+        assert "history" in response.json()["detail"]
+        assert lease["lease_id"] not in response.text
+        assert db.execute("SELECT * FROM path_leases").fetchall() == before
+        assert _claim_log(client).json() == history
+        assert _acquire_raw(client, scope=lease["scope"].upper()).status_code == 200

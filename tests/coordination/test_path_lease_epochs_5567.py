@@ -244,3 +244,27 @@ def test_invalid_successor_cannot_attribute_rejection(store: PathLeaseStore, ope
         else:
             store.release(first.lease_id, "a")
     assert _snapshot(store) == before
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE path_leases SET epoch=2",
+        "UPDATE path_leases SET owner='other'",
+        "UPDATE path_leases SET lease_id='other'",
+        "UPDATE path_lease_log SET epoch=1.5",
+        "UPDATE path_lease_log SET event='unknown'",
+        "UPDATE path_lease_log SET event='reclaimed'",
+        "DELETE FROM path_lease_log",
+    ],
+)
+def test_path_generation_must_match_latest_accepted_decision(store: PathLeaseStore, damage: str) -> None:
+    first = store.acquire(*KEY, "a", 60)
+    if damage.startswith("DELETE"):
+        store.release(first.lease_id, "a")
+        assert store.acquire(*KEY, "b", 60).epoch == 2
+    store._db.execute(damage)
+    before = _snapshot(store)
+    with pytest.raises(LeaseConflictError, match="history|epoch"):
+        store.check(*KEY)
+    assert _snapshot(store) == before
