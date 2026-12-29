@@ -280,6 +280,8 @@ class PathLeaseStore:
         except ValueError as exc:
             raise LeaseConflictError("invalid path lease successor key") from exc
         epoch = _stored_epoch(successor, reclaimed=True) - 1
+        # The predecessor identifies the key, but only a consistent current row permits a log write.
+        self._lookup(repo, scope)
         self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
 
     # -- reads ----------------------------------------------------------------
