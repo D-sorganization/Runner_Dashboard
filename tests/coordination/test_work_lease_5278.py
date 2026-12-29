@@ -763,3 +763,46 @@ def test_reconciled_alias_rejections_keep_the_unresolved_zero_sentinel(tmp_path:
         svc.release(_b(lease_token="old"))
     svc._db.execute("DELETE FROM work_leases WHERE repo='runner_dashboard'")
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+@pytest.mark.parametrize("prior", ["active", "released", "baseline"])
+@pytest.mark.parametrize("operation", ["claim", "renew", "release"])
+def test_missing_work_lease_cannot_reset_logged_epoch(tmp_path: Path, prior: str, operation: str) -> None:
+    """An incomplete restore is not a free key, even after a restart and a change of spelling."""
+    key = ("Runner_Dashboard", "issue", 77)
+    if prior == "baseline":
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    client, svc, _ = _world(tmp_path)
+    token = "unissued"
+    if prior != "baseline":
+        token = _c(client, item_number=77).json()["lease_token"]
+        if prior == "released":
+            assert _r(client, token, item_number=77).status_code == 204
+    assert _c(client, item_number=77, expect_epoch=99).status_code == 409
+    history = svc.work_lease_log(*key)
+    svc._db.execute("DELETE FROM work_leases")
+    svc._db.close()
+
+    client, svc, _ = _world(tmp_path)
+    target = {"repo": "runner_dashboard", "item_number": 77}
+    if operation == "release":
+        result = _r(client, token, **target)
+    elif operation == "renew":
+        result = _c(client, lease_token=token, **target)
+    else:
+        result = _c(client, holder="other", run_id="new", expect_epoch=0, **target)
+    assert result.status_code == 409
+    assert "missing work lease" in result.json()["detail"]
+    assert not svc._db.in_transaction
+    assert svc._db.execute("SELECT * FROM work_leases").fetchall() == []
+    assert svc.work_lease_log(*key) == history
+
+
+def test_missing_work_lease_only_blocks_its_own_key_with_accepted_history(tmp_path: Path) -> None:
+    client, svc, _ = _world(tmp_path)
+    assert _c(client, item_type="pr", head_sha=SHA_A).status_code == 200
+    svc._db.execute("DELETE FROM work_leases")
+    assert _c(client, expect_epoch=1).status_code == 409
+    assert _c(client, expect_epoch=0).json()["epoch"] == 1
+    assert _c(client, item_type="pr", head_sha=SHA_A, repo="other").json()["epoch"] == 1
+    assert _c(client, item_type="pr", head_sha=SHA_A, item_number=1).json()["epoch"] == 1

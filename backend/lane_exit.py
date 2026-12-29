@@ -700,6 +700,11 @@ class LaneExitService:
             _validate_work_lease_row(match)
             ambiguous = row is not None
             row = match
+        if row is None:
+            # Rejections can precede the first mint. Any accepted decision requires a durable row.
+            sql = f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' LIMIT 1"
+            if self._db.execute(sql, key).fetchone() is not None:
+                raise LeaseConflictError("missing work lease for accepted history")
         if ambiguous or row is None:
             return key, None, ambiguous
         return (row[0], key[1], key[2]), row, False
