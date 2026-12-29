@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from coordination.issue_bounds import MAX_SQLITE_INTEGER, require_sqlite_int
-from coordination.lease_expiry import is_expired
+from coordination.lease_expiry import is_expired, portable_lease_seconds
 
 _SQLITE_BUSY_RETRIES = 8
 _SQLITE_BUSY_SLEEP_S = 0.05
@@ -88,8 +88,10 @@ def _require_positive_ttl(ttl_seconds: float) -> None:
 
 def _lease_deadline(now: float, ttl_seconds: float) -> float:
     """A positive TTL must advance the transaction clock even after float rounding."""
+    if portable_lease_seconds(now) is None:
+        raise ValueError("ttl_seconds requires a valid UTC clock")
     deadline = now + ttl_seconds
-    if not math.isfinite(deadline) or deadline <= now:
+    if portable_lease_seconds(deadline) is None or deadline <= now:
         raise ValueError("ttl_seconds must produce a finite deadline after the current time")
     return deadline
 
@@ -106,7 +108,9 @@ def _is_held(row: tuple[Any, ...]) -> bool:
     state, expires_at = row[8], row[5]
     if state not in ("held", "released"):
         raise LeaseConflictError("invalid stored path lease state")
-    if type(expires_at) not in (int, float) or not math.isfinite(expires_at):
+    if portable_lease_seconds(row[4]) is None:
+        raise LeaseConflictError("invalid stored path lease acquired_at")
+    if portable_lease_seconds(expires_at) is None:
         raise LeaseConflictError("invalid stored path lease expires_at")
     return state == "held"
 
