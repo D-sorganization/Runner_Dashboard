@@ -163,6 +163,7 @@ _META_MUSE_MODELS = ("muse-ember-1.1",)
 # ``_PROVIDERS_WITH_MODEL_SELECTION`` set in the remediation router).
 _CLAUDE_MODELS = (
     "claude-opus-5-5",
+    "claude-sonnet-5-6",
     "claude-fable-5-2",
     "claude-fable-5-1",
     "opus",
@@ -173,6 +174,7 @@ _CLAUDE_MODELS = (
     "claude-haiku-4",
 )
 _CODEX_MODELS = (
+    "gpt-6.3-astra",
     "gpt-6.2-astra",
     "gpt-6.2-sol",
     "gpt-6-luna",

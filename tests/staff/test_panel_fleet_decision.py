@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import subprocess
+import sys
+import tarfile
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -68,7 +72,7 @@ def _git_repo(path: Path) -> Path:
 
 
 class _Runner:
-    async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str) -> TurnOutcome:
+    async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str | None) -> TurnOutcome:
         if speaker.name == "Moderator":
             return TurnOutcome(ok=True, text="**Consensus:** yes.")
         return TurnOutcome(ok=True, text=f"{speaker.name} ok\nSTANCE: agree\nPOSITION: yes")
@@ -129,8 +133,13 @@ async def test_seats_run_in_the_snapshot_with_read_tools_only_and_it_is_removed(
         return ["cli"]
 
     adapter.chat_argv.side_effect = chat_argv
+
+    def spawn(**kw: Any) -> MagicMock:
+        spawned.append(kw)
+        return proc
+
     monkeypatch.setattr("staff.panel.get_adapter", lambda _p: adapter)
-    monkeypatch.setattr("staff.panel.spawn_cli_process", lambda **kw: spawned.append(kw) or proc)
+    monkeypatch.setattr("staff.panel.spawn_cli_process", spawn)
     monkeypatch.setattr("staff.panel.stream_turn_output", fake_stream)
     monkeypatch.setattr("staff.panel.record_panel_turnover", lambda *a, **k: None)
 
@@ -170,33 +179,126 @@ def test_completion_appends_a_barb_turnover_note(tmp_path: Path, monkeypatch: py
     assert "consensus reached" in notes[0]["summary"] and thread.id in notes[0]["summary"]
 
 
+_Processes = list[tuple[list[str], subprocess.Popen[bytes]]]
+
+
+@pytest.fixture
+def processes(monkeypatch: pytest.MonkeyPatch) -> _Processes:
+    """Observe real children and optionally substitute a test producer for git archive."""
+    children: _Processes = []
+    spawn = subprocess.Popen
+
+    def record(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        child = spawn(argv, **kwargs)
+        children.append((argv, child))
+        return child
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    return children
+
+
 @pytest.mark.unit
-def test_a_stalled_archive_stream_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-    import time
-
+def test_oversized_remote_skips_archive_and_local_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
+) -> None:
     repo = _git_repo(tmp_path / "Repo")
-    spawned: list[subprocess.Popen[bytes]] = []
-    real_popen = subprocess.Popen
+    _git(repo, "switch", "-c", "remote")
+    (repo / "extra").write_bytes(b"x")
+    _git(repo, "add", "extra")
+    _git(repo, "commit", "-m", "one byte too many")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", (repo / "mod.py").stat().st_size)
+    processes.clear()
+    snapshot = panel_grounding.build_snapshot({"Repo": repo})
+    try:
+        assert not any("archive" in argv for argv, _ in processes)
+        assert snapshot is None  # local main fits but must not be substituted
+        assert not any("main^{commit}" in argv for argv, _ in processes)
+    finally:
+        panel_grounding.remove_snapshot(snapshot)
 
-    def track_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
-        proc = real_popen(*args, **kwargs)
-        spawned.append(proc)
-        return proc
 
-    monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.1)
-    monkeypatch.setattr(
-        panel_grounding,
-        "_extractor_argv",
-        lambda _dest, _max_bytes: [sys.executable, "-c", "import time; time.sleep(10)"],
+@pytest.mark.unit
+def test_at_limit_snapshot_uses_external_extractor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
+) -> None:
+    repo = _git_repo(tmp_path / "Repo")
+    monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", (repo / "mod.py").stat().st_size)
+    snapshot = panel_grounding.build_snapshot({"Repo": repo})
+    try:
+        assert snapshot and (Path(snapshot) / "Repo" / "mod.py").is_file()
+        assert any(argv[0] == sys.executable and child.returncode == 0 for argv, child in processes)
+    finally:
+        panel_grounding.remove_snapshot(snapshot)
+
+
+@pytest.mark.unit
+def test_expanded_archive_is_discarded_without_losing_other_repos(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
+) -> None:
+    repo = _git_repo(tmp_path / "Repo")
+    good = _git_repo(tmp_path / "Good")
+    (repo / ".gitattributes").write_bytes(b"mod.py export-subst\n")
+    (repo / "mod.py").write_bytes(b"$Format:%H$")
+    _git(repo, "add", ".gitattributes", "mod.py")
+    _git(repo, "commit", "-m", "expand commit id on export")
+    _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", 40)
+    snapshot = panel_grounding.build_snapshot({"Repo": repo, "Good": good})
+    try:
+        assert snapshot and (Path(snapshot) / "Good" / "mod.py").is_file()
+        assert not (Path(snapshot) / "Repo").exists()
+        assert sum("archive" in argv and str(repo) in argv for argv, _ in processes) == 1
+    finally:
+        panel_grounding.remove_snapshot(snapshot)
+
+
+def _replace_archive(monkeypatch: pytest.MonkeyPatch, command: list[str]) -> None:
+    spawn = subprocess.Popen
+
+    def replace(argv: list[str], **kwargs: Any) -> subprocess.Popen[bytes]:
+        return spawn(command if "archive" in argv else argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", replace)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", ["traversal", "link", "device", "overflow"])
+def test_unsafe_archive_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    archive = tmp_path / "stream.tar"
+    with tarfile.open(archive, "w") as stream:
+        first = tarfile.TarInfo("first")
+        first.size = 1
+        stream.addfile(first, io.BytesIO(b"a"))
+        entry = tarfile.TarInfo("../escape" if kind == "traversal" else "second")
+        if kind == "link":
+            entry.type, entry.linkname = tarfile.SYMTYPE, "../../escape"
+        elif kind == "device":
+            entry.type = tarfile.CHRTYPE
+        else:
+            entry.size = 1
+        stream.addfile(entry, io.BytesIO(b"b"))
+    monkeypatch.setattr(panel_grounding, "MAX_SNAPSHOT_BYTES", 1 if kind == "overflow" else 100)
+    _replace_archive(
+        monkeypatch,
+        [sys.executable, "-c", "import sys; sys.stdout.buffer.write(open(sys.argv[1], 'rb').read())", str(archive)],
     )
-    monkeypatch.setattr("staff.panel_grounding.subprocess.Popen", track_popen)
+    assert not panel_grounding._extract_archive(tmp_path, "main", tmp_path / "dest")
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "dest" / "second").is_symlink()
 
+
+@pytest.mark.unit
+def test_a_stalled_archive_stream_times_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, processes: _Processes
+) -> None:
+    monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.05)
+    _replace_archive(monkeypatch, [sys.executable, "-c", "import time; time.sleep(10)"])
     started = time.monotonic()
-    assert panel_grounding._extract_archive(repo, "main", tmp_path / "dest") is False
-    assert time.monotonic() - started < 2.0
-    assert len(spawned) >= 2
-    assert all(p.poll() is not None for p in spawned)
+    assert not panel_grounding._extract_archive(tmp_path, "main", tmp_path / "dest")
+    assert time.monotonic() - started < 0.5
+    assert len(processes) == 2
+    assert all(child.returncode is not None and child.returncode != 0 for _, child in processes)
 
 
 @pytest.mark.asyncio
