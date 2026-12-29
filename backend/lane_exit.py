@@ -14,7 +14,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import sqlite3
 import threading
 import time
@@ -31,7 +30,8 @@ from activity_sessions import LIVE_WINDOW_SECONDS
 from coordination.lease_expiry import is_expired
 from coordination.refill_observations import RefillCensus, current_inventory
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
+from pydantic import BaseModel, ConfigDict, Field
 
 log = logging.getLogger("dashboard.lane_exit")
 
@@ -62,13 +62,15 @@ _DELIVERED_STATUSES = frozenset({200, 202})
 
 Sender = Callable[[str, dict[str, str], bytes], int]
 _T = TypeVar("_T")
-_WL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
-_WL_W = "repo=? AND item_type=? AND item_number=?"
+_MAX_SQLITE_INTEGER = 2**63 - 1
+_WL_REPO = "repo COLLATE NOCASE=?"
+_WL_W = f"{_WL_REPO} AND item_type=? AND item_number=?"
 _WL_COLS = (
     "repo, item_type, item_number, holder, lane_id, run_id, ttl_sec, expires_at, "
     "claimed_at, started_at, epoch, state, lease_token, head_sha, closed_at, close_reason"
 )
-_WL_LCOLS = "id, event, outcome, epoch, prev_epoch, holder, lane_id, run_id, head_sha, reason, at"
+_WL_IDENTITY = "holder, lane_id, run_id, head_sha"
+_WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
     "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|state TEXT NOT NULL DEFAULT 'active'|"
@@ -493,13 +495,8 @@ class LaneExitService:
         }
 
     def claim(self, payload: Mapping[str, object]) -> dict[str, object]:
-        repo = _require_text(payload.get("repo"), "repo", 200)
-        item_type = _require_text(payload.get("item_type"), "item_type", 16)
-        if item_type not in {"issue", "pr"}:
-            raise ContractError("item_type must be issue or pr")
-        item_number = _require_int(payload.get("item_number"), "item_number")
-        if item_number <= 0:
-            raise ContractError("item_number must be positive")
+        key = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = key
         holder = _require_text(payload.get("holder"), "holder", 128)
         lane_id = _require_text(payload.get("lane_id"), "lane_id", 128)
         run_id = _require_text(payload.get("run_id"), "run_id", 128)
@@ -507,16 +504,20 @@ class LaneExitService:
         if ttl_sec <= 0 or ttl_sec > 86400:
             raise ContractError("ttl_sec is out of range")
         exp_ep, sha, raw_tok = payload.get("expect_epoch"), payload.get("head_sha"), payload.get("lease_token")
-        if exp_ep is not None and (isinstance(exp_ep, bool) or not isinstance(exp_ep, int) or exp_ep < 0):
-            raise ContractError("expect_epoch must be None or a non-negative integer")
-        if sha is not None and (not isinstance(sha, str) or not _WL_SHA_RE.fullmatch(sha)):
+        if exp_ep is not None:
+            exp_ep = _require_int(exp_ep, "expect_epoch")
+            if not 0 <= exp_ep <= _MAX_SQLITE_INTEGER:
+                raise ContractError("expect_epoch must fit a non-negative SQLite integer")
+        if (item_type == "pr" or sha is not None) and not is_canonical_head_sha(
+            sha, min_chars=FULL_SHA_CHARS, max_chars=FULL_SHA_CHARS
+        ):
             raise ContractError("head_sha must be a 40-character lowercase hex SHA")
         tok_in = None if raw_tok is None else _require_text(raw_tok, "lease_token", 128)
-        k, actor, lbl = (repo, item_type, item_number), (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
+        actor, lbl = (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
 
         def _body() -> tuple[str, dict[str, object] | None]:
             now = self._clock()
-            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
+            k, row, ambiguous = self._wl_resolve(key)
             ep, st = (int(row[10]), str(row[11])) if row else (0, "free")
             h, exp = (str(row[3]), float(row[7])) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
@@ -525,15 +526,20 @@ class LaneExitService:
                 self._wl_log((*k, ev, "rejected", ep, prev, *actor, sha, why, now))
                 return f"{ev}: {lbl} ({ctx})", None
 
+            if ambiguous:
+                return _rej("ambiguous_repo", "ambiguous_repo")
             if exp_ep is not None and exp_ep != ep:
                 return _rej("stale_read", f"expect_epoch={exp_ep}", exp_ep)
             if row is not None and st == "active" and not is_expired(exp, now=now):
                 if (h, str(row[4]), str(row[5])) != actor:
                     return _rej("held", "held")
-                if tok_in is not None and tok_in != str(row[12]):
+                # Legacy migration placeholders are derivable from the public lease list.
+                if tok_in is not None and (tok_in != str(row[12]) or tok_in.startswith("legacy:")):
                     return _rej("stale_token", "stale_token")
                 if (row[13] is not None or sha is not None) and sha != row[13]:
                     return _rej("head_mismatch", "head_mismatch")
+                if tok_in is None:
+                    return _rej("token_required", "token_required")
                 new_exp = now + ttl_sec
                 self._db.execute(
                     f"UPDATE work_leases SET ttl_sec=?, expires_at=?, claimed_at=? WHERE {_WL_W}",
@@ -577,17 +583,20 @@ class LaneExitService:
             return rec
 
     def release(self, payload: Mapping[str, object]) -> None:
-        repo = _require_text(payload.get("repo"), "repo", 200)
-        item_type = _require_text(payload.get("item_type"), "item_type", 16)
-        item_number = _require_int(payload.get("item_number"), "item_number")
+        key = self._wl_key(payload.get("repo"), payload.get("item_type"), payload.get("item_number"))
+        repo, item_type, item_number = key
         holder = _require_text(payload.get("holder"), "holder", 128)
         tok = _require_text(payload.get("lease_token"), "lease_token", 128)
-        k, lbl = self._wl_key(repo, item_type, item_number), f"{repo} {item_type}#{item_number}"
+        lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
             now = self._clock()
-            row = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", k).fetchone()
-            if row is None or str(row[11]) != "active" or str(row[12]) != tok:
+            k, row, ambiguous = self._wl_resolve(key)
+            if ambiguous:
+                self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
+                return f"ambiguous_repo: {lbl} has multiple stored spellings"
+            # Migration placeholders preserve old rows, but were never issued to a holder.
+            if row is None or str(row[11]) != "active" or str(row[12]) != tok or tok.startswith("legacy:"):
                 ep = int(row[10]) if row else 0
                 self._wl_log((*k, "release", "rejected", ep, None, holder, None, None, None, "stale_token", now))
                 return f"stale_token: {lbl} is not active for presented token"
@@ -612,21 +621,38 @@ class LaneExitService:
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
         with self._mu:
             now = self._clock()
-            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (" AND repo=?" if repo else "")
+            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (f" AND {_WL_REPO}" if repo else "")
             rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
         return [self._wl_view(r, tok=False) for r in rows if not is_expired(r[7], now=now)]
+
+    def _wl_resolve(self, key: tuple[str, str, int]) -> tuple[tuple[str, str, int], tuple[Any, ...] | None, bool]:
+        """Resolve the stored spelling under BEGIN IMMEDIATE before any upsert.
+
+        The primary key is case-sensitive. Reuse an existing spelling for the
+        whole epoch history, and never choose between two pre-upgrade rows.
+        """
+        sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W} LIMIT 2"
+        matches = self._db.execute(sql, key).fetchall()
+        if len(matches) != 1:
+            return key, None, bool(matches)
+        row = matches[0]
+        return (row[0], key[1], key[2]), row, False
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):
             try:
-                self._db.execute("BEGIN IMMEDIATE")
+                already_in_transaction = self._db.in_transaction
                 try:
+                    self._db.execute("BEGIN IMMEDIATE")
                     res = body()
-                except Exception:
-                    self._db.execute("ROLLBACK")
+                    self._db.execute("COMMIT")
+                    return res
+                except BaseException:
+                    # Cancellation can surface as BEGIN returns with the writer lock.
+                    # A refused nested BEGIN must not roll back the caller's work.
+                    if not already_in_transaction and self._db.in_transaction:
+                        self._db.execute("ROLLBACK")
                     raise
-                self._db.execute("COMMIT")
-                return res
             except sqlite3.OperationalError as exc:
                 if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or i == 7:
                     raise
@@ -647,8 +673,13 @@ class LaneExitService:
                 "epoch INTEGER NOT NULL, prev_epoch INTEGER, holder TEXT, lane_id TEXT, run_id TEXT, head_sha TEXT, "
                 "reason TEXT, at REAL NOT NULL)"
             )
-            idx = "CREATE INDEX IF NOT EXISTS idx_wl_key ON work_lease_log (repo, item_type, item_number, id)"
-            self._db.execute(idx)
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wl_repo ON work_leases (repo COLLATE NOCASE, item_type, item_number)"
+            )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wl_log_repo ON work_lease_log "
+                "(repo COLLATE NOCASE, item_type, item_number, id)"
+            )
             upd = "UPDATE work_leases SET started_at=claimed_at, lease_token='legacy:'||epoch||':'||run_id"
             self._db.execute(f"{upd} WHERE lease_token=''")
             if had is None:
@@ -670,7 +701,7 @@ class LaneExitService:
     def _wl_key(repo: object, item_type: object, item_number: object) -> tuple[str, str, int]:
         r, t = _require_text(repo, "repo", 200), _require_text(item_type, "item_type", 16)
         n = _require_int(item_number, "item_number")
-        if t not in {"issue", "pr"} or n <= 0:
+        if t not in {"issue", "pr"} or not 1 <= n <= _MAX_SQLITE_INTEGER:
             raise ContractError("invalid work-lease key")
         return r, t, n
 
@@ -692,30 +723,74 @@ class LaneExitService:
         return [dict(zip(_WL_LKEYS, r, strict=True)) for r in reversed(rows)]
 
     def verify_work_lease_lineage(self, repo: str, item_type: str, item_number: int) -> list[str]:
+        """Check epoch order, identity and final state against the decision log in one snapshot."""
         k, cap = self._wl_key(repo, item_type, item_number), 100_000
-        with self._mu:
-            sql = f"SELECT {_WL_LCOLS} FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
+        with self._mu, self._db:
+            # Autocommit SELECTs otherwise see separate snapshots across hub processes.
+            self._db.execute("BEGIN")
+            sql = (
+                f"SELECT event, outcome, epoch, prev_epoch, {_WL_IDENTITY} "
+                f"FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
+            )
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
-            live = self._db.execute(f"SELECT epoch FROM work_leases WHERE {_WL_W}", k).fetchone()
+            epochs = self._db.execute(
+                f"SELECT epoch, state, {_WL_IDENTITY} FROM work_leases WHERE {_WL_W} LIMIT 2", k
+            ).fetchall()
+        if len(epochs) > 1:
+            return ["ambiguous_repo"]
+        live = epochs[0] if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
-        for r in rows[:cap]:
-            ev, out, ep, prev = str(r[1]), str(r[2]), int(r[3]), r[4]
+        closed_by = ""
+        minted_identity: tuple[object, ...] | None = None
+        for decision, r in enumerate(rows[:cap], start=1):
+            ev, out, epoch, prev = r[:4]
+            if ev == "baseline":
+                # Only the initial migration can seed history. Never replace a trusted identity.
+                if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
+                    bad.append(f"invalid baseline at decision {decision}")
+                    continue
+                minted_identity = r[4:]
+                known.add(epoch)
+                last_ep = epoch
+                continue
             if out != "accepted":
                 continue
-            if ev == "baseline":
-                known.add(ep)
-                last_ep = max(last_ep, ep)
-            elif ev == "minted":
+            ep = int(epoch)
+            identity = r[4:]
+            if ev == "minted":
+                minted_identity = identity
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 if prev is not None:
                     prevs.add(int(prev))
                 known.add(ep)
                 last_ep = ep
-            elif ev in {"renewed", "released", "abandoned"} and ep not in known:
-                bad.append(f"unminted {ev} epoch={ep}")
-        if live is not None and int(live[0]) != last_ep:
+                closed_by = ""
+            elif ev in {"renewed", "released", "abandoned"}:
+                if ep not in known:
+                    bad.append(f"unminted {ev} epoch={ep}")
+                elif ep != last_ep:
+                    bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
+                elif closed_by:
+                    bad.append(f"{ev} on closed epoch={ep} ({closed_by})")
+                else:
+                    if identity != minted_identity:
+                        bad.append(f"{ev} identity mismatch epoch={ep}")
+                    if ev in {"released", "abandoned"}:
+                        closed_by = ev
+        if live is None and known:
+            bad.append(f"missing work lease for logged epoch {last_ep}")
+        elif live is not None and int(live[0]) != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
+        elif live is not None:
+            if live[2:] != minted_identity:
+                bad.append(f"work lease row identity mismatch epoch={last_ep}")
+            if len(rows) <= cap:
+                # Expiry alone leaves the row active. Abandonment and its successor mint commit together.
+                if closed_by == "abandoned":
+                    bad.append(f"abandoned epoch={last_ep} without successor")
+                elif live[1] != (closed_by or "active"):
+                    bad.append(f"work lease row state mismatch epoch={last_ep}")
         return bad
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
@@ -1113,30 +1188,21 @@ class ClaimIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str = Field(min_length=1, max_length=200)
     item_type: str = Field(pattern=r"^(issue|pr)$")
-    item_number: int = Field(gt=0)
+    item_number: int = Field(strict=True, gt=0)
     holder: str = Field(min_length=1, max_length=128)
     lane_id: str = Field(min_length=1, max_length=128)
     run_id: str = Field(min_length=1, max_length=128)
-    ttl_sec: int = Field(ge=1, le=86400)
-    expect_epoch: int | None = Field(default=None, ge=0)
+    ttl_sec: int = Field(strict=True, ge=1, le=86400)
+    expect_epoch: int | None = Field(default=None, strict=True, ge=0)
     head_sha: str | None = Field(default=None, pattern=r"^[0-9a-f]{40}$")
     lease_token: str | None = Field(default=None, min_length=1, max_length=128)
-
-    @field_validator("expect_epoch", mode="before")
-    @classmethod
-    def _expect_epoch_plain_int(cls, value: Any) -> Any:
-        if value is None:
-            return value
-        if isinstance(value, bool) or not isinstance(value, int):
-            raise ValueError("expect_epoch must be a non-negative integer")
-        return value
 
 
 class ReleaseIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str = Field(min_length=1, max_length=200)
     item_type: str = Field(pattern=r"^(issue|pr)$")
-    item_number: int = Field(gt=0)
+    item_number: int = Field(strict=True, gt=0)
     holder: str = Field(min_length=1, max_length=128)
     lease_token: str = Field(min_length=1, max_length=128)
 

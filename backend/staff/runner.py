@@ -13,7 +13,11 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+from coordination.cursor_dispatch_lease import (
+    CURSOR_LEASE_AGENT,
+    cursor_finalize_on_publish,
+    cursor_pre_launch_or_block,
+)
 from staff.adapter_policies import antigravity_permissions
 from staff.adapters import ADAPTERS, ProviderAdapter
 from staff.lessons import select_repo_lessons
@@ -313,9 +317,14 @@ class StaffRunner:
         )
         if env is None:
             return
-        if not cursor_pre_launch_or_block(store, plan, rec, wall_clock_timeout):
-            return
         try:
+            if plan.provider == CURSOR_LEASE_AGENT:
+                if not cursor_pre_launch_or_block(store, plan, rec, wall_clock_timeout):
+                    return
+            elif plan.lease_ritual and not lease_ritual.pre_launch_or_block(
+                store, rec.id, repo=plan.repo, issue=plan.issue_number, agent=adapter.lease_agent
+            ):
+                return
             proc = subprocess.Popen(  # noqa: S603
                 launch_argv,
                 cwd=str(workdir),
@@ -418,6 +427,7 @@ class StaffRunner:
                 watchdog_error=watchdog.error_message or "",
             )
         finally:
+            cursor_finalize_on_publish(store, rec.id)
             revoke_run_token(rec.id)
             workspace.finalize_run_worktree(self.store, rec.id, workdir, plan.repo, branch=plan.branch)
 

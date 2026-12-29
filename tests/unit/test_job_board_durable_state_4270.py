@@ -279,8 +279,9 @@ def test_delayed_job_write_cannot_replace_newer_issue_lease(tmp_path: Path) -> N
         before = second.read(REPO, 5301)
         with pytest.raises(jobs_mod.StaleFenceError):
             first.mint_fence(REPO, 5301, lease_token=old.token)
-        with pytest.raises(jobs_mod.StaleFenceError):
-            first.put_job_lease(JobLeaseRow(REPO, 5301, AGENT, SESSION, fence, 1.0, 2, lease_token=old.token))
+        future = (datetime.now(UTC) + timedelta(hours=2)).timestamp()
+        with pytest.raises(jobs_mod.StaleFenceError, match="issue lease replaced"):
+            first.put_job_lease(JobLeaseRow(REPO, 5301, AGENT, SESSION, fence, future, 2, lease_token=old.token))
         assert second.current_fence(REPO, 5301) == fence
         assert second.get_job_lease(REPO, 5301) is None
         assert second.read(REPO, 5301) == before

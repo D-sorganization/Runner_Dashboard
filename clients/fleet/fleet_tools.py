@@ -383,7 +383,8 @@ COMMANDS: tuple[Command, ...] = (
             "lease_token": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "lease_token from the claim response; a stale one is refused (409).",
+                "description": "lease_token from the claim response; required for a lane release "
+                "(422 when missing, 409 when stale) (#5278).",
             },
             "kind": {
                 "type": "string",

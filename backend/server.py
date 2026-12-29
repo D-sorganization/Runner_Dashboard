@@ -141,6 +141,7 @@ import prometheus_metrics as _prometheus_metrics_router  # noqa: E402
 import proxy_utils as _proxy_utils  # noqa: E402  # single hub-proxy implementation (issue #923)
 import push as _push_router  # noqa: E402
 import quota_enforcement as quota_enforcement  # noqa: E402
+import runner_capacity_sources  # noqa: E402
 import runner_host_capacity  # noqa: E402
 import unified_issue_inventory as unified_issue_inventory  # noqa: E402
 import usage_monitoring as usage_monitoring  # noqa: E402
@@ -185,6 +186,7 @@ from middleware import (  # noqa: E402
     csrf_check,
 )
 from models.requests import HelpChatRequest  # noqa: E402
+from peer_probe import read_peer  # noqa: E402
 from platform_utils.wsl_paths import windows_repositories_root  # noqa: E402
 from request_context import RequestIdMiddleware, configure_json_logging  # noqa: E402
 from routers import agent_profiles as _agent_profiles_router  # noqa: E402
@@ -1758,12 +1760,13 @@ def _build_runner_capacity_snapshot() -> dict:
     for unit in ("runner-scheduler.timer", "runner-cleanup.timer"):
         timer_states[unit] = "active" if _unit_active_sync(unit) else "inactive"
     hard_cap = runner_host_capacity.host_runner_hard_cap(HOSTNAME, RUNNER_ALIASES)
-    return {
+    local_units = tuple(sorted(path.name for path in RUNNER_BASE_DIR.glob("runner-*") if path.is_dir()))
+    snapshot = {
         "machine": HOSTNAME,
         "aliases": RUNNER_ALIASES,
         "configured_runners": config["default_count"],
         "default_runners": config["default_count"],
-        "installed_runners": sum(1 for path in RUNNER_BASE_DIR.glob("runner-*") if path.is_dir()),
+        "installed_runners": len(local_units),
         "max_runners": config["max_count"],
         "host_runner_limit": _runner_limit(),
         "host_runner_hard_cap": hard_cap,
@@ -1780,6 +1783,11 @@ def _build_runner_capacity_snapshot() -> dict:
         "schedule": config,
         "state": state,
     }
+    return runner_capacity_sources.attach_extra_runner_sources(
+        snapshot,
+        runner_capacity_sources.collect_extra_runner_sources(),
+        local_units=local_units,
+    )
 
 
 def get_runner_capacity_snapshot() -> dict:
@@ -1917,8 +1925,8 @@ async def _collect_live_fleet_nodes() -> list[dict]:
                     httpx.Response | BaseException,
                     httpx.Response | BaseException,
                 ] = await asyncio.gather(
-                    client.get(f"{url}/api/system"),
-                    client.get(f"{url}/api/health"),
+                    read_peer(lambda: client.get(f"{url}/api/system"), budget_s=HttpTimeout.PROXY_NODE_SYSTEM_S),
+                    read_peer(lambda: client.get(f"{url}/api/health"), budget_s=HttpTimeout.PROXY_NODE_SYSTEM_S),
                     return_exceptions=True,
                 )
                 sys_result, health_result = gathered

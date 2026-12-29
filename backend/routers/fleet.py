@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import logging
+import math
+import os
 from collections.abc import Awaitable
 from datetime import UTC, datetime
 from typing import Any
@@ -37,6 +40,7 @@ from gh_utils import gh_api_admin
 from identity import require_fleet_peer  # issue #922 — intra-fleet auth gate
 from machine_registry import load_machine_registry
 from node_auto_deploy_status import read_auto_deploy_fleet_status
+from peer_probe import read_peer
 from proxy_utils import (
     fleet_auth_headers,
     proxy_to_hub,
@@ -52,7 +56,7 @@ from system_utils import (
     get_deployment_info,
     resource_offline_reason,
 )
-from time_utils import now_ms
+from time_utils import now_ms, parse_github_ts, utc_now_iso
 
 log = logging.getLogger("dashboard.fleet")
 router = APIRouter(tags=["fleet"])
@@ -135,6 +139,105 @@ async def _fleet_control_local(action: str) -> dict:
 # Runner control routes are defined in routers/runners.py
 
 
+# Last-known-good metrics per fleet host, so a peer probe timeout keeps the
+# numbers it last reported instead of answering with an empty offline stub
+# (#5374). Bounded by ``MAX_PEER_LAST_KNOWN_AGE_S``; a row kept from beyond the
+# window is dropped, so a long-dead host reads absent rather than stale-healthy.
+def _parse_peer_last_known_age_s(raw: str | None, default: float = 600.0) -> float:
+    """Parse ``RUNNER_DASHBOARD_PEER_LAST_KNOWN_S``, failing back to ``default``.
+
+    Blank, invalid, non-finite, or negative values return ``default`` so a bad
+    env override cannot block backend import or disable expiry.
+    """
+    text = (raw or "").strip()
+    if not text:
+        return default
+    try:
+        value = float(text)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(value) or value < 0.0:
+        return default
+    return value
+
+
+MAX_PEER_LAST_KNOWN_AGE_S = _parse_peer_last_known_age_s(os.environ.get("RUNNER_DASHBOARD_PEER_LAST_KNOWN_S"))
+_LAST_GOOD_PEER_METRICS: dict[str, dict[str, Any]] = {}
+
+
+def _record_peer_success(peer_pool_name: str, updates: dict[str, Any]) -> None:
+    """Remember each healthy host row a peer pool just reported.
+
+    Preconditions: ``updates`` maps host name to that host's metrics payload.
+    Postconditions: offline or stale rows are ignored so they never overwrite
+    cached healthy metrics; stored rows preserve the host's own sample time
+    when present so replayed offline rows never falsify freshness.
+    """
+    from fleet_status_cache import format_sampled_at, host_sampled_at
+
+    fallback_sampled_at = utc_now_iso()
+    for name, metrics in updates.items():
+        if not isinstance(metrics, dict):
+            continue
+        if metrics.get("status") == "offline" or metrics.get("offline_reason") or metrics.get("metrics_stale") is True:
+            continue
+        host_ts = host_sampled_at(metrics)
+        sampled_at = format_sampled_at(host_ts) if host_ts is not None else fallback_sampled_at
+        _LAST_GOOD_PEER_METRICS[str(name)] = {
+            "metrics": copy.deepcopy(metrics),
+            "sampled_at": sampled_at,
+            "pool": peer_pool_name,
+        }
+
+
+def _last_known_peer_rows(peer_pool_name: str) -> dict[str, dict[str, Any]]:
+    """Return the rows a peer pool reported within ``MAX_PEER_LAST_KNOWN_AGE_S``.
+
+    Postconditions: returns ``{}`` when the pool never answered or every stored
+    row is older than the window; otherwise each row is a copy, so a caller's
+    mutation cannot corrupt the remembered metrics.
+    """
+    moment = datetime.now(UTC)
+    rows: dict[str, dict[str, Any]] = {}
+    for name, record in _LAST_GOOD_PEER_METRICS.items():
+        if not isinstance(record, dict) or record.get("pool") != peer_pool_name:
+            continue
+        metrics = record.get("metrics")
+        try:
+            sampled = parse_github_ts(record.get("sampled_at"))
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(metrics, dict) or sampled is None or sampled.tzinfo is None:
+            continue
+        if (moment - sampled).total_seconds() > MAX_PEER_LAST_KNOWN_AGE_S:
+            continue
+        rows[name] = copy.deepcopy(metrics)
+    return rows
+
+
+def _offline_peer_rows(peer_pool_name: str, reason: dict[str, str]) -> dict[str, dict[str, Any]]:
+    """Rows for a failed peer probe.
+
+    Preconditions: ``reason`` is a ``classify_node_offline`` result. Postconditions:
+    every row reads ``status``/``offline``; when the pool reported recently the row
+    keeps those metrics flagged ``metrics_stale`` with their sample time, otherwise
+    the pool gets the bare offline stub.
+    """
+    stub: dict[str, Any] = {
+        "status": "offline",
+        "error": reason["offline_detail"],
+        **reason,
+    }
+    last_known = _last_known_peer_rows(peer_pool_name)
+    if not last_known:
+        return {peer_pool_name: stub}
+    rows: dict[str, dict[str, Any]] = {}
+    for name, metrics in last_known.items():
+        record = _LAST_GOOD_PEER_METRICS[name]
+        rows[name] = {**metrics, **stub, "metrics_stale": True, "_sampled_at": record["sampled_at"]}
+    return rows
+
+
 def _node_probe_timeout() -> httpx.Timeout:
     """Bounded HTTP timeout for cross-node fleet probes (#2110).
 
@@ -168,34 +271,55 @@ async def _fetch_peer_pool(peer: dict, *, local_dashboard_urls: frozenset[str]) 
         single_key = False
     try:
         async with httpx.AsyncClient() as client:
-            resp = await client.get(peer_url, timeout=_node_probe_timeout(), headers=fleet_auth_headers())
+            headers = fleet_auth_headers()
+            resp = await read_peer(lambda: client.get(peer_url, timeout=_node_probe_timeout(), headers=headers))
             if resp.status_code == 200:
                 payload = resp.json()
                 if single_key and isinstance(payload, dict):
-                    return {peer_pool_name: payload}
-                return (
-                    {k: v for k, v in payload.items() if not str(k).startswith("_")}
-                    if isinstance(payload, dict)
-                    else {}
-                )
-            reason = classify_node_offline(status_code=resp.status_code)
-            return {
-                peer_pool_name: {
-                    "status": "offline",
-                    "error": reason["offline_detail"],
-                    **reason,
-                }
-            }
+                    updates = {peer_pool_name: payload}
+                else:
+                    updates = (
+                        {k: v for k, v in payload.items() if not str(k).startswith("_")}
+                        if isinstance(payload, dict)
+                        else {}
+                    )
+                _record_peer_success(peer_pool_name, updates)
+                return updates
+            return _offline_peer_rows(peer_pool_name, classify_node_offline(status_code=resp.status_code))
     except Exception as e:  # noqa: BLE001 — any failure means the peer is offline
         log.warning("Failed to query peer pool %s at %s: %s", peer_pool_name, peer_url, e)
-        reason = classify_node_offline(e)
-        return {
-            peer_pool_name: {
-                "status": "offline",
-                "error": reason["offline_detail"],
-                **reason,
-            }
-        }
+        return _offline_peer_rows(peer_pool_name, classify_node_offline(e))
+
+
+# Hub receipt time for direct metrics, independent of peer clocks and cache age.
+# Keep one endpoint per node so replacing a machine cannot inherit its history.
+_LAST_NODE_SUCCESS: dict[str, tuple[str, str, dict[str, Any]]] = {}
+
+
+async def _read_node_status(client: httpx.AsyncClient, url: str) -> dict[str, Any]:
+    """Keep a reachable dashboard online without treating health as fresh capacity."""
+
+    async def metrics() -> dict[str, Any]:
+        resp = await client.get(f"{url}/api/system", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            reason = classify_node_offline(status_code=resp.status_code)
+            return {"status": "offline", "error": reason["offline_detail"], **reason}
+        data: dict[str, Any] = resp.json()
+        data["_role"] = "node"
+        return data
+
+    async def liveness() -> dict[str, Any] | None:
+        # Composite /api/health can proxy back to this hub or wait on GitHub.
+        # /livez proves only that the peer can still serve requests.
+        resp = await client.get(f"{url}/livez", timeout=_node_probe_timeout())
+        if resp.status_code != 200:
+            return None
+        health = resp.json()
+        if not isinstance(health, dict) or health.get("status") != "ok":
+            return None
+        return {"_role": "node", "status": "online", "dashboard_reachable": True, "metrics_stale": True}
+
+    return await read_peer(metrics, fallback=liveness)
 
 
 async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
@@ -236,29 +360,19 @@ async def _collect_fleet_status(*, exclude_pools: bool) -> dict[str, Any]:
     async def fetch_node(name: str, url: str) -> tuple[str, dict[str, Any]]:
         try:
             async with httpx.AsyncClient() as client:
-                target = f"{url}/api/system"
-                resp = await client.get(target, timeout=_node_probe_timeout())
-                if resp.status_code == 200:
-                    data = resp.json()
-                    data["_role"] = "node"
-                    res_reason = resource_offline_reason(data)
-                    if res_reason:
-                        data.update(res_reason)
-                    return name, data
-
-                reason = classify_node_offline(status_code=resp.status_code)
-                return name, {
-                    "status": "offline",
-                    "error": reason["offline_detail"],
-                    **reason,
-                }
+                data = await _read_node_status(client, url)
+            if data.get("status") != "offline" and not data.get("metrics_stale"):
+                pressure = resource_offline_reason(data) or {}
+                data.update(pressure)
+                _LAST_NODE_SUCCESS[name] = (url, utc_now_iso(), pressure)
         except Exception as e:
             reason = classify_node_offline(e)
-            return name, {
-                "status": "offline",
-                "error": reason["offline_detail"],
-                **reason,
-            }
+            data = {"status": "offline", "error": reason["offline_detail"], **reason}
+        previous = _LAST_NODE_SUCCESS.get(name)
+        if previous and previous[0] == url and data.get("metrics_stale"):
+            data.update(previous[2])  # Liveness alone cannot clear a scheduling restriction.
+        data["last_success_at"] = previous[1] if previous and previous[0] == url else None
+        return name, data
 
     tasks: list[Awaitable[Any]] = [local_system_metrics_snapshot()]
     node_items = list(nodes_to_query.items()) if not exclude_pools else []

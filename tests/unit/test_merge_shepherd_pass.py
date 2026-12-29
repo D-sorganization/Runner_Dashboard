@@ -1115,7 +1115,7 @@ def test_main_run_age_over_threshold_returns_queue_stale_without_arming(
     monkeypatch.setenv("MERGE_SHEPHERD_HUB_HOLDS", "required")
     monkeypatch.setenv("RUNNER_DASHBOARD_URL", "https://hub.example")
     monkeypatch.setenv("HUB_FLEET_TOKEN", "tok")
-    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:40:00Z")
+    monkeypatch.setenv("MERGE_SHEPHERD_ENQUEUED_AT", "2026-12-21T05:00:00Z")
     monkeypatch.setattr(msp, "observed_at", lambda: datetime(2026, 12, 21, 6, 0, 0, tzinfo=UTC))
 
     def _must_not_run(*_a: object, **_k: object) -> object:
@@ -1136,12 +1136,12 @@ def test_main_run_age_over_threshold_returns_queue_stale_without_arming(
     assert payload["executed"] == []
     assert payload["executed_disarms"] == []
     assert payload["run_age"]["eligible"] is False
-    assert payload["run_age"]["minutes"] == pytest.approx(20.0)
+    assert payload["run_age"]["minutes"] == pytest.approx(60.0)
     assert payload["run_age"]["source"] == "env"
     assert payload["run_age"]["queue_wait_is_upper_bound"] is True
     guard = next(record for record in payload["guards"] if record["guard"] == "run_age_clock")
     assert guard["status"] == "queue_stale"
-    assert guard["age_minutes"] == pytest.approx(20.0)
+    assert guard["age_minutes"] == pytest.approx(60.0)
     actions = next(record for record in payload["guards"] if record["guard"] == "actions")
     assert actions["status"] == "zero"
     assert actions["armed"] == 0
@@ -1186,6 +1186,113 @@ def test_merge_shepherd_workflow_persists_holds_snapshot_beside_scan_history() -
         path = str(step["with"]["path"])
         assert ".merge-shepherd-scan-history.json" in path
         assert ".merge-shepherd-holds-snapshot.json" in path
+
+
+def test_shepherd_rotates_only_scheduled_state_after_restore() -> None:
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    restore, save = [step for step in steps if str(step.get("uses", "")).startswith("actions/cache/")]
+    assert restore["with"]["key"] == "merge-shepherd-scan-v1-lookup"
+    assert restore["with"]["restore-keys"] == "merge-shepherd-scan-v1-"
+    assert restore["with"]["path"] == save["with"]["path"]
+    assert ".merge-shepherd-removal-receipts.json" in restore["with"]["path"]
+    assert workflow["concurrency"]["cancel-in-progress"] is False
+    rotate = next(step for step in steps if step.get("id") == "rotate")
+    assert steps.index(restore) < steps.index(rotate) < steps.index(save)
+    assert "github.event_name == 'schedule'" in rotate["if"]
+    assert "!cancelled()" in rotate["if"]
+    assert "hashFiles(" in rotate["if"]
+    assert rotate["env"]["RESTORED_KEY"] == "${{ steps.restore.outputs.cache-matched-key }}"
+    assert restore["id"] == "restore"
+    assert "steps.rotate.outcome == 'success'" in save["if"]
+    assert "!cancelled()" in save["if"]
+    assert save["with"]["key"] == "${{ steps.rotate.outputs.key }}"
+
+
+def test_shepherd_cache_rotation_keeps_last_copy_until_next_save() -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    prefix = "merge-shepherd-scan-v1-"
+    restored = prefix + "1234-1"
+    slots: list[dict[str, object]] = []
+    for generation in range(10):
+        session.get.return_value.json.return_value = {"total_count": len(slots), "actions_caches": slots.copy()}
+        session.delete.reset_mock()
+        target = rotate(session, "owner/repo", restored)
+        assert target == prefix + ("slot-a" if generation % 2 == 0 else "slot-b")
+        assert target != restored
+        if len(slots) == 2:
+            oldest = slots.pop()
+            session.delete.assert_called_once_with(
+                f"https://api.github.com/repos/owner/repo/actions/caches/{oldest['id']}", timeout=15
+            )
+            assert slots[0]["key"] == restored
+        else:
+            session.delete.assert_not_called()
+        slots.insert(0, {"key": target, "id": generation + 1, "ref": "refs/heads/main"})
+        restored = target
+    assert session.get.call_args.kwargs["params"]["ref"] == "refs/heads/main"
+    assert session.get.call_args.kwargs["params"]["key"] == prefix + "slot-"
+
+
+@pytest.mark.parametrize("problem", ["miss", "stale", "foreign", "duplicate", "truncated", "invalid-id"])
+def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    newest = {"key": "merge-shepherd-scan-v1-slot-a", "id": 2, "ref": "refs/heads/main"}
+    older = dict(newest, key="merge-shepherd-scan-v1-slot-b", id=1)
+    restored = {"miss": "", "stale": str(older["key"])}.get(problem, str(newest["key"]))
+    if problem == "foreign":
+        older["ref"] = "refs/heads/feature"
+    if problem == "duplicate":
+        older["key"] = newest["key"]
+    if problem == "invalid-id":
+        older["id"] = 2
+    session.get.return_value.json.return_value = {
+        "total_count": 3 if problem == "truncated" else 2,
+        "actions_caches": [newest, older],
+    }
+    with pytest.raises(ValueError):
+        rotate(session, "owner/repo", restored)
+    session.delete.assert_not_called()
+
+
+def test_shepherd_rotation_never_publishes_a_key_on_failed_delete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from scripts import shepherd_cache
+
+    current = "merge-shepherd-scan-v1-slot-b"
+    output = tmp_path / "outputs"
+    for key, value in {
+        "GITHUB_EVENT_NAME": "schedule",
+        "GITHUB_REF": "refs/heads/main",
+        "GITHUB_REPOSITORY": "owner/repo",
+        "GITHUB_TOKEN": "test-only",
+        "RESTORED_KEY": current,
+        "GITHUB_OUTPUT": str(output),
+    }.items():
+        monkeypatch.setenv(key, value)
+    factory = MagicMock()
+    monkeypatch.setattr(shepherd_cache.requests, "Session", factory)
+    session = factory.return_value.__enter__.return_value
+    session.get.return_value.json.return_value = {
+        "total_count": 2,
+        "actions_caches": [
+            {"key": current, "id": 2, "ref": "refs/heads/main"},
+            {"key": "merge-shepherd-scan-v1-slot-a", "id": 1, "ref": "refs/heads/main"},
+        ],
+    }
+    session.delete.return_value.raise_for_status.side_effect = shepherd_cache.requests.HTTPError
+    with pytest.raises(shepherd_cache.requests.HTTPError):
+        shepherd_cache.main()
+    assert not output.exists()
+
+    session.delete.return_value.raise_for_status.side_effect = None
+    shepherd_cache.main()
+    assert output.read_text(encoding="utf-8") == "key=merge-shepherd-scan-v1-slot-a\n"
 
 
 def test_merge_shepherd_workflow_opts_in_to_the_run_age_guard() -> None:
@@ -1629,21 +1736,23 @@ def test_run_age_verdict_pins_eligibility_and_the_boundary() -> None:
     The boundary side is pinned deliberately: the limit itself is stale, matching the
     holds-snapshot rule (``>=`` the limit is stale) so one pass has one convention.
     """
-    from coordination.merge_shepherd_pass import judge_run_age_clock
+    from coordination.merge_shepherd_pass import RUN_AGE_MAX_MINUTES, judge_run_age_clock
 
     now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
 
-    inside = judge_run_age_clock(enqueued_at=now - timedelta(minutes=9, seconds=59), now=now)
+    inside = judge_run_age_clock(
+        enqueued_at=now - (timedelta(minutes=RUN_AGE_MAX_MINUTES) - timedelta(seconds=1)), now=now
+    )
     assert inside.eligible is True
     assert inside.status == "eligible"
 
-    boundary = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    boundary = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=now)
     assert boundary.eligible is False
     assert boundary.status == "queue_stale"
     assert boundary.at_boundary is True
-    assert boundary.age_minutes == pytest.approx(10.0)
+    assert boundary.age_minutes == pytest.approx(RUN_AGE_MAX_MINUTES)
 
-    over = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10, seconds=1), now=now)
+    over = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES, seconds=1), now=now)
     assert over.status == "queue_stale"
     assert over.at_boundary is False
 
@@ -1660,15 +1769,15 @@ def test_run_age_verdict_pins_eligibility_and_the_boundary() -> None:
 
 
 def test_run_age_guard_record_carries_the_boundary_and_clock_status() -> None:
-    from coordination.merge_shepherd_pass import judge_run_age_clock
+    from coordination.merge_shepherd_pass import RUN_AGE_MAX_MINUTES, judge_run_age_clock
 
     now = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
-    verdict = judge_run_age_clock(enqueued_at=now - timedelta(minutes=10), now=now)
+    verdict = judge_run_age_clock(enqueued_at=now - timedelta(minutes=RUN_AGE_MAX_MINUTES), now=now)
     record = verdict.to_guard()
     assert record["guard"] == "run_age_clock"
     assert record["status"] == "queue_stale"
     assert record["at_boundary"] is True
-    assert record["max_age_minutes"] == 10.0
+    assert record["max_age_minutes"] == RUN_AGE_MAX_MINUTES
     unknown = judge_run_age_clock(enqueued_at=None, now=now).to_guard()
     assert unknown["status"] == "clock_unknown"
     assert unknown["age_minutes"] is None
@@ -1862,7 +1971,7 @@ _BOUNDARY_NOW = datetime(2026, 12, 21, 6, 0, tzinfo=UTC)
     [
         (None, "clock_unknown", 5),
         (_BOUNDARY_NOW + timedelta(minutes=5), "clock_future", 6),
-        (_BOUNDARY_NOW - timedelta(minutes=20), "queue_stale", 4),
+        (_BOUNDARY_NOW - timedelta(minutes=60), "queue_stale", 4),  # > two-interval threshold (#5367)
     ],
     ids=["unknown", "future", "stale"],
 )

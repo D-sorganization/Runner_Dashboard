@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 from staff.wip_gate_live_receipt import (
     REF_PREFIX,
+    Contention,
     CreateOutcome,
     LiveReceiptRefused,
     run_receipt,
@@ -71,7 +72,7 @@ class _FakeGitHub:
             if tok == "-X" and i + 1 < len(cmd):
                 method = cmd[i + 1]
             elif tok in ("-f", "-F") and i + 1 < len(cmd):
-                k, _, v = cmd[i + 1].partition("=")
+                k, _sep, v = cmd[i + 1].partition("=")
                 fields[k] = v
         if path.endswith("/commits/HEAD"):
             return done("headsha\ttreesha\n")
@@ -87,8 +88,8 @@ class _FakeGitHub:
             with self.lock:
                 if self.on_get is not None:
                     self.on_get(name)  # type: ignore[operator]
-                sha = self.refs.get(name)
-            return done("", 404, "HTTP 404") if sha is None else done(sha + "\n")
+                current_sha = self.refs.get(name)
+            return done("", 404, "HTTP 404") if current_sha is None else done(current_sha + "\n")
         if path.endswith("/git/refs") and method == "POST":
             with self.lock:
                 ref = fields.get("ref", "")
@@ -118,11 +119,11 @@ class _FakeGitHub:
         return done("", 1, f"unexpected {method} {path}")
 
 
-def _fake_contention(server: _FakeGitHub, winner: str = "host-a"):
+def _fake_contention(server: _FakeGitHub, winner: str = "host-a") -> Contention:
     """Two workers race ``create`` on slot-0; the named worker wins, the other gets 422."""
 
     def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
-        outcomes = []
+        outcomes: list[CreateOutcome] = []
         for worker in ("host-a", "host-b"):
             cmd = ["gh", "api", f"repos/{repo}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={shas[worker]}"]
             done = run(cmd, capture_output=True, text=True, env=dict(env))
@@ -311,8 +312,19 @@ def test_receipt_fails_when_contention_has_no_single_winner() -> None:
     assert server.refs == {}
 
 
-def test_receipt_accepts_gh_wrapped_422_loser() -> None:
-    """Real ``gh`` exits 1 and carries ``422`` in stderr; that loser still proves atomicity."""
+@pytest.mark.parametrize(
+    ("detail", "expected"),
+    [
+        ("HTTP 422 Reference already exists", True),
+        ("gh: Conflict (HTTP 409)", True),
+        ("gh: request 14229 timed out", False),
+        ("gh: request 409 failed (HTTP 503)", False),
+        ("gh: cache already exists (HTTP 403)", False),
+        ("HTTP 422 followed by HTTP 502", False),
+    ],
+)
+def test_receipt_requires_explicit_contender_status(detail: str, expected: bool) -> None:
+    """A failed worker must have evidence of a ref conflict."""
     server = _FakeGitHub()
 
     def contend(*, repo: str, ref: str, shas: dict[str, str], run, env) -> list[CreateOutcome]:  # type: ignore[no-untyped-def]
@@ -324,9 +336,7 @@ def test_receipt_accepts_gh_wrapped_422_loser() -> None:
         )
         return [
             CreateOutcome(worker="host-a", hostname="h", pid=1, rc=0, sha=shas["host-a"], killed=True),
-            CreateOutcome(
-                worker="host-b", hostname="h", pid=2, rc=1, sha="", detail="HTTP 422 Reference already exists"
-            ),
+            CreateOutcome(worker="host-b", hostname="h", pid=2, rc=1, sha="", detail=detail),
         ]
 
     receipt = run_receipt(
@@ -339,7 +349,61 @@ def test_receipt_accepts_gh_wrapped_422_loser() -> None:
         now=T0,
         enable_live=True,
     )
-    assert receipt.ok, receipt.to_dict()
+    assert receipt.ok is expected, receipt.to_dict()
+    assert server.refs == {}
+
+
+@pytest.mark.parametrize("error", ["request 404 timed out", "request 404 (HTTP 503)", "HTTP 404 then HTTP 502"])
+def test_unreadable_preflight_stops_before_writes(error: str) -> None:
+    class Unreadable(_FakeGitHub):
+        def runner(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if "/git/ref/" in cmd[2]:
+                return subprocess.CompletedProcess(cmd, 1, "", error)
+            return super().runner(cmd, **kwargs)
+
+    server = Unreadable()
+    with pytest.raises(LiveReceiptRefused, match="cannot read ref"):
+        _run(server)
+    assert not server.commits and not server.refs and not server.deletes
+
+
+def test_cleanup_cannot_certify_an_unreadable_deleted_ref() -> None:
+    class Unverified(_FakeGitHub):
+        def runner(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if self.deletes and cmd[2].endswith("/git/ref/wip-gate-live-receipt/receipt-test-1/slot-0"):
+                return subprocess.CompletedProcess(cmd, 1, "", "request 404 failed (HTTP 502)")
+            return super().runner(cmd, **kwargs)
+
+    server = Unverified()
+    receipt = _run(server)
+    assert not receipt.ok
+    # #5413 names the ref whose post-delete state stayed unreadable instead of a bare "failed".
+    assert receipt.events[-1]["result"] == "unverified_refs"
+    assert receipt.events[-1]["detail"]["unverified"] == [slot_ref("receipt-test-1", 0)]
+    assert not server.refs  # Other owned refs still receive scoped cleanup.
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ("request 422 failed (HTTP 503)", False),
+        ("gh: Not Found (HTTP 404)", False),
+        ("gh: Reference already exists (HTTP 422)", True),
+    ],
+)
+def test_interval_requires_explicit_refusal_status(error: str, expected: bool) -> None:
+    class Wrapped(_FakeGitHub):
+        def runner(self, cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            result = super().runner(cmd, **kwargs)
+            if result.returncode == 422 and any("slot-1-g-" in arg for arg in cmd):
+                return subprocess.CompletedProcess(cmd, 1, "", error)
+            if result.returncode == 404:
+                return subprocess.CompletedProcess(cmd, 1, "", "gh: Not Found (HTTP 404)")
+            return result
+
+    server = Wrapped()
+    assert _run(server).ok is expected
+    assert not server.refs
 
 
 def test_slot_ref_is_scoped_under_receipt_prefix() -> None:

@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "_comment": "Diff-only commented-out-code gate (#5385, epic #5384). mode is 'report-only' for the two-week burn-in; flip it to 'blocking' in its own PR once the burn-in shows zero confirmed false positives. ERA001_GATE_MODE (or --mode) overrides this per run.",
+  "mode": "report-only",
+  "burn_in_ends": "2027-01-08"
+}

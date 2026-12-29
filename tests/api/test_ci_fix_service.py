@@ -23,6 +23,7 @@ from typing import Any
 import ci_fix_dispatch
 import ci_fix_events
 import ci_fix_service
+import ci_fix_shadow_buckets as shadow
 import pytest
 from ci_fix_dispatch import CIFixLockManager
 from ci_fix_events import parse_github_event
@@ -714,6 +715,7 @@ def test_webhook_cancelled_run_not_superseded_is_dispatched(
 
 
 def test_cursor_authored_pr_dispatches_cursor_cloud_handoff(
+    tmp_path: Path,
     client: TestClient,
     webhook_env: None,
     launcher: FakeLauncher,
@@ -753,6 +755,13 @@ def test_cursor_authored_pr_dispatches_cursor_cloud_handoff(
     data = resp.json()
     assert data["accepted"] is True
     assert launcher.commands == []
+
+    # This handoff writes real telemetry even though no local worker starts (#5408).
+    audit = ci_fix_dispatch.DEFAULT_AUDIT_PATH
+    assert audit.is_relative_to(tmp_path)
+    assert shadow.shadow_db_path().is_relative_to(tmp_path)
+    assert [entry["run_id"] for entry in json.loads(audit.read_text(encoding="utf-8"))] == [555]
+    assert shadow.shadow_summary()["samples"] == 1
 
 
 def test_infra_failure_dispatches_to_night_watch_role(

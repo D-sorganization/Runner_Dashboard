@@ -12,6 +12,7 @@ issue contend for exactly one epoch in the typed ``issue`` key space.
 from __future__ import annotations
 
 import re
+import time
 from contextlib import nullcontext
 from datetime import UTC, datetime
 from typing import Any
@@ -19,6 +20,7 @@ from typing import Any
 from activity_producers import record_job_claim_activity
 from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
+from coordination.lease_expiry import is_expired
 from coordination.rm_scripts import run_module
 from staff.run_status import RunStatus, transition_to
 from staff.store import RunRecord, RunStore
@@ -229,6 +231,32 @@ def _record_block_diagnostics(
         store.append_event(run_id, "lease", f"block diagnostics skipped: {exc}")
 
 
+def pre_launch_or_block(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str) -> bool:
+    """Admit an unbound run or a live issue epoch. Never renew or replace a lost lease."""
+    # The worker's original record predates acquire(). Re-read after slow launch preparation.
+    current = store.get_run(run_id)
+    if current is None:
+        return False
+    if current.lease_token is None:
+        return True
+    number = _issue_number(issue)
+    if number is not None and current.lease_id == dispatch_self_claim_mod.expected_staff_session(run_id):
+        try:
+            row = claims_mod.require_lease_token(
+                repo, number, agent=agent, session=current.lease_id, token=current.lease_token
+            )
+        except (claim_state_mod.InvalidLeaseTokenError, claims_mod.StaleLeaseTokenError):
+            pass
+        else:
+            if not is_expired(row.expires_at, now=time.time()):
+                return True
+
+    reason = "issue lease invalid, expired, released or replaced before launch"
+    transition_to(store, run_id, RunStatus.BLOCKED, failure_class="lease_blocked", ended_at=_now(), error=reason)
+    store.append_event(run_id, "blocked", reason)
+    return False
+
+
 def release_reason(rec: RunRecord | None, *, crashed: bool = False) -> str:
     """Describe the recorded outcome; unknown or absent records never imply success."""
     if crashed:
@@ -282,6 +310,13 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
             return False
         try:
             claims_mod.require_lease_token(repo, issue_num, agent=agent, session=session, token=token)
+        except claim_state_mod.InvalidLeaseTokenError:
+            # The worker always calls release in finally. Preserve the original
+            # contract error unless launch already recorded this lease refusal.
+            if current.status != RunStatus.BLOCKED or current.failure_class != "lease_blocked":
+                raise
+            store.append_event(run_id, "lease", "release skipped: invalid issue lease")
+            return False
         except claims_mod.StaleLeaseTokenError:
             store.append_event(run_id, "lease", "release skipped: stale issue lease")
             return False

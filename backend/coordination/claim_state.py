@@ -30,6 +30,7 @@ from enum import StrEnum
 from pathlib import Path
 from typing import Any
 
+from coordination.issue_bounds import require_sqlite_int
 from coordination.job_board_rows import JobBoardRows
 from coordination.lease_expiry import is_expired
 
@@ -125,20 +126,16 @@ def normalize_kind(kind: object) -> str:
     raise ValueError(f"lease kind must be one of {sorted(CLAIM_KINDS)}, got {kind!r}")
 
 
-def _require_positive_int(value: object, name: str) -> int:
-    """Contract: a real ``int`` > 0; bool/float/str/NaN/inf are refused, never coerced.
-
-    ``True == 1`` and ``1.0 == 1`` in Python, so an ``int()`` cast would let a
-    forged token or issue number match epoch 1 by accident (#5301).
-    """
-    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-        raise ValueError(f"{name} must be a positive int, got {value!r}")
-    return value
+class InvalidLeaseTokenError(ValueError):
+    """The supplied epoch cannot represent a durable lease token."""
 
 
 def validate_lease_token(token: object) -> int:
-    """Contract: a lease token is a positive ``int`` epoch (#5301); anything else raises."""
-    return _require_positive_int(token, "lease_token")
+    """Require a positive SQLite INTEGER epoch, without coercion (#5301)."""
+    try:
+        return require_sqlite_int(token, "lease_token")
+    except ValueError as exc:
+        raise InvalidLeaseTokenError(str(exc)) from exc
 
 
 def _require_claim_log_limit(limit: object) -> int:
@@ -201,20 +198,76 @@ class AcquireResult:
 
 @dataclass(frozen=True)
 class LineageAudit:
-    """Verdict recomputed from the claim log alone (#5278); never a stored flag.
+    """Verdict recomputed from the claim log and durable row (#5278).
 
     ``violations`` is empty exactly when the log satisfies the invariant: one
     accepted mint per predecessor epoch, minted epochs rising by one from the
     lineage's first epoch (1, or one past the baseline a pre-upgrade row was
-    seeded with), and no accepted write naming an epoch the log never minted. A
-    scan stopped by the hard entry cap is a violation, so a partial read never
-    reads as clean.
+    seeded with), and each accepted write naming an open current epoch. The
+    durable row must retain the final epoch and its last known state, even
+    after release. A capped scan is incomplete and cannot establish consistency.
     """
 
     consistent: bool
     violations: tuple[str, ...]
     minted_tokens: tuple[int, ...]
     entry_count: int
+
+
+def _audit_claim_epochs(entries: list[dict[str, Any]], row: sqlite3.Row | None, *, capped: bool) -> LineageAudit:
+    """Replay in log order. A later mint cannot validate an earlier decision."""
+    durable_token = int(row["token"]) if row is not None else None
+    current = 0
+    # The migration baseline names the epoch but never recorded whether it was held.
+    state: ClaimState | None = None
+    minted: list[int] = []
+    violations: list[str] = []
+    for index, entry in enumerate(entries):
+        event = entry["event"]
+        accepted = entry["outcome"] == "accepted"
+        token, predecessor = int(entry["token"]), int(entry["predecessor_token"])
+        if event == _BASELINE_EVENT:
+            if index != 0 or not accepted or token <= 0 or predecessor != 0:
+                violations.append(f"invalid baseline at decision {index + 1}")
+            else:
+                current = token
+            continue
+        if not accepted:
+            continue
+        if predecessor != current:
+            violations.append(f"accepted {event} names predecessor {predecessor}, expected {current}")
+        if event in _MINT_EVENTS:
+            if token != current + 1:
+                violations.append(f"minted epochs must rise by one from {current}, got {token}")
+            minted.append(token)
+            current = token
+            state = ClaimState.HELD
+        elif not current or token != current:
+            reason = "never minted at this point" if token > current or not current else "superseded"
+            violations.append(f"accepted {event} names token {token}, {reason} (current {current})")
+        elif state == ClaimState.UNHELD:
+            violations.append(f"accepted {event} on closed epoch {current}")
+        elif event in {"released", "force_released"}:
+            state = ClaimState.UNHELD
+        elif event == "renewed":
+            state = ClaimState.HELD
+
+    if capped:
+        violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
+    elif durable_token is None and current:
+        violations.append(f"missing durable claim row for logged token {current}")
+    elif durable_token is not None and not current:
+        violations.append(f"durable row token {durable_token} was never minted")
+    elif durable_token is not None and durable_token != current:
+        violations.append(f"durable row token {durable_token} differs from final logged token {current}")
+    elif row is not None and state is not None and row["state"] != state:
+        violations.append(f"durable row state differs from logged {state} state for epoch {current}")
+    return LineageAudit(
+        consistent=not violations,
+        violations=tuple(violations),
+        minted_tokens=tuple(minted),
+        entry_count=len(entries),
+    )
 
 
 def _default_db_path() -> Path:
@@ -246,16 +299,35 @@ class ClaimStateStore(JobBoardRows):
         self._db.row_factory = sqlite3.Row
         self._execute("PRAGMA busy_timeout=30000")
         self._execute("PRAGMA journal_mode=WAL")
-        self._execute(f"CREATE TABLE IF NOT EXISTS issue_claims ({self._ISSUE_CLAIMS_COLUMNS})")
-        columns = {str(row[1]) for row in self._execute("PRAGMA table_info(issue_claims)").fetchall()}
-        if "expires_at" not in columns:
-            self._execute("ALTER TABLE issue_claims ADD COLUMN expires_at REAL")
-        if "token" not in columns:
-            self._execute("ALTER TABLE issue_claims ADD COLUMN token INTEGER NOT NULL DEFAULT 1")
-        if "kind" not in columns:
-            self._migrate_issue_claims_key_space()
+        self._in_transaction(self._ensure_issue_claims)
         self._create_job_board_tables()
         self._ensure_claim_decisions()
+
+    def _ensure_issue_claims(self) -> None:
+        """Inspect and upgrade the schema under the same writer lock.
+
+        Another opener can migrate and mint a PR lease while we wait. Replaying
+        a stale migration would copy that lease into the issue key space.
+        """
+        self._db.execute(f"CREATE TABLE IF NOT EXISTS issue_claims ({self._ISSUE_CLAIMS_COLUMNS})")
+        columns = {str(row[1]) for row in self._db.execute("PRAGMA table_info(issue_claims)").fetchall()}
+        if "expires_at" not in columns:
+            self._db.execute("ALTER TABLE issue_claims ADD COLUMN expires_at REAL")
+        if "token" not in columns:
+            self._db.execute("ALTER TABLE issue_claims ADD COLUMN token INTEGER NOT NULL DEFAULT 1")
+        if "kind" in columns:
+            return
+
+        # Every row in the untyped table was an issue claim.
+        self._db.execute(f"CREATE TABLE issue_claims_typed ({self._ISSUE_CLAIMS_COLUMNS})")
+        self._db.execute(
+            "INSERT INTO issue_claims_typed"
+            " (repo, kind, issue, agent, session, state, updated_at, expires_at, token)"
+            " SELECT repo, 'issue', issue, agent, session, state, updated_at, expires_at, token"
+            " FROM issue_claims"
+        )
+        self._db.execute("DROP TABLE issue_claims")
+        self._db.execute("ALTER TABLE issue_claims_typed RENAME TO issue_claims")
 
     def _ensure_claim_decisions(self) -> None:
         """Create the claim log, seeding one baseline entry per pre-existing claim row (#5278).
@@ -267,40 +339,15 @@ class ClaimStateStore(JobBoardRows):
         """
 
         def create_log() -> None:
-            self._db.execute("BEGIN IMMEDIATE")
-            try:
-                existing = self._execute(
-                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
-                ).fetchone()
-                for statement in _CLAIM_DECISIONS_SCHEMA:
-                    self._db.execute(statement)
-                if existing is None:
-                    self._db.execute(_BASELINE_INSERT, (time.time(),))
-                self._db.execute("COMMIT")
-            except Exception:
-                if self._db.in_transaction:
-                    self._db.execute("ROLLBACK")
-                raise
+            existing = self._execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'claim_decisions'"
+            ).fetchone()
+            for statement in _CLAIM_DECISIONS_SCHEMA:
+                self._db.execute(statement)
+            if existing is None:
+                self._db.execute(_BASELINE_INSERT, (time.time(),))
 
-        self._retry(create_log)
-
-    def _migrate_issue_claims_key_space(self) -> None:
-        """Re-key a pre-#5301 table onto ``(repo, kind, issue)``; every legacy row was an issue lease."""
-        self._execute("BEGIN IMMEDIATE")
-        try:
-            self._execute(f"CREATE TABLE issue_claims_typed ({self._ISSUE_CLAIMS_COLUMNS})")
-            self._execute(
-                "INSERT INTO issue_claims_typed"
-                " (repo, kind, issue, agent, session, state, updated_at, expires_at, token)"
-                " SELECT repo, 'issue', issue, agent, session, state, updated_at, expires_at, token"
-                " FROM issue_claims"
-            )
-            self._execute("DROP TABLE issue_claims")
-            self._execute("ALTER TABLE issue_claims_typed RENAME TO issue_claims")
-            self._execute("COMMIT")
-        except Exception:
-            self._execute("ROLLBACK")
-            raise
+        self._in_transaction(create_log)
 
     def _retry(self, operation: Any) -> Any:
         for attempt in range(_SQLITE_BUSY_RETRIES):
@@ -319,7 +366,7 @@ class ClaimStateStore(JobBoardRows):
     def _key(repo: str, issue: int, kind: str = "issue") -> tuple[str, str, int]:
         if not isinstance(repo, str) or not repo.strip():
             raise ValueError(f"repo must be a non-empty string, got {repo!r}")
-        return repo.casefold(), normalize_kind(kind), _require_positive_int(issue, "issue")
+        return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
@@ -389,17 +436,39 @@ class ClaimStateStore(JobBoardRows):
         repo_key, kind_key, issue_num = self._key(repo, issue, kind)
         key = (repo_key, kind_key, issue_num)
         caller = (agent, session)
-        now = time.time()
-        ttl = cas_reserve_ttl_seconds() if reserve_ttl_s is None else float(reserve_ttl_s)
+        explicit_ttl = reserve_ttl_s is not None
+        if explicit_ttl:
+            if isinstance(reserve_ttl_s, bool) or not isinstance(reserve_ttl_s, (int, float)):
+                raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
+            ttl = float(reserve_ttl_s)
+        else:
+            ttl = cas_reserve_ttl_seconds()
         if not math.isfinite(ttl) or ttl <= 0:
             raise ValueError(f"reserve_ttl_s must be a finite number > 0, got {reserve_ttl_s!r}")
-        expires = now + ttl
 
         with self._lock:
 
             def _mutate() -> AcquireResult:
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
+                with self._write_transaction():
+                    # A lock wait or busy retry can outlive the previous epoch.
+                    now = time.time()
+                    expires = now + ttl
+                    if not math.isfinite(expires) or expires <= now:
+                        # #5454: at a large clock a tiny TTL rounds back to ``now``
+                        # (expiry includes equality), minting an instantly
+                        # reclaimable lease — or replacing a live one with a dead
+                        # one on renewal. An explicit TTL is refused before any
+                        # write; a TTL from the environment keeps the safe
+                        # fallback instead.
+                        if explicit_ttl:
+                            raise ValueError(
+                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
+                            )
+                        expires = now + _FALLBACK_CAS_RESERVE_TTL_S
+                        if not math.isfinite(expires) or expires <= now:
+                            raise ValueError(
+                                f"reserve_ttl_s must produce a finite future deadline, got {reserve_ttl_s!r}"
+                            )
                     row = self._db.execute(
                         "SELECT agent, session, state, expires_at, updated_at, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -415,7 +484,6 @@ class ClaimStateStore(JobBoardRows):
                             (repo_key, kind_key, issue_num, agent, session, ClaimState.HELD, now, expires),
                         )
                         self._log(key, "minted", "accepted", caller, 1, reason="unclaimed")
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=1)
                     state = ClaimState(str(row["state"]))
                     token = int(row["token"])
@@ -429,7 +497,6 @@ class ClaimStateStore(JobBoardRows):
                             (agent, session, ClaimState.HELD, now, expires, repo_key, kind_key, issue_num),
                         )
                         self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "released", token)
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, token=token + 1)
                     holder_expires = self._row_expires_at(row, now=now)
                     same_holder = holder_agent == agent and holder_session == session
@@ -442,11 +509,9 @@ class ClaimStateStore(JobBoardRows):
                             (now, expires, repo_key, kind_key, issue_num),
                         )
                         self._log(key, "renewed", "accepted", caller, token, predecessor=token)
-                        self._db.execute("COMMIT")
                         return AcquireResult(acquired=True, renewed=True, token=token)
                     if not is_expired(holder_expires, now=now):
                         self._log(key, "held", "rejected", caller, token, prev, "live lease")
-                        self._db.execute("COMMIT")
                         return AcquireResult(
                             acquired=False,
                             holder_agent=holder_agent,
@@ -473,7 +538,6 @@ class ClaimStateStore(JobBoardRows):
                     )
                     if cur.rowcount != 1:
                         self._log(key, "stale_read", "rejected", caller, token, prev, "replaced by a committed write")
-                        self._db.execute("COMMIT")
                         fresh = self._db.execute(
                             "SELECT agent, session, expires_at, updated_at FROM issue_claims "
                             "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -488,11 +552,7 @@ class ClaimStateStore(JobBoardRows):
                             holder_expires_at=self._row_expires_at(fresh, now=now),
                         )
                     self._log(key, "reclaimed", "accepted", caller, token + 1, prev, "expired", token)
-                    self._db.execute("COMMIT")
                     return AcquireResult(acquired=True, token=token + 1)
-                except Exception:
-                    self._db.execute("ROLLBACK")
-                    raise
 
             return self._retry(_mutate)
 
@@ -501,8 +561,8 @@ class ClaimStateStore(JobBoardRows):
     ) -> bool:
         """Mark the row unheld for its holder; with ``token``, only while that lease is still current.
 
-        ``False`` when the key has no row, the row belongs to another
-        agent+session, or ``token`` is a superseded epoch. Each of those
+        ``False`` when the key is absent or already closed, the row belongs
+        to another agent+session, or ``token`` is a superseded epoch. Each of those
         refusals is logged as a rejected decision and changes no lease state
         (#5278).
         """
@@ -515,8 +575,7 @@ class ClaimStateStore(JobBoardRows):
         with self._lock:
 
             def _mutate() -> bool:
-                self._db.execute("BEGIN IMMEDIATE")
-                try:
+                with self._write_transaction():
                     row = self._db.execute(
                         "SELECT agent, session, state, token FROM issue_claims "
                         "WHERE repo = ? AND kind = ? AND issue = ?",
@@ -524,28 +583,112 @@ class ClaimStateStore(JobBoardRows):
                     ).fetchone()
                     if row is None:
                         self._log(key, "absent", "rejected", caller, 0, reason="no claim row for this key")
-                        self._db.execute("COMMIT")
                         return False
                     row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
                     prev = (row_agent, row_session)
                     if row_agent != agent or row_session != session:
                         self._log(key, "foreign_holder", "rejected", caller, row_token, prev, "not the holder")
-                        self._db.execute("COMMIT")
                         return False
                     if expected_token is not None and row_token != expected_token:
                         self._log(key, "stale_token", "rejected", caller, row_token, prev, f"sent {expected_token}")
-                        self._db.execute("COMMIT")
+                        return False
+                    if not is_legal_transition(ClaimState(row["state"]), ClaimState.UNHELD):
+                        self._log(key, "already_released", "rejected", caller, row_token, prev, "epoch already closed")
                         return False
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
                         (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),
                     )
                     self._log(key, "released", "accepted", caller, row_token, prev, predecessor=row_token)
-                    self._db.execute("COMMIT")
                     return True
-                except Exception:
-                    self._db.execute("ROLLBACK")
-                    raise
+
+            return self._retry(_mutate)
+
+    def force_release(
+        self,
+        repo: str,
+        issue: int,
+        *,
+        actor: str,
+        kind: str = "issue",
+        expected_agent: str | None = None,
+        expected_session: str | None = None,
+    ) -> int | None:
+        """Hub-side close of the live epoch on one key, logged as a force event (#5278).
+
+        The counterpart of :meth:`release` for the hub itself (reaper sweeps,
+        operator cleanup): there is no holder token to fence on, so it closes
+        the current epoch and the claim log records the acting ``actor`` and
+        the holder being abandoned. Callers that name the holder they mean to
+        close pass ``expected_agent``/``expected_session`` (both or neither):
+        a live epoch held by anyone else is then refused — logged as a
+        rejected force entry and left held — so a stale lane's cleanup can
+        never retire its successor's epoch. Returns the closed epoch, or
+        ``None`` when nothing was closed — the refusal is logged too, so a
+        force event never passes unrecorded. Raises ``ValueError`` unless
+        ``actor`` (and any expected holder) is a non-blank single-line string;
+        a closed key is never revived.
+        """
+        if not isinstance(actor, str) or not actor.strip() or not actor.isprintable():
+            raise ValueError(f"actor must be a non-blank single-line string, got {actor!r}")
+        if (expected_agent is None) != (expected_session is None):
+            raise ValueError("expected_agent and expected_session must be given together or not at all")
+        for name, expected in (("expected_agent", expected_agent), ("expected_session", expected_session)):
+            if expected is not None and (
+                not isinstance(expected, str) or not expected.strip() or not expected.isprintable()
+            ):
+                raise ValueError(f"{name} must be a non-blank single-line string, got {expected!r}")
+        repo_key, kind_key, issue_num = self._key(repo, issue, kind)
+        key = (repo_key, kind_key, issue_num)
+        caller = (actor, "")
+        now = time.time()
+
+        with self._lock:
+
+            def _mutate() -> int | None:
+                with self._write_transaction():
+                    row = self._db.execute(
+                        "SELECT agent, session, state, token FROM issue_claims "
+                        "WHERE repo = ? AND kind = ? AND issue = ?",
+                        (repo_key, kind_key, issue_num),
+                    ).fetchone()
+                    if row is None or str(row["state"]) == ClaimState.UNHELD:
+                        self._log(
+                            key,
+                            "force_released",
+                            "rejected",
+                            caller,
+                            int(row["token"]) if row is not None else 0,
+                            reason="no live epoch to force",
+                        )
+                        return None
+                    row_agent, row_session, row_token = str(row["agent"]), str(row["session"]), int(row["token"])
+                    if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
+                        self._log(
+                            key,
+                            "force_released",
+                            "rejected",
+                            caller,
+                            row_token,
+                            (row_agent, row_session),
+                            "expected holder mismatch",
+                        )
+                        return None
+                    self._db.execute(
+                        "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
+                        (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),
+                    )
+                    self._log(
+                        key,
+                        "force_released",
+                        "accepted",
+                        caller,
+                        row_token,
+                        (row_agent, row_session),
+                        "hub force release",
+                        row_token,
+                    )
+                    return row_token
 
             return self._retry(_mutate)
 
@@ -617,46 +760,21 @@ class ClaimStateStore(JobBoardRows):
         key = self._key(repo, issue, kind)
         page = _require_claim_log_limit(limit)
         with self._lock:
-            self._db.execute("BEGIN")
+            # BEGIN may be interrupted after SQLite opens the snapshot. A refused
+            # nested BEGIN must still leave the caller's transaction intact.
+            already_in_transaction = self._db.in_transaction
             try:
+                self._db.execute("BEGIN")
                 entries, capped = self._claim_log_scan(key, page=page)
-                row = self.read(repo, issue, kind=kind)
+                # read() intentionally hides released rows. They still carry the epoch
+                # that the next acquisition must advance.
+                row = self._execute(
+                    "SELECT token, state FROM issue_claims WHERE repo = ? AND kind = ? AND issue = ?", key
+                ).fetchone()
             finally:
-                if self._db.in_transaction:
+                if not already_in_transaction and self._db.in_transaction:
                     self._db.execute("ROLLBACK")
-        anchors = {int(entry["token"]) for entry in entries if entry["event"] == _BASELINE_EVENT}
-        mints = [entry for entry in entries if entry["outcome"] == "accepted" and entry["event"] in _MINT_EVENTS]
-        minted = tuple(int(entry["token"]) for entry in mints)
-        violations: list[str] = []
-        epochs_by_predecessor: dict[int, list[int]] = {}
-        known: set[int] = set(anchors)
-        first_epoch = max(anchors) + 1 if anchors else 1
-        for entry in mints:
-            epoch, predecessor = int(entry["token"]), int(entry["predecessor_token"])
-            epochs_by_predecessor.setdefault(predecessor, []).append(epoch)
-            if predecessor and predecessor not in known:
-                violations.append(f"mint of epoch {epoch} names predecessor {predecessor}, never minted before it")
-            known.add(epoch)
-        for predecessor, epochs in sorted(epochs_by_predecessor.items()):
-            if len(epochs) > 1:
-                violations.append(f"predecessor {predecessor} has {len(epochs)} accepted mints: epochs {epochs}")
-        if minted != tuple(range(first_epoch, first_epoch + len(minted))):
-            violations.append(f"minted epochs must rise by one from {first_epoch}, got {minted}")
-        for entry in entries:
-            if entry["outcome"] != "accepted" or entry["event"] in _MINT_EVENTS | {_BASELINE_EVENT}:
-                continue
-            if int(entry["token"]) not in known:
-                violations.append(f"accepted {entry['event']} names token {entry['token']}, never minted")
-        if row is not None and row.token not in known:
-            violations.append(f"live row token {row.token} was never minted")
-        if capped:
-            violations.append(f"claim log scan stopped at {_LINEAGE_MAX_ENTRIES} entries; the verdict is incomplete")
-        return LineageAudit(
-            consistent=not violations,
-            violations=tuple(violations),
-            minted_tokens=minted,
-            entry_count=len(entries),
-        )
+        return _audit_claim_epochs(entries, row, capped=capped)
 
     def close(self) -> None:
         self._db.close()

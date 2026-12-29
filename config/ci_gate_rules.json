@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "rules": {
+    "ci_gate_status_drift": {
+      "mode": "report-only",
+      "description": "Verify docs/ci-gate-status.md matches generated output from workflow and ruleset config.",
+      "issue": 5388,
+      "default_mode": "report-only"
+    }
+  }
+}

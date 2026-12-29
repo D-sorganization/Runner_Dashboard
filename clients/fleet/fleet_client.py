@@ -727,7 +727,12 @@ class FleetClient(
         lease_token: int | None = None,
         kind: str | None = None,
     ) -> Any:
-        """Release this agent's lease. No reason = server default; a stale ``lease_token`` is a 409."""
+        """Release this agent's lease.
+
+        ``lease_token`` (from the claim response) is required for a lane release: omitting it
+        is a 422 and a stale one a 409 (#5278). Only an operator-credential caller may omit it,
+        which closes the live epoch as an audited hub force release.
+        """
         _check(kind is None or kind in ("issue", "pr"), "kind must be issue or pr")
         body = {
             "repo": _match(PATTERNS.repo, repo, "repo"),

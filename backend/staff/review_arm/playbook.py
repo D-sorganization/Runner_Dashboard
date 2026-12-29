@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from head_sha import FULL_SHA_CHARS, is_canonical_head_sha
-from staff.review import PROVIDER_FAMILY
+from staff.review import PROVIDER_FAMILY, _resolved_family
 
 NORMAL = "normal"
 HIGH = "high"
@@ -103,7 +103,7 @@ class PlaybookConfig:
     risk_classes: Mapping[str, RiskClass]
     pilot: PilotConfig
     precondition_gate: PreconditionGate = field(default_factory=PreconditionGate)
-    allow_same_provider_fallback_standard: bool = True
+    allow_same_provider_fallback_standard: bool = False
     sequential_stop: SequentialStopConfig = field(default_factory=SequentialStopConfig)
 
     def tier(self, name: str) -> TierPolicy:
@@ -222,9 +222,11 @@ def parse_playbook(raw: Mapping[str, Any]) -> PlaybookConfig:
         )
     if missing := REQUIRED_CLASSES - classes.keys():
         raise ValueError(f"risk_classes missing {sorted(missing)}")
-    allow_same_provider = raw.get("allow_same_provider_fallback_standard", True)
+    allow_same_provider = raw.get("allow_same_provider_fallback_standard", False)
     if type(allow_same_provider) is not bool:
         raise ValueError("allow_same_provider_fallback_standard must be a boolean")
+    if allow_same_provider:
+        raise ValueError("allow_same_provider_fallback_standard cannot be true: self-review fallback is forbidden")
     return PlaybookConfig(
         enabled=raw["enabled"],
         normal=normal,
@@ -240,11 +242,16 @@ def parse_playbook(raw: Mapping[str, Any]) -> PlaybookConfig:
 def validate_playbook_activation(playbook: PlaybookConfig) -> None:
     """Design-by-Contract guard for ``enabled: true`` (no-op while shadow-only).
 
-    Post: raises :class:`PlaybookActivationError` unless the #4897 retest is
-    recorded in machine-readable form: PASS, recorded by Barb or Bob, against a
-    full lowercase 40-hex head SHA, at a timezone-aware ISO-8601 timestamp, with
-    a non-blank PR/comment/run URL or docket ID as evidence.
+    Post: raises :class:`PlaybookActivationError` unconditionally if
+    ``allow_same_provider_fallback_standard`` is enabled, and when enabled unless
+    the #4897 retest is recorded in machine-readable form: PASS, recorded by Barb
+    or Bob, against a full lowercase 40-hex head SHA, at a timezone-aware ISO-8601
+    timestamp, with a non-blank PR/comment/run URL or docket ID as evidence.
     """
+    if playbook.allow_same_provider_fallback_standard:
+        raise PlaybookActivationError(
+            "allow_same_provider_fallback_standard must be false: self-review fallback is forbidden"
+        )
     if not playbook.enabled:
         return
     gate = playbook.precondition_gate
@@ -300,10 +307,23 @@ def merge_requirement(
     approved_providers: Iterable[str],
     fixed_after_review: bool,
     checks_green: bool,
+    author_provider: str = "",
+    author_model: str = "",
 ) -> PlaybookDecision:
-    """Requirement for this head; unknown providers count 0, a family counts once."""
+    """Requirement for this head; unknown providers count 0, a family counts once.
+
+    When ``author_provider`` or ``author_model`` is supplied, approvals from the
+    author's vendor family are excluded (and an unattributable non-empty author
+    fails closed to zero eligible approvals) (#5368).
+    """
     policy = cfg.tier(risk.tier)
     families = {PROVIDER_FAMILY[p] for p in approved_providers if p in PROVIDER_FAMILY}
+    if author_provider or author_model:
+        author_family = _resolved_family(author_provider, author_model)
+        if author_family:
+            families.discard(author_family)
+        else:
+            families = set()
     if fixed_after_review and policy.post_fix_green_ci_merge:
         if not checks_green:
             return PlaybookDecision("wait", "checks_not_green")

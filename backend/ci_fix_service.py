@@ -320,6 +320,7 @@ async def _route_and_launch(
         run_id=req.run_id,
         workflow_name=workflow_name,
         live_failure_type=failure_type,
+        conflict_dispatch=is_conflict,
         log_text=log_tail,
     )
     attempt_store = global_ci_fix_attempt_store()

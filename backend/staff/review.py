@@ -254,24 +254,31 @@ def select_reviewers_for_risk_tier(
     risk_req: RiskRequirement | int,
     cooling_providers: Iterable[str] = (),
     has_scope: bool = False,
-    allow_same_provider_fallback_standard: bool = True,
+    allow_same_provider_fallback_standard: bool = False,
 ) -> ReviewerSelection:
-    """Route independent reviewer families for this risk tier (#4888).
+    """Route independent reviewer families for this risk tier (#4888, #5368).
 
-    Pre: ``risk_req`` exposes ``required_families`` or is that int.
+    Pre: ``risk_req`` exposes ``required_families`` or is that int;
+    ``allow_same_provider_fallback_standard`` must be ``False`` (self-review
+    fallback is forbidden).
     Post: picks ``required_families`` distinct non-author vendor families in
     preference order (Opus, Codex, Neon). Gemini/antigravity is dropped for a
     restricted repo (#4894), cursor-agent only with an explicit PR/issue scope and
-    always with a model slug (#5106/#5100). When no independent family remains, a
-    high-risk request fails closed (``cooldown_hold``/``hold_for_independent_family``);
-    a standard one may take the #5020 same-provider Haiku alternate only when allowed.
+    always with a model slug (#5106/#5100). When the author family cannot be
+    attributed or no independent family remains, every tier fails closed
+    (``cooldown_hold`` or ``hold_for_independent_family``).
     """
     from staff.role_provider_chains import is_antigravity_restricted_repo, role_provider_model
+
+    if allow_same_provider_fallback_standard:
+        raise ValueError("allow_same_provider_fallback_standard is forbidden: cross-family review is required")
 
     required = max(1, risk_req) if isinstance(risk_req, int) else max(1, int(risk_req.required_families))
     restricted = is_antigravity_restricted_repo(repo)
     cooling = {p.strip().casefold() for p in cooling_providers if p}
     author_family = _resolved_family(author_provider, author_model)
+    if not author_family:
+        return ReviewerSelection(action="hold_for_independent_family", reason="hold_for_independent_family")
 
     def model_for(provider: str) -> str:
         return role_provider_model(REVIEWER_ROLE, provider) or ""
@@ -302,29 +309,6 @@ def select_reviewers_for_risk_tier(
             reason="independent_families",
         )
 
-    if required >= 2:
-        reason = "cooldown_hold" if cooled_out else "hold_for_independent_family"
-        return ReviewerSelection(action=reason, reason=reason)
-
-    if allow_same_provider_fallback_standard:
-        for provider in _REVIEWER_PREFERENCE:
-            family = _resolved_family(provider, model_for(provider))
-            if family != author_family or provider in cooling or family in cooling:
-                continue
-            if restricted and (provider in _GOOGLE_FAMILY_PROVIDERS or family == "google"):
-                continue
-            if provider == "cursor-agent" and not has_scope:
-                continue
-            alternate = ALTERNATE_MODELS.get(provider)
-            if alternate:
-                mode = "same_provider_haiku" if alternate == "haiku" else "same_provider_alternate"
-                return ReviewerSelection(
-                    providers=(provider,),
-                    models={provider: alternate},
-                    same_provider=True,
-                    fallback_mode=mode,
-                    reason="no_independent_family",
-                )
     reason = "cooldown_hold" if cooled_out else "hold_for_independent_family"
     return ReviewerSelection(action=reason, reason=reason)
 

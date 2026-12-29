@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import asdict
 from typing import Annotated, Any, TypeVar
 
@@ -28,10 +29,6 @@ router = APIRouter(prefix="/api/v1/path-leases", tags=["path-leases"])
 _require_writer = require_scope("coordination.write")
 FleetPeer = Annotated[str, Depends(require_fleet_peer)]
 _T = TypeVar("_T")
-
-
-def _store() -> PathLeaseStore:
-    return PathLeaseStore(default_path_lease_db_path())
 
 
 def _non_blank_str(field: str, value: Any) -> Any:
@@ -54,10 +51,11 @@ def _plain_ttl(value: Any) -> Any:
     return value
 
 
-def _or_handled(call: Callable[[], _T]) -> _T:
-    """Run a store call: LeaseConflictError -> 409, contract ValueError -> 422."""
+def _with_store(call: Callable[[PathLeaseStore], _T]) -> _T:
+    """Close the request store on every exit, mapping conflicts to 409 and invalid inputs to 422."""
     try:
-        return call()
+        with closing(PathLeaseStore(default_path_lease_db_path())) as store:
+            return call(store)
     except LeaseConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
@@ -171,7 +169,7 @@ def check_lease(
     repo: str = Query(min_length=1, max_length=200),
     scope: str = Query(min_length=1, max_length=500),
 ) -> CheckOut:
-    rec = _or_handled(lambda: _store().check(repo, scope))
+    rec = _with_store(lambda store: store.check(repo, scope))
     return CheckOut(held=rec is not None, lease=LeaseOut.from_record(rec) if rec else None)
 
 
@@ -182,14 +180,14 @@ def claim_log(
     scope: str = Query(min_length=1, max_length=500),
     limit: int = Query(default=200, ge=1, le=1000),
 ) -> ClaimLogOut:
-    entries = _or_handled(lambda: _store().claim_log(repo, scope, limit=limit))
+    entries = _with_store(lambda store: store.claim_log(repo, scope, limit=limit))
     return ClaimLogOut(repo=repo, scope=scope, entries=[ClaimLogEntryOut(**entry) for entry in entries])
 
 
 @router.post("/acquire")
 def acquire_lease(body: AcquireBody, _who: str = Depends(_require_writer)) -> LeaseOut:
-    rec = _or_handled(
-        lambda: _store().acquire(
+    rec = _with_store(
+        lambda store: store.acquire(
             body.repo, body.scope, body.owner, body.ttl_seconds, run_id=body.run_id, expect_epoch=body.expect_epoch
         )
     )
@@ -198,11 +196,11 @@ def acquire_lease(body: AcquireBody, _who: str = Depends(_require_writer)) -> Le
 
 @router.post("/renew")
 def renew_lease(body: RenewBody, _who: str = Depends(_require_writer)) -> LeaseOut:
-    rec = _or_handled(lambda: _store().renew(body.lease_id, body.owner, body.ttl_seconds))
+    rec = _with_store(lambda store: store.renew(body.lease_id, body.owner, body.ttl_seconds))
     return LeaseOut.from_record(rec)
 
 
 @router.post("/release", status_code=204)
 def release_lease(body: ReleaseBody, _who: str = Depends(_require_writer)) -> Response:
-    _or_handled(lambda: _store().release(body.lease_id, body.owner))
+    _with_store(lambda store: store.release(body.lease_id, body.owner))
     return Response(status_code=204)

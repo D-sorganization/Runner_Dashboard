@@ -333,15 +333,22 @@ describe("security panel", () => {
   });
 
   it("surfaces a triage 403 as a scope message", async () => {
+    let finishLoading!: () => void;
+    const detail = new Promise((resolve) => {
+      finishLoading = () => resolve({ finding: finding(), audit: [] });
+    });
     mockFetch(
       fullRoutes({
+        [`/api/v1/security/findings/${FINDING_ID}`]: { status: 200, body: detail },
         [`POST /api/v1/security/findings/${FINDING_ID}/triage`]: { status: 403, body: {} },
       }),
     );
     render(<SecurityPanel />);
     fireEvent.click(await screen.findByRole("button", { name: /open finding/i }));
     const drawer = await screen.findByTestId("security-finding-detail");
-    fireEvent.change(within(drawer).getByLabelText("Triage state"), { target: { value: "confirmed" } });
+    expect(within(drawer).getByRole("status")).toHaveTextContent("Loading finding");
+    finishLoading();
+    fireEvent.change(await within(drawer).findByLabelText("Triage state"), { target: { value: "confirmed" } });
     fireEvent.click(within(drawer).getByRole("button", { name: /apply triage/i }));
     expect(await screen.findByTestId("security-triage-error")).toHaveTextContent(/security\.triage/);
   });

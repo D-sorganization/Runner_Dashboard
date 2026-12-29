@@ -232,6 +232,12 @@ def _cached_probe(cache_key: str, factory: Callable[[], tuple[bool, str]]) -> tu
     return bool(alive), str(detail)
 
 
+def expire_oauth_probe(provider: str) -> None:
+    """Force the next worker check to revalidate while preserving nonblocking reads."""
+    if provider in ("claude", "antigravity"):
+        probe_swr.expire(f"cli_oauth:{provider}")
+
+
 def invalidate_oauth_probe_cache() -> None:
     probe_swr.forget("cli_oauth:claude")
     probe_swr.forget("cli_oauth:antigravity")
@@ -258,7 +264,7 @@ def _refresh_claude_seat(exe: str, cfg_dir: Path) -> None:
     except (OSError, subprocess.SubprocessError, TimeoutError) as exc:
         log.debug("claude oauth local refresh probe failed: %s", type(exc).__name__)
     _sync_local_claude_credentials()
-    probe_swr.expire("cli_oauth:claude")
+    expire_oauth_probe("claude")
 
 
 def claude_oauth_session_alive(binary: str | None = None) -> tuple[bool, str]:
@@ -277,7 +283,6 @@ def claude_oauth_session_alive(binary: str | None = None) -> tuple[bool, str]:
             probe_swr.run_in_background("cli_oauth:claude:refresh", lambda: _refresh_claude_seat(exe, cfg_dir))
         else:
             _refresh_claude_seat(exe, cfg_dir)
-            invalidate_oauth_probe_cache()
     if oauth_expired_in_file(cred):
         return False, "Claude OAuth token expired (credentials file)"
 

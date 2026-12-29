@@ -95,7 +95,9 @@ def _release_if_still_held(repo: str, issue: int, session_id: str, *, reason: st
         agent = str(status.get("agent") or "")
         if not agent:
             raise RMScriptError(f"lease on {repo}#{issue} names no agent")
-        coord_claims.release(repo, issue, agent=agent, session=session_id, reason=reason)
+        # The reaper holds no lease token: it closes the live epoch as the hub,
+        # which records one force_released decision (#5278).
+        coord_claims.release(repo, issue, agent=agent, session=session_id, reason=reason, force=True)
         return 1
 
 

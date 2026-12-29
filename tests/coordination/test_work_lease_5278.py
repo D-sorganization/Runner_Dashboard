@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 import threading
 from pathlib import Path
@@ -10,6 +11,7 @@ import lane_exit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 from lane_exit import ContractError, LaneExitConfig, LaneExitService, LeaseConflictError, get_service
 
 TOK, SEC = "test-bearer-token", "test-webhook-secret"  # pragma: allowlist secret
@@ -34,13 +36,49 @@ def _b(**kw: object) -> dict[str, object]:
     return {**K, "holder": "cursor", "lane_id": "lane-a", "run_id": "run-1", "ttl_sec": 30, **kw}
 
 
-def _c(c: TestClient, **kw: object):
+def _c(c: TestClient, **kw: object) -> Response:
     return c.post("/api/coordination/leases/claim", json=_b(**kw), headers=HDR)
 
 
-def _r(c: TestClient, tok: str | None = None, **kw: object):
+def _r(c: TestClient, tok: str | None = None, **kw: object) -> Response:
     b = {**K, "holder": "cursor", **({} if tok is None else {"lease_token": tok}), **kw}
     return c.post("/api/coordination/leases/release", json=b, headers=HDR)
+
+
+@pytest.mark.parametrize("field", ["item_number", "ttl_sec", "expect_epoch"])
+@pytest.mark.parametrize("value", [True, "1", 1.0, 2**63])
+def test_invalid_work_lease_integer_never_reaches_storage(tmp_path: Path, field: str, value: object) -> None:
+    client, svc, _ = _world(tmp_path)
+    claim = {**_b(), field: value}
+    assert _c(client, **{field: value}).status_code == 422
+    with pytest.raises(ContractError):
+        svc.claim(claim)
+    assert svc.list_leases() == []
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 1) == []
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 5278) == []
+
+
+@pytest.mark.parametrize("value", [True, "1", 1.0, 2**63])
+def test_invalid_release_number_cannot_select_item_one(tmp_path: Path, value: object) -> None:
+    client, svc, _ = _world(tmp_path)
+    token = _c(client, item_number=1).json()["lease_token"]
+    before = svc.list_leases()
+    assert _r(client, token, item_number=value).status_code == 422
+    with pytest.raises(ContractError):
+        svc.release({**K, "holder": "cursor", "lease_token": token, "item_number": value})
+    assert svc.list_leases() == before
+    assert len(svc.work_lease_log("Runner_Dashboard", "issue", 1)) == 1
+
+
+def test_work_lease_integer_boundaries_keep_stale_read_history(tmp_path: Path) -> None:
+    client, svc, _ = _world(tmp_path)
+    maximum = 2**63 - 1
+    token = _c(client, item_number=maximum, expect_epoch=0).json()["lease_token"]
+    stale = _c(client, item_number=maximum, expect_epoch=maximum)
+    assert stale.status_code == 409 and "stale_read" in stale.json()["detail"]
+    assert svc.work_lease_log("Runner_Dashboard", "issue", maximum)[-1]["prev_epoch"] == maximum
+    assert _c(client, item_number=maximum, expect_epoch=1, lease_token=token).status_code == 200
+    assert _r(client, token, item_number=maximum).status_code == 204
 
 
 def test_late_release_and_two_lanes_same_holder(tmp_path: Path) -> None:
@@ -60,7 +98,40 @@ def test_late_release_and_two_lanes_same_holder(tmp_path: Path) -> None:
     assert r3.status_code == 409 and "cursor" in r3.json()["detail"] and "epoch=2" in r3.json()["detail"]
 
 
-def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) -> None:
+@pytest.mark.parametrize(("item_type", "head"), [("issue", None), ("pr", SHA_A)])
+def test_listed_work_lease_cannot_be_replayed_to_obtain_its_token(
+    tmp_path: Path, item_type: str, head: str | None
+) -> None:
+    client, svc, clock = _world(tmp_path)
+    minted = _c(client, item_type=item_type, head_sha=head).json()
+    listed = client.get("/api/coordination/leases", headers=HDR).json()["leases"]
+    (row,) = listed
+    assert "lease_token" not in row
+    clock[0] += 10
+    replay = {field: row[field] for field in (*K, "holder", "lane_id", "run_id", "head_sha")}
+    replay.update(expect_epoch=row["epoch"], ttl_sec=120)
+    for extra, reason in [({}, "token_required"), ({"lease_token": "wrong"}, "stale_token")]:
+        refused = _c(client, **replay, **extra)
+        assert refused.status_code == 409
+        assert reason in refused.json()["detail"]
+        assert minted["lease_token"] not in refused.text
+        assert svc.list_leases() == listed
+
+    renewed = _c(client, **replay, lease_token=minted["lease_token"]).json()
+    for field in ("epoch", "started_at", "lease_token"):
+        assert renewed[field] == minted[field]
+    assert renewed["expires_at"] == clock[0] + 120
+    history = svc.work_lease_log("Runner_Dashboard", item_type, 5278)
+    assert [(event["event"], event["outcome"]) for event in history] == [
+        ("minted", "accepted"),
+        ("token_required", "rejected"),
+        ("stale_token", "rejected"),
+        ("renewed", "accepted"),
+    ]
+
+
+@pytest.mark.parametrize("rival_repo", ["Runner_Dashboard", "runner_dashboard"])
+def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path, rival_repo: str) -> None:
     """Two independent host instances on one shared DB produce exactly one winner."""
     db, t = tmp_path / "shared.sqlite3", [1_700_000_000.0]
     hosts = [LaneExitService(db, config=_cfg(), clock=lambda: t[0], sender=lambda *_a: 202) for _ in range(2)]
@@ -70,7 +141,11 @@ def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) 
         barrier.wait(2)
         try:
             q = _b(item_type="pr", item_number=99, holder=tag, lane_id=tag, run_id=tag, head_sha=SHA_A, expect_epoch=0)
-            out.append(("win", int(svc.claim(q)["epoch"])))
+            if tag == "b":
+                q["repo"] = rival_repo
+            epoch = svc.claim(q)["epoch"]
+            assert isinstance(epoch, int)
+            out.append(("win", epoch))
         except LeaseConflictError:
             out.append(("conflict", 409))
 
@@ -83,6 +158,43 @@ def test_two_hosts_racing_for_same_pr_produce_exactly_one_claim(tmp_path: Path) 
     log = hosts[0].work_lease_log("Runner_Dashboard", "pr", 99)
     assert sum(1 for row in log if row["event"] == "minted" and row["outcome"] == "accepted") == 1
     assert hosts[0].verify_work_lease_lineage("Runner_Dashboard", "pr", 99) == []
+
+
+def test_pr_claim_requires_head_before_mint_or_reclaim(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    key = ("Runner_Dashboard", "pr", 5278)
+    missing = _c(client, item_type="pr")
+    assert missing.status_code == 422 and "head_sha" in missing.json()["detail"]
+    assert _c(client, item_type="pr", head_sha=None).status_code == 422
+    assert svc.list_leases() == []
+    assert svc.work_lease_log(*key) == []
+
+    first = _c(client, item_type="pr", head_sha=SHA_A).json()
+    assert first["epoch"] == 1 and first["head_sha"] == SHA_A
+    history = svc.work_lease_log(*key)
+    now[0] += 30
+    assert _c(client, item_type="pr", run_id="next", expect_epoch=1).status_code == 422
+    assert svc.work_lease_log(*key) == history
+    second = _c(client, item_type="pr", run_id="next", expect_epoch=1, head_sha=SHA_B).json()
+    assert second["epoch"] == 2 and second["head_sha"] == SHA_B
+
+
+def test_pr_claim_requires_head_in_service_and_on_renewal(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    with pytest.raises(ContractError, match="head_sha"):
+        svc.claim(_b(item_type="pr"))
+    assert svc.claim(_b())["head_sha"] is None
+    lease = svc.claim(_b(item_type="pr", head_sha=SHA_A))
+    token = lease["lease_token"]
+    before = svc.list_leases()
+    now[0] += 5
+    assert _c(client, item_type="pr", lease_token=token).status_code == 422
+    mismatch = _c(client, item_type="pr", lease_token=token, head_sha=SHA_B)
+    assert mismatch.status_code == 409 and "head_mismatch" in mismatch.json()["detail"]
+    assert svc.list_leases() == before
+    renewed = _c(client, item_type="pr", lease_token=token, head_sha=SHA_A).json()
+    assert renewed["head_sha"] == SHA_A and renewed["epoch"] == lease["epoch"]
+    assert renewed["expires_at"] == now[0] + 30
 
 
 def test_stale_read_expect_epoch_and_release_epoch_monotonicity(tmp_path: Path) -> None:
@@ -99,6 +211,94 @@ def test_stale_read_expect_epoch_and_release_epoch_monotonicity(tmp_path: Path) 
     t[0] += 31
     assert _c(c, holder="claude", lane_id="b", run_id="r2", lease_token=b2.json()["lease_token"]).status_code == 409
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+def _seed_legacy_lease(db: Path) -> None:
+    conn = sqlite3.connect(str(db))
+    conn.execute(
+        "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
+        " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
+        " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
+    )
+    conn.execute(
+        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("Runner_Dashboard", "issue", 77, "cursor", "lane-a", "r0", 30, 1700000030.0, 1700000000.0),
+    )
+    conn.commit()
+    conn.close()
+
+
+@pytest.mark.parametrize("migrated", [False, True])
+def test_extra_baseline_cannot_replace_work_lease_history(tmp_path: Path, migrated: bool) -> None:
+    if migrated:
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 77)
+    if not migrated:
+        svc.claim(_b(item_number=77))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute(
+        "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
+        "holder, lane_id, run_id, head_sha, reason, at) "
+        "SELECT lower(repo), item_type, item_number, 'baseline', 'accepted', epoch, epoch - 1, "
+        "'replacement', lane_id, run_id, head_sha, 'pre_upgrade', claimed_at FROM work_leases"
+    )
+    svc._db.execute("UPDATE work_leases SET holder='replacement'")
+    assert svc.verify_work_lease_lineage(*key) == [
+        "invalid baseline at decision 2",
+        "work lease row identity mismatch epoch=1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("outcome", "epoch", "previous"),
+    [
+        ("rejected", 1, 0),
+        ("accepted", 0, -1),
+        ("accepted", 1, None),
+        ("accepted", 1, 1),
+        ("accepted", 1.5, 0),
+        ("accepted", "broken", 0),
+    ],
+)
+def test_invalid_initial_work_lease_baseline(tmp_path: Path, outcome: str, epoch: object, previous: int | None) -> None:
+    _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, _ = _world(tmp_path)
+    if epoch == 0:
+        svc._db.execute("UPDATE work_leases SET epoch=0")
+    svc._db.execute("UPDATE work_lease_log SET outcome=?, epoch=?, prev_epoch=?", (outcome, epoch, previous))
+    assert "invalid baseline at decision 1" in svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77)
+
+
+def test_migration_placeholder_cannot_release_a_work_lease(tmp_path: Path) -> None:
+    _seed_legacy_lease(tmp_path / "le.sqlite3")
+    client, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 77)
+    original = svc.list_leases()
+    (lease,) = original
+    placeholder = f"legacy:{lease['epoch']}:{lease['run_id']}"
+    refused = _r(client, placeholder, item_number=77)
+    assert refused.status_code == 409
+    assert "stale_token" in refused.json()["detail"]
+    assert placeholder not in refused.text
+    assert svc.list_leases() == original
+    baseline, rejection = svc.work_lease_log(*key)
+    assert baseline["event"] == "baseline"
+    assert (rejection["event"], rejection["outcome"], rejection["reason"]) == ("release", "rejected", "stale_token")
+    assert rejection["epoch"] == lease["epoch"]
+    assert placeholder not in str(rejection)
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_lease_log SET run_id=NULL WHERE event='baseline'")
+    assert svc.verify_work_lease_lineage(*key) == ["work lease row identity mismatch epoch=1"]
+    svc._db.execute("UPDATE work_lease_log SET run_id='r0' WHERE event='baseline'")
+
+    clock[0] += 30
+    successor = _c(client, item_number=77, run_id="next", expect_epoch=1).json()
+    assert successor["epoch"] == 2
+    assert _r(client, successor["lease_token"], item_number=77).status_code == 204
+    assert svc.list_leases() == []
+    assert svc.verify_work_lease_lineage(*key) == []
 
 
 def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
@@ -126,23 +326,285 @@ def test_key_spaces_head_sha_dbc_forgery_and_migration(tmp_path: Path) -> None:
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "pr", 42)
 
     db = tmp_path / "legacy.sqlite3"
-    conn = sqlite3.connect(str(db))
-    conn.execute(
-        "CREATE TABLE work_leases (repo TEXT NOT NULL, item_type TEXT NOT NULL, item_number INTEGER NOT NULL,"
-        " holder TEXT NOT NULL, lane_id TEXT NOT NULL, run_id TEXT NOT NULL, ttl_sec INTEGER NOT NULL,"
-        " expires_at REAL NOT NULL, claimed_at REAL NOT NULL, PRIMARY KEY (repo, item_type, item_number))"
-    )
-    conn.execute(
-        "INSERT INTO work_leases VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        ("Runner_Dashboard", "issue", 77, "cursor", "lane-a", "r0", 30, 1700000030.0, 1700000000.0),
-    )
-    conn.commit()
-    conn.close()
+    _seed_legacy_lease(db)
     lt = [1_700_000_010.0]
     lsvc = LaneExitService(db, config=_cfg(), clock=lambda: lt[0], sender=lambda *_a: 202)
     assert lsvc.list_leases("Runner_Dashboard")[0]["epoch"] == 1
     with pytest.raises(LeaseConflictError):
         lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1"))
+    # The migration placeholder is derived from public fields, never minted for a caller.
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        lsvc.claim(_b(item_number=77, run_id="r0", lease_token="legacy:1:r0"))
+    assert lsvc.list_leases()[0]["expires_at"] == 1700000030.0
     lt[0] += 30
     assert lsvc.claim(_b(item_number=77, lane_id="lane-b", run_id="r1", expect_epoch=1))["epoch"] == 2
     assert lsvc.verify_work_lease_lineage("Runner_Dashboard", "issue", 77) == []
+
+
+@pytest.mark.parametrize("event", ["renewed", "released", "abandoned"])
+def test_lineage_rejects_superseded_epoch_at_decision_time(tmp_path: Path, event: str) -> None:
+    _, svc, now = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    now[0] += 31
+    second = svc.claim(_b(run_id="run-2"))
+    assert second["epoch"] == 2
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    svc.claim(_b(run_id="run-2", lease_token=second["lease_token"]))
+    if event == "released":
+        svc.release({**K, "holder": "cursor", "lease_token": second["lease_token"]})
+    else:
+        now[0] += 31
+    assert svc.claim(_b(run_id="run-3"))["epoch"] == 3
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # Epoch 1 existed, but only epoch 2 could be acted on at this point in the log.
+    changed = svc._db.execute(
+        "UPDATE work_lease_log SET epoch=1 WHERE epoch=2 AND event=? AND outcome='accepted'", (event,)
+    )
+    assert changed.rowcount == 1
+    assert svc.verify_work_lease_lineage(*key) == [f"superseded {event} epoch=1 current=2"]
+
+
+@pytest.mark.parametrize("closure", ["released", "abandoned"])
+@pytest.mark.parametrize("event", ["renewed", "released", "abandoned"])
+def test_lineage_rejects_accepted_events_after_closure(tmp_path: Path, closure: str, event: str) -> None:
+    _, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    svc.claim(_b(lease_token=first["lease_token"]))
+    if closure == "released":
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    else:
+        clock[0] += 31
+    second = svc.claim(_b(run_id="run-2"))
+    svc.claim(_b(run_id="run-2", lease_token=second["lease_token"]))
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    # Replace the legal renewal/close pair with a close followed by another decision.
+    changed = svc._db.execute(
+        "UPDATE work_lease_log SET event=CASE WHEN event='renewed' THEN ? ELSE ? END "
+        "WHERE epoch=1 AND event IN ('renewed', 'released', 'abandoned')",
+        (closure, event),
+    )
+    assert changed.rowcount == 2
+    assert svc.verify_work_lease_lineage(*key) == [f"{event} on closed epoch=1 ({closure})"]
+    svc._db.execute(
+        "UPDATE work_lease_log SET outcome='rejected' WHERE id=(SELECT MAX(id) FROM work_lease_log WHERE epoch=1)"
+    )
+    assert svc.verify_work_lease_lineage(*key) == []
+
+
+def test_lineage_reads_one_snapshot_across_concurrent_reclaim(tmp_path: Path) -> None:
+    _, reader, now = _world(tmp_path)
+    writer = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
+    assert reader.claim(_b())["epoch"] == 1
+    now[0] += 31
+    committed: list[object] = []
+
+    def reclaim_before_live_read(sql: str) -> None:
+        if sql.startswith("SELECT") and " FROM work_leases " in sql:
+            committed.append(writer.claim(_b(run_id="run-2", expect_epoch=1))["epoch"])
+
+    reader._db.set_trace_callback(reclaim_before_live_read)
+    try:
+        violations = reader.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
+    finally:
+        reader._db.set_trace_callback(None)
+    assert committed == [2]
+    assert violations == []
+    assert not reader._db.in_transaction
+    assert reader.list_leases()[0]["epoch"] == 2
+    assert reader.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+def test_lineage_requires_a_durable_row_only_after_mint(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    assert svc.verify_work_lease_lineage(*key) == []
+    with pytest.raises(LeaseConflictError, match="stale_read"):
+        svc.claim(_b(expect_epoch=1))
+    assert svc.verify_work_lease_lineage(*key) == []
+    lease = svc.claim(_b())
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_leases SET epoch=2")
+    assert svc.verify_work_lease_lineage(*key) == ["live epoch 2 != logged 1"]
+    svc._db.execute("DELETE FROM work_leases")
+    assert svc.verify_work_lease_lineage(*key) == ["missing work lease for logged epoch 1"]
+
+
+@pytest.mark.parametrize(("released", "wrong_state"), [(True, "active"), (False, "released"), (False, "unknown")])
+def test_lineage_checks_final_work_lease_state(tmp_path: Path, released: bool, wrong_state: str) -> None:
+    _, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    first = svc.claim(_b())
+    clock[0] += 31
+    # Expiry alone does not close the stored row. Reclaim abandons it and mints epoch 2 atomically.
+    assert svc.verify_work_lease_lineage(*key) == []
+    second = svc.claim(_b(run_id="run-2"))
+    if released:
+        svc.release({**K, "holder": "cursor", "lease_token": second["lease_token"]})
+    with pytest.raises(LeaseConflictError, match="stale_token"):
+        svc.release({**K, "holder": "cursor", "lease_token": first["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute("UPDATE work_leases SET state=?", (wrong_state,))
+    assert svc.verify_work_lease_lineage(*key) == ["work lease row state mismatch epoch=2"]
+
+
+def test_lineage_rejects_terminal_abandonment(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    lease = svc.claim(_b())
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert svc.verify_work_lease_lineage(*key) == []
+
+    svc._db.execute("UPDATE work_lease_log SET event='abandoned' WHERE event='released'")
+    assert svc.verify_work_lease_lineage(*key) == ["abandoned epoch=1 without successor"]
+
+
+def test_lineage_read_error_releases_snapshot(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc._db.execute("DROP TABLE work_lease_log")
+    with pytest.raises(sqlite3.OperationalError, match="no such table"):
+        svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278)
+    assert not svc._db.in_transaction
+
+
+def test_cancelled_begin_releases_work_lease_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _, svc, _ = _world(tmp_path)
+    _, peer, _ = _world(tmp_path)
+    db = svc._db
+    key = ("Runner_Dashboard", "issue", 5278)
+
+    class InterruptBegin:
+        @property
+        def in_transaction(self) -> bool:
+            return db.in_transaction
+
+        def execute(self, sql: str) -> sqlite3.Cursor:
+            cursor = db.execute(sql)
+            if sql == "BEGIN IMMEDIATE":
+                assert db.in_transaction
+                raise asyncio.CancelledError
+            return cursor
+
+    with monkeypatch.context() as patch:
+        patch.setattr(svc, "_db", InterruptBegin())
+        with pytest.raises(asyncio.CancelledError):
+            svc.claim(_b())
+
+    assert not db.in_transaction
+    assert peer.list_leases() == svc.list_leases() == []
+    assert peer.work_lease_log(*key) == svc.work_lease_log(*key) == []
+    lease = peer.claim(_b())
+    assert lease["epoch"] == 1
+    svc.release({**K, "holder": "cursor", "lease_token": lease["lease_token"]})
+    assert peer.verify_work_lease_lineage(*key) == []
+
+
+def test_nested_work_lease_begin_preserves_outer_transaction(tmp_path: Path) -> None:
+    _, svc, _ = _world(tmp_path)
+    svc._db.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            svc.claim(_b())
+        assert svc._db.in_transaction
+    finally:
+        svc._db.rollback()
+
+
+@pytest.mark.parametrize("operation", ["claim", "release"])
+def test_refused_commit_preserves_work_lease_and_log(tmp_path: Path, operation: str) -> None:
+    """A failed commit must not leak pending changes to the next request."""
+    _, svc, _ = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    release = {**K, "holder": "cursor"}
+    if operation == "release":
+        release["lease_token"] = svc.claim(_b())["lease_token"]
+    before = svc.list_leases()
+    history = svc.work_lease_log(*key)
+
+    def refuse_commit(action: int, arg: str | None, *_: object) -> int:
+        if action == sqlite3.SQLITE_TRANSACTION and arg == "COMMIT":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    svc._db.set_authorizer(refuse_commit)
+    try:
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            if operation == "release":
+                svc.release(release)
+            else:
+                svc.claim(_b())
+    finally:
+        svc._db.set_authorizer(None)
+
+    assert svc.list_leases() == before
+    assert svc.work_lease_log(*key) == history
+    assert not svc._db.in_transaction
+    if operation == "release":
+        svc.release(release)
+        assert svc.list_leases() == []
+    else:
+        assert svc.claim(_b())["epoch"] == 1
+    assert len(svc.work_lease_log(*key)) == len(history) + 1
+    assert svc.verify_work_lease_lineage(*key) == []
+
+
+def test_repo_case_preserves_one_work_lease_history_after_restart(tmp_path: Path) -> None:
+    client, original, now = _world(tmp_path)
+    first = _c(client).json()
+    alias = "RUNNER_dashboard"
+    key = (alias, "issue", 5278)
+    other = LaneExitService(tmp_path / "le.sqlite3", config=_cfg(), clock=lambda: now[0], sender=lambda *_: 202)
+    assert other.list_leases(alias) == original.list_leases()
+    assert _c(client, repo=alias, run_id="rival").status_code == 409
+    renewed = other.claim(_b(repo=alias, lease_token=first["lease_token"], ttl_sec=60))
+    assert renewed["repo"] == first["repo"]
+    assert renewed["lease_token"] == first["lease_token"]
+    assert _r(client, first["lease_token"], repo=alias).status_code == 204
+    assert _c(client, repo=alias).status_code == 409  # Reusing run-1 remains forbidden.
+    next_epoch = other.claim(_b(repo=alias, run_id="run-2", expect_epoch=1))
+    assert next_epoch["epoch"] == 2 and next_epoch["repo"] == first["repo"]
+    assert original.list_leases() == other.list_leases(alias)
+    assert len(original.list_leases()) == 1
+    history = other.work_lease_log(*key)
+    assert history == original.work_lease_log(first["repo"], "issue", 5278)
+    assert [e["event"] for e in history] == ["minted", "held", "renewed", "released", "lease_expired", "minted"]
+    assert other.verify_work_lease_lineage(*key) == []
+
+
+def test_case_variant_expired_reclaim_preserves_key_boundaries(tmp_path: Path) -> None:
+    _, svc, now = _world(tmp_path)
+    assert svc.claim(_b(repo="org/Project"))["epoch"] == 1
+    assert svc.claim(_b(repo="other/project"))["epoch"] == 1
+    assert svc.claim(_b(repo="ORG/project", item_type="pr", head_sha=SHA_A))["epoch"] == 1
+    now[0] += 31
+    assert svc.claim(_b(repo="ORG/PROJECT", run_id="run-2"))["epoch"] == 2
+    assert [r["event"] for r in svc.work_lease_log("org/project", "issue", 5278)] == ["minted", "abandoned", "minted"]
+    assert svc.verify_work_lease_lineage("org/Project", "issue", 5278) == []
+
+
+def test_ambiguous_pre_upgrade_repo_case_never_picks_a_holder(tmp_path: Path) -> None:
+    client, svc, now = _world(tmp_path)
+    first = _c(client).json()
+    # Simulate a second row left by a case-sensitive writer before the upgrade.
+    svc._db.execute(
+        "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,claimed_at,"
+        "started_at,lease_token) VALUES ('runner_dashboard','issue',5278,'other','b','rival',30,?,?,?,'other-token')",
+        (now[0] + 30, now[0], now[0]),
+    )
+    client, reopened, _ = _world(tmp_path)
+    before = reopened.list_leases()
+    assert len(before) == 2
+    for response in (_c(client, lease_token=first["lease_token"]), _r(client, first["lease_token"])):
+        assert response.status_code == 409 and "ambiguous_repo" in response.json()["detail"]
+        assert first["lease_token"] not in response.text
+    assert reopened.list_leases() == before
+    history = reopened.work_lease_log("RUNNER_DASHBOARD", "issue", 5278)
+    assert [(r["outcome"], r["reason"]) for r in history[-2:]] == [("rejected", "ambiguous_repo")] * 2
+    assert reopened.verify_work_lease_lineage("runner_dashboard", "issue", 5278) == ["ambiguous_repo"]
+    assert _c(client, item_number=5279).status_code == 200

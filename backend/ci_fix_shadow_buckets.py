@@ -17,7 +17,7 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import ci_fix_dispatch
@@ -26,6 +26,10 @@ from time_utils import utc_now_iso
 log = logging.getLogger("dashboard.ci_fix_shadow_buckets")
 
 UNCLASSIFIED = "unclassified"
+_FORMAT_PREFIX = r"^(?:Would reformat:|would reformat )"
+_SOURCE_BUCKETS = frozenset({"lint_format", "type_check"})
+_BUILDKIT_PREFIX = re.compile(r"^\s*#\d+\s+\d+(?:\.\d+)?\s+")
+_SOURCE_LOCATION = re.compile(r"^([^:]+?)(?=:\d+:|\(\d+,\d+\):)")
 # First match wins. Infra precedes tests, as in the live classifier: a runner fault also fails tests.
 _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("merge_conflict", re.compile(r"^CONFLICT \(|Automatic merge failed")),
@@ -37,10 +41,12 @@ _BUCKET_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"No matching distribution found|ResolutionImpossible|npm (?:ERR!|error) code E", re.IGNORECASE),
     ),
     ("type_check", re.compile(r"\berror TS\d+:|^\S+:\d+(?::\d+)?: error: .*\[[a-z-]+\]$")),
-    ("lint_format", re.compile(r"^Would reformat:|^would reformat |^\S+:\d+:\d+: [A-Z]+\d+ ")),
+    ("lint_format", re.compile(_FORMAT_PREFIX + r"|^\S+:\d+:\d+: [A-Z]+\d+ ")),
 )
 BUCKETS: tuple[str, ...] = (*(name for name, _ in _BUCKET_RULES), UNCLASSIFIED)
 
+# Pytest appends a reason after the node ID. The same separator can occur inside a parameter ID.
+_PYTEST_SUMMARY = re.compile(r"\s*(?:FAILED|ERROR)\s+([^\s:]+\.py(?:::[^\s\[]+(?:\[.*?\])?)?)(?:\s+-\s+.*)?")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LOG_TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T[\d:.]+Z ?")
 _VOLATILE = re.compile(r"\b0x[0-9a-f]+\b|\b[0-9a-f]{7,40}\b|\d+", re.IGNORECASE)
@@ -61,6 +67,35 @@ def _clean_lines(log_text: str) -> list[str]:
     return [_LOG_TIMESTAMP.sub("", _ANSI.sub("", line)).rstrip() for line in log_text.splitlines()]
 
 
+def _test_evidence(lines: list[str], rule: re.Pattern[str]) -> set[str]:
+    """Keep complete pytest IDs in shadow mode and reuse live extraction for other formats."""
+    names: set[str] = set()
+    for line in lines:
+        # Strip build progress only for pytest. The generic extractor would accept "FAILED build".
+        if match := _PYTEST_SUMMARY.fullmatch(_BUILDKIT_PREFIX.sub("", line)):
+            names.add(match[1])
+        elif rule.search(line):
+            names.update(ci_fix_dispatch.extract_failing_test_names(line))
+    return names
+
+
+def _normalized_evidence(bucket: str, line: str) -> str:
+    """Keep relative source paths intact while masking coordinates and run-specific noise."""
+    line = line.strip()
+    if bucket in _SOURCE_BUCKETS:
+        formatter = re.match(_FORMAT_PREFIX, line)
+        if formatter:
+            path = line[formatter.end() :].lstrip()
+        elif location := _SOURCE_LOCATION.match(line):
+            path = location[1]
+        else:
+            path = ""
+        # Absolute paths can contain a different build directory on each run.
+        if path and not PureWindowsPath(path).anchor:
+            return line if formatter else path + _VOLATILE.sub("#", line[len(path) :])
+    return _VOLATILE.sub("#", line)
+
+
 def _fingerprint(bucket: str, evidence: set[str]) -> str:
     return hashlib.sha256("\n".join([bucket, *sorted(evidence)]).encode()).hexdigest()[:16]
 
@@ -73,12 +108,13 @@ def bucket_ci_failure(workflow_name: str, log_text: str) -> FailureBucket:
     """
     lines = _clean_lines(log_text)
     for bucket, rule in _BUCKET_RULES:
-        matched = [line for line in lines if rule.search(line)]
         if bucket == "test_failure":
             # Test ids are the cause; their digits are meaningful, so they are not masked.
-            evidence = set(ci_fix_dispatch.extract_failing_test_names("\n".join(matched)))
+            evidence = _test_evidence(lines, rule)
         else:
-            evidence = {_VOLATILE.sub("#", line.strip()) for line in matched}
+            # Anchored source rules need the path or formatter at the start of the line.
+            candidates = (_BUILDKIT_PREFIX.sub("", line) for line in lines) if bucket in _SOURCE_BUCKETS else lines
+            evidence = {_normalized_evidence(bucket, line) for line in candidates if rule.search(line)}
         if evidence:
             return FailureBucket(bucket, _fingerprint(bucket, evidence))
     return FailureBucket(UNCLASSIFIED, _fingerprint(UNCLASSIFIED, {workflow_name}))
@@ -113,15 +149,17 @@ def record_shadow_sample(
     workflow_name: str,
     live_failure_type: str,
     log_text: str,
+    conflict_dispatch: bool = False,
 ) -> None:
     """Store the bucket this failure would get. Never raises and returns nothing to act on.
 
+    Only an explicit merge-conflict dispatch can supply missing Git conflict evidence.
+    The live classifier is recorded for comparison and never decides the shadow bucket.
     Post: at most one row per observed failure, holding no log text (it may carry secrets).
     """
     try:
         result = bucket_ci_failure(workflow_name, log_text)
-        if live_failure_type == "conflict" and result.bucket != "merge_conflict":
-            # A conflict dispatch usually carries no log; the live type is the evidence.
+        if conflict_dispatch and result.bucket != "merge_conflict":
             result = FailureBucket("merge_conflict", _fingerprint("merge_conflict", {workflow_name}))
         with closing(_connect()) as db:
             db.execute(
@@ -150,6 +188,24 @@ def submit_shadow_sample(**sample: Any) -> None:
         log.warning("ci-fix shadow sample not submitted: %s", type(exc).__name__)
 
 
+def _sample_groups() -> list[tuple[str, str, int, str, str]]:
+    """Read counts and recording bounds in one SQLite snapshot. Only writers initialize storage."""
+    path = shadow_db_path()
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise sqlite3.OperationalError("cannot inspect shadow sample store") from exc
+
+    uri = path.absolute().as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=_DB_TIMEOUT_SECONDS)) as db:
+        return db.execute(
+            "SELECT bucket, live_failure_type, COUNT(*), MIN(recorded_at), MAX(recorded_at) "
+            "FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall()
+
+
 def shadow_summary() -> dict[str, Any]:
     """Sample evidence for the canary decision (#5305). Read-only; nothing here gates a dispatch.
 
@@ -160,12 +216,10 @@ def shadow_summary() -> dict[str, Any]:
     """
     by_bucket = dict.fromkeys(BUCKETS, 0)
     cross_tab: dict[str, dict[str, int]] = {}
-    with closing(_connect()) as db:
-        pairs = db.execute(
-            "SELECT bucket, live_failure_type, COUNT(*) FROM ci_fix_shadow_buckets GROUP BY 1, 2 ORDER BY 1, 2"
-        ).fetchall()
-        first, last = db.execute("SELECT MIN(recorded_at), MAX(recorded_at) FROM ci_fix_shadow_buckets").fetchone()
-    for bucket, live_type, count in pairs:
+    groups = _sample_groups()
+    first = min((start for _, _, _, start, _ in groups), default=None)
+    last = max((end for _, _, _, _, end in groups), default=None)
+    for bucket, live_type, count, _, _ in groups:
         by_bucket[bucket] = by_bucket.get(bucket, 0) + count
         cross_tab.setdefault(bucket, {})[live_type] = count
     samples = sum(by_bucket.values())

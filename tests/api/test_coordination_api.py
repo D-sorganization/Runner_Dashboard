@@ -382,6 +382,7 @@ def test_claim_release_expiry_and_conflict_feed_the_activity_log_only_on_authori
     rm.respond("post_agent_lease", lease_result())
     resp = client.post("/api/coordination/claims", json=claim_body, headers=_BOT)
     assert resp.status_code == 200, resp.text
+    lease_token = resp.json()["lease_token"]
 
     # 4. Conflicting claim by another session when held -> 409, emits 'conflict' envelope.
     rm.respond("check_agent_claim", {**claim_status(True, "claude", "active lease"), "session": "claude-99"})
@@ -391,14 +392,27 @@ def test_claim_release_expiry_and_conflict_feed_the_activity_log_only_on_authori
     # 5. Failed release write -> 502, NO release event emitted.
     rm.respond("release_agent_lease", release_result(label=False, comment=False, errors=["mismatch"]), rc=1)
     rel_body = {"session": "codex-12", "repo": "Tools", "issue": 12, "agent": "codex", "reason": "done"}
-    assert client.post("/api/coordination/claims/release", json=rel_body, headers=_BOT).status_code == 502
+    assert client.post("/api/coordination/claims/release", json=rel_body, headers=_BOT).status_code == 422
+    assert (
+        client.post(
+            "/api/coordination/claims/release", json={**rel_body, "lease_token": lease_token}, headers=_BOT
+        ).status_code
+        == 502
+    )
 
     # 6. Authoritative manual release -> emits 'release' envelope.
     rm.respond("release_agent_lease", release_result())
-    assert client.post("/api/coordination/claims/release", json=rel_body, headers=_BOT).status_code == 200
+    assert (
+        client.post(
+            "/api/coordination/claims/release", json={**rel_body, "lease_token": lease_token}, headers=_BOT
+        ).status_code
+        == 200
+    )
 
-    # 7. Authoritative expiry sweep release (reaper path) -> emits 'expiry' envelope.
-    claims.release("Tools", 12, agent="codex", session="codex-12", reason="agent_bus lease expired")
+    # 7. Authoritative expiry sweep release (reaper path) -> hub force close, emits 'expiry' envelope.
+    claims.release(
+        "Tools", 12, agent="codex", session="codex-12", reason="agent_bus lease expired", force=True
+    )  # fmt: skip
 
     claim_events = activity_store.read(session_id="codex-12").items
     assert [e.kind for e in claim_events] == ["claim", "release", "expiry"]

@@ -93,7 +93,11 @@ def with_host_telemetry_freshness(
             value["_sampled_at"] = None
             continue
         value["_sampled_at"] = format_sampled_at(sampled)
-        value["stale"] = (moment - sampled).total_seconds() > limit
+        value["stale"] = (
+            value.get("status") == "offline"
+            or value.get("metrics_stale") is True
+            or (moment - sampled).total_seconds() > limit
+        )
     return out
 
 

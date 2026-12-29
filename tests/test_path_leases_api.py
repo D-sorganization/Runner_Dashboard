@@ -5,6 +5,7 @@ Clean-room: built from public docs/behavior descriptions only.
 
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 from typing import Any
 
@@ -180,6 +181,7 @@ def test_blank_identity_and_bad_ttl_over_http_are_422_and_write_nothing(client: 
         {"ttl_seconds": True},
         {"ttl_seconds": "600"},
         {"ttl_seconds": 10**400},
+        {"ttl_seconds": 1e-12},
     ):
         assert _acquire_raw(client, **extra).status_code == 422, extra
     check = client.get("/api/v1/path-leases/check", params={"repo": "Runner_Dashboard", "scope": "pr:5278"})
@@ -207,3 +209,68 @@ def test_claim_log_limit_is_bounded(client: Any) -> None:
     assert _claim_log(client, limit=1001).status_code == 422
     limited = _claim_log(client, limit=1)
     assert limited.status_code == 200 and len(limited.json()["entries"]) == 1
+
+
+def test_renew_rejects_a_ttl_that_rounds_away_without_losing_the_lease(client: Any) -> None:
+    lease = _acquire_raw(client).json()
+    history = _claim_log(client).json()
+    response = client.post(
+        "/api/v1/path-leases/renew",
+        json={"lease_id": lease["lease_id"], "owner": lease["owner"], "ttl_seconds": 1e-12},
+    )
+    assert response.status_code == 422
+    check = client.get("/api/v1/path-leases/check", params={"repo": lease["repo"], "scope": lease["scope"]})
+    assert check.json() == {"held": True, "lease": lease}
+    assert _claim_log(client).json() == history
+
+
+@pytest.mark.parametrize(
+    ("operation", "status"),
+    [
+        ("acquire", 200),
+        ("check", 200),
+        ("claim-log", 200),
+        ("renew", 200),
+        ("release", 204),
+        ("conflict", 409),
+        ("invalid", 422),
+    ],
+)
+def test_request_closes_path_lease_store(
+    client: Any, monkeypatch: pytest.MonkeyPatch, operation: str, status: int
+) -> None:
+    """Retain the real store so garbage collection cannot mask missing cleanup."""
+    from path_lease_store import PathLeaseStore
+    from routers import path_leases
+
+    key = {"repo": "Runner_Dashboard", "scope": "pr:5278"}
+    lease = _acquire_raw(client).json()
+    opened: list[PathLeaseStore] = []
+
+    def track_store(path: Path) -> PathLeaseStore:
+        store = PathLeaseStore(path)
+        opened.append(store)
+        return store
+
+    monkeypatch.setattr(path_leases, "PathLeaseStore", track_store)
+    try:
+        if operation == "acquire":
+            response = _acquire_raw(client, scope="pr:2")
+        elif operation == "conflict":
+            response = _acquire_raw(client, owner="host-b")
+        elif operation == "invalid":
+            response = client.get("/api/v1/path-leases/check", params={**key, "scope": " "})
+        elif operation in {"check", "claim-log"}:
+            response = client.get(f"/api/v1/path-leases/{operation}", params=key)
+        else:
+            body = {"lease_id": lease["lease_id"], "owner": lease["owner"]}
+            if operation == "renew":
+                body["ttl_seconds"] = 3600
+            response = client.post(f"/api/v1/path-leases/{operation}", json=body)
+        assert response.status_code == status
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            opened[0].read_all()
+    finally:
+        for store in opened:
+            store.close()

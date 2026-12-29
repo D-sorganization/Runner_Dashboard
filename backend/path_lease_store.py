@@ -11,7 +11,9 @@ pre-publish re-check hook (S2); WAL pattern mirrors ``runner_lease_sqlite``.
 one persistent row per ``(repo, scope)`` -- never deleted, expiry derived on
 read -- a monotonic per-key ``epoch`` raised only by a minting claim, and an
 append-only ``path_lease_log`` with one entry per accepted or rejected claim
-decision. A mint is a compare-and-set on the row's epoch (``expect_epoch``)
+decision. Refused renewals and releases name the submitted generation when
+the ID is known. Unknown IDs have no attributable key and leave no entry.
+A mint is a compare-and-set on the row's epoch (``expect_epoch``)
 and a live lease is fenced by ``(owner, run_id)``, so a stale read cannot
 double-claim and two lanes of one holder cannot both hold the same key. The
 ``run_id`` must match exactly: a lease minted without one (legacy caller) is
@@ -23,10 +25,11 @@ from __future__ import annotations
 import math
 import os
 import sqlite3
+import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -37,6 +40,8 @@ _SQLITE_BUSY_SLEEP_S = 0.05
 _T = TypeVar("_T")
 _COLUMNS = "lease_id, repo, scope, owner, acquired_at, expires_at, epoch"
 _FULL_COLUMNS = f"{_COLUMNS}, run_id, state"
+# GitHub names are ASCII case-insensitive. A path scope may be case-sensitive.
+_KEY = "repo = ? COLLATE NOCASE AND scope = ?"
 _LOG_COLUMNS = "event, outcome, owner, lease_id, epoch, reason, abandoned_lease_id, at"
 
 # #5278 fence columns. ALTER (not CREATE) migrates pre-#5278 databases in
@@ -80,6 +85,14 @@ def _require_positive_ttl(ttl_seconds: float) -> None:
         raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
 
 
+def _lease_deadline(now: float, ttl_seconds: float) -> float:
+    """A positive TTL must advance the transaction clock even after float rounding."""
+    deadline = now + ttl_seconds
+    if not math.isfinite(deadline) or deadline <= now:
+        raise ValueError("ttl_seconds must produce a finite deadline after the current time")
+    return deadline
+
+
 def _require_expect_epoch(expect_epoch: int | None) -> None:
     """A compare-and-set epoch is ``None`` (no CAS) or a non-negative ``int``."""
     if expect_epoch is None:
@@ -119,6 +132,9 @@ class PathLeaseStore:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        # BEGIN IMMEDIATE fences other connections. Threads on this connection
+        # share transaction state, so reads and writes must take the same lock.
+        self._lock = threading.Lock()
         self._db = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False, timeout=30.0)
         self._execute("PRAGMA busy_timeout=30000")
         self._execute("PRAGMA journal_mode=WAL")
@@ -143,6 +159,13 @@ class PathLeaseStore:
             "  reason TEXT, abandoned_lease_id TEXT, at REAL NOT NULL"
             ")"
         )
+        self._execute(
+            "CREATE INDEX IF NOT EXISTS path_lease_log_predecessor ON path_lease_log(abandoned_lease_id)"
+            " WHERE abandoned_lease_id IS NOT NULL"
+        )
+
+        self._execute("CREATE INDEX IF NOT EXISTS path_lease_key ON path_leases(repo COLLATE NOCASE, scope)")
+        self._execute("CREATE INDEX IF NOT EXISTS path_lease_history ON path_lease_log(repo COLLATE NOCASE, scope, id)")
 
     # -- low-level helpers ---------------------------------------------------
 
@@ -163,16 +186,21 @@ class PathLeaseStore:
         """Run *body* under ``BEGIN IMMEDIATE``, committing on success and rolling back on any error."""
 
         def _mutate() -> _T:
-            self._db.execute("BEGIN IMMEDIATE")
+            # Cancellation can surface as BEGIN returns with the writer lock.
+            # A refused nested BEGIN must leave the caller's transaction alone.
+            already_in_transaction = self._db.in_transaction
             try:
+                self._db.execute("BEGIN IMMEDIATE")
                 result = body()
-            except Exception:
-                self._db.execute("ROLLBACK")
+                self._db.execute("COMMIT")
+                return result
+            except BaseException:
+                if not already_in_transaction and self._db.in_transaction:
+                    self._db.execute("ROLLBACK")
                 raise
-            self._db.execute("COMMIT")
-            return result
 
-        return self._retry_sqlite_busy(_mutate)
+        with self._lock:
+            return self._retry_sqlite_busy(_mutate)
 
     @staticmethod
     def _row_to_record(row: tuple[Any, ...]) -> PathLeaseRecord:
@@ -198,20 +226,18 @@ class PathLeaseStore:
             (repo, scope, event, outcome, owner, lease_id, epoch, reason, abandoned_lease_id, time.time()),
         )
 
-    def _locked_lease(self, lease_id: str, owner: str, *, require_active: bool) -> PathLeaseRecord:
-        """SELECT a lease by id (inside the caller's open transaction), validating ownership and liveness.
-
-        #5278: only the row's current generation of a still-held lease can be
-        mutated -- a released or superseded lease id raises, so a late token
-        can neither revive a dead epoch nor free a newer holder's lease.
-        """
-        raw = self._db.execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE lease_id = ?", (lease_id,)).fetchone()
-        if raw is None:
-            raise LeaseConflictError(f"no lease with id {lease_id!r}")
-        rec = self._row_to_record(raw[:8])
-        if rec.owner != owner or raw[8] != "held" or (require_active and is_expired(rec.expires_at, now=time.time())):
-            raise LeaseConflictError(f"lease {lease_id!r} is not held by {owner!r}")
-        return rec
+    def _log_superseded(self, lease_id: str, owner: str, operation: str) -> None:
+        """Recover the submitted generation from the reclaim that replaced it."""
+        # A reclaim records the replaced ID and raises its epoch by exactly one.
+        # Never infer a key from the caller or the current holder for an unknown ID.
+        prior = self._db.execute(
+            "SELECT repo, scope, epoch - 1 FROM path_lease_log"
+            " WHERE abandoned_lease_id = ? AND event = 'reclaimed' AND outcome = 'accepted'",
+            (lease_id,),
+        ).fetchone()
+        if prior is not None:
+            repo, scope, epoch = prior
+            self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
 
     # -- reads ----------------------------------------------------------------
 
@@ -225,17 +251,24 @@ class PathLeaseStore:
 
     def read_all(self) -> list[PathLeaseRecord]:
         """Active (unexpired, unreleased) leases; history stays in the row and the log."""
-        rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
+        with self._lock:
+            rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE state = 'held'").fetchall()
         now = time.time()
         return [self._row_to_record(row) for row in rows if not is_expired(row[5], now=now)]
 
+    def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
+        """Under the caller's lock, never choose between colliding legacy histories."""
+        rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE {_KEY} LIMIT 2", (repo, scope)).fetchall()
+        if len(rows) > 1:
+            raise LeaseConflictError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
+        return rows[0] if rows else None
+
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
-        """The active lease on ``(repo, scope)``, or ``None`` if free/expired/released."""
+        """Return the live lease or None. Raise LeaseConflictError for colliding legacy keys."""
         _require_text("repo", repo)
         _require_text("scope", scope)
-        raw = self._execute(
-            f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
-        ).fetchone()
+        with self._lock:
+            raw = self._lookup(repo, scope)
         if raw is None or raw[8] != "held" or is_expired(raw[5], now=time.time()):
             return None
         return self._row_to_record(raw[:8])
@@ -245,10 +278,11 @@ class PathLeaseStore:
         _require_text("repo", repo)
         _require_text("scope", scope)
         _require_claim_log_limit(limit)
-        rows = self._execute(
-            f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE repo = ? AND scope = ? ORDER BY id DESC LIMIT ?",
-            (repo, scope, limit),
-        ).fetchall()
+        with self._lock:
+            rows = self._execute(
+                f"SELECT {_LOG_COLUMNS} FROM path_lease_log WHERE {_KEY} ORDER BY id DESC LIMIT ?",
+                (repo, scope, limit),
+            ).fetchall()
         keys = [name.strip() for name in _LOG_COLUMNS.split(",")]
         return [dict(zip(keys, row, strict=True)) for row in reversed(rows)]
 
@@ -277,7 +311,7 @@ class PathLeaseStore:
         rejections change no lease state.
 
         Raises ``ValueError``, writing nothing, unless *repo*/*scope*/*owner*
-        are non-blank strings, *ttl_seconds* is finite and > 0, and
+        are non-blank strings, *ttl_seconds* yields a finite future deadline, and
         *run_id*/*expect_epoch* satisfy their contracts.
         """
         _require_text("repo", repo)
@@ -286,12 +320,18 @@ class PathLeaseStore:
         _require_positive_ttl(ttl_seconds)
         _require_run_id(run_id)
         _require_expect_epoch(expect_epoch)
+        requested_repo = repo
 
         def _body() -> tuple[str, PathLeaseRecord | None]:
             now = time.time()
-            raw = self._db.execute(
-                f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE repo = ? AND scope = ?", (repo, scope)
-            ).fetchone()
+            expires_at = _lease_deadline(now, ttl_seconds)
+            try:
+                raw = self._lookup(requested_repo, scope)
+            except LeaseConflictError as exc:
+                self._log(requested_repo, scope, "acquire", "rejected", owner, None, None, "ambiguous_repo")
+                return str(exc), None
+            # Reclaim and audit the original key without rewriting historical rows.
+            repo = raw[1] if raw is not None else requested_repo
             epoch = raw[6] if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
@@ -317,7 +357,6 @@ class PathLeaseStore:
                         f"live lease is run {held_run!r}, not {run_id!r}",
                     )
                     return (f"{repo}:{scope} is already leased by {owner!r} under a different live run (held)", None)
-                expires_at = now + ttl_seconds
                 self._db.execute(
                     "UPDATE path_leases SET expires_at = ? WHERE lease_id = ?",
                     (expires_at, raw[0]),
@@ -327,7 +366,7 @@ class PathLeaseStore:
 
             event = "minted" if raw is None else "reclaimed"
             reason = None if raw is None else ("released" if raw[8] == "released" else "expired")
-            lease_id, new_epoch, expires_at = str(uuid.uuid4()), epoch + 1, now + ttl_seconds
+            lease_id, new_epoch = str(uuid.uuid4()), epoch + 1
             if raw is None:
                 self._db.execute(
                     "INSERT INTO path_leases (lease_id, repo, scope, owner, acquired_at, expires_at, epoch,"
@@ -353,32 +392,72 @@ class PathLeaseStore:
             )
             return ("", PathLeaseRecord(lease_id, repo, scope, owner, now, expires_at, new_epoch, run_id))
 
-        message, record = self._in_transaction(_body)
-        if record is not None:
-            return record
-        raise LeaseConflictError(message)
+        return self._commit_decision(_body)
+
+    def _commit_decision(self, decide: Callable[[], tuple[str, PathLeaseRecord | None]]) -> PathLeaseRecord:
+        """Commit the audit event before surfacing a refusal. Storage errors still roll back."""
+        message, record = self._in_transaction(decide)
+        if record is None:
+            raise LeaseConflictError(message)
+        return record
+
+    def _update_lease(self, lease_id: str, owner: str, ttl_seconds: float | None) -> PathLeaseRecord:
+        """Renew for a validated TTL or release when no TTL is supplied."""
+        operation = "release" if ttl_seconds is None else "renew"
+
+        def _body() -> tuple[str, PathLeaseRecord | None]:
+            now = time.time()
+            deadline = None if ttl_seconds is None else _lease_deadline(now, ttl_seconds)
+            raw = self._db.execute(
+                f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE lease_id = ?", (lease_id,)
+            ).fetchone()
+            if raw is None:
+                self._log_superseded(lease_id, owner, operation)
+                return f"no lease with id {lease_id!r}", None
+
+            rec = self._row_to_record(raw)
+            reason = None
+            if rec.owner != owner:
+                reason = "conflicting_owner"
+            elif raw[8] != "held":
+                reason = "released"
+            elif deadline is not None and is_expired(rec.expires_at, now=now):
+                reason = "lease_expired"
+
+            if reason is not None:
+                self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, reason)
+                return f"lease {lease_id!r} is not held by {owner!r}", None
+
+            if deadline is None:
+                self._db.execute("UPDATE path_leases SET state = 'released' WHERE lease_id = ?", (lease_id,))
+                event = "released"
+            else:
+                # A token can retire its own row even if a legacy writer created
+                # an alias. Extending a grant requires an unambiguous key.
+                try:
+                    self._lookup(rec.repo, rec.scope)
+                except LeaseConflictError as exc:
+                    self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
+                    return str(exc), None
+                self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (deadline, lease_id))
+                rec = replace(rec, expires_at=deadline)
+                event = "renewed"
+            self._log(rec.repo, rec.scope, event, "accepted", owner, lease_id, rec.epoch)
+            return "", rec
+
+        return self._commit_decision(_body)
 
     def renew(self, lease_id: str, owner: str, ttl_seconds: float) -> PathLeaseRecord:
         """Extend the current generation's TTL, its epoch unchanged.
 
         Raises ``LeaseConflictError`` if the lease id is missing, expired,
         released, superseded, or held by a different owner, and ``ValueError``
-        unless *ttl_seconds* is finite and > 0.
+        unless *ttl_seconds* yields a finite future deadline.
         """
         _require_text("lease_id", lease_id)
         _require_text("owner", owner)
         _require_positive_ttl(ttl_seconds)
-
-        def _body() -> PathLeaseRecord:
-            rec = self._locked_lease(lease_id, owner, require_active=True)
-            expires_at = time.time() + ttl_seconds
-            self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (expires_at, lease_id))
-            self._log(rec.repo, rec.scope, "renewed", "accepted", owner, lease_id, rec.epoch)
-            return PathLeaseRecord(
-                rec.lease_id, rec.repo, rec.scope, rec.owner, rec.acquired_at, expires_at, rec.epoch, rec.run_id
-            )
-
-        return self._in_transaction(_body)
+        return self._update_lease(lease_id, owner, ttl_seconds)
 
     def release(self, lease_id: str, owner: str) -> None:
         """End the current generation, keeping the row for its epoch lineage.
@@ -389,14 +468,9 @@ class PathLeaseStore:
         """
         _require_text("lease_id", lease_id)
         _require_text("owner", owner)
-
-        def _body() -> None:
-            rec = self._locked_lease(lease_id, owner, require_active=False)
-            self._db.execute("UPDATE path_leases SET state = 'released' WHERE lease_id = ?", (lease_id,))
-            self._log(rec.repo, rec.scope, "released", "accepted", owner, lease_id, rec.epoch)
-
-        self._in_transaction(_body)
+        self._update_lease(lease_id, owner, None)
 
     def close(self) -> None:
         """Close the underlying SQLite connection."""
-        self._db.close()
+        with self._lock:
+            self._db.close()

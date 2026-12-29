@@ -109,6 +109,8 @@ class HostMetricHistory:
             for host, record in fleet.items():
                 if str(host).startswith("_") or not isinstance(record, dict):
                     continue
+                if record.get("status") == "offline" or record.get("metrics_stale") is True:
+                    continue
                 sampled_at = host_sampled_at(record)
                 if sampled_at is None:
                     continue

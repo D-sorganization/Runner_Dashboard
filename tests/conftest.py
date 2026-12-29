@@ -23,6 +23,10 @@ _test_config_root = Path.home() / ".config" / "runner-dashboard" / ".test-runs"
 _test_config_root.mkdir(parents=True, exist_ok=True)
 _test_config_dir = tempfile.TemporaryDirectory(prefix="pytest-", dir=_test_config_root, ignore_cleanup_errors=True)
 os.environ["RUNNER_DASHBOARD_CONFIG_DIR"] = _test_config_dir.name
+# CI-fix captures the audit directory at import. A late shadow writer falls
+# back to that directory after per-test patches unwind (#5408).
+os.environ["RUNNER_DASHBOARD_DATA_DIR"] = _test_config_dir.name
+os.environ.pop("CI_FIX_SHADOW_BUCKET_DB", None)
 # Starlette TestClient defaults to Host: testserver; httpx.AsyncClient's
 # ASGITransport pattern used across this suite defaults to Host: test.
 # Allow both only under pytest.
@@ -310,6 +314,17 @@ def _no_real_github_credentials(tmp_path, monkeypatch, _failing_gh_stub_dir):
     if gh_client is not None:
         monkeypatch.setattr(gh_client, "_cached_token", None)
         monkeypatch.setattr(gh_client, "_cached_token_expires_at", 0.0)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ci_fix_evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Synthetic dispatches must never count toward the operator's canary sample gate (#5408)."""
+    monkeypatch.setenv("CI_FIX_SHADOW_BUCKET_DB", str(tmp_path / "ci_fix_shadow_buckets.db"))
+    # The audit path is captured at import. Tests use both import names.
+    for name in ("ci_fix_dispatch", "backend.ci_fix_dispatch"):
+        dispatch = sys.modules.get(name)
+        if dispatch is not None:
+            monkeypatch.setattr(dispatch, "DEFAULT_AUDIT_PATH", tmp_path / "ci_fix_audit.json")
 
 
 @pytest.fixture(autouse=True)

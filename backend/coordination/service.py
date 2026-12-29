@@ -358,6 +358,11 @@ def claim_issue(body: ClaimBody, caller: Caller) -> dict[str, Any]:
 def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
     agent = _bind(caller, body.session, body.agent, needs_agent=True)
     assert agent is not None
+    if body.lease_token is None and caller.restricted:
+        # A lane must name the epoch its claim minted; only the hub (an
+        # unrestricted caller: operator UI or loopback peer) may close a live
+        # epoch without a token, and that arrives as a force event (#5278).
+        raise claims.MissingLeaseTokenError(f"{caller.label} must send the lease_token returned by its claim (#5278)")
     result = _stamp(
         claims.release(
             body.repo,
@@ -366,6 +371,7 @@ def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
             session=body.session,
             reason=body.reason,
             lease_token=body.lease_token,
+            force=body.lease_token is None,
             holder_principal=caller.label.removeprefix("principal:"),
             kind=body.kind,
         )

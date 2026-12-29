@@ -229,18 +229,10 @@ pre-commit run --all-files
 
 ## CI/CD
 
-All PRs run the **CI Standard** workflow (`ci-standard.yml`), which enforces:
-
-- `quality-gate`: ruff lint, ruff format, mypy type check, no placeholders,
-  pip-audit (non-blocking)
-- `security-scan`: pip-audit on an exact `uv export --frozen` of `uv.lock`
-  (the shipped set; `requirements.txt` is a stale snapshot audited only when
-  no lock exists)
-- `tests`: pytest suite (after quality-gate passes)
-
-PRs also run **Spec Check** (`ci-spec-check.yml`) — if backend source files
-change without a SPEC.md update, the check fails. Apply `spec-exempt` label
-to bypass.
+The authoritative table of blocking required checks, non-blocking/report-only
+PR workflows, and merge-queue settings is generated from executable workflow and
+ruleset config in [`docs/ci-gate-status.md`](../ci-gate-status.md) (regenerate
+with `python scripts/ci/generate_ci_gate_status.py --write`).
 
 Agent workflows (the `Jules-*` suite was retired fleet-wide by RM#1483 —
 CI remediation now runs through the Claude/Codex providers in

@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import sys
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -50,10 +51,18 @@ sys.exit(r.get("rc", 0))
 
 class FakeRM:
     def __init__(self, root: Path) -> None:
+        if not isinstance(root, Path):
+            raise TypeError(f"FakeRM root must be a Path, got {type(root).__name__}")
         self.root = root
-        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        scripts = root / "scripts"
+        scripts.mkdir(parents=True, exist_ok=True)
+        # A regular package, not a namespace portion: with cwd at this checkout
+        # ``python -m scripts.<name>`` must win over a regular ``scripts``
+        # package elsewhere on PYTHONPATH (#5504). A namespace directory loses
+        # to any regular package regardless of sys.path order.
+        (scripts / "__init__.py").write_text("", encoding="utf-8")
         for name in SCRIPTS:
-            (root / "scripts" / f"{name}.py").write_text(_FAKE, encoding="utf-8")
+            (scripts / f"{name}.py").write_text(_FAKE, encoding="utf-8")
         self.set_roster(ROSTER)
         self._spec: dict[str, Any] = {}
         self._save()
@@ -66,9 +75,24 @@ class FakeRM:
         self._save()
 
     def set_roster(self, agents: tuple[str, ...] | None) -> None:
-        """Write RM ``shared_scripts/agent_identity.py``; ``None`` removes it (roster unavailable)."""
+        """Write RM ``shared_scripts/agent_identity.py``; ``None`` removes it (roster unavailable).
+
+        Pre: ``agents`` is ``None`` or a tuple of non-empty strings. The
+        package carries an initializer for the same reason as ``scripts``
+        (#5504): the bundled roster must resolve locally under ``python -c``
+        with cwd here, not to a competing regular package on PYTHONPATH.
+        """
+        if agents is not None:
+            if isinstance(agents, bool) or not isinstance(agents, tuple):
+                raise TypeError(f"roster must be a tuple of strings or None, got {type(agents).__name__}")
+            for agent in agents:
+                if isinstance(agent, bool) or not isinstance(agent, str):
+                    raise TypeError(f"roster entries must be strings, got {type(agent).__name__}")
+                if not agent:
+                    raise ValueError("roster entries must be non-empty strings")
         pkg = self.root / "shared_scripts"
         pkg.mkdir(exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
         module = pkg / "agent_identity.py"
         if agents is None:
             module.unlink(missing_ok=True)
@@ -121,7 +145,10 @@ def install(
     from staff import store as store_mod  # noqa: PLC0415
 
     fake = FakeRM(tmp_path / "rm")
-    _no_gh = lambda _path: []  # noqa: E731 — no live gh in a unit test (#3274)
+
+    def _no_gh(_path: str) -> list[Any]:
+        return []  # No live gh in a unit test (#3274).
+
     monkeypatch.setattr(claims_mod, "evidence_fetch", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json_all", _no_gh)
     monkeypatch.setattr(gh_cli, "gh_api_json", _no_gh)
@@ -205,7 +232,7 @@ def lease_result(
         "errors": errs,
         "ok": label and comment and not errs,
         "agent": agent,
-        "expires_at": "2026-09-23T12:00:00+00:00",
+        "expires_at": (datetime.now(UTC) + timedelta(hours=2)).isoformat(),
     }
 
 

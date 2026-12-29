@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "repository": "Runner_Dashboard",
-  "updated": "2026-12-20",
+  "updated": "2026-12-25",
   "records": [
     {
       "id": "DV-#2613",
@@ -150,6 +150,89 @@
       "reviewed_on": null,
       "record_url": null,
       "notes": "Spec: RM#2818 / ADR 0008. Manual-only, no auto-promotion. Synthetic test fixtures prove only the recording/verification arithmetic, never a physical drill."
+    },
+    {
+      "id": "DV-#3249",
+      "title": "RD Private Mode: private CI pool provisioning, supervised Example Corp dry run, and owner sign-off",
+      "origin_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/3249",
+      "origin_state": "open",
+      "disposition": "migrate",
+      "retained_issue_url": null,
+      "blocked_on": ["specialized_hardware", "human_trial"],
+      "validation_state": "blocked_external",
+      "justification": "All 23 implementation slices of epic #3249 (PM-0 through PM-21 and OSS-1) are merged and closed on main, with unit, canary, chaos, and fixture dry-run suites passing while private_mode stays off by default. Remaining acceptance requires an owner-provisioned private CI sandbox pool (hosted GitHub runners are forbidden for SENSITIVE repos, and no coding agent may provision or reconfigure runners), a supervised live dry run on a placeholder Example Corp repository, a pre-enable review confirming no overlay-class data sits in the public repository, and explicit owner sign-off before enabling private_mode anywhere.",
+      "evidence": [
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/3249",
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/3272",
+        "backend/private_mode_dry_run.py",
+        "backend/ci/private_ci_controller.py",
+        "backend/ci/private_required_check.py",
+        "docs/adr/0009-private-mode-classification-levels.md",
+        "docs/architecture/private-mode-policy-schema.md",
+        "docs/architecture/private-mode-threat-model.md"
+      ],
+      "resource_prerequisites": [
+        "Owner-approved and provisioned private CI sandbox pool on an RD-owned private host (no hosted GitHub runners for SENSITIVE repos)",
+        "Private overlay configured outside the public repository with repo classification maps, approved provider allowlists, and vault-wrapped keys",
+        "Placeholder Example Corp fixture repository for the supervised end-to-end dry run",
+        "Owner availability to supervise the dry run, review public-tree hygiene, and record explicit sign-off"
+      ],
+      "acceptance_criteria": [
+        "SENSITIVE runs complete end to end on the private CI pool with only state plus an opaque id on GitHub, and local artifacts expire by TTL.",
+        "A supervised dry run on a placeholder \"Example Corp\" repo passes (covering backend/private_mode_dry_run.py checklist steps including rollback to flag-off), and the owner signs off before the private_mode flag goes on anywhere.",
+        "Pre-enable review confirms no overlay-class policy, repo maps, allowlists, keys, or private evidence reside in the public Runner_Dashboard repository tree or fixtures."
+      ],
+      "reopen_criteria": [
+        "The owner provisions the private CI sandbox pool and private overlay, schedules the supervised Example Corp dry run, and records explicit sign-off on #3249 before enabling private_mode."
+      ],
+      "discovery": "manual_review",
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "record_url": null,
+      "notes": "All 23 sub-issues (#3250-#3257, #3259-#3273) and #3545 privacy marker hardening are closed and merged on main. Synthetic fixture tests in tests/test_private_mode_dry_run.py and tests/test_private_required_check.py do not substitute for live private-pool provisioning, the supervised dry run, or owner sign-off. Follow publish-verify-review before closing #3249."
+    },
+    {
+      "id": "DV-#4975",
+      "title": "Native Codex Desktop /rd-prompt canary receipt",
+      "origin_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/4975",
+      "origin_state": "open",
+      "disposition": "retain",
+      "retained_issue_url": "https://github.com/D-sorganization/Runner_Dashboard/issues/4975",
+      "blocked_on": ["human_trial"],
+      "validation_state": "blocked_external",
+      "justification": "The only remaining acceptance is one real run of the /rd-prompt lane prompt inside the native Codex Desktop application, captured by the person signed into that client. RD#4969 proved the headless CLI surface, and backend/rd_prompt_canary.py refuses any receipt whose client or surface is not exactly codex_desktop, so no headless agent can produce a satisfying receipt. The recorded gate recomputes transcript_sha256 from the committed transcript bytes, so a receipt a lane wrote itself would be a forged attestation of a run that never happened rather than a measurement; the validator's whole purpose is to detect exactly that. No desktop run has been captured, so tests/fixtures/rd_prompt_canary_4975.json still records an empty receipt list.",
+      "evidence": [
+        "https://github.com/D-sorganization/Runner_Dashboard/issues/4975",
+        "backend/rd_prompt_canary.py",
+        "tests/fixtures/rd_prompt_canary_4975.json",
+        "tests/test_rd_prompt_canary.py",
+        "staff/prompts/rd-prompt.md",
+        "https://github.com/D-sorganization/Runner_Dashboard/pull/5091",
+        "https://github.com/D-sorganization/Runner_Dashboard/pull/5266",
+        "https://github.com/D-sorganization/Runner_Dashboard/pull/5356"
+      ],
+      "resource_prerequisites": [
+        "The native Codex Desktop application on the operator's own machine, signed in as that operator",
+        "The /rd-prompt lane prompt reachable from the desktop client, not from a headless CLI invocation",
+        "A Runner_Dashboard checkout able to hash the transcript and run pytest tests/test_rd_prompt_canary.py",
+        "The operator's willingness to be named in the receipt operator field"
+      ],
+      "acceptance_criteria": [
+        "A human operator runs /rd-prompt in the native Codex Desktop client and saves the verbatim transcript to tests/fixtures/rd_prompt_canary_4975<run>.<suffix>, where <run> is a non-empty suffix (the bare rd_prompt_canary_4975.txt is refused) and <suffix> is one of .txt, .md, .log or .jsonl.",
+        "A receipt with schema rd_prompt_canary.v1 is appended to tests/fixtures/rd_prompt_canary_4975.json with client and surface both exactly codex_desktop, prompt_id rd-prompt, issue_ref 4975, a non-empty client_version, the operator's name in the operator field, evidence_path set to that same repo-relative transcript path (tests/fixtures/rd_prompt_canary_4975<run>.<suffix>), verdict exactly pass or fail (only pass satisfies the canary), and no field padded with surrounding whitespace.",
+        "started_at, finished_at and recorded_at are all aware ISO-8601 stamps inside the 30-day canary window, ordered so finished_at is not before started_at and recorded_at is not before finished_at beyond the 5-minute clock skew.",
+        "transcript_sha256 is the sha256 of the committed transcript bytes, and is_recorded_rd_prompt_canary_satisfied() returns True on main after the receipt and transcript are merged.",
+        "The desktop run is recorded on issue #4975 with a link to the transcript artifact before that tracker is marked completed."
+      ],
+      "reopen_criteria": [
+        "A schema bump of rd_prompt_canary.v1, a change to the Codex Desktop /rd-prompt surface, or a receipt falling outside the rolling 30-day canary window invalidates the recorded attestation and reopens the run.",
+        "This record is superseded once a genuine desktop receipt is merged and is_recorded_rd_prompt_canary_satisfied() reads True on main."
+      ],
+      "discovery": "manual_review",
+      "reviewed_by": null,
+      "reviewed_on": null,
+      "record_url": null,
+      "notes": "All automatable scope for #4975 is already on main: #5091, #5146, #5152, #5266, #5287, #5290, #5307, #5327, #5329, #5349, #5356 and #5358. Synthetic fixtures in tests/test_rd_prompt_canary.py prove only the validator's arithmetic, never a desktop run. An agent must never write a receipt into the fixture."
     }
   ]
 }

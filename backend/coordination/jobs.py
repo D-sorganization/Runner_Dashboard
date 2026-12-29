@@ -451,12 +451,13 @@ def _undo_unrecorded_claim(
     agent: str,
     session: str,
     holder_principal: str | None,
-    lease_token: int | None = None,
+    lease_token: int,
 ) -> None:
     """Release the lease just posted when its fence or lease row could not be stored (#4270 B-09).
 
     Without the fence the holder can neither heartbeat nor release, and without the row
     the sweeper never sees the lease. Best effort: the caller re-raises the store error.
+    Pre: ``lease_token`` is the epoch this claim minted (#5278) — an undo always knows it.
     """
     undo = (
         lambda: claims_mod.release(

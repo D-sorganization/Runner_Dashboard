@@ -207,7 +207,20 @@ PASS_BUDGET_EXHAUSTED_PREFIX = "pass_budget_exhausted"
 #: Run-age guard before starting work (#5204). The age is measured from the run's
 #: creation stamp when the check executes, so it is an upper bound on queue wait.
 QUEUE_STALE_STATUS = "queue_stale"
-RUN_AGE_MAX_MINUTES = 10.0
+#: Two scheduled cron intervals (``merge-shepherd.yml`` runs every 20 minutes).
+#: At half an interval, ordinary ``d-sorg-fleet-bulk`` queue waits refused the
+#: pass before it scanned (``queue_stale: 16.0m>=10.0m``; 118 of 477 scheduled
+#: runs failed 2026-12-19..25, #5367). At one interval the same refusal
+#: persisted: measured creation-to-job-start waits on 2026-12-25 were
+#: 21.3m / 26.9m / 28.4m for the refused runs (successful runs waited
+#: 0.9-8.6m, #5367). Decisions are still made fresh at execution
+#: (exact-head and hub-hold reads), so a run queued within two ticks is
+#: not acting on stale evidence; a run older than that is superseded by
+#: later scheduled runs and still refuses.
+RUN_AGE_MAX_MINUTES = 40.0
+#: Widest accepted run-age threshold: one day. Larger values would disable
+#: the guard in practice, so :func:`judge_run_age_clock` refuses them.
+RUN_AGE_MAX_MINUTES_LIMIT = 1440.0
 #: Run-age eligibility verdicts (#5205). Only :data:`RUN_AGE_ELIGIBLE` may start a pass:
 #: an unknown or nonsensical clock is not evidence of a young run, so it blocks work
 #: instead of continuing on a guess ("probably fine" is never an eligibility verdict).
@@ -1665,8 +1678,15 @@ def judge_run_age_clock(
     A stamp in the future is nonsensical — a clock we cannot trust is not a young run —
     so it is a verdict of its own rather than a clamped zero.
     """
-    if max_age_minutes < 0:
-        raise ValueError(f"max_age_minutes must be >= 0, got {max_age_minutes}")
+    # Design by Contract: a nonsensical bound must fail closed (raise), never
+    # silently judge. NaN compares False against every bound (fail-open
+    # eligible) and inf disables the guard, so both are refused here (#5367).
+    if isinstance(max_age_minutes, bool) or not isinstance(max_age_minutes, int | float):
+        raise TypeError(f"max_age_minutes must be a number, got {type(max_age_minutes).__name__}: {max_age_minutes!r}")
+    if not math.isfinite(max_age_minutes) or not 0 <= max_age_minutes <= RUN_AGE_MAX_MINUTES_LIMIT:
+        raise ValueError(
+            f"max_age_minutes must be finite and within [0, {RUN_AGE_MAX_MINUTES_LIMIT:.0f}], got {max_age_minutes}"
+        )
     if enqueued_at is None:
         return RunAgeVerdict(RUN_AGE_CLOCK_UNKNOWN, None, max_age_minutes, reason="no_stamp")
     queued: datetime | None
@@ -2279,6 +2299,7 @@ def node_to_candidate(
     deletions: int = 0,
     files_complete: bool = True,
     now: datetime | None = None,
+    hub_hold_reason: str = "",
 ) -> PRCandidate:
     number = int(node["number"])
     mergeable = str(node.get("mergeable") or "UNKNOWN").upper()
@@ -2360,6 +2381,7 @@ def node_to_candidate(
         retry_suppressed_detail=retry_detail,
         now=now,
         owner_release_at=owner_release_at,
+        hub_hold_reason=hub_hold_reason,
     )
 
 
@@ -2389,14 +2411,17 @@ def plan_repo_disarms(
     review_pass_ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
     drained: bool = False,
 ) -> list[PassAction]:
-    """Plan disarm actions for queued/armed PRs with a fresh FIX-NEEDED at head (#4618).
+    """Plan disarm actions for queued/armed PRs with a fresh FIX-NEEDED or active hub hold (#4618, #5368).
 
     Runs even when the merge queue is in backoff (arming is throttled, safety disarm is not).
 
+    Pre: ``holds`` are hub hold rows (unreadable rows fail closed via :func:`hub_hold_blocks_pr`).
+    Post: active hub holds emit ``DISARM`` actions for armed/queued PRs only; unarmed/unqueued
+    PRs are never disarmed. ``skip_list`` gates arming only.
+
     Disarm is evaluated before the arm pre-filter (#4708): the pre-filter rejects queued,
     blocked, unstable, changes-requested and failing PRs, which are exactly the PRs whose
-    head-bound FIX-NEEDED must still dequeue them. ``skip_list`` and ``holds`` gate arming
-    only and are deliberately not applied to disarm.
+    head-bound FIX-NEEDED or active hub hold must still dequeue/disarm them.
     """
     effective_line_cap = line_cap if line_cap is not None else default_low_risk_line_cap()
     is_drained = drained
@@ -2413,6 +2438,7 @@ def plan_repo_disarms(
         node_reviews = (node.get("reviews") or {}).get("nodes") or []
         github_passes = collect_review_passes_from_github_reviews(node_reviews, pr=number, author_login=author_login)
         all_passes = (*review_passes, *comment_passes, *github_passes)
+        hub_hold = hub_hold_blocks_pr(repo=repo, pr_number=number, holds=holds)
         cand = node_to_candidate(
             repo,
             node,
@@ -2425,6 +2451,7 @@ def plan_repo_disarms(
             additions=additions,
             deletions=deletions,
             files_complete=files_complete,
+            hub_hold_reason=hub_hold,
         )
         gate = evaluate_pr_shepherd_eligibility(cand)
         if gate.action != ShepherdAction.DISARM:

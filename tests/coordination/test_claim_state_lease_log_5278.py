@@ -12,7 +12,11 @@ verifier that recomputes its verdict; holder-visible results are unchanged.
 
 from __future__ import annotations
 
+import sqlite3
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from coordination import claim_state
@@ -115,6 +119,33 @@ def test_release_then_reclaim_never_rewinds_the_epoch(tmp_path: Path) -> None:
     assert mints[1]["predecessor_token"] == 1 and mints[1]["reason"] == "released"
     assert mints[1]["abandoned_agent"] == agent
     assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("forced", [False, True], ids=["holder", "hub"])
+@pytest.mark.parametrize("tokened", [False, True], ids=["legacy", "tokened"])
+def test_holder_cannot_release_a_closed_epoch_again(tmp_path: Path, forced: bool, tokened: bool) -> None:
+    """A retry on another connection must not rewrite the retained row or count a second close."""
+    agent, session = CALLER
+    with closing(_store(tmp_path)) as first, closing(_store(tmp_path)) as retry:
+        epoch = first.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        if forced:
+            assert first.force_release(REPO, ISSUE, actor="hub") == epoch
+        else:
+            assert first.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+
+        query = "SELECT * FROM issue_claims WHERE kind = 'issue'"
+        closed = first._execute(query).fetchone()
+        assert closed is not None
+        assert not retry.release(REPO, ISSUE, agent=agent, session=session, token=epoch if tokened else None)
+        assert first._execute(query).fetchone() == closed
+        assert [(e["event"], e["outcome"], e["token"]) for e in _entries(first)] == [
+            ("minted", "accepted", epoch),
+            ("force_released" if forced else "released", "accepted", epoch),
+            ("already_released", "rejected", epoch),
+        ]
+        assert retry.try_acquire(REPO, ISSUE, agent=agent, session=session).token == epoch + 1
+        assert first.verify_claim_lineage(REPO, ISSUE).consistent
 
 
 @pytest.mark.unit
@@ -359,6 +390,63 @@ def test_lineage_scan_reads_past_one_page_of_entries(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
+def test_capped_lineage_scan_fail_closes_without_a_fabricated_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#5444: a scan stopped by the hard entry cap is incomplete, never a clean verdict.
+
+    The fourth epoch is still held, so its live row exists outside the
+    truncated prefix. Bullet 3: a cap-truncated log must report the
+    incomplete-scan violation only -- never a token mismatch fabricated from
+    a mint the scan never read.
+    """
+    store = _store(tmp_path)
+    for index in range(3):
+        store.try_acquire(REPO, ISSUE, agent=f"a{index}", session=f"s{index}", reserve_ttl_s=0.001)
+        _expire(store)
+    store.try_acquire(REPO, ISSUE, agent="a3", session="s3")
+    assert store.verify_claim_lineage(REPO, ISSUE).consistent is True
+
+    cap = 2
+    monkeypatch.setattr(claim_state, "_LINEAGE_MAX_ENTRIES", cap)
+    audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+
+    assert audit.consistent is False
+    assert audit.violations == (f"claim log scan stopped at {cap} entries; the verdict is incomplete",)
+    assert audit.entry_count == cap + 1
+    assert audit.minted_tokens == (1, 2, 3)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("release_last", [False, True], ids=["held", "released"])
+def test_capped_lineage_reports_only_an_incomplete_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, release_last: bool
+) -> None:
+    """Neither a held nor a released fourth epoch can be checked against the truncated prefix."""
+    agent, session = CALLER
+    with closing(_store(tmp_path)) as store:
+        for epoch in (1, 2, 3):
+            assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == epoch
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=epoch)
+
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 4
+        live = store.read(REPO, ISSUE)
+        assert live is not None and live.token == 4
+        if release_last:
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=4)
+            assert store.read(REPO, ISSUE) is None
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        monkeypatch.setattr(claim_state, "_LINEAGE_MAX_ENTRIES", 2)
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+
+    assert audit.entry_count == 3
+    assert audit.minted_tokens == (1, 2)
+    assert audit.consistent is False
+    assert audit.violations == ("claim log scan stopped at 2 entries; the verdict is incomplete",)
+
+
+@pytest.mark.unit
 def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> None:
     """Two processes upgrading one pre-#5278 database seed exactly one baseline per row.
 
@@ -373,7 +461,7 @@ def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> N
     original_execute = store._execute
     fired = False
 
-    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> object:
+    def competing_upgrade(sql: str, parameters: tuple[object, ...] = ()) -> sqlite3.Cursor:
         nonlocal fired
         if "sqlite_master" in sql and not fired and not store._db.in_transaction:
             fired = True
@@ -399,7 +487,7 @@ def test_concurrent_upgrade_does_not_seed_a_second_baseline(tmp_path: Path) -> N
 
 
 @pytest.mark.unit
-def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
+def test_lineage_audit_reads_one_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A mint landing between the log scan and the live-row read is not a false violation.
 
     The rival mint runs when the live row is read (the old code read the log
@@ -409,30 +497,21 @@ def test_lineage_audit_reads_one_snapshot(tmp_path: Path) -> None:
     store = _store(tmp_path)
     agent, session = CALLER
     store.try_acquire(REPO, ISSUE, agent=agent, session=session)
-    original_read = store.read
+    original_scan = store._claim_log_scan
     fired = False
 
-    def rival_mint_between_reads(repo: str, issue: int, *, kind: str = "issue") -> object:
+    def rival_mint_between_reads(key: tuple[str, str, int], *, page: int) -> tuple[list[dict[str, Any]], bool]:
         nonlocal fired
-        if not fired:
-            fired = True
-            rival = claim_state.ClaimStateStore(store._path)
-            try:
-                rival._execute(
-                    "UPDATE issue_claims SET expires_at = 1 WHERE repo = ? AND kind = 'issue' AND issue = ?",
-                    (REPO.casefold(), ISSUE),
-                )
-                rival.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1")
-            finally:
-                rival.close()
-        return original_read(repo, issue, kind=kind)
+        result = original_scan(key, page=page)
+        with closing(claim_state.ClaimStateStore(store._path)) as rival:
+            _expire(rival)
+            assert rival.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1").token == 2
+        fired = True
+        return result
 
-    store.read = rival_mint_between_reads  # type: ignore[method-assign]
-    try:
-        audit = store.verify_claim_lineage(REPO, ISSUE)
-    finally:
-        del store.__dict__["read"]
-
+    monkeypatch.setattr(store, "_claim_log_scan", rival_mint_between_reads)
+    audit = store.verify_claim_lineage(REPO, ISSUE)
+    assert audit.minted_tokens == (1,)
     assert fired is True
     assert audit.consistent is True and audit.violations == ()
     store.close()
@@ -452,3 +531,173 @@ def test_deleting_the_log_does_not_re_seed_a_clean_baseline(tmp_path: Path) -> N
     audit = reopened.verify_claim_lineage(REPO, ISSUE)
     assert audit.consistent is False
     assert any("never minted" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("holder", [CALLER, ("cursor", "cursor-1"), None], ids=["same", "other", "fresh"])
+def test_claim_clock_starts_after_writer_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, holder: tuple[str, str] | None
+) -> None:
+    """A writer waiting across expiry cannot renew a dead token or spend its new TTL in the queue."""
+    with closing(_store(tmp_path)) as blocker, closing(_store(tmp_path)) as store:
+        now = 100.0
+
+        def unblock_writer(delay: float) -> None:
+            nonlocal now
+            assert delay > 0 and blocker._db.in_transaction
+            blocker._execute("COMMIT")
+            now = 109.0
+
+        def trace(sql: str) -> None:
+            nonlocal now
+            if sql == "BEGIN IMMEDIATE" and now == 109.0:
+                now = 110.0  # the successful attempt reaches the exact deadline during BEGIN
+
+        monkeypatch.setattr(claim_state, "time", SimpleNamespace(time=lambda: now, sleep=unblock_writer))
+        if holder:
+            first = blocker.try_acquire(REPO, ISSUE, agent=holder[0], session=holder[1], reserve_ttl_s=10)
+            assert first.token == 1
+        now = 105.0
+        blocker._execute("BEGIN IMMEDIATE")
+        store._execute("PRAGMA busy_timeout=0")  # force an actual SQLite busy retry without sleeping
+        store._db.set_trace_callback(trace)
+        agent, session = CALLER
+        result = store.try_acquire(REPO, ISSUE, agent=agent, session=session, reserve_ttl_s=3)
+        assert now == 110.0
+        assert result.acquired and not result.renewed
+        assert result.token == (2 if holder else 1)
+        row = blocker.read(REPO, ISSUE)
+        assert row is not None and row.expires_at == 113.0
+        assert [e["event"] for e in _entries(store)] == (["minted", "reclaimed"] if holder else ["minted"])
+        if holder:
+            assert not store.release(REPO, ISSUE, agent=holder[0], session=holder[1], token=1)
+            assert blocker.read(REPO, ISSUE) == row
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param("DELETE FROM issue_claims", id="missing-row"),
+        pytest.param("UPDATE issue_claims SET token = 1", id="rewound-row"),
+        pytest.param(
+            "UPDATE claim_decisions SET token = 2, predecessor_token = 2 WHERE event = 'renewed' AND token = 1",
+            id="future-renewal",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET token = 1, predecessor_token = 1 WHERE event = 'renewed' AND token = 2",
+            id="superseded-renewal",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 1 WHERE event = 'released'", id="stale-predecessor"
+        ),
+    ],
+)
+def test_operator_lineage_requires_the_current_epoch_at_each_decision(tmp_path: Path, damage: str) -> None:
+    """A valid token from a different point in the history cannot justify a write."""
+    with closing(_store(tmp_path)) as store:
+        for agent, session in (CALLER, ("cursor", "cursor-1")):
+            claim = store.try_acquire(REPO, ISSUE, agent=agent, session=session)
+            assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).renewed
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=claim.token)
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        store._execute(damage)
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+        assert audit.minted_tokens == (1, 2)
+        assert not audit.consistent and audit.violations
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "damage",
+    [
+        pytest.param(
+            "UPDATE claim_decisions SET outcome = 'rejected' WHERE event = 'baseline'", id="rejected-baseline"
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 1 WHERE event = 'baseline'",
+            id="invalid-baseline-predecessor",
+        ),
+        pytest.param(
+            "UPDATE claim_decisions SET predecessor_token = 0 WHERE event = 'reclaimed'",
+            id="skipped-baseline-predecessor",
+        ),
+    ],
+)
+def test_operator_lineage_requires_a_single_valid_upgrade_anchor(tmp_path: Path, damage: str) -> None:
+    with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
+        _expire(store)
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="cursor-1").token == 4
+        store._execute(damage)
+        assert not store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+def test_operator_lineage_does_not_require_a_row_for_rejected_releases(tmp_path: Path) -> None:
+    with closing(_store(tmp_path)) as store:
+        assert not store.release(REPO, ISSUE, agent="cursor", session="cursor-1")
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+def test_operator_lineage_rejects_duplicate_baselines(tmp_path: Path) -> None:
+    with closing(claim_state.ClaimStateStore(_pre_upgrade_database(tmp_path))) as store:
+        store._execute(claim_state._BASELINE_INSERT, (2.0,))
+        assert not store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("forced", [False, True], ids=["holder", "hub"])
+@pytest.mark.parametrize("event", ["renewed", "released", "force_released"])
+def test_closed_operator_epoch_cannot_accept_another_write(tmp_path: Path, forced: bool, event: str) -> None:
+    """Even a valid successor cannot erase an illegal write on an older epoch."""
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 1
+        if forced:
+            assert store.force_release(REPO, ISSUE, actor="hub") == 1
+        else:
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        assert not store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").token == 2
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").renewed
+        assert store.verify_claim_lineage(REPO, ISSUE, limit=1).consistent
+
+        store._execute(
+            "UPDATE claim_decisions SET event = ?, outcome = 'accepted', predecessor_token = 1 "
+            "WHERE event = 'already_released'",
+            (event,),
+        )
+        audit = store.verify_claim_lineage(REPO, ISSUE, limit=1)
+        assert not audit.consistent
+        assert any("closed epoch 1" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("close", [None, "holder", "hub"])
+def test_operator_lineage_checks_final_state_even_when_token_matches(tmp_path: Path, close: str | None) -> None:
+    with closing(_store(tmp_path)) as store:
+        agent, session = CALLER
+        assert store.try_acquire(REPO, ISSUE, agent=agent, session=session).token == 1
+        if close == "holder":
+            assert store.release(REPO, ISSUE, agent=agent, session=session, token=1)
+        elif close == "hub":
+            assert store.force_release(REPO, ISSUE, actor="hub") == 1
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        store._execute("UPDATE issue_claims SET state = ?", ("held" if close else "unheld",))
+        audit = store.verify_claim_lineage(REPO, ISSUE)
+        assert not audit.consistent
+        assert any("durable row state" in violation for violation in audit.violations)
+
+
+@pytest.mark.unit
+def test_upgrade_baseline_has_no_record_of_prior_closure(tmp_path: Path) -> None:
+    path = _pre_upgrade_database(tmp_path)
+    with closing(sqlite3.connect(path, isolation_level=None)) as db:
+        db.execute("UPDATE issue_claims SET state = 'unheld'")
+    with closing(claim_state.ClaimStateStore(path)) as store:
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent
+        assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").token == 4
+        assert store.verify_claim_lineage(REPO, ISSUE).consistent

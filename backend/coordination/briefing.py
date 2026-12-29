@@ -26,7 +26,9 @@ log = logging.getLogger("dashboard.coordination")
 PRIORITY_LIMIT = 5
 CLAIMS_HINT = (
     "Before editing: GET /api/coordination/claims?repo=&issue= then POST /api/coordination/claims "
-    "{repo, issue, agent, session}; 409 means another agent holds it — pick other work. Register presence with "
+    "{repo, issue, agent, session}; 409 means another agent holds it — pick other work. When done, "
+    "POST /api/coordination/claims/release {repo, issue, agent, session, lease_token}; a lane release must "
+    "name the lease_token its claim minted — omitting it is a 422 (#5278). Register presence with "
     "POST /api/coordination/presence and read GET /api/coordination/inbox?session= at each checkpoint. "
     "Before opening a PR: GET /api/coordination/pr-duplicates?repo=&issue=&branch= and iterate the twin it names "
     "instead of opening a second one (#4966). After your PR merges, POST /api/coordination/pr-duplicates/supersede "

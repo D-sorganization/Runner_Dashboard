@@ -89,6 +89,12 @@ could forge an `<!-- agent-lease v1 -->` block. The roster is read once from the
 (`python -c "from shared_scripts.agent_identity import AGENT_IDS"`) and cached; when RM cannot answer, a static
 copy (including `gemini` and `cursor-agent` from RM #1707) is used and the read is retried after 5 minutes.
 
+For `POST /api/coordination/leases/claim`, send the PR's full `head_sha` when `item_type` is `pr`.
+Use 40 lowercase hexadecimal characters for a new claim, a reclaim after expiry or a renewal.
+A missing or malformed PR head returns **422** before the service writes a lease or log entry.
+A renewal with a different valid head returns **409** `head_mismatch` when the holder and token match.
+Issue leases may omit `head_sha`.
+
 ## Endpoints
 
 ### `GET /api/coordination/sessions?repo=`
@@ -241,14 +247,19 @@ comment was posted it is a 502 with the errors joined. A check that cannot answe
 
 ### `POST /api/coordination/claims/release`
 
-Body `{repo, issue, kind?, agent?, session, reason, lease_token?}` (`kind` must match the kind the lease was
+Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
 taken in; default `issue`) → RM `release_agent_lease` →
 `{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
 → 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
-→ 502 with RM's errors. Send the `lease_token` from the claim: if that lease was released or replaced in its
-key space, the answer is **409** `{error, reason: "stale lease token", guidance}` and nothing is written to
-GitHub. Without a token, agent and session decide **within that kind**, so a late release can still drop the
-same session's newer lease of the same kind, but never the other kind's.
+→ 502 with RM's errors. The `lease_token` from the claim is required for a lane release (#5278): if that lease
+was released or replaced in its key space, the answer is **409** `{error, reason: "stale lease token",
+guidance}` and nothing is written to GitHub; a bot-principal release that omits it is **422**
+`{error, reason: "lease token required", guidance}` with nothing written — there is no agent+session fallback.
+Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
+closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as
+one `force_released` decision naming the acting principal and the abandoned holder. Naming a holder who no longer
+holds the lease is refused — **409** with one rejected `force_released` entry — and never retires a successor's
+epoch (#5278).
 
 ### `GET /api/coordination/pr-duplicates?repo=&issue=&branch=`
 
@@ -306,6 +317,45 @@ default 900 s) re-reads `/repos/<org>/<repo>/issues?since=` for `CLAIMS_MIRROR_R
 `Runner_Dashboard`) through `gh api` off-loop. The cursor is the newest `updated_at` applied and persists only
 after a fully successful pass, so a failed pass re-reads the same window at-least-once (replay-safe per above).
 
+### Path leases (`/api/v1/path-leases`)
+
+Repository names match across ASCII case variants. Scope strings match exactly, so `src/App.py`
+and `src/app.py` remain distinct. A renewal keeps the original repository spelling, lease ID and epoch.
+A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
+accepted and rejected decisions in order.
+
+If older writers created two rows for a single key, `GET /check`, acquisition and live renewal return
+**409** with `ambiguous_repo`. Cursor blocks dispatch and publication. Each holder can still release its
+own lease ID. Release and expiry preserve both histories, so neither clears the conflict. Stop older
+writers and have an operator reconcile the rows and their histories before retrying.
+
+### Work lease claims (`POST /api/coordination/leases/claim`)
+
+The lane-exit router in `backend/lane_exit.py` authenticates each request with the lane-exit bearer
+credential. The `lease_token` in the JSON body identifies a specific lease and does not replace
+the bearer credential.
+
+For a new work lease, send `repo`, `item_type` (`issue` or `pr`), `item_number`, `holder`, `lane_id`,
+`run_id` and `ttl_sec`. Omit `lease_token` and keep the returned value for renewal and release.
+
+Repository names match without regard to ASCII case, including in the lease list filter. A lease
+keeps its original spelling across renewals and later epochs. Owner prefixes remain significant,
+and issues and PRs have separate keys. If older data contains multiple spellings for the same key,
+claim, renewal and release return **409** `ambiguous_repo`. Stop work on that key until an operator
+reconciles the conflicting histories. Neither row is deleted automatically.
+
+Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 through 86400) and any
+`expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
+numeric strings, floats and out-of-range integers return **422** before any lease or log write.
+
+To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
+renewal keeps the epoch, token and original start time.
+
+For an otherwise matching live lease, a missing token returns **409** `token_required`. An incorrect
+token or a legacy migration placeholder returns **409** `stale_token`. Neither extends the deadline.
+The lease list cannot recover a lost token. Stop work if renewal fails. After expiry, compete for a
+new lease with a fresh `run_id` and omit `lease_token`.
+
 ### `GET /api/coordination/jobs?repo=&limit=&include_excluded=`
 
 Fleet Job Board S1+S2 (epic #2781, issues #2782/#2783), read-only: open issues (`repo` optional,
@@ -325,7 +375,11 @@ renew TTL with `POST /api/coordination/jobs/heartbeat`.
 Fleet Job Board S3 (#2784): atomic claim with monotonic **fence**. Body: `{session, repo, issue, agent?, intent, ttl_hours?}`.
 Re-runs list eligibility and launch gate; 409 when ineligible or held; 502 when claim check fails open.
 The response also carries `lease_token`, the atomic CAS epoch minted for this claim (#5301);
-the hub persists it with the job fence. Heartbeat, release, expiry cleanup and rollback
+the hub persists it with the job fence. The issue reservation must still be live when
+the hub mints the fence and when it records the job. At that second write, the job
+deadline must also be in the future. Expiry at either step returns 409 and triggers
+rollback of the unrecorded claim. A minted fence is never reused.
+Heartbeat, release, expiry cleanup and rollback
 use that issue token, even after restart. A replacement issue lease makes the old job stale
 (409), even when the agent and session match. A same-number PR has its own key space.
 Jobs created before token storage cannot mutate an existing issue lease without proof
