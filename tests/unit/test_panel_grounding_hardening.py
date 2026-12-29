@@ -259,3 +259,137 @@ def test_is_safe_member_name_rejects_empty_and_nul() -> None:
     assert not panel_archive_worker._is_safe_member_name("")
     assert not panel_archive_worker._is_safe_member_name("a\x00b.txt")
     assert panel_archive_worker._is_safe_member_name("backend/staff/panel_grounding.py")
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ref", ["main", "origin/main"])
+def test_snapshot_pins_the_branch_even_when_a_tag_shares_its_name(tmp_path: Path, ref: str) -> None:
+    repo = _git_repo(tmp_path / "Repo")
+    _git(repo, "tag", ref)
+    (repo / "mod.py").write_text("branch tip\n", encoding="utf-8")
+    _git(repo, "commit", "-qam", "advance")
+    if ref == "origin/main":
+        _git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    expected = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    assert panel_grounding._snapshot_commit(repo) == expected
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("ref", ["main~1", "main^", "main@{0}", "main:subdir", "refs/tags/main", "HEAD"])
+def test_snapshot_does_not_accept_revision_expressions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ref: str
+) -> None:
+    monkeypatch.setattr(panel_grounding, "GROUNDING_REFS", (ref,))
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("unexpected git invocation"))
+    with pytest.raises(ValueError):
+        panel_grounding._snapshot_commit(tmp_path)
+
+
+@pytest.mark.unit
+def test_tree_sizing_cannot_return_a_commit_after_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = _git_repo(tmp_path / "Repo")
+    now = [1.0]
+    run = subprocess.run
+
+    def finish_late(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        result = run(argv, **kwargs)
+        if "ls-tree" in argv:
+            now[0] = 2.0
+        return result
+
+    monkeypatch.setattr(panel_grounding.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(subprocess, "run", finish_late)
+    assert panel_grounding._snapshot_commit(repo, deadline=2.0) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("late_stage", ["worker_start", "producer_exit"])
+def test_deadline_accounts_for_startup_and_final_wait(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, late_stage: str
+) -> None:
+    from unittest.mock import MagicMock
+
+    now = [1.0]
+    producer, worker = MagicMock(), MagicMock()
+    producer.__enter__.return_value = producer
+    worker.wait.return_value = 0
+
+    def spawn(argv: list[str], **_kwargs: Any) -> Any:
+        if "archive" in argv:
+            return producer
+        if late_stage == "worker_start":
+            now[0] = 2.0
+        return worker
+
+    def finish(**_kwargs: Any) -> int:
+        now[0] = 2.0
+        return 0
+
+    producer.wait.side_effect = finish
+    monkeypatch.setattr(panel_grounding.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(subprocess, "Popen", spawn)
+    assert not panel_grounding._extract_archive(tmp_path, _VALID_SHA, tmp_path / "dest", deadline=2.0)
+    if late_stage == "worker_start":
+        worker.wait.assert_not_called()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("name", ["a/./file", "a//file", "a\\file", "dir/file:stream", "file.", "dir/NUL.txt"])
+def test_archive_refuses_nonportable_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    assert not _extract(monkeypatch, tmp_path, _tar_bytes([(tarfile.TarInfo(name), b"")]), 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("kind", [tarfile.CONTTYPE, tarfile.DIRTYPE])
+def test_archive_refuses_special_files_and_directory_payloads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: bytes
+) -> None:
+    entry = tarfile.TarInfo("item")
+    entry.type, entry.size = kind, 1
+    assert not _extract(monkeypatch, tmp_path, _tar_bytes([(entry, b"x")]), 1)
+    assert not (tmp_path / "item").exists()
+
+
+@pytest.mark.unit
+def test_archive_cannot_overwrite_an_earlier_member(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    entry = tarfile.TarInfo("mod.py")
+    entry.size = 1
+    assert not _extract(monkeypatch, tmp_path, _tar_bytes([(entry, b"a"), (entry, b"b")]), 2)
+    assert (tmp_path / "mod.py").read_bytes() == b"a"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("deadline", [float("inf"), float("nan"), True, "60"])
+def test_invalid_deadline_cannot_launch_git(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, deadline: Any) -> None:
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("unexpected git invocation"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_kw: pytest.fail("unexpected archive invocation"))
+    assert panel_grounding._snapshot_commit(tmp_path, deadline=deadline) is None
+    assert not panel_grounding._extract_archive(tmp_path, _VALID_SHA, tmp_path / "dest", deadline=deadline)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "tail", [b"", bytes(512), b"broken".ljust(512, b"!") + bytes(1024)], ids=["missing", "one-block", "bad-header"]
+)
+def test_archive_requires_a_complete_end_marker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tail: bytes) -> None:
+    data = _tar_bytes([(tarfile.TarInfo("first"), b"")])
+    assert not _extract(monkeypatch, tmp_path, data[:512] + tail, 0)
+
+
+@pytest.mark.unit
+def test_worker_accepts_an_ordinary_nested_git_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    directory = tarfile.TarInfo("src/")
+    directory.type = tarfile.DIRTYPE
+    file = tarfile.TarInfo("src/point.py")
+    file.size = 2
+    assert _extract(monkeypatch, tmp_path, _tar_bytes([(directory, b""), (file, b"ok")]), 2, max_members=2)
+    assert (tmp_path / "src/point.py").read_bytes() == b"ok"
+
+
+@pytest.mark.unit
+def test_damaged_header_when_reader_bypasses_frombuf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Newer tarfile readers parse members without calling the public frombuf hook."""
+    monkeypatch.setattr(panel_archive_worker._GitMember, "frombuf", tarfile.TarInfo.frombuf)
+    header = tarfile.TarInfo("first").tobuf()
+    assert not _extract(monkeypatch, tmp_path, header + b"!" * 512 + bytes(1024), 0)
+    assert _extract(monkeypatch, tmp_path, header + bytes(1024), 0)
