@@ -90,6 +90,12 @@ class LeaseConflictError(RuntimeError):
     """The stored work lease conflicts with the requested operation."""
 
 
+def _validate_work_lease_state(value: object) -> None:
+    """Only an explicit release or expiry of an active row permits a successor."""
+    if value not in ("active", "released"):
+        raise LeaseConflictError("invalid stored work lease state")
+
+
 def _work_lease_epoch(value: object) -> int:
     """A persisted epoch must be a positive SQLite integer, never the absent-row sentinel."""
     if type(value) is not int or not 1 <= value <= _MAX_SQLITE_INTEGER:
@@ -630,9 +636,17 @@ class LaneExitService:
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
         with self._mu:
             now = self._clock()
-            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state='active'" + (f" AND {_WL_REPO}" if repo else "")
+            # Unknown states must surface as conflicts, even when their deadlines have passed.
+            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state IS NOT 'released'" + (
+                f" AND {_WL_REPO}" if repo else ""
+            )
             rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
-        return [self._wl_view(r, tok=False) for r in rows if not is_expired(r[7], now=now)]
+        leases = []
+        for row in rows:
+            _validate_work_lease_state(row[11])
+            if not is_expired(row[7], now=now):
+                leases.append(self._wl_view(row, tok=False))
+        return leases
 
     def _wl_resolve(self, key: tuple[str, str, int]) -> tuple[tuple[str, str, int], tuple[Any, ...] | None, bool]:
         """Resolve the stored spelling under BEGIN IMMEDIATE before any upsert.
@@ -645,6 +659,7 @@ class LaneExitService:
         if len(matches) != 1:
             return key, None, bool(matches)
         row = matches[0]
+        _validate_work_lease_state(row[11])
         return (row[0], key[1], key[2]), row, False
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
@@ -694,6 +709,7 @@ class LaneExitService:
             if had is None:
                 now = self._clock()
                 for r in self._db.execute(f"SELECT {_WL_COLS} FROM work_leases").fetchall():
+                    _validate_work_lease_state(r[11])
                     ep = _work_lease_epoch(r[10])
                     self._wl_log((*r[:3], "baseline", "accepted", ep, ep - 1, *r[3:6], r[13], "pre_upgrade", now))
 

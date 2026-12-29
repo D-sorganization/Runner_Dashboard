@@ -348,6 +348,11 @@ Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 thro
 `expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
 numeric strings, floats and out-of-range integers return **422** before any lease or log write.
 
+Only `active` and `released` are valid stored states. Expiry is calculated from the deadline.
+An unknown state returns **409** on claim, renewal, release or a list that includes the affected
+repository, even after the deadline. The lease and decision log stay unchanged. A list filtered
+to an unaffected repository still works.
+
 Stored epochs must be integers from 1 through 2⁶³ − 1. If a claim, renewal, release or list
 would use an invalid epoch, the request returns **409** and leaves the lease and log unchanged.
 A failed list is not evidence of vacancy. At the maximum epoch the holder can still renew or

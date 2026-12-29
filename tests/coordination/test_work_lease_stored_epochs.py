@@ -94,3 +94,56 @@ def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitServic
     assert not service._db.in_transaction
     assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
     assert service.work_lease_log(*KEY) == history
+
+
+@pytest.mark.parametrize("state", ["reserved", "released ", "", b"active"])
+@pytest.mark.parametrize("action", ["takeover", "renew", "release", "list"])
+def test_unknown_state_cannot_confer_authority(service: LaneExitService, state: object, action: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute("UPDATE work_leases SET state=?", (state,))
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    held = {**CLAIM, "lease_token": token}
+
+    with pytest.raises(LeaseConflictError, match="state"):
+        if action == "takeover":
+            service.claim({**CLAIM, "run_id": "two", "holder": "other", "expect_epoch": 1})
+        elif action == "renew":
+            service.claim(held)
+        elif action == "release":
+            service.release(held)
+        else:
+            service.list_leases()
+
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+    assert "work lease row state mismatch epoch=1" in service.verify_work_lease_lineage(*KEY)
+
+
+def test_unknown_state_blocks_only_lists_including_that_repo(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute("UPDATE work_leases SET state='unsupported', expires_at=99")
+    service.claim({**CLAIM, "repo": "Other"})
+    app = FastAPI()
+    app.dependency_overrides[get_service] = lambda: service
+    app.include_router(router)
+    with TestClient(app, headers={"Authorization": "Bearer test"}) as client:
+        url = "/api/coordination/leases"
+        healthy = client.get(url, params={"repo": "OTHER"})
+        assert [row["repo"] for row in healthy.json()["leases"]] == ["Other"]
+        for params in ({"repo": "project"}, {}):
+            response = client.get(url, params=params)
+            assert response.status_code == 409
+            assert "state" in response.json()["detail"]
+
+
+def test_unknown_state_rolls_back_migration_baseline(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute("DROP TABLE work_lease_log")
+    service._db.execute("UPDATE work_leases SET state='unknown', lease_token=''")
+    with pytest.raises(LeaseConflictError, match="state"):
+        service._init_work_leases()
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT state, lease_token FROM work_leases").fetchone() == ("unknown", "")
+    assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
