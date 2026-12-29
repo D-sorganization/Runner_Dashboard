@@ -382,6 +382,11 @@ A missing or ambiguous key can record zero. On a stale read, `prev_epoch` record
 caller's expected epoch, which must be a different nonnegative SQLite integer.
 Rejections never advance the stored generation.
 
+If the decision log contains an accepted event for a key but its lease row is missing,
+claim, renewal and release return **409** without changing the log or recreating the row.
+Reconcile the row with its history before retrying. A key with only rejected attempts
+can still receive its first lease at epoch 1.
+
 To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
 renewal keeps the epoch, token and original start time.
 
