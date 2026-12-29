@@ -283,6 +283,42 @@ def test_missing_cursor_staff_token_cannot_mint_adopt_or_release(
     assert not path.exists()
 
 
+@pytest.mark.parametrize("binding", ["another-run", "negative", "malformed", "own"])
+def test_blocked_cursor_cleanup_only_releases_its_own_valid_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str
+) -> None:
+    """The worker calls release even if the rejected run points at another live ritual."""
+    from coordination.cursor_dispatch_lease import cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    from staff import lease
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    repo = "Runner_Dashboard"
+    session = expected_staff_session("another-run" if binding == "another-run" else rec.id)
+    claims = claim_state_mod.get_store()
+    ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
+    assert ritual.acquired
+    token = {"negative": -1, "malformed": "invalid"}.get(binding, ritual.token)
+    store.update_run(rec.id, lease_id=session, lease_token=token)
+    if binding == "own":
+        with closing(PathLeaseStore(path)) as mirror:
+            mirror.acquire(plan.repo, "issue:101", "other-owner", 600.0)
+    before = claims.read(repo, 101)
+    assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    with patch.object(lease, "rm_root", return_value=tmp_path), patch.object(lease, "run_module") as remote:
+        lease.release(store, rec.id, repo=repo, issue="101", agent=plan.provider, reason="blocked")
+    if binding == "own":
+        assert [call.args[0] for call in remote.call_args_list] == ["agent_communicate", "release_agent_lease"]
+        assert claims.read(repo, 101) is None
+    else:
+        remote.assert_not_called()
+        assert claims.read(repo, 101) == before
+
+
 def test_popen_exception_releases_cursor_claim_state_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Blocking 3: abnormal exit after pre-launch releases claim_state epoch in finally."""
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
