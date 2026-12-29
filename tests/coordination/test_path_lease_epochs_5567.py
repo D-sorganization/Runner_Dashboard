@@ -37,17 +37,28 @@ def _corrupt_epoch(store: PathLeaseStore, bad: object) -> None:
         store._db.execute("PRAGMA ignore_check_constraints=OFF")
 
 
-@pytest.mark.parametrize("bad", [0, -1, 1.5, "broken", b"1"])
+@pytest.mark.parametrize(
+    ("field", "bad"),
+    [
+        *(("epoch", value) for value in (0, -1, 1.5, "broken", b"1")),
+        *(("expires_at", value) for value in (float("-inf"), float("inf"), "2020-01-01", "", "broken", b"99")),
+    ],
+)
 @pytest.mark.parametrize("op", ["check", "list", "acquire", "cas", "renew", "release", "expired", "released"])
-def test_corrupt_generation_cannot_authorize_a_decision(store: PathLeaseStore, bad: object, op: str) -> None:
+def test_corrupt_generation_cannot_authorize_a_decision(
+    store: PathLeaseStore, field: str, bad: object, op: str
+) -> None:
     lease = store.acquire(*KEY, "a", 60, expect_epoch=0)
     if op == "released":
         store.release(lease.lease_id, "a")
     elif op == "expired":
         store._db.execute("UPDATE path_leases SET expires_at=0")
-    _corrupt_epoch(store, bad)
+    if field == "epoch":
+        _corrupt_epoch(store, bad)
+    else:
+        store._db.execute("UPDATE path_leases SET expires_at=?", (bad,))
     before = _snapshot(store)
-    with pytest.raises(LeaseConflictError, match="invalid stored path lease epoch"):
+    with pytest.raises(LeaseConflictError, match=f"invalid stored path lease {field}"):
         if op == "check":
             store.check(*KEY)
         elif op == "list":
@@ -57,7 +68,8 @@ def test_corrupt_generation_cannot_authorize_a_decision(store: PathLeaseStore, b
         elif op == "release":
             store.release(lease.lease_id, "a")
         else:
-            store.acquire(*KEY, "a", 120, expect_epoch=0 if op == "cas" else None)
+            owner = "second" if op in ("expired", "released") else "a"
+            store.acquire(*KEY, owner, 120, expect_epoch=0 if op == "cas" else None)
     assert _snapshot(store) == before
 
 

@@ -299,14 +299,23 @@ def test_malformed_path_epoch_is_a_conflict_not_a_response_error(client: Any, tm
     )
 
 
-def test_unknown_path_state_blocks_only_the_affected_scope(client: Any, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("state", "expiry"),
+    [("unknown", 0), ("held", float("-inf")), ("held", "2020-01-01"), ("held", "broken")],
+)
+def test_invalid_path_lease_blocks_only_the_affected_scope(
+    client: Any, tmp_path: Path, state: str, expiry: object
+) -> None:
     lease = _acquire_raw(client).json()
     history = _claim_log(client).json()
     with closing(sqlite3.connect(tmp_path / "path_leases.sqlite3")) as db, db:
-        db.execute("UPDATE path_leases SET state='unknown'")
+        db.execute("UPDATE path_leases SET state=?, expires_at=?", (state, expiry))
     key = {"repo": lease["repo"].lower(), "scope": lease["scope"]}
     assert client.get("/api/v1/path-leases/check", params=key).status_code == 409
     assert _acquire_raw(client, **key, owner="other", expect_epoch=lease["epoch"]).status_code == 409
+    token = {"lease_id": lease["lease_id"], "owner": lease["owner"]}
+    assert client.post("/api/v1/path-leases/renew", json={**token, "ttl_seconds": 60}).status_code == 409
+    assert client.post("/api/v1/path-leases/release", json=token).status_code == 409
     assert _claim_log(client).json() == history
     other = _acquire(client, scope="issue:5278")
     assert client.get("/api/v1/path-leases/check", params={**key, "scope": other["scope"]}).json()["lease"] == other

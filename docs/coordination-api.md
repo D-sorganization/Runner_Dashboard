@@ -324,8 +324,9 @@ and `src/app.py` remain distinct. A renewal keeps the original repository spelli
 A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
 accepted and rejected decisions in order.
 
-The only stored states are `held` and `released`. An unknown state returns **409** on check,
-acquire, renew and release, even after the deadline. The row and claim log stay unchanged.
+The only stored states are `held` and `released`. The stored `expires_at` must be a finite number
+of seconds since the Unix epoch. An unknown state or an invalid deadline returns **409** on
+check, acquire, renew and release. Neither counts as expiry. The row and claim log stay unchanged.
 Use `GET /claim-log` to inspect the history before reconciling the affected scope.
 
 A check validates the stored epoch and deadline even for expired and released rows. An invalid

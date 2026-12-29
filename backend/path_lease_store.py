@@ -103,10 +103,13 @@ def _require_expect_epoch(expect_epoch: int | None) -> None:
     require_sqlite_int(expect_epoch, "expect_epoch")
 
 
-def _is_held(state: object) -> bool:
-    """Only an explicit release can make a stored lease vacant before expiry."""
+def _is_held(row: tuple[Any, ...]) -> bool:
+    """Validate the stored state and numeric deadline before deciding ownership."""
+    state, expires_at = row[8], row[5]
     if state not in ("held", "released"):
         raise LeaseConflictError("invalid stored path lease state")
+    if type(expires_at) not in (int, float) or not math.isfinite(expires_at):
+        raise LeaseConflictError("invalid stored path lease expires_at")
     return state == "held"
 
 
@@ -276,9 +279,7 @@ class PathLeaseStore:
     def _active_record(self, row: tuple[Any, ...], now: float) -> PathLeaseRecord | None:
         """A vacant key still needs a valid generation for its next claim."""
         record = self._row_to_record(row)
-        if type(record.expires_at) not in (int, float) or not math.isfinite(record.expires_at):
-            raise LeaseConflictError("invalid stored path lease expires_at")
-        if not _is_held(row[8]) or is_expired(record.expires_at, now=now):
+        if not _is_held(row) or is_expired(record.expires_at, now=now):
             return None
         return record
 
@@ -366,7 +367,7 @@ class PathLeaseStore:
                 return str(exc), None
             # Reclaim and audit the original key without rewriting historical rows.
             repo = raw[1] if raw is not None else requested_repo
-            held = raw is not None and _is_held(raw[8])
+            held = raw is not None and _is_held(raw)
             epoch = _stored_epoch(raw[6]) if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
@@ -452,7 +453,7 @@ class PathLeaseStore:
                 self._log_superseded(lease_id, owner, operation)
                 return f"no lease with id {lease_id!r}", None
 
-            held = _is_held(raw[8])
+            held = _is_held(raw)
             rec = self._row_to_record(raw)
             reason = None
             if rec.owner != owner:
