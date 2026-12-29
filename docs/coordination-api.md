@@ -357,6 +357,11 @@ An unknown state returns **409** on claim, renewal, release or a list that inclu
 repository, even after the deadline. The lease and decision log stay unchanged. A list filtered
 to an unaffected repository still works.
 
+The stored `expires_at` must be a finite number of seconds since the Unix epoch. An invalid
+deadline returns **409** on claim, renewal, release or a list that reads the row. The lease and
+decision log stay unchanged. A claim or renewal also returns **409** if the hub clock cannot
+produce a finite deadline later than the current time. A valid lease expires at the deadline.
+
 Stored epochs must be integers from 1 through 2⁶³ − 1. If a claim, renewal, release or list
 would use an invalid epoch, the request returns **409** and leaves the lease and log unchanged.
 A failed list is not evidence of vacancy. At the maximum epoch the holder can still renew or
