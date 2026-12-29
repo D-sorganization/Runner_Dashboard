@@ -159,6 +159,7 @@ def test_run_comparison_trims_whitespace_and_preserves_writer_case(tmp_path: Pat
         ("run_id", b"hidden"),
         ("run_id", "  "),
         ("run_id", "x" * 129),
+        ("run_id", " " + "x" * 128),
         ("epoch", True),
         ("epoch", 1.5),
         ("epoch", "hidden"),
