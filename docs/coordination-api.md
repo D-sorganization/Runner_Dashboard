@@ -245,6 +245,11 @@ issue, including the same session's after expiry, raises it. RM reports `errors:
 was posted but e.g. the `claim:*` label failed, the response is 200 with those errors in `warnings`; when no
 comment was posted it is a 502 with the errors joined. A check that cannot answer (including fail-open) is a 502.
 
+If an accepted decision survives but the corresponding claim row is missing, claims and
+releases return **409** with reason `missing durable claim row`. Reconcile the row with its
+decision log before retrying. This includes released claims and migration baselines. Rejected
+attempts alone do not prevent a first claim.
+
 A reservation must advance the UTC timestamp by at least one displayed microsecond. If the
 stored deadline is unreadable, the current holder keeps the claim and a rival receives **409**
 with `expires_at: null`. Only a legacy null deadline can use the last heartbeat plus the configured
