@@ -20,6 +20,7 @@ from typing import Any
 from activity_producers import record_job_claim_activity
 from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
+from coordination.cursor_dispatch_lease import CURSOR_LEASE_AGENT
 from coordination.lease_expiry import is_expired
 from coordination.rm_scripts import run_module
 from staff.run_status import RunStatus, transition_to
@@ -290,7 +291,7 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
     """Release with an explicit, single-line reason before invoking RM.
 
     Post: the durable ``issue``-key lease row this run minted is released by its token
-    (#5301) — never a replacement's — and an unbound legacy row falls back to identity.
+    (#5301) — never a replacement's. Cursor issue runs require a token even on cancellation.
     """
     if not isinstance(reason, str) or not reason.strip() or "\r" in reason or "\n" in reason:
         raise ValueError("reason must be a non-empty single-line string")
@@ -300,6 +301,13 @@ def release(store: RunStore, run_id: str, *, repo: str, issue: str, agent: str, 
         return
     token = current.lease_token
     session = current.lease_id
+    # Cancellation or an early failure can bypass the pre-launch binding check.
+    if (
+        current.provider == CURSOR_LEASE_AGENT
+        and current.target_kind == "issue"
+        and (not token or session != dispatch_self_claim_mod.expected_staff_session(run_id))
+    ):
+        return
     issue_num = _issue_number(issue)
 
     def still_owned() -> bool:

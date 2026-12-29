@@ -246,35 +246,90 @@ def test_local_cursor_pr_run_releases_shared_claim_state_epoch(tmp_path: Path, m
     assert res.acquired is True
 
 
-def test_skipped_ritual_releases_hook_owned_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Blocking 2: lease_ritual=True with empty rec.lease_id/lease_token means the hook owns release."""
-    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+@pytest.mark.parametrize("record_session", [False, True])
+@pytest.mark.parametrize("existing", ["absent", "live", "expired"])
+def test_missing_cursor_staff_token_cannot_mint_adopt_or_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, record_session: bool, existing: str
+) -> None:
+    """Even the expected session name cannot prove ownership of an epoch."""
     from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
 
+    from staff import lease
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
     _, store, rec = _runner(tmp_path)
-    plan = RunPlan(
-        role="maintenance",
-        provider="cursor-agent",
-        model="default",
-        repo="D-sorganization/Runner_Dashboard",
-        target_kind="issue",
-        target_ref="#101",
-        operator_prompt="",
-        prompt="test",
-        argv=[],
-        branch="",
-        lease_ritual=True,
-        execution_mode="cloud",
-    )
-    assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is True
-    cursor_finalize_on_publish(store, rec.id)
-    # Idempotent repeat finalize is a clean no-op.
-    cursor_finalize_on_publish(store, rec.id)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    repo, session = "Runner_Dashboard", expected_staff_session(rec.id)
+    if record_session:
+        store.update_run(rec.id, lease_id=session)
+    claims = claim_state_mod.get_store()
+    if existing != "absent":
+        assert claims.try_acquire(repo, 101, agent=plan.provider, session=session).acquired
+        if existing == "expired":
+            claims._execute("UPDATE issue_claims SET expires_at = 1")
+    before = claims.claim_log(repo, 101)
+    try:
+        assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    finally:
+        cursor_finalize_on_publish(store, rec.id)
+    blocked = store.get_run(rec.id)
+    assert blocked is not None and blocked.failure_class == "cursor_path_lease_blocked"
+    with patch.object(lease, "rm_root", return_value=tmp_path), patch.object(lease, "run_module") as remote:
+        lease.release(store, rec.id, repo=repo, issue="101", agent=plan.provider, reason="blocked")
+    remote.assert_not_called()
+    assert claims.claim_log(repo, 101) == before
+    assert not path.exists()
 
-    res = claim_state_mod.get_store().try_acquire(
-        "Runner_Dashboard", 101, agent="codex", session="next-lane", kind="issue"
-    )
-    assert res.acquired is True
+
+@pytest.mark.parametrize("cancelled", [False, True], ids=["blocked", "cancelled"])
+@pytest.mark.parametrize("binding", ["another-run", "missing", "negative", "malformed", "own"])
+def test_cursor_cleanup_only_releases_its_own_valid_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str, cancelled: bool
+) -> None:
+    """The worker always releases, even if cancellation precedes the launch check."""
+    from coordination.cursor_dispatch_lease import cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    from staff import lease
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    repo = "Runner_Dashboard"
+    session = expected_staff_session("another-run" if binding == "another-run" else rec.id)
+    claims = claim_state_mod.get_store()
+    ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
+    assert ritual.acquired
+    token = {"missing": None, "negative": -1, "malformed": "invalid"}.get(binding, ritual.token)
+    store.update_run(rec.id, lease_id=session, lease_token=token)
+    if binding == "own":
+        with closing(PathLeaseStore(path)) as mirror:
+            mirror.acquire(plan.repo, "issue:101", "other-owner", 600.0)
+    before = claims.read(repo, 101)
+    if cancelled:
+        from staff.run_status import RunStatus, transition_to
+
+        transition_to(store, rec.id, RunStatus.CANCELLED)
+    else:
+        assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    with patch.object(lease, "rm_root", return_value=tmp_path), patch.object(lease, "run_module") as remote:
+        lease.release(
+            store,
+            rec.id,
+            repo=repo,
+            issue="101",
+            agent=plan.provider,
+            reason=lease.release_reason(store.get_run(rec.id)),
+        )
+    if binding == "own":
+        assert [call.args[0] for call in remote.call_args_list] == ["agent_communicate", "release_agent_lease"]
+        assert claims.read(repo, 101) is None
+    else:
+        remote.assert_not_called()
+        assert claims.read(repo, 101) == before
 
 
 def test_popen_exception_releases_cursor_claim_state_epoch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -345,27 +400,59 @@ def test_lease_store_failure_never_skips_the_rest_of_run_cleanup(
     finalize_worktree.assert_called_once()
 
 
-def test_epoch_reminted_after_ritual_expiry_is_released_by_the_hook(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("race", ["none", "new-binding", "write-error"])
+def test_cursor_reclaim_persists_epoch_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, race: str
 ) -> None:
-    """If the ritual's epoch expired before launch, the hook mints a new one and must free it."""
-    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    """Only the original run binding may take the reclaimed epoch into staff cleanup."""
     from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
     from staff.dispatch_self_claim import expected_staff_session
 
+    from staff import lease
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
     _, store, rec = _runner(tmp_path)
-    session = expected_staff_session(rec.id)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    repo, session = "Runner_Dashboard", expected_staff_session(rec.id)
     claims = claim_state_mod.get_store()
-    ritual = claims.try_acquire("Runner_Dashboard", 101, agent="cursor-agent", session=session, kind="issue")
+    ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
     store.update_run(rec.id, lease_id=session, lease_token=ritual.token)
     claims._execute("UPDATE issue_claims SET expires_at = 1")
+    acquire = PathLeaseStore.acquire
 
-    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
-    assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is True
-    cursor_finalize_on_publish(store, rec.id)
+    def interleave(mirror: PathLeaseStore, *args: Any, **kwargs: Any) -> Any:
+        record = acquire(mirror, *args, **kwargs)
+        if race == "new-binding":
+            store.update_run(rec.id, lease_token=ritual.token + 2)
+        elif race == "write-error":
+            store._conn.execute(
+                "CREATE TRIGGER refuse BEFORE UPDATE OF lease_token ON runs "
+                "BEGIN SELECT RAISE(ABORT, 'cannot persist epoch'); END"
+            )
+        return record
 
-    # The ritual's own release still carries the expired epoch's token, so it cannot free this one.
-    assert claims.read("Runner_Dashboard", 101, kind="issue") is None
+    with patch.object(PathLeaseStore, "acquire", interleave):
+        try:
+            if race == "write-error":
+                with pytest.raises(sqlite3.IntegrityError, match="cannot persist epoch"):
+                    cursor_pre_launch_or_block(store, plan, rec, 600.0)
+            else:
+                assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is (race == "none")
+        finally:
+            cursor_finalize_on_publish(store, rec.id)
+
+    saved = store.get_run(rec.id)
+    assert saved is not None and saved.lease_id == session
+    assert saved.lease_token == ritual.token + {"none": 1, "new-binding": 2, "write-error": 0}[race]
+    with closing(PathLeaseStore(path)) as mirror:
+        assert mirror.check(plan.repo, "issue:101") is None
+    if race == "none":
+        with patch.object(lease, "rm_root", return_value=tmp_path), patch.object(lease, "run_module") as remote:
+            lease.release(store, rec.id, repo=repo, issue="101", agent=plan.provider, reason="done")
+        assert [call.args[0] for call in remote.call_args_list] == ["agent_communicate", "release_agent_lease"]
+    assert claims.read(repo, 101) is None
+    assert claims.verify_claim_lineage(repo, 101).consistent
 
 
 def test_preflight_read_failure_prevents_launch_and_cleans_up(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

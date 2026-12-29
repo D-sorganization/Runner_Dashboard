@@ -204,6 +204,7 @@ def test_staff_lease_ritual_run_does_not_self_block_or_drop_ritual_lease_early(t
     ritual_session = expected_staff_session(rec.id)
     ritual_cas = store.try_acquire(BARE_REPO, ITEM_NUM, agent="cursor-agent", session=ritual_session, kind="issue")
     assert ritual_cas.acquired and ritual_cas.token == 1
+    run_store.update_run(rec.id, lease_id=ritual_session, lease_token=ritual_cas.token)
 
     assert cursor_lease_mod.cursor_pre_launch_or_block(run_store, plan, rec, 600.0) is True
     row = store.read(BARE_REPO, ITEM_NUM, kind="issue")
@@ -347,3 +348,37 @@ def test_ambiguous_mirror_does_not_authorize_cursor_publish() -> None:
     assert cursor_lease_mod._check_launch_mirror(ours) == (True, None)
     assert cursor_lease_mod.pre_launch_lease_recheck(FULL_REPO, ITEM_NUM, None, "ours", 60) is None
     assert claim_state_mod.get_store().read(BARE_REPO, ITEM_NUM) is None
+
+
+def test_reclaim_rechecks_the_mirror_after_saving_the_staff_epoch() -> None:
+    """Writing the run can block long enough for a different mirror owner to take over."""
+    claims = claim_state_mod.get_store()
+    session = expected_staff_session("run")
+    first = claims.try_acquire(BARE_REPO, ITEM_NUM, agent="cursor-agent", session=session)
+    _expire_claim_state("issue")
+    scope = f"issue:{ITEM_NUM}"
+    with closing(PathLeaseStore(default_path_lease_db_path())) as writer:
+
+        def persist(token: int) -> bool:
+            assert token == first.token + 1
+            original = writer.check(FULL_REPO, scope)
+            assert original is not None
+            writer.release(original.lease_id, "run")
+            writer.acquire(FULL_REPO, scope, "successor", 60)
+            return True
+
+        result = cursor_lease_mod.pre_launch_lease_recheck(
+            FULL_REPO,
+            ITEM_NUM,
+            None,
+            "run",
+            60,
+            claim_session=session,
+            owned_by_hook=False,
+            expected_token=first.token,
+            persist_reclaim=persist,
+        )
+        assert result is None
+        live = writer.check(FULL_REPO, scope)
+        assert live is not None and live.owner == "successor"
+    assert claims.read(BARE_REPO, ITEM_NUM) is None

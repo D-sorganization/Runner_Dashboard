@@ -14,6 +14,7 @@ import logging
 import math
 import threading
 import time
+from collections.abc import Callable
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, replace
 from typing import Any
@@ -128,6 +129,7 @@ def pre_launch_lease_recheck(
     claim_session: str | None = None,
     owned_by_hook: bool = True,
     expected_token: int | None = None,
+    persist_reclaim: Callable[[int], bool] | None = None,
 ) -> PathLeaseRecord | None:
     """Atomically reserve the target on the shared ``claim_state`` table and mirror to ``PathLeaseStore``.
 
@@ -135,6 +137,8 @@ def pre_launch_lease_recheck(
     strings, ``ttl_seconds`` is finite and > 0, and either ``issue_number`` or
     ``pr_number`` is a positive int.
     If supplied, expected_token must identify this session's open epoch.
+    A staff reclaim transfers cleanup to the ritual only after persist_reclaim
+    records the new epoch. Refusal or an exception unwinds both reservations.
     Post: returns the mirror :class:`PathLeaseRecord` iff both ``claim_state``
     and ``PathLeaseStore`` admit this holder; returns ``None`` on any conflict
     without leaving a freshly-minted ``claim_state`` epoch leaked behind.
@@ -175,21 +179,23 @@ def pre_launch_lease_recheck(
                 with _registry_lock:
                     if record.lease_id not in _claim_bindings:
                         rollback.callback(_release_mirror_quietly, record)
+                if not cas.renewed and persist_reclaim is not None and not persist_reclaim(cas.token):
+                    return None
                 live = mirror.check(repo, scope)
             except LeaseConflictError:
                 return None
 
-        # Opening or writing the mirror can block beyond the original reservation.
-        # Read the authority last, without renewing a lost epoch.
-        binding = _ClaimBinding(bare, kind, number, session, cas.token, owned_by_hook or not cas.renewed)
         if live is None or live.lease_id != record.lease_id:
             return None
+        # Both the mirror and the run-store write may block. Check the authority last.
+        hook_releases = owned_by_hook or (not cas.renewed and persist_reclaim is None)
+        binding = _ClaimBinding(bare, kind, number, session, cas.token, hook_releases)
         if not binding.is_current(claim_store, mirror_deadline=live.expires_at):
             return None
 
         with _registry_lock:
             existing = _claim_bindings.get(record.lease_id)
-            # The ritual releases its own renewal. Any fresh epoch belongs to this hook.
+            # A repeat check must preserve the original hook's cleanup obligation.
             if existing is not None and existing.owned_by_hook:
                 binding = replace(binding, owned_by_hook=True)
             _claim_bindings[record.lease_id] = binding
@@ -267,33 +273,24 @@ def release_lease_quietly(lease: PathLeaseRecord) -> bool:
         return conflict
 
 
-def _reserve_launch_lease(plan: Any, rec: Any, wall_clock_timeout: float) -> PathLeaseRecord | None:
+def _reserve_launch_lease(run_store: Any, plan: Any, rec: Any, wall_clock_timeout: float) -> PathLeaseRecord | None:
     """Bind admission to the staff epoch recorded after the initial run snapshot."""
     from staff.cloud_dispatch import targets_from_record
     from staff.dispatch_self_claim import expected_staff_session
 
     issue_number, pr_number = targets_from_record(plan.target_kind, plan.target_ref)
-    ritual_session = expected_staff_session(rec.id)
-    ritual_holds_claim = False
+    ritual_holds_claim = bool(plan.lease_ritual and issue_number)
+    claim_session = rec.id
     expected_token = None
-    if plan.lease_ritual and issue_number:
+    if ritual_holds_claim:
+        claim_session = expected_staff_session(rec.id)
         expected_token = rec.lease_token
-        lease_id = rec.lease_id
-        if expected_token is not None and lease_id != ritual_session:
+        if expected_token is None or rec.lease_id != claim_session:
             return None
-        if lease_id or expected_token is not None:
-            ritual_holds_claim = True
-        else:
-            bare, kind, number, _ = _target_key(plan.repo, issue_number, None)
-            row = claim_state_mod.get_store().read(bare, number, kind=kind)
-            if (
-                row is not None
-                and (row.expires_at is None or not is_expired(row.expires_at, now=time.time()))
-                and (row.agent, row.session) == (CURSOR_LEASE_AGENT, ritual_session)
-            ):
-                ritual_holds_claim = True
-                expected_token = row.token
-    claim_session = ritual_session if ritual_holds_claim else rec.id
+
+    def persist_reclaim(token: int) -> bool:
+        return run_store.advance_lease_token(rec.id, claim_session, rec.lease_token, token)
+
     return pre_launch_lease_recheck(
         plan.repo,
         issue_number,
@@ -303,6 +300,7 @@ def _reserve_launch_lease(plan: Any, rec: Any, wall_clock_timeout: float) -> Pat
         claim_session=claim_session,
         owned_by_hook=not ritual_holds_claim,
         expected_token=expected_token,
+        persist_reclaim=persist_reclaim if ritual_holds_claim else None,
     )
 
 
@@ -311,8 +309,8 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
 
     No-ops (returns ``True``) for non-``cursor-agent`` plans. When ``plan.lease_ritual``
     already reserved the issue in ``claim_state`` under ``expected_staff_session(rec.id)``,
-    this hook renews that same epoch without self-blocking and leaves final release to
-    the ritual's ``finally`` path.
+    renew that epoch or persist its reclaimed successor for the ritual's final release.
+    A required issue binding may never be inferred from a matching session name.
     """
     if plan.provider != CURSOR_LEASE_AGENT:
         return True
@@ -325,7 +323,7 @@ def cursor_pre_launch_or_block(run_store: Any, plan: Any, rec: Any, wall_clock_t
         if rec is None:
             return False
     try:
-        lease = _reserve_launch_lease(plan, rec, wall_clock_timeout)
+        lease = _reserve_launch_lease(run_store, plan, rec, wall_clock_timeout)
     except claim_state_mod.InvalidLeaseTokenError:
         lease = None
     if lease is None:
