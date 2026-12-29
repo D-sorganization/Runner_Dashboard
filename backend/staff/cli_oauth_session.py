@@ -220,7 +220,7 @@ def oauth_expired_in_file(path: Path, *, skew_seconds: float = 120.0) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     expiry = _find_expiry_epoch(data)
     if expiry is None:
@@ -231,7 +231,7 @@ def oauth_expired_in_file(path: Path, *, skew_seconds: float = 120.0) -> bool:
 def _file_expiry_or_zero(path: Path) -> float:
     try:
         return _find_expiry_epoch(json.loads(path.read_text(encoding="utf-8"))) or 0.0
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return 0.0
 
 
@@ -443,7 +443,7 @@ def oauth_last_refresh_epoch_for_provider(provider_or_credential_id: str) -> flo
                 if data is None or _token_expired(data, allow_refresh=provider_or_credential_id != "codex"):
                     continue
                 parsed = _find_refresh_epoch(data)
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        except (OSError, ValueError):
             continue
         refreshed = max(mtime, parsed) if parsed is not None else mtime
         best = refreshed if best is None else max(best, refreshed)
