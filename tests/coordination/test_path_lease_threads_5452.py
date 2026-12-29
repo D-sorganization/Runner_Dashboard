@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import closing
@@ -86,3 +87,46 @@ def test_failed_commit_does_not_leak_a_pending_lease(tmp_path: Path) -> None:
         assert store.check(*key) is None
         assert store.claim_log(*key) == []
         assert store.acquire(*key, "other", 600).epoch == 1
+
+
+def test_cancelled_begin_releases_path_lease_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "leases.db"
+    key = ("repo", "pr:42")
+    with closing(PathLeaseStore(path)) as store, closing(PathLeaseStore(path)) as peer:
+        db = store._db
+
+        class InterruptBegin:
+            @property
+            def in_transaction(self) -> bool:
+                return db.in_transaction
+
+            def execute(self, sql: str) -> sqlite3.Cursor:
+                cursor = db.execute(sql)
+                if sql == "BEGIN IMMEDIATE":
+                    assert db.in_transaction
+                    raise asyncio.CancelledError
+                return cursor
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "_db", InterruptBegin())
+            with pytest.raises(asyncio.CancelledError):
+                store.acquire(*key, "first", 600)
+
+        assert not db.in_transaction
+        assert peer.check(*key) is None
+        assert peer.claim_log(*key) == []
+        lease = peer.acquire(*key, "other", 600)
+        assert lease.epoch == 1
+        store.release(lease.lease_id, lease.owner)
+        assert peer.check(*key) is None
+
+
+def test_nested_begin_preserves_path_lease_callers_transaction(tmp_path: Path) -> None:
+    with closing(PathLeaseStore(tmp_path / "leases.db")) as store:
+        store._db.execute("BEGIN IMMEDIATE")
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+                store.acquire("repo", "pr:42", "first", 600)
+            assert store._db.in_transaction
+        finally:
+            store._db.rollback()

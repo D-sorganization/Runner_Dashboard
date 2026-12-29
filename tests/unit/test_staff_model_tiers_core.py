@@ -176,6 +176,38 @@ def test_codex_gpt_6_1_terra_allowed_for_staff_dispatch() -> None:
     assert argv[argv.index("--model") + 1] == "gpt-6.1-terra"
 
 
+def test_dec28_models_gpt_6_3_astra_and_claude_sonnet_5_6_allowed() -> None:
+    """Dec 28 failover models (#5540) are accepted by staff dispatch validation."""
+    from staff.model_tiers import allowed_models_for_provider, validate_role_model
+
+    assert "claude-sonnet-5-6" in allowed_models_for_provider("claude")
+    assert "gpt-6.3-astra" in allowed_models_for_provider("codex")
+    assert validate_role_model("claude", "claude-sonnet-5-6") == []
+    assert validate_role_model("codex", "gpt-6.3-astra") == []
+
+    claude_role = RoleSpec(name="r", title="R", providers=("claude",), tier="routine")
+    c_model, c_tier = resolve_launch_model(
+        req=RunRequest(role="r", provider="claude", model="claude-sonnet-5-6"),
+        role=claude_role,
+        provider="claude",
+        adapter=adapters_mod.ADAPTERS["claude"],
+        step=None,
+        active_tier=role_base_tier(claude_role),
+    )
+    assert (c_model, c_tier) == ("claude-sonnet-5-6", "routine")
+
+    codex_role = RoleSpec(name="r", title="R", providers=("codex",), tier="routine")
+    x_model, x_tier = resolve_launch_model(
+        req=RunRequest(role="r", provider="codex", model="gpt-6.3-astra"),
+        role=codex_role,
+        provider="codex",
+        adapter=adapters_mod.ADAPTERS["codex"],
+        step=FailoverStep("codex"),
+        active_tier="routine",
+    )
+    assert (x_model, x_tier) == ("gpt-6.3-astra", "routine")
+
+
 def test_launch_fallback_uses_configured_primary_when_provider_is_omitted(monkeypatch: pytest.MonkeyPatch) -> None:
     from staff import provider_failover_config
 

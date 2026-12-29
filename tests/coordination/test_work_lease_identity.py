@@ -36,4 +36,7 @@ def test_lineage_binds_each_decision_and_row_to_its_mint(tmp_path: Path, source:
         )
         expected = f"{source} identity mismatch epoch=1"
     assert changed.rowcount == 1
-    assert service.verify_work_lease_lineage(*key) == [expected]
+    errors = [expected]
+    if source in {"released", "abandoned"}:
+        errors.append("mint epoch=2 without closure of epoch=1")
+    assert service.verify_work_lease_lineage(*key) == errors

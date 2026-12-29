@@ -72,6 +72,10 @@ def test_fresh_hub_catalog_and_registry_expose_current_models(client: TestClient
     assert "gpt-6.1-terra" in by_dash["codex_cli"]["models"]
     assert "claude-opus-5-5" in by_dash["claude_code_cli"]["models"]
     assert "claude-fable-5-2" in by_dash["claude_code_cli"]["models"]
+    assert "gpt-6.3-astra" in body["providers"]["codex"]
+    assert "claude-sonnet-5-6" in body["providers"]["claude"]
+    assert "gpt-6.3-astra" in by_dash["codex_cli"]["models"]
+    assert "claude-sonnet-5-6" in by_dash["claude_code_cli"]["models"]
 
 
 def test_refresh_updates_catalog_and_dispatch_validator(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:

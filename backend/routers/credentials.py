@@ -343,8 +343,10 @@ def _probe_anthropic_api() -> dict[str, Any]:
 
 def _probe_codex_cli() -> dict[str, Any]:
     """Probe OpenAI Codex CLI presence and ChatGPT subscription login."""
+    from staff.cli_oauth_session import auth_json_session_alive  # noqa: PLC0415
+
     codex_binary = _find_binary("codex")
-    codex_login = _cli_login_file_present("CODEX_HOME", ".codex", "auth.json")
+    codex_login = _cli_login_file_present("CODEX_HOME", ".codex", "auth.json") and auth_json_session_alive("codex")[0]
     authenticated = codex_login
     if codex_login:
         auth_detail = "Ready (codex login)"
@@ -416,8 +418,10 @@ def _probe_qwen_cli() -> dict[str, Any]:
 
 def _probe_grok_cli() -> dict[str, Any]:
     """Probe standalone Grok CLI presence and subscription login (#4132)."""
+    from staff.cli_oauth_session import auth_json_session_alive  # noqa: PLC0415
+
     grok_binary = _find_binary("grok")
-    grok_login = _cli_login_file_present("GROK_HOME", ".grok", "auth.json")
+    grok_login = _cli_login_file_present("GROK_HOME", ".grok", "auth.json") and auth_json_session_alive("grok")[0]
     authenticated = grok_login
     if grok_login:
         auth_detail = "Ready (grok login)"
@@ -614,8 +618,11 @@ def _probe_ollama() -> dict[str, Any]:
 
 def _antigravity_login_present() -> bool:
     """True when Antigravity CLI holds a Google sign-in session."""
+    from staff.cli_oauth_session import antigravity_has_token_file, resolve_antigravity_home  # noqa: PLC0415
+
     return (
-        _cli_login_file_present("ANTIGRAVITY_HOME", ".gemini", "settings.json")
+        antigravity_has_token_file(resolve_antigravity_home())
+        or _cli_login_file_present("ANTIGRAVITY_HOME", ".gemini", "settings.json")
         or _cli_login_file_present("ANTIGRAVITY_HOME", ".gemini/antigravity-cli", "installation_id")
         or _cli_login_file_present("ANTIGRAVITY_HOME", ".gemini/antigravity-cli", "jetski_state.pbtxt")
     )

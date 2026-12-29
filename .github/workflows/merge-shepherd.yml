@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: read
+  actions: write # Recycle the inactive main cache by ID. No change to the fleet App token.
   pull-requests: write
 
 concurrency:
@@ -30,6 +31,8 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Mint fleet general-agent token
         id: general-token
         uses: actions/create-github-app-token@64ab729a6294000f5aa4a4bc0b73d1f32bc45510 # v3.3.0
@@ -52,6 +55,7 @@ jobs:
       - name: Install Python dependencies
         run: pip install -r requirements.txt
       - name: Restore scheduled scan timestamps and holds snapshot
+        id: restore
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           # The holds snapshot is the last validated hub read. The script refuses it
@@ -61,7 +65,8 @@ jobs:
             .merge-shepherd-scan-history.json
             .merge-shepherd-holds-snapshot.json
             .merge-shepherd-removal-receipts.json
-          key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          # Never save the lookup key. The prefix selects the most recent generation.
+          key: merge-shepherd-scan-v1-lookup
           restore-keys: merge-shepherd-scan-v1-
       - name: Merge shepherd pass
         env:
@@ -85,12 +90,19 @@ jobs:
           set -euo pipefail
           python3 scripts/merge_shepherd_pass.py --repo-root "$GITHUB_WORKSPACE" --json \
             --scan-history .merge-shepherd-scan-history.json
+      - name: Prepare the inactive Shepherd cache slot
+        id: rotate
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json', '.merge-shepherd-holds-snapshot.json', '.merge-shepherd-removal-receipts.json') != '' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RESTORED_KEY: ${{ steps.restore.outputs.cache-matched-key }}
+        run: python3 scripts/shepherd_cache.py
       - name: Save scheduled scan timestamps and holds snapshot
-        if: ${{ !cancelled() && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json', '.merge-shepherd-holds-snapshot.json', '.merge-shepherd-removal-receipts.json') != '' }}
+        if: ${{ !cancelled() && steps.rotate.outcome == 'success' && steps.rotate.outputs.key != '' }}
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             .merge-shepherd-scan-history.json
             .merge-shepherd-holds-snapshot.json
             .merge-shepherd-removal-receipts.json
-          key: merge-shepherd-scan-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          key: ${{ steps.rotate.outputs.key }}
