@@ -384,3 +384,12 @@ def test_worker_accepts_an_ordinary_nested_git_tree(tmp_path: Path, monkeypatch:
     file.size = 2
     assert _extract(monkeypatch, tmp_path, _tar_bytes([(directory, b""), (file, b"ok")]), 2, max_members=2)
     assert (tmp_path / "src/point.py").read_bytes() == b"ok"
+
+
+@pytest.mark.unit
+def test_damaged_header_when_reader_bypasses_frombuf(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Newer tarfile readers parse members without calling the public frombuf hook."""
+    monkeypatch.setattr(panel_archive_worker._GitMember, "frombuf", tarfile.TarInfo.frombuf)
+    header = tarfile.TarInfo("first").tobuf()
+    assert not _extract(monkeypatch, tmp_path, header + b"!" * 512 + bytes(1024), 0)
+    assert _extract(monkeypatch, tmp_path, header + bytes(1024), 0)
