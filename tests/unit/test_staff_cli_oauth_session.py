@@ -407,6 +407,7 @@ def test_renewed_seat_rechecked_despite_recent_cli_refusal(
         '{"access_token":"sample","expires_at":"1970-01-01T00:00:00Z"}',
         '{"access_token":"sample","expires_at":"bad-date"}',
         json.dumps({"access_token": _SAMPLE_VALUE, "expires_at": "9" * 400}),
+        pytest.param('{"access_token":"sample","expires_at":' + "9" * 5000 + "}", id="huge-integer"),
     ],
 )
 def test_invalid_cli_login_is_neither_alive_nor_fresh(
