@@ -45,50 +45,28 @@ def test_oauth_expired_in_file_false_when_future(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize(
     "contents",
-    [b'{"expiresAt":' + b"9" * 5000 + b"}", b"\xff\xfe"],
-    ids=["huge-integer", "invalid-encoding"],
+    [
+        b'{"expiresAt":' + b"9" * 5000 + b"}",
+        b"\xff\xfe",
+        b'{"a":' * 2000 + b"1" + b"}" * 2000,
+        *(b'{"arr":' + b"[" * n + b"1" + b"]" * n + b"}" for n in (2000, 5000)),
+    ],
+    ids=["huge-integer", "invalid-encoding", "deep-dict", "deep-array", "very-deep-array"],
 )
 def test_unreadable_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes) -> None:
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
     cred = tmp_path / ".credentials.json"
     cred.write_bytes(contents)
-    assert oauth_expired_in_file(cred) is False
+    assert not oauth_expired_in_file(cred) and not _has_refresh_token(cred)
     assert _file_expiry_or_zero(cred) == 0.0
-    assert oauth_last_refresh_epoch_for_provider("claude") is None
-    assert oauth_expiry_epoch_for_provider("claude") is None
-
-
-@pytest.mark.parametrize(
-    "contents",
-    [
-        '{"a":' * 2000 + "1" + "}" * 2000,
-        '{"arr":' + "[" * 2000 + "1" + "]" * 2000 + "}",
-        '{"arr":' + "[" * 5000 + "1" + "]" * 5000 + "}",
-    ],
-    ids=["deep-dict", "deep-array", "very-deep-array"],
-)
-def test_deeply_nested_credentials_do_not_raise(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: str) -> None:
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
-    monkeypatch.setenv("GROK_HOME", str(tmp_path))
-    cred = tmp_path / ".credentials.json"
-    cred.write_text(contents, encoding="utf-8")
-    auth = tmp_path / "auth.json"
-    auth.write_text(contents, encoding="utf-8")
-    assert oauth_expired_in_file(cred) is False
-    assert _file_expiry_or_zero(cred) == 0.0
-    assert _has_refresh_token(cred) is False
-    # Claude freshness falls back to file mtime when the JSON parses but
-    # carries no refresh hint; the contract here is only that nothing raises.
-    claude_refresh = oauth_last_refresh_epoch_for_provider("claude")
-    assert claude_refresh is None or isinstance(claude_refresh, float)
-    assert oauth_expiry_epoch_for_provider("claude") is None
-    assert oauth_last_refresh_epoch_for_provider("codex") is None
-    assert oauth_last_refresh_epoch_for_provider("grok") is None
-    assert oauth_expiry_epoch_for_provider("codex") is None
-    assert oauth_expiry_epoch_for_provider("grok") is None
-    assert provider_oauth_session_alive("codex")[0] is False
-    assert provider_oauth_session_alive("grok")[0] is False
+    (tmp_path / "auth.json").write_bytes(contents)
+    for provider in ("codex", "grok", "claude"):
+        if provider != "claude":
+            monkeypatch.setenv(f"{provider.upper()}_HOME", str(tmp_path))
+            assert not provider_oauth_session_alive(provider)[0]
+        assert oauth_last_refresh_epoch_for_provider(provider) is None
+        assert oauth_expiry_epoch_for_provider(provider) is None
 
 
 def test_resolve_claude_config_dir_prefers_runner_dashboard_seat(
@@ -496,20 +474,31 @@ def test_valid_cli_login_retains_freshness(
 
 @pytest.mark.parametrize("directory", ["openbot-acp", "antigravity-acp", "antigravity-cli"])
 def test_antigravity_freshest_valid_token_wins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, directory: str) -> None:
+    from staff import provider_auth_preflight as preflight
+
+    monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
+    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("antigravity",))
+    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
     legacy = tmp_path / "oauth_creds.json"
-    legacy.write_text('{"refresh_token": "legacy"}', encoding="utf-8")
-    os.utime(legacy, (1000000000, 1000000000))
+    legacy.write_text('{"refresh_token":"legacy"}', encoding="utf-8")
+    old = time.time() - 35 * 86400
+    os.utime(legacy, (old, old))
     active = tmp_path / directory / "antigravity-oauth-token"
     active.parent.mkdir()
-    active.write_text('{"access_token": "sample"}', encoding="utf-8")
-    os.utime(active, (1500000000, 1500000000))
-    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1500000000
-    active.write_text('{"access_token":"expired","expiresAt":1}', encoding="utf-8")
-    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1000000000
-    (tmp_path / "settings.json").write_text('{"theme": "dark"}', encoding="utf-8")
-    active.write_text('{"updated_at": 4102444700}', encoding="utf-8")
-    assert oauth_last_refresh_epoch_for_provider("antigravity") == 1000000000
+    invalidate_oauth_probe_cache()
+    with patch("staff.cli_oauth_session._run_probe", return_value=(True, "checked")):
+        before = preflight.probe_local_provider_auth()["providers"]["antigravity"]
+        assert before["status"] == "stale" and before["days_since_refresh"] == 35
+        active.write_text('{"auth_method":"consumer","token":{"refresh_token":"sample"}}', encoding="utf-8")
+        after = preflight.probe_local_provider_auth()["providers"]["antigravity"]
+        assert after["status"] == "ok" and after["days_since_refresh"] == 0
+    active.write_text('{"access_token":"sample"}', encoding="utf-8")
+    assert oauth_last_refresh_epoch_for_provider("antigravity") == active.stat().st_mtime
+    (tmp_path / "settings.json").write_text('{"theme":"dark"}', encoding="utf-8")
+    for invalid in ('{"access_token":"expired","expiresAt":1}', '{"updated_at":4102444700}'):
+        active.write_text(invalid, encoding="utf-8")
+        assert oauth_last_refresh_epoch_for_provider("antigravity") == legacy.stat().st_mtime
 
 
 @pytest.mark.parametrize("signed_in", [True, False])
@@ -575,27 +564,6 @@ def test_nested_agy_token_only_login(tmp_path: Path, monkeypatch: pytest.MonkeyP
     active.write_text(json.dumps({"token": token}), encoding="utf-8")
     assert not antigravity_has_token_file(tmp_path)
     assert oauth_last_refresh_epoch_for_provider("antigravity") is None
-
-
-def test_current_nested_agy_login_clears_stale_legacy_alert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from staff import provider_auth_preflight as preflight
-
-    monkeypatch.setenv("ANTIGRAVITY_HOME", str(tmp_path))
-    monkeypatch.setattr(preflight, "_PROBE_PROVIDERS", ("antigravity",))
-    monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
-    legacy = tmp_path / "oauth_creds.json"
-    legacy.write_text('{"refresh_token":"legacy"}', encoding="utf-8")
-    old = time.time() - 35 * 86400
-    os.utime(legacy, (old, old))
-    active = tmp_path / "openbot-acp" / "antigravity-oauth-token"
-    active.parent.mkdir()
-    invalidate_oauth_probe_cache()
-    with patch("staff.cli_oauth_session._run_probe", return_value=(True, "checked")):
-        before = preflight.probe_local_provider_auth()["providers"]["antigravity"]
-        assert before["status"] == "stale" and before["days_since_refresh"] == 35
-        active.write_text('{"auth_method":"consumer","token":{"refresh_token":"sample"}}', encoding="utf-8")
-        after = preflight.probe_local_provider_auth()["providers"]["antigravity"]
-        assert after["status"] == "ok" and after["days_since_refresh"] == 0
 
 
 @pytest.mark.parametrize(
