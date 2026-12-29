@@ -229,6 +229,32 @@ def _seed_legacy_lease(db: Path) -> None:
 
 
 @pytest.mark.parametrize("migrated", [False, True])
+def test_lineage_rejects_reused_run_across_nonadjacent_epochs(tmp_path: Path, migrated: bool) -> None:
+    if migrated:
+        _seed_legacy_lease(tmp_path / "le.sqlite3")
+    _, svc, clock = _world(tmp_path)
+    key = ("runner_dashboard", "issue", 77)
+    if not migrated:
+        svc.claim(_b(item_number=77, run_id="r0"))
+    clock[0] += 31
+    second = svc.claim(_b(item_number=77, run_id="r1"))
+    svc.release({**K, "item_number": 77, "holder": "cursor", "lease_token": second["lease_token"]})
+    with pytest.raises(LeaseConflictError, match="lease_expired"):
+        svc.claim(_b(item_number=77, run_id="r0"))
+    third = svc.claim(_b(item_number=77, run_id="r2"))
+    svc.claim(_b(item_number=77, run_id="r2", lease_token=third["lease_token"]))
+    svc.claim(_b(item_type="pr", item_number=77, run_id="r0", head_sha=SHA_A))
+    assert svc.verify_work_lease_lineage(*key) == []
+    assert svc.verify_work_lease_lineage("runner_dashboard", "pr", 77) == []
+
+    # Every decision and the live row agree within epoch 3. Only the earlier run contradicts it.
+    changed = svc._db.execute("UPDATE work_lease_log SET run_id='r0' WHERE epoch=3")
+    assert changed.rowcount == 2
+    svc._db.execute("UPDATE work_leases SET run_id='r0' WHERE epoch=3")
+    assert svc.verify_work_lease_lineage(*key) == ["run_id reused epoch=3 first_epoch=1"]
+
+
+@pytest.mark.parametrize("migrated", [False, True])
 def test_extra_baseline_cannot_replace_work_lease_history(tmp_path: Path, migrated: bool) -> None:
     if migrated:
         _seed_legacy_lease(tmp_path / "le.sqlite3")
