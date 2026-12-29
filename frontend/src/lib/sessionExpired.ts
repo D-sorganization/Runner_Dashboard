@@ -88,6 +88,11 @@ export function isAuthenticatedRecoveryResponse(
   if (!response.ok) return false;
   const path = requestPathname(input);
   if (!path || !path.startsWith("/api/")) return false;
+  // These fleet-peer reads can succeed without an operator session, even
+  // after a previous rejection. Match the middleware's segment boundaries.
+  if (path.startsWith("/api/staff/") || /^\/api\/(priorities|proposals)(\/|$)/.test(path)) {
+    return false;
+  }
   return unauthorizedPaths?.has(path) ? true : !AUTH_EXEMPT_RECOVERY_PATHS.has(path);
 }
 
