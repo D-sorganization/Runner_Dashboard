@@ -348,6 +348,11 @@ Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 thro
 `expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
 numeric strings, floats and out-of-range integers return **422** before any lease or log write.
 
+Stored epochs must be integers from 1 through 2⁶³ − 1. If a claim, renewal, release or list
+would use an invalid epoch, the request returns **409** and leaves the lease and log unchanged.
+A failed list is not evidence of vacancy. At the maximum epoch the holder can still renew or
+release, but a claim that would mint a successor returns **409**.
+
 To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
 renewal keeps the epoch, token and original start time.
 
