@@ -222,3 +222,80 @@ def test_timeout_forces_stop_and_reaps_before_propagating(monkeypatch: pytest.Mo
     assert all(call.kwargs["timeout"] > 0 for call in stuck.wait.call_args_list)
     other.kill.assert_called_once_with()
     other.wait.assert_called_once()
+
+
+def test_worker_samples_only_the_create_call(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(receipt.LIVE_ENV, "1")
+    (tmp_path / "go").touch()
+    (tmp_path / "release").touch()
+    clock = Mock(return_value=12)
+    monkeypatch.setattr(receipt.time, "monotonic_ns", clock)
+
+    def create(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        clock.assert_called_once_with()
+        clock.return_value = 23
+        return subprocess.CompletedProcess([], 0, "", "")
+
+    monkeypatch.setattr(receipt, "_api", create)
+    assert receipt.main(_worker_args(tmp_path)) == 0
+    report = json.loads((tmp_path / "result.json").read_text(encoding="utf-8"))
+    assert (report["started_ns"], report["finished_ns"]) == (12, 23)
+
+
+@pytest.mark.parametrize(
+    ("second", "overlaps"),
+    [
+        ({"started_ns": 21, "finished_ns": 30}, False),
+        ({"started_ns": 20, "finished_ns": 30}, False),
+        ({"started_ns": 1, "finished_ns": 10}, False),
+        ({"started_ns": 15, "finished_ns": 15}, False),
+        ({"started_ns": 17, "finished_ns": 13}, False),
+        ({"started_ns": True, "finished_ns": 18}, False),
+        ({"started_ns": "9", "finished_ns": 18}, False),
+        ({"started_ns": 9, "finished_ns": 18.5}, False),
+        ({"started_ns": 12}, False),
+        ({}, False),
+        ({"started_ns": 19, "finished_ns": 30}, True),
+        ({"started_ns": 3, "finished_ns": 11}, True),
+        ({"started_ns": 12, "finished_ns": 15}, True),
+    ],
+)
+def test_local_receipt_requires_overlapping_create_calls(
+    monkeypatch: pytest.MonkeyPatch, second: dict[str, object], overlaps: bool
+) -> None:
+    from tests.unit.test_wip_gate_live_receipt_5113 import _FakeGitHub
+
+    server = _FakeGitHub()
+    processes: list[Mock] = []
+
+    def launch(command: list[str], **kwargs: object) -> Mock:
+        def option(flag: str) -> str:
+            return command[command.index(flag) + 1]
+
+        sha, ref = option("--sha"), option("--ref")
+        result = server.runner(
+            ["gh", "api", f"repos/{_REPO}/git/refs", "-X", "POST", "-f", f"ref={ref}", "-f", f"sha={sha}"]
+        )
+        winner = result.returncode == 0
+        timing = {"started_ns": 10, "finished_ns": 20} if winner else second
+        report = {"rc": result.returncode, "sha": sha if winner else "", **timing}
+        Path(option("--out")).write_text(json.dumps(report), encoding="utf-8")
+        proc = Mock(
+            **{
+                "poll.side_effect": [None, _TERMINATED] if winner else [0],
+                "wait.return_value": _TERMINATED if winner else 0,
+            }
+        )
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    result = receipt.run_receipt(repo=_REPO, run_id=_RUN, run=server.runner, enable_live=True)
+    assert result.ok is overlaps, result.to_dict()
+    assert result.events[0]["result"] == ("one_winner" if overlaps else "failed")
+    if not overlaps:
+        assert [event["phase"] for event in result.events] == ["contention", "cleanup"]
+        assert server.deletes == [receipt.slot_ref(_RUN, 0)]
+    assert not server.refs
+    for proc in processes:
+        proc.wait.assert_called_once()
