@@ -33,6 +33,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
 
+from coordination.issue_bounds import MAX_SQLITE_INTEGER, require_sqlite_int
 from coordination.lease_expiry import is_expired
 
 _SQLITE_BUSY_RETRIES = 8
@@ -94,11 +95,21 @@ def _lease_deadline(now: float, ttl_seconds: float) -> float:
 
 
 def _require_expect_epoch(expect_epoch: int | None) -> None:
-    """A compare-and-set epoch is ``None`` (no CAS) or a non-negative ``int``."""
-    if expect_epoch is None:
+    """Only an absent key can have expected epoch zero."""
+    if expect_epoch is None or (type(expect_epoch) is int and expect_epoch == 0):
         return
-    if isinstance(expect_epoch, bool) or not isinstance(expect_epoch, int) or expect_epoch < 0:
-        raise ValueError(f"expect_epoch must be None or a non-negative int, got {expect_epoch!r}")
+    require_sqlite_int(expect_epoch, "expect_epoch")
+
+
+def _stored_epoch(value: object, *, reclaimed: bool = False) -> int:
+    """Reject corrupt evidence as a conflict before using it for fencing or arithmetic."""
+    try:
+        epoch = require_sqlite_int(value, "epoch")
+    except ValueError as exc:
+        raise LeaseConflictError("invalid stored path lease epoch") from exc
+    if reclaimed and epoch == 1:
+        raise LeaseConflictError("invalid reclaim epoch")
+    return epoch
 
 
 def _require_claim_log_limit(limit: int) -> None:
@@ -205,7 +216,7 @@ class PathLeaseStore:
     @staticmethod
     def _row_to_record(row: tuple[Any, ...]) -> PathLeaseRecord:
         run_id = row[7] if len(row) > 7 else None
-        return PathLeaseRecord(row[0], row[1], row[2], row[3], row[4], row[5], row[6], run_id)
+        return PathLeaseRecord(row[0], row[1], row[2], row[3], row[4], row[5], _stored_epoch(row[6]), run_id)
 
     def _log(
         self,
@@ -231,12 +242,13 @@ class PathLeaseStore:
         # A reclaim records the replaced ID and raises its epoch by exactly one.
         # Never infer a key from the caller or the current holder for an unknown ID.
         prior = self._db.execute(
-            "SELECT repo, scope, epoch - 1 FROM path_lease_log"
+            "SELECT repo, scope, epoch FROM path_lease_log"
             " WHERE abandoned_lease_id = ? AND event = 'reclaimed' AND outcome = 'accepted'",
             (lease_id,),
         ).fetchone()
         if prior is not None:
-            repo, scope, epoch = prior
+            repo, scope, successor = prior
+            epoch = _stored_epoch(successor, reclaimed=True) - 1
             self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
 
     # -- reads ----------------------------------------------------------------
@@ -284,7 +296,16 @@ class PathLeaseStore:
                 (repo, scope, limit),
             ).fetchall()
         keys = [name.strip() for name in _LOG_COLUMNS.split(",")]
-        return [dict(zip(keys, row, strict=True)) for row in reversed(rows)]
+        entries = [dict(zip(keys, row, strict=True)) for row in reversed(rows)]
+        for entry in entries:
+            epoch = entry["epoch"]
+            if entry["outcome"] == "rejected":
+                if entry["event"] == "stale_read" and epoch == 0:
+                    continue
+                if entry["reason"] == "ambiguous_repo" and epoch is None:
+                    continue
+            _stored_epoch(epoch, reclaimed=entry["event"] == "reclaimed")
+        return entries
 
     # -- writes ----------------------------------------------------------------
 
@@ -332,7 +353,7 @@ class PathLeaseStore:
                 return str(exc), None
             # Reclaim and audit the original key without rewriting historical rows.
             repo = raw[1] if raw is not None else requested_repo
-            epoch = raw[6] if raw is not None else 0
+            epoch = _stored_epoch(raw[6]) if raw is not None else 0
 
             if expect_epoch is not None and expect_epoch != epoch:
                 self._log(repo, scope, "stale_read", "rejected", owner, None, epoch, f"expect_epoch={expect_epoch}")
@@ -364,6 +385,8 @@ class PathLeaseStore:
                 self._log(repo, scope, "renewed", "accepted", owner, raw[0], epoch)
                 return ("", PathLeaseRecord(raw[0], repo, scope, owner, raw[4], expires_at, epoch, held_run))
 
+            if epoch == MAX_SQLITE_INTEGER:
+                raise LeaseConflictError("path lease epoch exhausted")
             event = "minted" if raw is None else "reclaimed"
             reason = None if raw is None else ("released" if raw[8] == "released" else "expired")
             lease_id, new_epoch = str(uuid.uuid4()), epoch + 1

@@ -6,6 +6,7 @@ Clean-room: built from public docs/behavior descriptions only.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +162,7 @@ def test_invalid_cas_inputs_over_http_are_422_and_write_nothing(client: Any) -> 
         {"expect_epoch": True},
         {"expect_epoch": 1.5},
         {"expect_epoch": -1},
+        {"expect_epoch": 2**63},
         {"expect_epoch": "2"},
         {"run_id": ""},
         {"run_id": "   "},
@@ -274,3 +276,18 @@ def test_request_closes_path_lease_store(
     finally:
         for store in opened:
             store.close()
+
+
+def test_malformed_path_epoch_is_a_conflict_not_a_response_error(client: Any, tmp_path: Path) -> None:
+    lease = _acquire(client)
+    with closing(sqlite3.connect(tmp_path / "path_leases.sqlite3")) as db, db:
+        db.execute("UPDATE path_leases SET epoch=1.5")
+    key = {"repo": lease["repo"], "scope": lease["scope"]}
+    assert client.get("/api/v1/path-leases/check", params=key).status_code == 409
+    assert (
+        client.post(
+            "/api/v1/path-leases/renew",
+            json={"lease_id": lease["lease_id"], "owner": lease["owner"], "ttl_seconds": 600},
+        ).status_code
+        == 409
+    )
