@@ -532,10 +532,10 @@ class ClaimStateStore(JobBoardRows):
 
             def _mutate() -> AcquireResult:
                 with self._write_transaction():
-                    # A lock wait or busy retry can outlive the previous epoch.
+                    row = self._claim_row(key)
+                    # The writer wait and the history lookup can both outlive the previous epoch.
                     now = time.time()
                     expires = _reservation_deadline(now, ttl, explicit=explicit_ttl)
-                    row = self._claim_row(key)
                     token = validate_lease_token(row["token"]) if row is not None else 0
                     if expected_token is not None and (
                         row is None
