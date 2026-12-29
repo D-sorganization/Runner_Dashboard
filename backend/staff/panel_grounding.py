@@ -12,13 +12,11 @@ from __future__ import annotations
 import logging
 import shutil
 import subprocess
-import tarfile
+import sys
 import tempfile
-import threading
 import time
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Any
 
 from staff.cli_projects import PANEL_SCRATCH_PREFIX
 
@@ -34,67 +32,66 @@ MAX_SNAPSHOT_BYTES = 400 * 1024 * 1024
 ARCHIVE_TIMEOUT_SECONDS = 120.0
 
 
-def _reap_archive_process(proc: subprocess.Popen[bytes]) -> None:
-    if proc.stdout is not None:
-        proc.stdout.close()
-    try:
-        proc.wait(timeout=1.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait()
+def _snapshot_commit(root: Path) -> str | None:
+    """Pin the first available ref before sizing it. Only a missing ref permits fallback."""
+    git = ["git", "-C", str(root)]
+    for ref in GROUNDING_REFS:
+        resolved = subprocess.run(  # noqa: S603
+            [*git, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+            capture_output=True,
+            timeout=ARCHIVE_TIMEOUT_SECONDS,
+            check=False,
+        )
+        if resolved.returncode == 1:
+            continue
+        resolved.check_returncode()
+        commit = resolved.stdout.strip().decode("ascii")
+        sizes = subprocess.run(  # noqa: S603
+            [*git, "ls-tree", "-r", "--format=%(objectsize)", commit],
+            capture_output=True,
+            timeout=ARCHIVE_TIMEOUT_SECONDS,
+            check=True,
+        )
+        # Gitlinks have no archived contents and report "-" instead of a size.
+        total = sum(int(size) for size in sizes.stdout.splitlines() if size != b"-")
+        if total > MAX_SNAPSHOT_BYTES:
+            log.warning(
+                "panel grounding snapshot of %s@%s exceeds %d bytes; skipped", root.name, ref, MAX_SNAPSHOT_BYTES
+            )
+            return None
+        return commit
+    return None
 
 
 def _extract_archive(root: Path, ref: str, dest: Path) -> bool:
-    """Extract ``ref`` of the checkout at ``root`` into ``dest``. False if the ref is missing or too big."""
+    """Pipe git directly into a separate interpreter. Both children must exit successfully."""
     dest.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.Popen(  # noqa: S603 — fixed argv, no shell
+    worker = Path(__file__).with_name("panel_archive_worker.py")
+    deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
+
+    def remaining() -> float:
+        return max(0.0, deadline - time.monotonic())
+
+    with subprocess.Popen(  # noqa: S603
         ["git", "-C", str(root), "archive", "--format=tar", ref],  # noqa: S607
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
-    )
-    deadline = time.monotonic() + ARCHIVE_TIMEOUT_SECONDS
-
-    def _read_archive() -> bool:
-        total = 0
-        assert proc.stdout is not None  # noqa: S101
-        with tarfile.open(fileobj=proc.stdout, mode="r|") as tar:
-            for member in tar:
-                if time.monotonic() > deadline:
-                    raise subprocess.TimeoutExpired(cmd=proc.args, timeout=ARCHIVE_TIMEOUT_SECONDS)
-                total += max(member.size, 0)
-                if total > MAX_SNAPSHOT_BYTES:
-                    log.warning(
-                        "panel grounding snapshot of %s exceeds %d bytes; skipped", root.name, MAX_SNAPSHOT_BYTES
-                    )
-                    proc.kill()
-                    return False
-                tar.extract(member, dest, filter="data")  # rejects absolute paths, links out, devices
-        return proc.wait(timeout=max(0.0, deadline - time.monotonic())) == 0
-
-    outcome: dict[str, Any] = {}
-
-    def _worker() -> None:
+    ) as producer:
         try:
-            outcome["ok"] = _read_archive()
-        except (subprocess.TimeoutExpired, tarfile.TarError, OSError) as exc:
-            outcome["err"] = exc
-
-    thread = threading.Thread(target=_worker, name="panel-archive-extract", daemon=True)
-    thread.start()
-    remaining = max(0.0, deadline - time.monotonic())
-    thread.join(timeout=remaining)
-    if thread.is_alive():
-        log.warning("panel grounding snapshot of %s@%s timed out after %.1fs", root.name, ref, ARCHIVE_TIMEOUT_SECONDS)
-        proc.kill()
-        _reap_archive_process(proc)
-        return False
-    if "err" in outcome:
-        log.warning("panel grounding snapshot of %s@%s failed: %s", root.name, ref, outcome["err"])
-        proc.kill()
-        _reap_archive_process(proc)
-        return False
-    _reap_archive_process(proc)
-    return bool(outcome.get("ok"))
+            # run kills and waits for the extractor on timeout. No Python copy loop in the hub.
+            result = subprocess.run(  # noqa: S603
+                [sys.executable, "-I", "-S", str(worker), str(dest), str(MAX_SNAPSHOT_BYTES)],
+                stdin=producer.stdout,
+                timeout=remaining(),
+                check=False,
+            )
+            return result.returncode == 0 and producer.wait(timeout=remaining()) == 0
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log.warning("panel grounding snapshot of %s@%s failed: %s", root.name, ref, exc)
+            return False
+        finally:
+            if producer.poll() is None:
+                producer.kill()  # Popen.__exit__ waits even if the consumer failed before reading.
 
 
 def build_snapshot(repos: dict[str, Path]) -> str | None:
@@ -107,12 +104,15 @@ def build_snapshot(repos: dict[str, Path]) -> str | None:
     base = Path(tempfile.mkdtemp(prefix=PANEL_SCRATCH_PREFIX))
     built = 0
     for name, root in repos.items():
-        for ref in GROUNDING_REFS:
-            dest = base / name
-            if _extract_archive(root, ref, dest):
+        dest = base / name
+        try:
+            commit = _snapshot_commit(root)
+            if commit and _extract_archive(root, commit, dest):
                 built += 1
-                break
-            shutil.rmtree(dest, ignore_errors=True)
+                continue
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            log.warning("panel grounding snapshot of %s failed: %s", name, exc)
+        shutil.rmtree(dest, ignore_errors=True)
     if built == 0:
         shutil.rmtree(base, ignore_errors=True)
         return None
