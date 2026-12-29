@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from coordination.claim_state import ClaimStateStore
+from coordination.claim_state import ClaimStateStore, holder_status_from_row
 
 
 @pytest.fixture
@@ -117,3 +117,56 @@ def test_env_ttl_invalid_falls_back_to_default(monkeypatch):
     assert claim_state.cas_reserve_ttl_seconds() == 300.0
     monkeypatch.setenv("CLAIM_STATE_CAS_TTL_S", "-1")
     assert claim_state.cas_reserve_ttl_seconds() == 300.0
+
+
+@pytest.mark.parametrize("phase", ["mint", "renew", "reclaim"])
+@pytest.mark.parametrize("ttl", [1e12, 1e100, pytest.param(10**400, id="int-overflow")])
+def test_out_of_range_utc_deadline_preserves_claim_and_log(
+    store: ClaimStateStore, clock: list[float], phase: str, ttl: float
+) -> None:
+    if phase != "mint":
+        assert store.try_acquire("o/r", 16, agent="a", session="s1", reserve_ttl_s=60).acquired
+    if phase == "reclaim":
+        clock[0] += 60
+    before = store.read("o/r", 16)
+    log = store.claim_log("o/r", 16)
+
+    with pytest.raises(ValueError, match="reserve_ttl_s"):
+        store.try_acquire("o/r", 16, agent="a", session="s1", reserve_ttl_s=ttl)
+
+    assert store.read("o/r", 16) == before
+    assert store.claim_log("o/r", 16) == log
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_unformattable_env_deadline_uses_fallback_for_reader_and_rival(
+    store: ClaimStateStore, clock: list[float], monkeypatch: pytest.MonkeyPatch, legacy: bool
+) -> None:
+    monkeypatch.setenv("CLAIM_STATE_CAS_TTL_S", "1e12")
+    assert store.try_acquire("o/r", 17, agent="a", session="s1").acquired
+    if legacy:
+        store._execute("UPDATE issue_claims SET expires_at = NULL")
+    expected = clock[0] + 300
+    clock[0] += 299
+    row = store.read("o/r", 17)
+    assert row is not None and row.expires_at == expected
+    rival = store.try_acquire("o/r", 17, agent="b", session="s2")
+    assert not rival.acquired and rival.holder_expires_at == expected
+    assert holder_status_from_row("o/r", 17, rival)["expires_at"] == "2027-01-15T08:05:00+00:00"
+    clock[0] += 1
+    assert store.try_acquire("o/r", 17, agent="b", session="s2").token == 2
+
+
+@pytest.mark.parametrize("deadline", [1e12, 1e100])
+def test_existing_far_future_deadline_keeps_holder_and_reports_unknown_expiry(
+    store: ClaimStateStore, clock: list[float], deadline: float
+) -> None:
+    assert store.try_acquire("o/r", 18, agent="a", session="s1").acquired
+    store._execute("UPDATE issue_claims SET expires_at = ?", (deadline,))
+    before = store.read("o/r", 18)
+    rival = store.try_acquire("o/r", 18, agent="b", session="s2")
+    assert not rival.acquired
+    status = holder_status_from_row("o/r", 18, rival)
+    assert status["held"] and status["expires_at"] is None
+    assert (status["agent"], status["session"]) == ("a", "s1")
+    assert store.read("o/r", 18) == before
