@@ -253,8 +253,9 @@ def test_missing_cursor_staff_token_cannot_mint_adopt_or_release(
 ) -> None:
     """Even the expected session name cannot prove ownership of an epoch."""
     from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
-    from staff import lease
     from staff.dispatch_self_claim import expected_staff_session
+
+    from staff import lease
 
     path = tmp_path / "path_leases.sqlite3"
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
@@ -356,8 +357,9 @@ def test_cursor_reclaim_persists_epoch_before_launch(
 ) -> None:
     """Only the original run binding may take the reclaimed epoch into staff cleanup."""
     from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
-    from staff import lease
     from staff.dispatch_self_claim import expected_staff_session
+
+    from staff import lease
 
     path = tmp_path / "path_leases.sqlite3"
     monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))

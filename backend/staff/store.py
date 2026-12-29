@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import Any
 
 from activity_producers import record_staff_run_activity
+from coordination.claim_state import validate_lease_token
 from staff.dispatcher_metrics import dispatcher_origin
-from staff.redaction import redact_value
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
-from staff.run_schema import _ADDED_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
+from staff.run_schema import _ADDED_COLUMNS, _SCHEMA, _stored_run_value
 from staff.run_status import (  # noqa: F401 — re-exported for importers
     ACTIVE_STATUSES,
     RUN_STATUSES,
@@ -129,22 +129,12 @@ class RunRecord:
         return d
 
 
-_RUN_FIELDS = frozenset(RunRecord.__dataclass_fields__)
+_COLUMNS = tuple(RunRecord.__dataclass_fields__)
 
 
 def _run_from_row(row: sqlite3.Row) -> RunRecord:
-    """Build a run from a ``runs`` row, ignoring columns that are not part of the record
-    (``card_version`` is storage-only, #1800), so the API shape is unchanged."""
-    return RunRecord(**{k: row[k] for k in row.keys() if k in _RUN_FIELDS})
-
-
-_COLUMNS = tuple(RunRecord.__dataclass_fields__.keys())
-
-
-def _stored_run_value(column: str, value: Any) -> Any:
-    if column == "lease_token":
-        return stored_lease_token(value)
-    return redact_value(value) if column in _REDACTED_COLUMNS else value
+    """Exclude storage-only columns such as card_version from the API record (#1800)."""
+    return RunRecord(**{k: row[k] for k in row.keys() if k in RunRecord.__dataclass_fields__})
 
 
 class RunStore:
@@ -219,6 +209,17 @@ class RunStore:
                     )
             values = tuple(_stored_run_value(k, v) for k, v in fields.items())
             self._conn.execute(f"UPDATE runs SET {sets} WHERE id = ?", (*values, run_id))  # noqa: S608
+
+    def advance_lease_token(self, run_id: str, session: str, previous: int, token: int) -> bool:
+        """Persist only the direct successor of this run's recorded staff epoch."""
+        if validate_lease_token(token) != validate_lease_token(previous) + 1:
+            return False
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE runs SET lease_token = ? WHERE id = ? AND lease_id = ? AND lease_token = ?",
+                (token, run_id, session, previous),
+            )
+            return cur.rowcount == 1
 
     def compare_and_set_run_status(
         self,

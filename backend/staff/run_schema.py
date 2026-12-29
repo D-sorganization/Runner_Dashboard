@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from coordination.claim_state import InvalidLeaseTokenError, validate_lease_token
+from staff.redaction import redact_value
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (
@@ -113,3 +116,9 @@ def stored_lease_token(value: object) -> int | None:
         return validate_lease_token(value)
     except InvalidLeaseTokenError:
         return 0
+
+
+def _stored_run_value(column: str, value: Any) -> Any:
+    if column == "lease_token":
+        return stored_lease_token(value)
+    return redact_value(value) if column in _REDACTED_COLUMNS else value
