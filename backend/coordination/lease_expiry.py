@@ -26,6 +26,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 
+def portable_lease_seconds(value: object) -> float | None:
+    """Accept numeric Unix seconds from 1970 through 3000 on every platform.
+
+    The upper bound is 3001-01-01 UTC, exclusive. Check both bounds before
+    conversion so NaN, infinities and arbitrarily large integers fail closed.
+    """
+    if (type(value) is int or type(value) is float) and 0 <= value < 32_535_216_000:
+        return float(value)
+    return None
+
+
 class LeaseExpiredError(Exception):
     """A heartbeat or event arrived for an epoch whose deadline already passed (#4598)."""
 

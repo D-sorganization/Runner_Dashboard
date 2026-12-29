@@ -245,6 +245,12 @@ issue, including the same session's after expiry, raises it. RM reports `errors:
 was posted but e.g. the `claim:*` label failed, the response is 200 with those errors in `warnings`; when no
 comment was posted it is a 502 with the errors joined. A check that cannot answer (including fail-open) is a 502.
 
+A reservation must advance the UTC timestamp by at least one displayed microsecond. If the
+stored deadline is unreadable, the current holder keeps the claim and a rival receives **409**
+with `expires_at: null`. Only a legacy null deadline can use the last heartbeat plus the configured
+TTL. If that calculation fails, expiry stays unknown. Claim, path and work lease timestamps use
+Unix seconds from 1970-01-01 UTC up to, but excluding, 3001-01-01 UTC on all platforms.
+
 ### `POST /api/coordination/claims/release`
 
 Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
@@ -324,8 +330,8 @@ and `src/app.py` remain distinct. A renewal keeps the original repository spelli
 A reclaim advances that same epoch. Query `GET /claim-log` with either repository spelling to see both
 accepted and rejected decisions in order.
 
-The only stored states are `held` and `released`. The stored `expires_at` must be a finite number
-of seconds since the Unix epoch. An unknown state or an invalid deadline returns **409** on
+The only stored states are `held` and `released`. Both `acquired_at` and `expires_at` must be
+within the UTC range above. An unknown state or an invalid timestamp returns **409** on
 check, acquire, renew and release. Neither counts as expiry. The row and claim log stay unchanged.
 Use `GET /claim-log` to inspect the history before reconciling the affected scope.
 
@@ -367,8 +373,8 @@ state takes precedence over `ambiguous_repo` and prevents a rejection log entry.
 every stored state before repairing legacy tokens. An invalid state blocks startup until the
 row is reconciled. Lineage checks report invalid states even when the history is incomplete.
 
-The stored `expires_at` must be a finite number of seconds since the Unix epoch. An invalid
-deadline returns **409** on claim, renewal, release or a list that reads the row. The lease and
+The stored `claimed_at`, `started_at` and `expires_at` must be within the UTC range above. An invalid
+timestamp returns **409** on claim, renewal, release or a list that reads the row. The lease and
 decision log stay unchanged. A claim or renewal also returns **409** if the hub clock cannot
 produce a finite deadline later than the current time. A valid lease expires at the deadline.
 
