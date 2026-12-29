@@ -46,19 +46,16 @@ def test_oauth_expired_in_file_false_when_future(tmp_path: Path) -> None:
     [b'{"expiresAt":' + b"9" * 5000 + b"}", b"\xff\xfe"],
     ids=["huge-integer", "invalid-encoding"],
 )
-def test_unreadable_credential_file_is_no_expiry_evidence(tmp_path: Path, contents: bytes) -> None:
+def test_unreadable_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, contents: bytes) -> None:
     from staff.cli_oauth_session import _file_expiry_or_zero
 
-    cred = tmp_path / "oauth_creds.json"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    cred = tmp_path / ".credentials.json"
     cred.write_bytes(contents)
     assert oauth_expired_in_file(cred) is False
     assert _file_expiry_or_zero(cred) == 0.0
-
-
-def test_claude_refresh_epoch_ignores_unreadable_credentials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-    (tmp_path / ".credentials.json").write_bytes(b'{"expiresAt":' + b"9" * 5000 + b"}")
     assert oauth_last_refresh_epoch_for_provider("claude") is None
+    assert oauth_expiry_epoch_for_provider("claude") is None
 
 
 def test_resolve_claude_config_dir_prefers_runner_dashboard_seat(
