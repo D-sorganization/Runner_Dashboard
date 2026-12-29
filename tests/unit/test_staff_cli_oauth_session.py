@@ -475,8 +475,14 @@ def test_antigravity_active_token_defers_to_models_probe(
 
 
 @pytest.mark.parametrize("signed_in", [True, False])
+@pytest.mark.parametrize("token_field", ["access_token", "refresh_token"])
+@pytest.mark.parametrize(
+    "legacy_data",
+    [b'{"access_token":"old","expiresAt":1}', b"\xff", b'{"expiry":' + b"9" * 5000 + b"}"],
+    ids=["expired", "invalid-encoding", "oversized-integer"],
+)
 def test_preflight_separates_active_agy_from_empty_grok(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, signed_in: bool, legacy_data: bytes, token_field: str
 ) -> None:
     from staff import cli_oauth_session
     from staff import provider_auth_preflight as preflight
@@ -491,11 +497,11 @@ def test_preflight_separates_active_agy_from_empty_grok(
     monkeypatch.setattr("staff.credential_mirror_health.probe_credential_mirror_health", lambda: {})
     (tmp_path / "auth.json").write_text("{}", encoding="utf-8")
     legacy = tmp_path / "oauth_creds.json"
-    legacy.write_text('{"access_token":"old","expiresAt":1}', encoding="utf-8")
+    legacy.write_bytes(legacy_data)
     os.utime(legacy, (1000000000, 1000000000))
     active = tmp_path / "antigravity-acp" / "antigravity-oauth-token"
     active.parent.mkdir()
-    active.write_text('{"refresh_token":"sample"}', encoding="utf-8")
+    active.write_text(json.dumps({token_field: _SAMPLE_VALUE}), encoding="utf-8")
     invalidate_oauth_probe_cache()
     with patch("staff.cli_oauth_session._run_probe", return_value=(signed_in, "checked")):
         rows = preflight.probe_local_provider_auth()["providers"]
