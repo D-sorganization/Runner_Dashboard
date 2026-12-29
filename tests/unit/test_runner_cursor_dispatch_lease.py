@@ -641,3 +641,94 @@ def test_finalize_confirms_mirror_expiry_during_check(
 
     events = [e for e in store.events_after(rec.id) if e["kind"] == "lease"]
     assert len(events) == (0 if renewed else 1)
+
+
+@pytest.mark.parametrize("during_admission", [False, True], ids=["before-launch", "before-write"])
+def test_cursor_launch_cannot_adopt_a_newer_staff_epoch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_admission: bool
+) -> None:
+    """A second connection can replace the claim without changing the staff session."""
+    from staff.dispatch_self_claim import expected_staff_session
+
+    path = tmp_path / "path_leases.sqlite3"
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(path))
+    runner, store, rec = _runner(tmp_path)
+    repo = "Runner_Dashboard"
+    plan = dataclasses.replace(_cursor_plan(), repo=repo, lease_ritual=True)
+    session = expected_staff_session(rec.id)
+    claims = claim_state_mod.get_store()
+    original = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
+    store.update_run(rec.id, lease_id=session, lease_token=original.token)
+    successor = None
+
+    def replace_claim() -> None:
+        nonlocal successor
+        with closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as writer:
+            assert writer.release(repo, 101, agent=plan.provider, session=session, token=original.token)
+            replacement = writer.try_acquire(repo, 101, agent=plan.provider, session=session, reserve_ttl_s=90)
+            assert replacement.token == original.token + 1
+            successor = writer.read(repo, 101)
+
+    begin = claims._write_transaction
+
+    def before_write() -> Any:
+        if during_admission and successor is None:
+            replace_claim()
+        return begin()
+
+    if not during_admission:
+        replace_claim()
+    with (
+        patch.object(claims, "_write_transaction", side_effect=before_write),
+        patch("staff.cloud_dispatch.resolve_execute_launch", return_value=(["cursor-agent"], "cursor", None)),
+        patch("staff.runner_ops.prepare_staff_run_github_env", return_value=(_FAKE_GITHUB_ENV, _FAKE_GITHUB_CRED)),
+        patch("subprocess.Popen", side_effect=AssertionError("stale Cursor launch")) as popen,
+        patch("staff.runner.revoke_run_token") as revoke,
+        patch("staff.runner.workspace.finalize_run_worktree") as cleanup,
+    ):
+        runner._execute(rec, plan, tmp_path, lease_note="")
+    popen.assert_not_called()
+    revoke.assert_called_once_with(rec.id)
+    cleanup.assert_called_once()
+    updated = store.get_run(rec.id)
+    assert updated is not None and updated.failure_class == "cursor_path_lease_blocked"
+    assert successor is not None and claims.read(repo, 101) == successor
+    decision = claims.claim_log(repo, 101)[-1]
+    assert (decision["event"], decision["outcome"], decision["token"]) == ("stale_token", "rejected", 2)
+    assert claims.verify_claim_lineage(repo, 101).consistent
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("change", ["missing", "released", "invalid", "wrong-session", "foreign-expired", "live"])
+def test_cursor_staff_binding_controls_launch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
+    from coordination.cursor_dispatch_lease import cursor_finalize_on_publish, cursor_pre_launch_or_block
+    from staff.dispatch_self_claim import expected_staff_session
+
+    monkeypatch.setenv("DASHBOARD_PATH_LEASE_DB_PATH", str(tmp_path / "path_leases.sqlite3"))
+    _, store, rec = _runner(tmp_path)
+    plan = dataclasses.replace(_cursor_plan(), lease_ritual=True)
+    repo = "Runner_Dashboard"
+    session = expected_staff_session(rec.id)
+    claims = claim_state_mod.get_store()
+    if change != "missing":
+        holder = "another" if change == "foreign-expired" else session
+        assert claims.try_acquire(repo, 101, agent=plan.provider, session=holder).token == 1
+    if change == "released":
+        assert claims.release(repo, 101, agent=plan.provider, session=session, token=1)
+    if change == "foreign-expired":
+        claims._execute("UPDATE issue_claims SET expires_at = 1")
+    store.update_run(
+        rec.id, lease_id="wrong" if change == "wrong-session" else session, lease_token=0 if change == "invalid" else 1
+    )
+    before = claims.read(repo, 101)
+    try:
+        assert cursor_pre_launch_or_block(store, plan, rec, 600.0) is (change == "live")
+    finally:
+        cursor_finalize_on_publish(store, rec.id)
+    if change == "live":
+        live = claims.read(repo, 101)
+        assert live is not None and live.token == 1 and live.session == session
+        assert claims.claim_log(repo, 101)[-1]["event"] == "renewed"
+    else:
+        assert claims.read(repo, 101) == before
+        assert not any(d["event"] in {"renewed", "reclaimed"} for d in claims.claim_log(repo, 101))
