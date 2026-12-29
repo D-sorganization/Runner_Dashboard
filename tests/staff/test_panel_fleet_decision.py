@@ -9,7 +9,6 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from staff import panel_grounding
 from staff.adapters import get_adapter
 from staff.barb_continuity import BarbContinuityStore
 from staff.chat_streaming import TurnStreamOutput
@@ -24,6 +23,8 @@ from staff.panel import (
 )
 from staff.panel_models import PanelCreateRequest
 from staff.thread_bus import reset_thread_bus
+
+from staff import panel_grounding
 
 SEATS = [
     {"name": "Argon", "perspective": "efficiency", "provider": "antigravity", "model": "gemini-4-argon-high"},
@@ -171,27 +172,31 @@ def test_completion_appends_a_barb_turnover_note(tmp_path: Path, monkeypatch: py
 
 @pytest.mark.unit
 def test_a_stalled_archive_stream_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import tarfile
+    import sys
     import time
 
-    proc = MagicMock()
-    proc.args = ["git", "archive"]
-    proc.stdout = MagicMock()
-    proc.kill = MagicMock()
-    proc.wait = MagicMock(return_value=0)
-    monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr("staff.panel_grounding.subprocess.Popen", lambda *a, **k: proc)
+    repo = _git_repo(tmp_path / "Repo")
+    spawned: list[subprocess.Popen[bytes]] = []
+    real_popen = subprocess.Popen
 
-    def stall_on_read(*_args: object, **_kwargs: object) -> object:
-        time.sleep(2.0)
-        raise tarfile.TarError("stalled stream")
+    def track_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        proc = real_popen(*args, **kwargs)
+        spawned.append(proc)
+        return proc
 
-    monkeypatch.setattr("staff.panel_grounding.tarfile.open", stall_on_read)
+    monkeypatch.setattr(panel_grounding, "ARCHIVE_TIMEOUT_SECONDS", 0.1)
+    monkeypatch.setattr(
+        panel_grounding,
+        "_extractor_argv",
+        lambda _dest, _max_bytes: [sys.executable, "-c", "import time; time.sleep(10)"],
+    )
+    monkeypatch.setattr("staff.panel_grounding.subprocess.Popen", track_popen)
 
     started = time.monotonic()
-    assert panel_grounding._extract_archive(tmp_path / "missing", "main", tmp_path / "dest") is False
-    assert time.monotonic() - started < 0.5
-    proc.kill.assert_called()
+    assert panel_grounding._extract_archive(repo, "main", tmp_path / "dest") is False
+    assert time.monotonic() - started < 2.0
+    assert len(spawned) >= 2
+    assert all(p.poll() is not None for p in spawned)
 
 
 @pytest.mark.asyncio
