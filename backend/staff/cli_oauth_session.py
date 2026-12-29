@@ -15,6 +15,7 @@ import os
 import subprocess
 import time
 from collections.abc import Callable, Mapping
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -79,8 +80,18 @@ def _expiry_epoch_from_value(raw: Any) -> float | None:
         if ts > 1e12:  # milliseconds
             ts /= 1000.0
         return ts
-    if isinstance(raw, str) and raw.strip().isdigit():
-        return _expiry_epoch_from_value(int(raw.strip()))
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.isdigit():
+            return _expiry_epoch_from_value(int(text))
+        try:
+            stamp = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if stamp.tzinfo is None:
+            return None
+        parsed = stamp.timestamp()
+        return parsed if math.isfinite(parsed) and parsed > 0 else None
     return None
 
 
@@ -199,6 +210,11 @@ def _counts_for_refresh_freshness(path: Path, provider_or_credential_id: str) ->
     if _expired_without_refresh(data):
         return False, data
     if provider_or_credential_id in ("claude", "claude_code_cli", "codex", "grok"):
+        return _has_credential_material(data), data
+    if provider_or_credential_id == "antigravity" and path.name in {
+        "antigravity-oauth-token",
+        "oauth_creds.json",
+    }:
         return _has_credential_material(data), data
     if isinstance(data, (dict, list)):
         return bool(data), data
@@ -364,17 +380,17 @@ def claude_oauth_session_alive(binary: str | None = None) -> tuple[bool, str]:
 def antigravity_oauth_session_alive(binary: str | None = None) -> tuple[bool, str]:
     """Whether the Antigravity (agy) seat on this node can run without an interactive login."""
     home = resolve_antigravity_home()
-    oauth_file = home / "oauth_creds.json"
     jetski_file = home / "antigravity-cli" / "jetski_state.pbtxt"
     login_markers = (
         home / "settings.json",
         home / "antigravity-cli" / "installation_id",
         jetski_file,
     )
-    if not any(p.is_file() for p in login_markers) and not oauth_file.is_file():
+    if not any(p.is_file() for p in login_markers) and not any(
+        p.is_file() for p in _antigravity_oauth_token_paths(home)
+    ):
         return False, "no Antigravity login file"
-    active_oauth_file = home / "antigravity-cli" / "oauth_creds.json"
-    oauth_files = tuple(p for p in (active_oauth_file, oauth_file) if p.is_file())
+    oauth_files = tuple(p for p in _antigravity_oauth_token_paths(home) if p.is_file())
     if oauth_files and not jetski_file.is_file():
         # Expired only when every known token file is expired with no refresh token.
         if all(oauth_expired_in_file(p) and not _has_refresh_token(p) for p in oauth_files):
@@ -397,6 +413,17 @@ _PROVIDER_CHECKERS: dict[str, Callable[[], tuple[bool, str]]] = {
 }
 
 
+def _antigravity_oauth_token_paths(home: Path) -> tuple[Path, ...]:
+    """Live agy token files first, then legacy oauth_creds.json locations."""
+    return (
+        home / "openbot-acp" / "antigravity-oauth-token",
+        home / "antigravity-acp" / "antigravity-oauth-token",
+        home / "antigravity-cli" / "antigravity-oauth-token",
+        home / "antigravity-cli" / "oauth_creds.json",
+        home / "oauth_creds.json",
+    )
+
+
 def _credential_json_paths(provider_or_credential_id: str) -> list[Path]:
     if provider_or_credential_id in ("claude", "claude_code_cli"):
         cred = resolve_claude_config_dir() / ".credentials.json"
@@ -406,12 +433,11 @@ def _credential_json_paths(provider_or_credential_id: str) -> list[Path]:
         # Active ``agy`` CLI credential locations first, legacy locations after;
         # freshness takes the max, so an active token never loses to a stale legacy file.
         candidates = (
-            home / "antigravity-cli" / "oauth_creds.json",
+            *_antigravity_oauth_token_paths(home),
             home / "antigravity-cli" / "accounts.json",
             home / "antigravity-cli" / "active_account.json",
             home / "antigravity-cli" / "jetski_state.pbtxt",
             home / "settings.json",
-            home / "oauth_creds.json",
         )
         return [p for p in candidates if p.is_file()]
     if provider_or_credential_id == "codex":
@@ -464,13 +490,13 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
     if provider_or_credential_id == "antigravity":
         home = resolve_antigravity_home()
         jetski_file = home / "antigravity-cli" / "jetski_state.pbtxt"
-        for oauth_file in (home / "antigravity-cli" / "oauth_creds.json", home / "oauth_creds.json"):
+        for oauth_file in _antigravity_oauth_token_paths(home):
             if not oauth_file.is_file():
                 continue
             try:
                 data = json.loads(oauth_file.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
-                return None
+                continue
             exp = _find_expiry_epoch(data)
             if exp is not None and exp <= time.time() and jetski_file.is_file():
                 return None

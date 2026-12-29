@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import pytest
 from staff.cli_oauth_session import (
+    _find_expiry_epoch,
     _has_refresh_token,
     antigravity_oauth_session_alive,
     claude_oauth_session_alive,
@@ -256,6 +257,70 @@ def test_codex_empty_auth_json_is_not_authenticated(tmp_path: Path, monkeypatch:
     monkeypatch.delenv("STAFF_E2E_HERMETIC", raising=False)
     alive, _detail = provider_oauth_session_alive("codex")
     assert alive is False
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        Path("openbot-acp") / "antigravity-oauth-token",
+        Path("antigravity-acp") / "antigravity-oauth-token",
+        Path("antigravity-cli") / "antigravity-oauth-token",
+    ],
+)
+def test_antigravity_live_oauth_token_path_supplies_freshest_credential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relative: Path
+) -> None:
+    """Issue #5537: current agy tokens live in antigravity-oauth-token, not legacy oauth_creds.json."""
+    import os
+
+    home = tmp_path / ".gemini"
+    token_path = home / relative
+    token_path.parent.mkdir(parents=True)
+    old_ts = time.time() - 40 * 86400
+    jetski = home / "antigravity-cli" / "jetski_state.pbtxt"
+    jetski.parent.mkdir(parents=True, exist_ok=True)
+    jetski.write_text("user_tier: true\n", encoding="utf-8")
+    os.utime(jetski, (old_ts, old_ts))
+    token_path.write_text(
+        json.dumps(
+            {
+                "token": {
+                    "access_token": "active-access",
+                    "refresh_token": "active-refresh",
+                    "expiry": "2099-01-01T00:00:00Z",
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(home))
+    refreshed = oauth_last_refresh_epoch_for_provider("antigravity")
+    assert refreshed is not None and (time.time() - refreshed) < 60
+    assert oauth_has_refresh_token_for_provider("antigravity") is True
+    expiry = oauth_expiry_epoch_for_provider("antigravity")
+    assert expiry is not None and expiry > time.time()
+
+
+def test_antigravity_empty_oauth_token_file_is_not_fresh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    home = tmp_path / ".gemini"
+    token_path = home / "openbot-acp" / "antigravity-oauth-token"
+    token_path.parent.mkdir(parents=True)
+    token_path.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("ANTIGRAVITY_HOME", str(home))
+    assert oauth_last_refresh_epoch_for_provider("antigravity") is None
+
+
+def test_iso_expiry_rejects_bool_nan_inf_and_naive_timestamps(tmp_path: Path) -> None:
+    cred = tmp_path / "oauth_creds.json"
+    cred.write_text(json.dumps({"expiresAt": True}), encoding="utf-8")
+    assert oauth_expired_in_file(cred) is False
+    cred.write_text(json.dumps({"expiresAt": float("nan")}), encoding="utf-8")
+    assert oauth_expired_in_file(cred) is False
+    cred.write_text(json.dumps({"expiresAt": float("inf")}), encoding="utf-8")
+    assert oauth_expired_in_file(cred) is False
+    assert _find_expiry_epoch({"expiry": "2099-01-01T00:00:00"}) is None
+    parsed = _find_expiry_epoch({"expiry": "2099-01-01T00:00:00Z"})
+    assert parsed is not None and parsed > time.time()
 
 
 def test_antigravity_active_cli_oauth_path_supplies_freshest_credential(
