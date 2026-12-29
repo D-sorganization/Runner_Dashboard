@@ -200,6 +200,17 @@ def test_work_deadline_crossing_utc_limit_never_persists(service: LaneExitServic
     assert service.list_leases() == []
 
 
+@pytest.mark.parametrize("field", ["claimed_at", "started_at", "expires_at"])
+def test_invalid_time_blocks_token_repair_with_existing_log(service: LaneExitService, field: str) -> None:
+    service.claim(CLAIM)
+    service._db.execute(f"UPDATE work_leases SET {field}=1e12, lease_token=''")
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    with pytest.raises(LeaseConflictError, match=field):
+        service._init_work_leases()
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+
+
 def test_invalid_deadline_rolls_back_legacy_migration(service: LaneExitService) -> None:
     service.claim(CLAIM)
     service._db.execute("DROP TABLE work_lease_log")
