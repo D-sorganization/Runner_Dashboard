@@ -283,11 +283,12 @@ def test_missing_cursor_staff_token_cannot_mint_adopt_or_release(
     assert not path.exists()
 
 
-@pytest.mark.parametrize("binding", ["another-run", "negative", "malformed", "own"])
-def test_blocked_cursor_cleanup_only_releases_its_own_valid_binding(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str
+@pytest.mark.parametrize("cancelled", [False, True], ids=["blocked", "cancelled"])
+@pytest.mark.parametrize("binding", ["another-run", "missing", "negative", "malformed", "own"])
+def test_cursor_cleanup_only_releases_its_own_valid_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str, cancelled: bool
 ) -> None:
-    """The worker calls release even if the rejected run points at another live ritual."""
+    """The worker always releases, even if cancellation precedes the launch check."""
     from coordination.cursor_dispatch_lease import cursor_pre_launch_or_block
     from staff.dispatch_self_claim import expected_staff_session
 
@@ -302,15 +303,27 @@ def test_blocked_cursor_cleanup_only_releases_its_own_valid_binding(
     claims = claim_state_mod.get_store()
     ritual = claims.try_acquire(repo, 101, agent=plan.provider, session=session)
     assert ritual.acquired
-    token = {"negative": -1, "malformed": "invalid"}.get(binding, ritual.token)
+    token = {"missing": None, "negative": -1, "malformed": "invalid"}.get(binding, ritual.token)
     store.update_run(rec.id, lease_id=session, lease_token=token)
     if binding == "own":
         with closing(PathLeaseStore(path)) as mirror:
             mirror.acquire(plan.repo, "issue:101", "other-owner", 600.0)
     before = claims.read(repo, 101)
-    assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
+    if cancelled:
+        from staff.run_status import RunStatus, transition_to
+
+        transition_to(store, rec.id, RunStatus.CANCELLED)
+    else:
+        assert not cursor_pre_launch_or_block(store, plan, rec, 600.0)
     with patch.object(lease, "rm_root", return_value=tmp_path), patch.object(lease, "run_module") as remote:
-        lease.release(store, rec.id, repo=repo, issue="101", agent=plan.provider, reason="blocked")
+        lease.release(
+            store,
+            rec.id,
+            repo=repo,
+            issue="101",
+            agent=plan.provider,
+            reason=lease.release_reason(store.get_run(rec.id)),
+        )
     if binding == "own":
         assert [call.args[0] for call in remote.call_args_list] == ["agent_communicate", "release_agent_lease"]
         assert claims.read(repo, 101) is None
