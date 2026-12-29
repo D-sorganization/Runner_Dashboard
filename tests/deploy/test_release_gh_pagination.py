@@ -68,6 +68,9 @@ def _run_gate(
     fake_jq = tmp_path / "jq"
     fake_jq.write_text("#!/bin/sh\nexit 99\n", encoding="utf-8")
     fake_jq.chmod(0o755)
+    fake_sleep = tmp_path / "sleep"
+    fake_sleep.write_text('#!/bin/sh\nprintf "sleep %s\\n" "$*" >> "$TEST_TRACE"\n', encoding="utf-8")
+    fake_sleep.chmod(0o755)
     env = {
         **os.environ,
         "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
@@ -80,6 +83,9 @@ def _run_gate(
         "TEST_FAIL_AFTER_FIRST": "1" if fail_after_first_page else "0",
         "TEST_MALFORMED": "1" if malformed_page else "0",
     }
+    # Exercise the release script's defaults without waiting on the wall clock.
+    env.pop("GH_API_ATTEMPTS", None)
+    env.pop("GH_API_RETRY_SECS", None)
     return subprocess.run(
         [
             "bash",
