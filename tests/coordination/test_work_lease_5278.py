@@ -290,7 +290,10 @@ def test_migration_placeholder_cannot_release_a_work_lease(tmp_path: Path) -> No
     assert placeholder not in str(rejection)
     assert svc.verify_work_lease_lineage(*key) == []
     svc._db.execute("UPDATE work_lease_log SET run_id=NULL WHERE event='baseline'")
-    assert svc.verify_work_lease_lineage(*key) == ["work lease row identity mismatch epoch=1"]
+    assert svc.verify_work_lease_lineage(*key) == [
+        "invalid baseline actor epoch=1",
+        "work lease row identity mismatch epoch=1",
+    ]
     svc._db.execute("UPDATE work_lease_log SET run_id='r0' WHERE event='baseline'")
 
     clock[0] += 30

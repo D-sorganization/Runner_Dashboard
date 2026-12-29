@@ -744,28 +744,35 @@ class LaneExitService:
         minted_identity: tuple[object, ...] | None = None
         for decision, r in enumerate(rows[:cap], start=1):
             ev, out, epoch, prev = r[:4]
+            valid_epoch = type(epoch) is int and 1 <= epoch <= _MAX_SQLITE_INTEGER
+            valid_pair = valid_epoch and type(prev) is int and prev == epoch - 1
             if ev == "baseline":
                 # Only the initial migration can seed history. Never replace a trusted identity.
-                if decision != 1 or out != "accepted" or not isinstance(epoch, int) or epoch < 1 or prev != epoch - 1:
+                if decision != 1 or out != "accepted" or not valid_pair:
                     bad.append(f"invalid baseline at decision {decision}")
                     continue
-                minted_identity = r[4:]
-                known.add(epoch)
-                last_ep = epoch
-                continue
             if out != "accepted":
                 continue
-            ep = int(epoch)
+            if not valid_epoch:
+                bad.append(f"invalid {ev} epoch at decision {decision}")
+                continue
+            ep = epoch
             identity = r[4:]
-            if ev == "minted":
+            if ev in {"baseline", "minted"}:
+                if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
+                    bad.append(f"invalid {ev} actor epoch={ep}")
                 minted_identity = identity
-                if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
+                if ev == "baseline":
+                    known.add(ep)
+                    last_ep = ep
+                    continue
+                if not valid_pair or ep != last_ep + 1 or prev in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
                 elif last_ep and not closed_by:
                     # Expired leases also need a logged abandonment before reclaim.
                     bad.append(f"mint epoch={ep} without closure of epoch={last_ep}")
-                if prev is not None:
-                    prevs.add(int(prev))
+                if valid_pair:
+                    prevs.add(prev)
                 known.add(ep)
                 last_ep = ep
                 closed_by = ""
@@ -776,14 +783,15 @@ class LaneExitService:
                     bad.append(f"superseded {ev} epoch={ep} current={last_ep}")
                 elif closed_by:
                     bad.append(f"{ev} on closed epoch={ep} ({closed_by})")
-                else:
-                    if identity != minted_identity:
-                        bad.append(f"{ev} identity mismatch epoch={ep}")
-                    if ev in {"released", "abandoned"}:
-                        closed_by = ev
+                elif identity != minted_identity:
+                    bad.append(f"{ev} identity mismatch epoch={ep}")
+                elif ev in {"released", "abandoned"}:
+                    closed_by = ev
         if live is None and known:
             bad.append(f"missing work lease for logged epoch {last_ep}")
-        elif live is not None and int(live[0]) != last_ep:
+        elif live is not None and (type(live[0]) is not int or live[0] < 1):
+            bad.append("invalid live epoch")
+        elif live is not None and live[0] != last_ep:
             bad.append(f"live epoch {live[0]} != logged {last_ep}")
         elif live is not None:
             if live[2:] != minted_identity:
