@@ -272,14 +272,24 @@ def test_path_generation_must_match_latest_accepted_decision(store: PathLeaseSto
 
 
 @pytest.mark.parametrize("operation", ["renew", "release"])
-def test_conflicting_path_history_cannot_authorize_a_rejection(store: PathLeaseStore, operation: str) -> None:
+@pytest.mark.parametrize("damage", ["restored", "successor_restored", "successor_missing"])
+def test_conflicting_path_history_cannot_authorize_a_rejection(
+    store: PathLeaseStore, operation: str, damage: str
+) -> None:
     lease = store.acquire(*KEY, "a", 60)
     store.release(lease.lease_id, "a")
-    store._db.execute("UPDATE path_leases SET state='held'")
+    if damage != "restored":
+        successor = store.acquire(*KEY, "b", 60)
+        store.release(successor.lease_id, "b")
+    if damage == "successor_missing":
+        store._db.execute("DELETE FROM path_leases")
+    else:
+        store._db.execute("UPDATE path_leases SET state='held'")
     before = _snapshot(store)
-    with pytest.raises(LeaseConflictError, match="history"):
+    with pytest.raises(LeaseConflictError) as conflict:
         if operation == "renew":
             store.renew(lease.lease_id, "other", 60)
         else:
             store.release(lease.lease_id, "other")
     assert _snapshot(store) == before
+    assert "history" in str(conflict.value)
