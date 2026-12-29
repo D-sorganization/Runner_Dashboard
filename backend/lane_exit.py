@@ -761,6 +761,9 @@ class LaneExitService:
                 minted_identity = identity
                 if prev is None or int(prev) != ep - 1 or ep != last_ep + 1 or int(prev) in prevs:
                     bad.append(f"invalid mint epoch={ep} prev={prev}")
+                elif last_ep and not closed_by:
+                    # Expired leases also need a logged abandonment before reclaim.
+                    bad.append(f"mint epoch={ep} without closure of epoch={last_ep}")
                 if prev is not None:
                     prevs.add(int(prev))
                 known.add(ep)
