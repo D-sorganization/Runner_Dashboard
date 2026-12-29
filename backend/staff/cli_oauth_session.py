@@ -163,7 +163,7 @@ def _read_oauth_json(path: Path, provider: str) -> dict[str, Any] | None:
     """Accept known OAuth records only. A bare key is never proof of a login."""
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -209,7 +209,7 @@ def _has_refresh_token(path: Path) -> bool:
         return False
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return False
     return _find_refresh_token(data)
 
@@ -467,7 +467,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
         if oauth_file.is_file():
             try:
                 data = json.loads(oauth_file.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 return None
             exp = _find_expiry_epoch(data)
             if exp is not None and exp <= time.time() and (jetski_file.is_file() or antigravity_has_token_file(home)):
@@ -481,7 +481,7 @@ def oauth_expiry_epoch_for_provider(provider_or_credential_id: str) -> float | N
                 if provider_or_credential_id == "grok" and isinstance(data, dict):
                     data = _grok_issuer_record(data) or data
                 return _find_expiry_epoch(data)
-            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            except (OSError, ValueError):
                 return None
     return None
 
