@@ -75,6 +75,23 @@ _WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
+_WL_LOG_EVENTS = frozenset(
+    {
+        "abandoned",
+        "ambiguous_repo",
+        "baseline",
+        "head_mismatch",
+        "held",
+        "lease_expired",
+        "minted",
+        "release",
+        "released",
+        "renewed",
+        "stale_read",
+        "stale_token",
+        "token_required",
+    }
+)
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
     "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|"
@@ -709,35 +726,85 @@ class LaneExitService:
             ambiguous = row is not None
             row = match
         if ambiguous:
+            # Validate the whole log before the caller records an ambiguous
+            # rejection; a corrupt history aborts the transaction unlogged.
+            self._validate_work_lease_history(key)
             return key, None, True
         self._check_work_lease_history(key, row)
         if row is None:
             return key, None, False
         return (row[0], key[1], key[2]), row, False
 
+    def _validate_work_lease_history(self, key: tuple[str, str, int]) -> list[tuple[object, int, object, list[object]]]:
+        """Return accepted decisions after validating every log row for the key.
+
+        Rows are read without an ``outcome='accepted'`` filter: a corrupt
+        outcome (for example ``'ACCEPTED'``) must fail closed here instead
+        of being silently skipped by a BINARY comparison. Accepted rows
+        must also form a legal mint/renew/close sequence, so a forged late
+        mint cannot hide an earlier superseding decision.
+        """
+        cap = 100_000
+        rows = self._db.execute(
+            f"SELECT event, outcome, epoch, prev_epoch, at, {_WL_IDENTITY} FROM work_lease_log "
+            f"WHERE {_WL_W} ORDER BY id ASC LIMIT ?",
+            (*key, cap + 1),
+        ).fetchall()
+        if len(rows) > cap:
+            raise LeaseConflictError("work lease history exceeds the supported limit")
+        accepted: list[tuple[object, int, object, list[object]]] = []
+        cur_epoch, closed = 0, False
+        cur_identity: list[object] | None = None
+        for event, outcome, epoch, prev_epoch, at, *identity in rows:
+            if event not in _WL_LOG_EVENTS or outcome not in ("accepted", "rejected"):
+                raise LeaseConflictError("work lease history is corrupt")
+            _work_lease_time(at, "history at")
+            if outcome == "rejected":
+                if (
+                    type(epoch) is not int
+                    or not 0 <= epoch <= _MAX_SQLITE_INTEGER
+                    or not (prev_epoch is None or (type(prev_epoch) is int and 0 <= prev_epoch <= _MAX_SQLITE_INTEGER))
+                ):
+                    raise LeaseConflictError("work lease history rejected epoch is corrupt")
+                continue
+            ep = _work_lease_epoch(epoch)
+            if event in ("baseline", "minted"):
+                if type(prev_epoch) is not int or prev_epoch != ep - 1:
+                    raise LeaseConflictError("work lease history mint epoch is corrupt")
+                if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
+                    raise LeaseConflictError("work lease history mint actor is corrupt")
+                if event == "baseline" and accepted:
+                    raise LeaseConflictError("work lease history baseline is corrupt")
+                if event == "minted" and (ep != cur_epoch + 1 or (accepted and not closed)):
+                    raise LeaseConflictError("work lease history mint is corrupt")
+                cur_identity, closed = identity, False
+            elif prev_epoch is not None or ep != cur_epoch or identity != cur_identity or closed:
+                raise LeaseConflictError("work lease history decision is corrupt")
+            elif event in ("released", "abandoned"):
+                closed = True
+            cur_epoch = ep
+            accepted.append((event, ep, at, identity))
+        return accepted
+
     def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
-        """Fence writes against partial restores using the last accepted decision in this transaction."""
-        latest = self._db.execute(
-            f"SELECT event, epoch, at, {_WL_IDENTITY} FROM work_lease_log "
-            f"WHERE {_WL_W} AND outcome='accepted' ORDER BY id DESC LIMIT 1",
-            key,
-        ).fetchone()
+        """Fence writes against partial restores using accepted history in this transaction."""
+        accepted = self._validate_work_lease_history(key)
         if row is None:
             # Rejections can precede the first mint.
-            if latest is not None:
+            if accepted:
                 raise LeaseConflictError("missing work lease for accepted history")
             return
         epoch = _work_lease_epoch(row[10])
-        if latest is None:
+        if not accepted:
             raise LeaseConflictError("missing accepted history for work lease")
         # Abandonment and its successor mint always commit together.
         events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
-        event, logged_epoch, decided_at, *identity = latest
+        event, logged_epoch, decided_at, identity = accepted[-1]
         # Mint and renewal write the same clock sample to claimed_at and the log.
         # A migration baseline records import time instead of the original claim time.
         if (
             event not in events
-            or _work_lease_epoch(logged_epoch) != epoch
+            or logged_epoch != epoch
             or identity != [*row[3:6], row[13]]
             or (event in ("minted", "renewed") and decided_at != row[8])
         ):

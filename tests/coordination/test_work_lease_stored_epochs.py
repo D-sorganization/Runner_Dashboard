@@ -394,3 +394,63 @@ def test_work_lease_writer_requires_consistent_history(service: LaneExitService,
     assert not service._db.in_transaction
     assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
     assert service.work_lease_log(*KEY) == history
+
+
+def _forge_latest_mint(service: LaneExitService) -> str:
+    """Restore the epoch-1 row after epoch 2 was minted, with a forged late mint on top."""
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    service.release({**CLAIM, "lease_token": token})
+    service.claim({**CLAIM, "run_id": "two"})
+    return token
+
+
+@pytest.mark.parametrize("corrupt_outcome", [False, True])
+def test_reordered_log_cannot_restore_superseded_lease(service: LaneExitService, corrupt_outcome: bool) -> None:
+    token = _forge_latest_mint(service)
+    if corrupt_outcome:
+        # A BINARY outcome='accepted' filter silently drops this epoch-2 decision.
+        service._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED' WHERE event='minted' AND epoch=2")
+    service._db.execute(
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,prev_epoch,"
+        "holder,lane_id,run_id,head_sha,reason,at) SELECT repo,item_type,item_number,'minted','accepted',"
+        "epoch,prev_epoch,holder,lane_id,run_id,head_sha,reason,at FROM work_lease_log "
+        "WHERE event='minted' AND outcome='accepted' ORDER BY id LIMIT 1"
+    )
+    service._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim({**CLAIM, "lease_token": token})
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_duplicate_mint_in_partial_log_cannot_authorize_renewal(service: LaneExitService) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute(
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,prev_epoch,"
+        "holder,lane_id,run_id,head_sha,reason,at) SELECT repo,item_type,item_number,event,outcome,epoch,"
+        "prev_epoch,holder,lane_id,run_id,head_sha,reason,at FROM work_lease_log ORDER BY id LIMIT 1"
+    )
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim({**CLAIM, "lease_token": token})
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_ambiguous_alias_must_not_mutate_log_before_history_check(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute(
+        "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,"
+        "claimed_at,started_at,lease_token) VALUES ('project','issue',42,'other','lane','rival',30,130,100,100,'x')"
+    )
+    service._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED'")
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim(CLAIM)
+    assert not service._db.in_transaction
+    assert service.work_lease_log(*KEY) == history
