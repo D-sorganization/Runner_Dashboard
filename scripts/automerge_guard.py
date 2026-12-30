@@ -648,7 +648,7 @@ def _reviews_and_author_families(
 
     Pre: every row list was read completely. Post: ``refusal`` is a hold reason when a
     commit's ``Model:`` trailer names no known family. A shared general-App PASS is a row
-    only when ``shared_login_pass_counts`` accepts it against all of these rows.
+    only when ``shared_login_pass`` accepts it against all of these rows.
     """
     from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
         SharedLoginEvidence,

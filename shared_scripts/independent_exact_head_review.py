@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
@@ -35,7 +35,7 @@ TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN, *FL
 #: Fleet Apps whose *objections* are authenticated but whose approvals are not. Every lane can
 #: publish through the shared fleet bot, so its PASS names no provider and stays untrusted
 #: (#4323); a FIX-NEEDED it files is still a real veto and must hold the head (RM#3152, GM#5994).
-#: One exception: ``shared_login_pass_counts`` decides each PASS on its own (RM #3436, #5615).
+#: One exception: ``shared_login_pass`` decides each PASS on its own (RM #3436, #5615).
 SHARED_REVIEWER_LOGIN = "d-sorggeneralagent[bot]"
 VETO_ONLY_PUBLISHER_LOGINS = frozenset({SHARED_REVIEWER_LOGIN})
 
@@ -93,6 +93,8 @@ _STAFF_RESULT = re.compile(
     rf"\s+#(?P<pr>\d+)\s+@(?P<sha>{VETO_PIN})",
     re.IGNORECASE,
 )
+#: ``STAFF_RESULT`` words that object to a head.
+_STAFF_VETO_WORDS = frozenset({"changes", "fix-needed"})
 _FENCED_BLOCK = re.compile(r"```.*?```", re.DOTALL)
 _QUOTED_LINE = re.compile(r"(?m)^\s*>.*$")
 #: A verdict declaration that carries no marker header (#4954). The ``VERDICT`` label has to open
@@ -148,11 +150,15 @@ _REVIEWER_MODEL = re.compile(
     r"|(?P<model>[a-z0-9][a-z0-9._-]*))[ \t]*\)",
     re.IGNORECASE,
 )
+_ANY_CASE_MARKER = re.compile(re.escape(INDEPENDENT_REVIEW_MARKER), re.IGNORECASE)
 #: The marker line a shared-login PASS needs: it opens its line and names a model in a code span.
+#: Case-sensitive, like the parser, so both read the same marker (PR 5616 review).
 _SHARED_LOGIN_MARKER = re.compile(
-    rf"^[ \t#*_]*{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^)\n]*/[ \t]*`[^`\n]+`[ \t]*\)",
-    re.IGNORECASE | re.MULTILINE,
+    rf"^[ \t#*_]*(?P<marker>{re.escape(INDEPENDENT_REVIEW_MARKER)})[ \t]*\([^)\n]*/[ \t]*`[^`\n]+`[ \t]*\)",
+    re.MULTILINE,
 )
+#: Fences ``_FENCED_BLOCK`` cannot strip reliably, so text inside them could pass for live prose.
+_UNSTRIPPED_FENCE = re.compile(r"~{3}|`{4}")
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
 _AGENT_LABEL = re.compile(r"^agent:(.+)$", re.IGNORECASE)
 _MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
@@ -570,7 +576,7 @@ def parse_staff_result_comment(
     if word == "escalate":
         return None
     sha = match.group("sha").lower()
-    if word in {"changes", "fix-needed"}:
+    if word in _STAFF_VETO_WORDS:
         return IndependentHeadReview(
             verdict="FIX-NEEDED",
             head_sha=sha,
@@ -658,11 +664,11 @@ _FIELD_META = re.compile(
 )
 
 
-def _paired_field_veto(segment: str) -> tuple[str, str] | None:
-    """First same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887).
+def _field_vetoes(segment: str) -> Iterator[tuple[str, str]]:
+    """Every same-list ``Commit`` and blocking ``Verdict``, ignoring fences and quotes (#4887).
 
-    Pre: ``segment`` is one marker block; fenced and quoted text is discarded before pairing.
-    Post: ``(verdict, sha)`` when that list contains both a commit SHA and a blocking verdict,
+    Pre: fenced and quoted text in ``segment`` is discarded before pairing.
+    Post: one ``(verdict, sha)`` per list that contains both a commit SHA and a blocking verdict,
     in either order. Metadata keys stay inside the list. A non-metadata line ends it, and a
     later commit does not borrow an earlier list's verdict.
     """
@@ -673,7 +679,7 @@ def _paired_field_veto(segment: str) -> tuple[str, str] | None:
         commit_match = _FIELD_COMMIT.match(line)
         if commit_match:
             if commit and verdict:
-                return verdict, commit
+                yield verdict, commit
             sha = commit_match.group("sha")
             # Verdict may be listed before Commit in the same field list (#4897).
             if verdict and not commit:
@@ -684,21 +690,34 @@ def _paired_field_veto(segment: str) -> tuple[str, str] | None:
             continue
         veto_match = _FIELD_VETO.match(line)
         if veto_match:
+            if commit and verdict:
+                # A second verdict opens the next list; its commit may still follow.
+                yield verdict, commit
+                commit = verdict = ""
             if not verdict:
                 verdict = veto_match.group("verdict").upper()
             continue
         if not line.strip() or _FIELD_META.match(line):
             continue
         if commit and verdict:
-            return verdict, commit
+            yield verdict, commit
         commit = ""
         verdict = ""
-    return (verdict, commit) if commit and verdict else None
+    if commit and verdict:
+        yield verdict, commit
+
+
+def _paired_field_veto(segment: str) -> tuple[str, str] | None:
+    """The first field-list veto of one marker block, or ``None`` (#4887)."""
+    return next(_field_vetoes(segment), None)
 
 
 def is_shared_reviewer_login(login: str) -> bool:
-    """True only for the general fleet App, which several model families share."""
-    return login.strip().casefold() == SHARED_REVIEWER_LOGIN.casefold()
+    """True for the general fleet App, which several model families share.
+
+    GraphQL drops the ``[bot]`` suffix. Callers use this only to refuse, so both shapes match.
+    """
+    return login.strip().casefold().removesuffix("[bot]") == SHARED_REVIEWER_LOGIN.removesuffix("[bot]")
 
 
 def _verdict_prose(text: str) -> str:
@@ -706,10 +725,34 @@ def _verdict_prose(text: str) -> str:
     return _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", text))
 
 
-def _last_marker_line(prose: str) -> str:
-    """The whole line holding the last review marker, or ``""``."""
-    lines = [line for line in prose.splitlines() if INDEPENDENT_REVIEW_MARKER.casefold() in line.casefold()]
-    return lines[-1] if lines else ""
+def _live_marked_review(body: str) -> IndependentHeadReview | None:
+    """The review block of a shared-login ``body``, or ``None`` when it is ambiguous.
+
+    Post: a row parsed from the live prose only. The last marker in any letter case is the one
+    :func:`parse_independent_review_comment` reads, and it opens its line and names a model in a
+    code span. A body with a fence the stripper cannot remove yields nothing.
+    """
+    prose = _verdict_prose(body)
+    if _UNSTRIPPED_FENCE.search(body) or "```" in prose:
+        return None
+    mentions = [match.start() for match in _ANY_CASE_MARKER.finditer(prose)]
+    headings = [match.start("marker") for match in _SHARED_LOGIN_MARKER.finditer(prose)]
+    if not mentions or not headings or mentions[-1] != headings[-1]:
+        return None
+    return parse_independent_review_comment(prose)
+
+
+def _filed_at_head(item: Mapping[str, Any], head: str) -> bool:
+    """False for a review object GitHub does not bind to the full ``head``.
+
+    An issue comment has none of the review keys, so its body alone names the head. Anything
+    carrying one of them is a review and needs an accepting state and ``commit_id == head``.
+    """
+    if not {"state", "submitted_at", "commit_id"} & item.keys():
+        return True
+    state = str(item.get("state") or "").strip().upper()
+    commit_id = normalize_model_token(str(item.get("commit_id") or ""))
+    return state in {"APPROVED", "COMMENTED"} and commit_id == head
 
 
 def _objects_to_head(post: Any, head_sha: str) -> bool:
@@ -717,49 +760,52 @@ def _objects_to_head(post: Any, head_sha: str) -> bool:
     if not isinstance(post, Mapping):
         return True
     state = str(post.get("state") or "").strip().upper()
-    if state == "CHANGES_REQUESTED" and head_sha_matches(str(post.get("commit_id") or ""), head_sha):
+    commit_id = str(post.get("commit_id") or "").strip()
+    if state == "CHANGES_REQUESTED" and (not commit_id or head_sha_matches(commit_id, head_sha)):
         return True
     prose = _verdict_prose(str(post.get("body") or ""))
     cited = [
         match.group("sha") for match in _VERDICT_AT_SHA.finditer(prose) if match["verdict"].upper() in VETO_VERDICTS
     ]
-    paired = _paired_field_veto(prose)
-    if paired is not None:
-        cited.append(paired[1])
-    staff = parse_staff_result_comment(prose, reviewer_login=comment_author_login(post))
-    if staff is not None and staff.verdict in VETO_VERDICTS:
-        cited.append(staff.head_sha)
+    cited += [sha for _, sha in _field_vetoes(prose)]
+    cited += [
+        match.group("sha")
+        for match in _STAFF_RESULT.finditer(prose)
+        if (match["word"] or match["std"]).lower() in _STAFF_VETO_WORDS
+    ]
     return any(head_sha_matches(sha, head_sha) for sha in cited)
 
 
-def shared_login_pass_counts(item: Mapping[str, Any], *, author_login: str, evidence: SharedLoginEvidence) -> bool:
-    """True when ``item`` is a shared-login PASS that may bind the head (RM #3436, #5615).
+def shared_login_pass(
+    item: Mapping[str, Any], *, author_login: str, evidence: SharedLoginEvidence
+) -> IndependentHeadReview | None:
+    """The shared-login PASS in ``item`` that may bind the head, or ``None`` (RM #3436, #5615).
 
-    Pre: ``item`` was published by ``SHARED_REVIEWER_LOGIN``. Post: True only for
+    Pre: ``item`` was published by ``SHARED_REVIEWER_LOGIN``. Post: a row only for
     a live PASS at the full head SHA under a marker line whose model family is
     known and wrote no commit, on a pull another login opened, with every commit
-    attributed to a family and no objection at the head from anyone.
+    attributed to a family and no objection at the head from anyone. The row holds
+    the verdict, head and model that were checked, never a quoted block's.
     """
     author = author_login.strip()
     if not author or is_shared_reviewer_login(author):
-        return False
-    if str(item.get("state") or "APPROVED").upper() not in {"APPROVED", "COMMENTED"}:
-        return False
-    body = str(item.get("body") or "")
-    prose = _verdict_prose(body)
-    parsed = parse_independent_review_comment(prose)
-    if parsed is None or _SHARED_LOGIN_MARKER.match(_last_marker_line(prose)) is None:
-        return False
+        return None
     head = normalize_model_token(evidence.head_sha)
-    if parsed.verdict != ACCEPT_VERDICT or normalize_model_token(parsed.head_sha) != head:
-        return False
+    if not _filed_at_head(item, head):
+        return None
+    body = str(item.get("body") or "")
+    parsed = _live_marked_review(body)
+    if parsed is None or parsed.verdict != ACCEPT_VERDICT or normalize_model_token(parsed.head_sha) != head:
+        return None
     written_by = every_commit_family(evidence.commits)
     reviewed_by = declared_review_families(parsed.reviewer_model, body)
     if not written_by or not reviewed_by:
-        return False
+        return None
     if reviewed_by & (written_by | evidence.author_families):
-        return False
-    return not any(_objects_to_head(post, head) for post in (item, *evidence.posts))
+        return None
+    if any(_objects_to_head(post, head) for post in (item, *evidence.posts)):
+        return None
+    return parsed
 
 
 def _parse_published_verdict(
@@ -775,7 +821,7 @@ def _parse_published_verdict(
 
     Trusted publishers contribute every verdict. Veto-only publishers contribute objections
     and their own retractions; their PASS needs ``evidence`` that satisfies
-    :func:`shared_login_pass_counts`.
+    :func:`shared_login_pass`, which also supplies the row.
     With ``staff_result`` an unmarked ``STAFF_RESULT`` line is read as a fallback (#4884).
     """
     login = comment_author_login(item)
@@ -798,8 +844,10 @@ def _parse_published_verdict(
     if parsed is None:
         return None
     if not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}:
-        if evidence is None or not shared_login_pass_counts(item, author_login=author_login, evidence=evidence):
+        live = shared_login_pass(item, author_login=author_login, evidence=evidence) if evidence is not None else None
+        if live is None:
             return None
+        parsed = replace(live, created_at=created_at, html_url=html_url, reviewer_login=login)
     snippet = _line_snippet(body, body.rfind(parsed.head_sha[:7]) if parsed.head_sha else 0)
     return _with_families(_with_source(parsed, source_id=source_id, source_snippet=snippet), body)
 

@@ -1,8 +1,8 @@
 """Which model families wrote a pull, and which stand behind a review.
 
 A bot login alone does not prove authorship: Gemini (agy) lanes committed as
-``d-sorgcodexagent[bot]``. The ``Model:`` and ``Co-Authored-By: Claude`` trailers
-of every commit are read as well. A value naming two things
+``d-sorgcodexagent[bot]``. The ``Model:``, ``Agent-Id:`` and ``Co-Authored-By:``
+trailers of every commit are read as well. A value naming two things
 (``agy/claude-opus-5-6``) counts both families. A review that declares a model
 naming no known family is independent of nobody.
 """
@@ -48,9 +48,14 @@ UNMAPPED_FAMILY = "unmapped"
 # A ``>`` quote is somebody else's text and never matches.
 _LEAD = r"^[\ufeff\s*_`-]*"
 _FLAGS = re.IGNORECASE | re.MULTILINE
-_COMMIT_MODEL = re.compile(_LEAD + r"Model[*_`]*:[ \t]*(\S.*)$", _FLAGS)
-_REVIEW_MODEL = re.compile(_LEAD + r"(?:Reviewer[ \t]+)?Model[*_`]*:[ \t]*(\S.*)$", _FLAGS)
-_CLAUDE_COAUTHOR = re.compile(_LEAD + r"Co-Authored-By:.*(?:claude|@anthropic\.com)", _FLAGS)
+# A value left blank on its own line is read from the next one with text, as
+# ``author_model_from_commit_messages`` does. Git also folds indented lines into it.
+_VALUE = r"[*_` \t]*:\s*(\S.*)$"
+_FOLDED_VALUE = r"[*_` \t]*:\s*(\S.*(?:\n[ \t]+\S.*)*)$"
+_COMMIT_MODEL = re.compile(_LEAD + "Model" + _FOLDED_VALUE, _FLAGS)
+_COMMIT_LANE = re.compile(_LEAD + "Agent-Id" + _FOLDED_VALUE, _FLAGS)
+_COMMIT_COAUTHOR = re.compile(_LEAD + "Co-Authored-By" + _FOLDED_VALUE, _FLAGS)
+_REVIEW_MODEL = re.compile(_LEAD + r"(?:Reviewer[ \t]+)?Model" + _VALUE, _FLAGS)
 
 
 def _known_families(text: str) -> frozenset[str]:
@@ -106,7 +111,11 @@ def commit_identity_families(rows: Iterable[Any]) -> frozenset[str]:
 
 
 def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str, ...]]:
-    """Return (families in commit trailers, ``Model:`` values naming none)."""
+    """Return (families in commit trailers, ``Model:`` values naming none).
+
+    A co-author or ``Agent-Id:`` naming no family adds nothing: it may be a person
+    or a plain lane name.
+    """
     families: set[str] = set()
     unmapped: list[str] = []
     for message in messages:
@@ -115,8 +124,10 @@ def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str
             families |= named
             if not named:
                 unmapped.append(value.strip())
-        if _CLAUDE_COAUTHOR.search(message):
-            families.add("anthropic")
+        for value in (*_COMMIT_LANE.findall(message), *_COMMIT_COAUTHOR.findall(message)):
+            families |= _known_families(value)
+            if "@anthropic.com" in value.lower():
+                families.add("anthropic")
     return frozenset(families), tuple(unmapped)
 
 
@@ -153,15 +164,22 @@ def author_families_or_refusal(commits: Any, *signals: str) -> tuple[frozenset[s
     return declared | named | commit_identity_families(commits), ""
 
 
+def _lane_without_family(message: str) -> bool:
+    """True when an ``Agent-Id:`` names no known family and no ``Model:`` says which it is."""
+    unknown = any(not _known_families(lane) for lane in _COMMIT_LANE.findall(message))
+    return unknown and _COMMIT_MODEL.search(message) is None
+
+
 def every_commit_family(commits: Any) -> frozenset[str]:
     """Families that wrote the pull, or empty unless every commit names one.
 
     A commit without a trailer counts by its author and committer identity.
     Post: empty for unreadable or possibly truncated rows, for a ``Model:`` value
-    naming no known family, and when any single commit yields no family.
+    naming no known family, for an unknown ``Agent-Id:`` without a ``Model:``, and
+    when any single commit yields no family.
     """
     _, refusal = author_families_or_refusal(commits)
-    if refusal:
+    if refusal or any(_lane_without_family(message) for message in commit_messages(commits) or ()):
         return frozenset()
     per_commit = [author_families_or_refusal([row])[0] - {UNMAPPED_FAMILY} for row in commits]
     return frozenset().union(*per_commit) if all(per_commit) else frozenset()
