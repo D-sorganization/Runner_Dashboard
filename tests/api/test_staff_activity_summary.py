@@ -94,10 +94,18 @@ def test_activity_summary_does_not_initialise_runner_or_providers(
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
-def test_activity_reports_exclusive_admission_lock(client, activity_db):
+@pytest.mark.parametrize("status", ["succeeded", "needs_input", "launching", None])
+def test_activity_reports_exclusive_admission_lock(client, activity_db, status):
     from staff.run_admission import admission
 
-    _database(activity_db).close()
+    with _database(activity_db) as db:
+        db.execute("INSERT INTO runs VALUES ('r1', ?)", (status,))
+    db.close()
+    url = "/api/staff/activity/summary"
     with admission(activity_db, exclusive=True):
-        assert client.get("/api/staff/activity/summary").json()["admission_paused"] is True
-    assert not client.get("/api/staff/activity/summary").json().get("admission_paused")
+        response = client.get(url)
+        if status in ("succeeded", "needs_input"):
+            assert response.json()["admission_paused"] is True
+        else:
+            assert response.status_code == 503
+    assert client.get(url).json()["admission_paused"] is False
