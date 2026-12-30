@@ -916,3 +916,31 @@ def test_independent_case_histories_refuse_and_log_without_picking_a_holder(tmp_
     with pytest.raises(LeaseConflictError, match="history"):
         svc.claim(_b(item_number=77))
     assert svc.work_lease_log(*key) == damaged
+
+
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+def test_restored_alias_cannot_log_an_ambiguous_refusal(tmp_path: Path, action: str) -> None:
+    client, svc, _ = _world(tmp_path)
+    token = _c(client).json()["lease_token"]
+    svc._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    assert _r(client, token).status_code == 204
+    assert _c(client, run_id="next").json()["epoch"] == 2
+    # Restore the old holder alongside an independent legacy spelling.
+    svc._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    svc._db.execute("UPDATE snapshot SET repo='runner_dashboard', holder='other', run_id='rival'")
+    svc._db.execute("INSERT INTO work_leases SELECT * FROM snapshot")
+    key = ("RUNNER_DASHBOARD", "issue", 5278)
+    before = svc._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall()
+    history = svc.work_lease_log(*key)
+
+    if action == "release":
+        response = _r(client, token, repo=key[0])
+    elif action == "renew":
+        response = _c(client, lease_token=token, repo=key[0])
+    else:
+        response = _c(client, run_id="third", repo=key[0])
+
+    assert response.status_code == 409
+    assert svc.work_lease_log(*key) == history
+    assert "history" in response.json()["detail"]
+    assert svc._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall() == before
