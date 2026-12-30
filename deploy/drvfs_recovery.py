@@ -2,6 +2,7 @@
 
 import errno
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -34,8 +35,15 @@ def heal(directory: Path) -> str:
     if root == service == 0:
         state.unlink(missing_ok=True)
         return "healthy"
-    remounts, restarts = map(int, state.read_text().split()) if state.exists() else (0, 0)
-    if restarts >= 3 or (root and remounts >= 3):
+    try:
+        with state.open("rb") as source:
+            saved = source.read(4)
+    except FileNotFoundError:
+        saved = b"0 0"
+    if not re.fullmatch(rb"[0-3] [0-3]", saved):
+        return "alert"
+    remounts, restarts = map(int, saved.split())
+    if restarts == 3 or (root and remounts == 3):
         return "alert"
     if root not in (0, errno.EIO) or (not root and service != errno.EIO):
         return "unknown"

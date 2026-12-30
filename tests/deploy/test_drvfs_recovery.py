@@ -60,17 +60,12 @@ def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, curre
     assert not (tmp_path / "drvfs-attempts").exists()
 
 
-@pytest.mark.parametrize("count", [2, None, False])
+@pytest.mark.parametrize("count", [2, None, False, "unavailable"])
 def test_busy_or_unknown_never_restarts(recovery, tmp_path, count):
-    recovery.fetch_staff_activity.return_value = count
+    result = recovery.ActivityUnavailableError() if count == "unavailable" else count
+    recovery.fetch_staff_activity.side_effect = [result] * 4
     for _ in range(4):
         assert recovery.heal(tmp_path) == "deferred"
-    recovery.command.assert_not_called()
-
-
-def test_unreadable_activity_never_restarts(recovery, tmp_path):
-    recovery.fetch_staff_activity.side_effect = recovery.ActivityUnavailableError("unavailable")
-    assert recovery.heal(tmp_path) == "deferred"
     recovery.command.assert_not_called()
 
 
@@ -190,7 +185,7 @@ def test_recurring_root_failure_stops_remounts_while_staff_are_busy(recovery, tm
     assert recovery.heal(tmp_path) == "recovered"
 
 
-@pytest.mark.parametrize("saved", ["-1 0", "0 -1", "4 0", "1", "0 0 0", "bad"])
+@pytest.mark.parametrize("saved", ["-1 0", "0 -1", "4 0", "1", "0 0 0", "bad", "0 0x"])
 def test_invalid_retry_state_blocks_repair_and_restart(recovery, tmp_path, saved):
     state = tmp_path / "drvfs-attempts"
     state.write_text(saved)

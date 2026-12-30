@@ -90,6 +90,7 @@ def test_activity_summary_does_not_initialise_runner_or_providers(
     resp = client.get("/api/staff/activity/summary")
 
     assert resp.status_code == 200
+    assert not Path(f"{activity_db}.admission").exists()
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
@@ -100,9 +101,3 @@ def test_activity_reports_exclusive_admission_lock(client, activity_db):
     with admission(activity_db, exclusive=True):
         assert client.get("/api/staff/activity/summary").json()["admission_paused"] is True
     assert not client.get("/api/staff/activity/summary").json().get("admission_paused")
-
-
-def test_activity_read_does_not_create_guard(client, activity_db):
-    _database(activity_db).close()
-    assert client.get("/api/staff/activity/summary").status_code == 200
-    assert not Path(f"{activity_db}.admission").exists()
