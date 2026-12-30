@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -89,3 +90,13 @@ def test_activity_summary_does_not_initialise_runner_or_providers(
     resp = client.get("/api/staff/activity/summary")
 
     assert resp.status_code == 200
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
+def test_activity_reports_exclusive_admission_lock(client, activity_db):
+    from staff.run_admission import admission
+
+    _database(activity_db).close()
+    with admission(activity_db, exclusive=True):
+        assert client.get("/api/staff/activity/summary").json()["admission_paused"] is True
+    assert not client.get("/api/staff/activity/summary").json().get("admission_paused")

@@ -85,3 +85,13 @@ def test_unterminated_quote_env_skips_service_restart(tmp_path: Path) -> None:
     assert status["env_file_ok"] is False
     assert "alert:env_file_corrupt" in status["actions"]
     assert "WOULD_RESTART" not in stderr
+
+
+def test_deferred_mount_repair_marks_healthy_http_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("RD_DRVFS_RECOVERY", "1")
+    monkeypatch.setenv("RUNNER_DASHBOARD_DEPLOY_DIR", as_bash_path(tmp_path))
+    (tmp_path / "deploy").mkdir()
+    (tmp_path / "deploy/drvfs_recovery.py").write_text('print("deferred")\n', encoding="utf-8")
+    status, _ = _run(tmp_path, env_bytes=b"FLEET_NODES=x\n", http_ok=True)
+    assert status["http_healthy"] and not status["healthy"]
+    assert "alert:drvfs:deferred" in status["actions"]

@@ -235,3 +235,14 @@ def test_node_dry_run_uses_local_probe_without_fetching_fleet_summary(
     assert fleet_calls == []
     expected_call = ("local", ("http://127.0.0.1:8321", "local-staff-token", module.staff_database_path()))
     assert calls == [expected_call, expected_call]
+
+
+def test_recovery_requires_live_service_to_observe_fence(tmp_path, monkeypatch):
+    import node_auto_deploy.activity as activity
+
+    database = tmp_path / "staff.sqlite3"
+    _database(database).close()
+    opener = _Opener(_Response({"active": 0}))
+    monkeypatch.setattr(activity, "build_opener", lambda *_: opener)
+    with pytest.raises(ActivityUnavailableError, match="admission"):
+        fetch_staff_activity("http://127.0.0.1:8321", "node-token", database, require_fence=True)
