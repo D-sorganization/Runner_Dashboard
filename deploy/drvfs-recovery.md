@@ -24,7 +24,8 @@ staff database and the watchdog runs in PID 1's mount namespace. Leave
 The timer logs `alert:drvfs:deferred` for busy or unavailable activity and
 marks the node degraded even when HTTP works. Only EIO permits repair.
 If mounting fails after detachment, inspect and restore the C drive manually.
-After three unsuccessful attempts the watchdog only probes until both views
-are healthy. Check the new MainPID, both probe results and
+The watchdog allows up to three remounts and three restarts per incident.
+Waiting for staff does not consume a restart. Both counters reset only when
+both views are healthy. Check the new MainPID, both probe results and
 `self-heal-status.json` before declaring recovery. To roll back, unset the
 flag before removing the three grants and the helper.

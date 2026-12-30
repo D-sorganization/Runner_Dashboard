@@ -34,19 +34,20 @@ def heal(directory: Path) -> str:
     if root == service == 0:
         state.unlink(missing_ok=True)
         return "healthy"
-    attempts = int(state.read_text()) if state.exists() else 0
-    if attempts >= 3:
+    remounts, restarts = map(int, state.read_text().split()) if state.exists() else (0, 0)
+    if restarts >= 3 or (root and remounts >= 3):
         return "alert"
     if root not in (0, errno.EIO) or (not root and service != errno.EIO):
         return "unknown"
 
-    def save_attempts(count: int) -> None:
+    def save_attempts(repairs: int, launches: int) -> None:
         temp = state.with_suffix(".tmp")
-        temp.write_text(str(count))
+        temp.write_text(f"{repairs} {launches}")
         temp.replace(state)
 
     if root:
-        save_attempts(attempts + 1)
+        remounts += 1
+        save_attempts(remounts, restarts)
         command(HELPER, "repair")
         pid, root, service = inspect_mounts()
         if root or service not in (0, errno.EIO):
@@ -54,8 +55,6 @@ def heal(directory: Path) -> str:
         if not service:
             state.unlink()
             return "recovered"
-        # The root is repaired. Only charge a restart once staff have drained.
-        save_attempts(attempts)
     database = staff_database_path()
     try:
         # Avoid disrupting active work. The authoritative second count is under lock.
@@ -70,7 +69,7 @@ def heal(directory: Path) -> str:
             )
             if type(count) is not int or count != 0:
                 return "deferred"
-            save_attempts(attempts + 1)
+            save_attempts(remounts, restarts + 1)
             command("/usr/bin/systemctl", "restart", "runner-dashboard.service")
     except (ActivityUnavailableError, BlockingIOError):
         return "deferred"
