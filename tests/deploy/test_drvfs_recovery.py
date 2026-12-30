@@ -160,3 +160,14 @@ def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch)
         recovery.command.assert_not_called()
     finally:
         store.close()
+
+
+def test_successful_last_remount_preserves_restart_after_staff_deferral(recovery, tmp_path):
+    dead, stale = (12, errno.EIO, errno.EIO), (12, 0, errno.EIO)
+    recovery.inspect_mounts.side_effect = [dead, dead, dead, dead, dead, stale, stale, (34, 0, 0)]
+    recovery.fetch_staff_activity.side_effect = [1, 0]
+    assert [recovery.heal(tmp_path) for _ in range(2)] == ["failed", "failed"]
+    assert recovery.heal(tmp_path) == "deferred"
+    assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
+    assert recovery.heal(tmp_path) == "recovered"
+    assert recovery.command.call_args.args[-1] == "runner-dashboard.service"
