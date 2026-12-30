@@ -879,3 +879,40 @@ def test_work_decision_uses_clock_after_history_lookup(tmp_path: Path, action: s
         svc._db.set_trace_callback(None)
     assert svc.work_lease_log("Runner_Dashboard", "issue", 5278)[-1]["at"] == clock[0]
     assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+@pytest.mark.parametrize("origin", ["baseline", "minted"])
+def test_independent_case_histories_refuse_and_log_without_picking_a_holder(tmp_path: Path, origin: str) -> None:
+    db = tmp_path / "le.sqlite3"
+    _seed_legacy_lease(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO work_leases SELECT lower(repo),item_type,item_number,'other','b','rival',"
+            "ttl_sec,expires_at,claimed_at FROM work_leases"
+        )
+    conn.close()
+    client, svc, _ = _world(tmp_path)
+    if origin == "minted":
+        svc._db.execute("UPDATE work_lease_log SET event='minted', reason='fresh'")
+    key = ("Runner_Dashboard", "issue", 77)
+    before = svc.list_leases()
+    assert len(before) == 2
+    assert [row["event"] for row in svc.work_lease_log(*key)] == [origin, origin]
+    for response in (
+        _c(client, repo="RUNNER_DASHBOARD", item_number=77),
+        _c(client, item_number=77, lease_token="old"),
+        _r(client, "old", repo="runner_dashboard", item_number=77),
+    ):
+        assert response.status_code == 409
+        assert "ambiguous_repo" in response.json()["detail"]
+    assert svc.list_leases() == before
+    history = svc.work_lease_log(*key)
+    assert [(row["outcome"], row["reason"]) for row in history[2:]] == [("rejected", "ambiguous_repo")] * 3
+    assert svc.verify_work_lease_lineage(*key) == ["ambiguous_repo"]
+
+    # Damage the later spelling. No rejection may be appended before both streams pass.
+    svc._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED' WHERE repo='runner_dashboard' AND epoch=1")
+    damaged = svc.work_lease_log(*key)
+    with pytest.raises(LeaseConflictError, match="history"):
+        svc.claim(_b(item_number=77))
+    assert svc.work_lease_log(*key) == damaged
