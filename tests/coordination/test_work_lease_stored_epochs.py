@@ -256,7 +256,9 @@ def test_clock_must_produce_a_future_deadline(service: LaneExitService, now: flo
 
 def test_exact_deadline_still_allows_reclaim(service: LaneExitService) -> None:
     first = service.claim(CLAIM)
-    service._clock = lambda: first["expires_at"]
+    deadline = first["expires_at"]
+    assert isinstance(deadline, float)
+    service._clock = lambda: deadline
     assert service.list_leases() == []
     second = service.claim({**CLAIM, "run_id": "two", "expect_epoch": 1})
     assert second["epoch"] == 2
@@ -408,6 +410,7 @@ def test_work_lease_writer_requires_consistent_history(service: LaneExitService,
 def _forge_latest_mint(service: LaneExitService) -> str:
     """Restore the epoch-1 row after epoch 2 was minted, with a forged late mint on top."""
     token = service.claim(CLAIM)["lease_token"]
+    assert isinstance(token, str)
     service._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
     service.release({**CLAIM, "lease_token": token})
     service.claim({**CLAIM, "run_id": "two"})
