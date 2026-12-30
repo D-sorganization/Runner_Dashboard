@@ -6,6 +6,7 @@ beyond tmp_path fixtures provided by pytest.
 
 from __future__ import annotations
 
+import errno
 import sys
 from pathlib import Path
 
@@ -178,3 +179,39 @@ def test_repositories_root_falls_back_to_the_user_path_when_nothing_exists(tmp_p
 
     monkeypatch.setenv("USER", "carol")
     assert windows_repositories_root(tmp_path / "missing") == tmp_path / "missing" / "carol" / "Repositories"
+
+
+# ---------------------------------------------------------------------------
+# EIO from a broken /mnt/c mount (#5608)
+# ---------------------------------------------------------------------------
+
+
+def _break_mount(monkeypatch, broken: Path) -> None:  # type: ignore[no-untyped-def]
+    """Make every directory probe under ``broken`` raise EIO, as a dead 9p mount does."""
+    real_is_dir = Path.is_dir
+
+    def is_dir(self: Path) -> bool:
+        if self == broken or broken in self.parents:
+            raise OSError(errno.EIO, "Input/output error", str(self))
+        return real_is_dir(self)
+
+    monkeypatch.setattr(Path, "is_dir", is_dir)
+
+
+def test_repositories_root_does_not_raise_when_the_mount_returns_eio(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from platform_utils.wsl_paths import windows_repositories_root
+
+    _break_mount(monkeypatch, tmp_path / "Users")
+    monkeypatch.setenv("USER", "wslonly")
+    monkeypatch.delenv("USERNAME", raising=False)
+    assert windows_repositories_root(tmp_path / "Users") == tmp_path / "Users" / "wslonly" / "Repositories"
+
+
+def test_existing_repos_roots_skips_an_unreadable_root_and_keeps_the_rest(tmp_path: Path, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    from staff.repo_roots import existing_repos_roots
+
+    healthy = tmp_path / "staff-repos"
+    healthy.mkdir()
+    broken = tmp_path / "mnt"
+    _break_mount(monkeypatch, broken)
+    assert existing_repos_roots(str(healthy), [broken / "Repositories"]) == [healthy]

@@ -11,7 +11,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from platform_utils.wsl_paths import windows_repositories_root
+from platform_utils.wsl_paths import is_reachable_dir, windows_repositories_root
 
 REPOS_ROOT_ENV = "STAFF_REPOS_ROOT"
 
@@ -26,9 +26,9 @@ def default_repos_roots(home: Path, windows_root: Path) -> list[Path]:
 
 
 def existing_repos_roots(configured: str | None, defaults: list[Path]) -> list[Path]:
-    """Configured roots (``os.pathsep``-separated) then ``defaults``, keeping only real directories."""
+    """Configured roots (``os.pathsep``-separated) then ``defaults``, keeping only readable directories."""
     roots = [Path(p).expanduser() for p in configured.split(os.pathsep) if p] if configured else []
-    return [r for r in roots + defaults if r.is_dir()]
+    return [r for r in roots + defaults if is_reachable_dir(r)]
 
 
 def repos_roots() -> list[Path]:
