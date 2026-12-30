@@ -126,8 +126,9 @@ def _work_lease_time(value: object, field: str) -> float:
 
 
 def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
-    """Only a known state and a valid deadline can establish occupancy or vacancy."""
+    """Validate the stored generation even for a legacy alias without a decision log."""
     _validate_work_lease_state(row[11])
+    _work_lease_epoch(row[10])
     _work_lease_time(row[7], "expires_at")
     _work_lease_time(row[8], "claimed_at")
     _work_lease_time(row[9], "started_at")
