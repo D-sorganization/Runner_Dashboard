@@ -77,6 +77,7 @@ _WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
+_WorkLeaseDecision = tuple[str, int, float, list[object]]
 _WL_ACCEPTED_EVENTS = frozenset({"baseline", "minted", "renewed", "released", "abandoned"})
 _WL_REJECTED_EVENTS = frozenset(
     {
@@ -716,21 +717,24 @@ class LaneExitService:
         whole epoch history, and never choose between two pre-upgrade rows.
         """
         sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}"
-        row = None
-        ambiguous = False
+        aliases: dict[str, tuple[Any, ...]] = {}
         for match in self._db.execute(sql, key):
             # A corrupt alias must abort the transaction before we log a rejection.
             _validate_work_lease_row(match)
-            ambiguous = row is not None
-            row = match
-        if ambiguous:
+            aliases[match[0]] = match
+        if len(aliases) > 1:
             # Older case-sensitive writers could mint epoch 1 once per spelling.
             # Check every stream before logging a rejection, never pick a winner.
             rows = self._work_lease_decisions(key, by_spelling=True)
-            for _, history in groupby(rows, key=itemgetter(0)):
-                self._validate_work_lease_history(history)
+            for spelling, history in groupby(rows, key=itemgetter(0)):
+                latest = self._validate_work_lease_history(history)
+                # A legacy alias can predate logging. Every recorded grant still needs its own row.
+                if latest is not None:
+                    self._check_work_lease_history(aliases.get(spelling), latest)
             return key, None, True
-        self._check_work_lease_history(key, row)
+        row = next(iter(aliases.values()), None)
+        latest = self._validate_work_lease_history(self._work_lease_decisions(key))
+        self._check_work_lease_history(row, latest)
         if row is None:
             return key, None, False
         return (row[0], key[1], key[2]), row, False
@@ -744,7 +748,7 @@ class LaneExitService:
         )
 
     @staticmethod
-    def _validate_work_lease_history(rows: Iterable[tuple[Any, ...]]) -> tuple[str, int, float, list[object]] | None:
+    def _validate_work_lease_history(rows: Iterable[tuple[Any, ...]]) -> _WorkLeaseDecision | None:
         """Stream decisions in order, retaining only the last valid grant or closure.
 
         A valid rejection never changes ownership. Check event and outcome together
@@ -783,9 +787,9 @@ class LaneExitService:
             latest = (event, ep, decided_at, identity)
         return latest
 
-    def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
+    @staticmethod
+    def _check_work_lease_history(row: tuple[Any, ...] | None, latest: _WorkLeaseDecision | None) -> None:
         """Fence writes against partial restores using accepted history in this transaction."""
-        latest = self._validate_work_lease_history(self._work_lease_decisions(key))
         if row is None:
             # Rejections can precede the first mint.
             if latest is not None:
