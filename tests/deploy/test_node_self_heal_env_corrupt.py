@@ -22,7 +22,7 @@ _OK_SYNC = 'import json\nprint(json.dumps({"ok": True, "synced": {}}))\n'
 def _run(tmp_path: Path, *, env_bytes: bytes, http_ok: bool) -> tuple[dict, str]:
     text = SELF_HEAL.read_text(encoding="utf-8")
     curl_stub = (
-        'curl() { case "$*" in *"/health"*) return 0;; esac; return 1; }'
+        'curl() { case "$*" in *"/health"*) [[ ! -f "$SCRIPT_DIR/deploy/restarted" ]];; *) return 1;; esac; }'
         if http_ok
         else 'curl() { echo "$*" >&2; return 1; }'
     )
@@ -87,11 +87,16 @@ def test_unterminated_quote_env_skips_service_restart(tmp_path: Path) -> None:
     assert "WOULD_RESTART" not in stderr
 
 
-def test_deferred_mount_repair_marks_healthy_http_degraded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("restart", [False, True])
+def test_mount_repair_checks_current_http(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restart: bool) -> None:
     monkeypatch.setenv("RD_DRVFS_RECOVERY", "1")
     monkeypatch.setenv("RUNNER_DASHBOARD_DEPLOY_DIR", as_bash_path(tmp_path))
     (tmp_path / "deploy").mkdir()
-    (tmp_path / "deploy/drvfs_recovery.py").write_text('print("deferred")\n', encoding="utf-8")
+    script = 'print("deferred")'
+    if restart:
+        script = 'from pathlib import Path\nPath(__file__).with_name("restarted").touch()\nprint("recovered")'
+    (tmp_path / "deploy/drvfs_recovery.py").write_text(script, encoding="utf-8")
     status, _ = _run(tmp_path, env_bytes=b"FLEET_NODES=x\n", http_ok=True)
-    assert status["http_healthy"] and not status["healthy"]
-    assert "alert:drvfs:deferred" in status["actions"]
+    assert ("recovered_drvfs" if restart else "alert:drvfs:deferred") in status["actions"]
+    assert status["http_healthy"] is (not restart)
+    assert not status["healthy"]
