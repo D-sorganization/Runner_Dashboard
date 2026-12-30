@@ -20,7 +20,10 @@ else:
 
 
 def probe(path: str) -> int:
-    return int(subprocess.check_output(["/usr/bin/python3", "-I", "-c", CHECK, path], timeout=4))
+    try:
+        return int(subprocess.check_output(["/usr/bin/python3", "-I", "-c", CHECK, path], timeout=4))
+    except subprocess.TimeoutExpired:
+        return errno.ETIMEDOUT
 
 
 def main_pid() -> int:
