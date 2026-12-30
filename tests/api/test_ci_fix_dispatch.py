@@ -197,7 +197,7 @@ def test_route_ci_fix_test_prefers_agy_gemini_flash_when_unattended(monkeypatch:
         max_attempts=3,
     )
     assert route.provider == "antigravity"
-    assert route.model == "gemini-3.8-flash-high"
+    assert route.model == "gemini-helium-high"
     assert route.tier == "cli"
     assert route.escalated is False
 

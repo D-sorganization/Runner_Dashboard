@@ -151,7 +151,7 @@ def classify_failure_type(workflow_name: str, log_excerpt: str) -> str:
 STRONG_MODEL = "claude-opus-5-5"
 CLI_CLAUDE_MODEL = "claude-sonnet-5-5"
 CHEAP_CODEX_MODEL = "gpt-6-luna"
-AGY_MODEL = "gemini-3.8-flash-high"
+AGY_MODEL = "gemini-helium-high"
 NIGHT_WATCH_ROLE = "night-watch"
 CURSOR_AUTHOR_BRANCH_PREFIX = "cursor/"
 

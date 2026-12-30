@@ -27,7 +27,7 @@ def test_antigravity_chat_argv_default_model_exact() -> None:
         "--mode",
         "plan",
         "--model",
-        "gemini-3.8-flash-high",
+        "gemini-helium-high",
     ]
     assert adapter.chat_stdin("hello") is None
 

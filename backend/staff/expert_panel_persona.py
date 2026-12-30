@@ -44,7 +44,7 @@ EXPERT_PANEL_SCHEDULE_ENTRIES: Mapping[str, str] = {
 
 EXPERT_PANEL_FAILOVER_CHAIN: tuple[FailoverStep, ...] = (
     FailoverStep("claude", "claude-opus-5-5"),
-    FailoverStep("antigravity", "gemini-3.8-flash-high"),
+    FailoverStep("antigravity", "gemini-helium-high"),
     FailoverStep("cursor-agent", None),
     FailoverStep("codex", "gpt-6.1-sol"),
 )
