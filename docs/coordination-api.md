@@ -392,11 +392,14 @@ A missing or ambiguous key can record zero. On a stale read, `prev_epoch` record
 caller's expected epoch, which must be a different nonnegative SQLite integer.
 Rejections never advance the stored generation.
 
-Claim, renewal and release compare the stored row with the latest accepted decision for that
-key in the same write transaction. The epoch, state, holder, lane, run and bound head must agree.
+Claim, renewal and release replay decisions in order in the write transaction. Listing checks
+both tables in one read snapshot, including released and missing rows. Conflicting aliases,
+invalid outcomes and out-of-order generations abort before any rejection is logged. The epoch, state, holder, lane, run and bound head must agree.
 For a mint or renewal, `claimed_at` must match the decision time. This catches a restored
-deadline from before a renewal even when the epoch and token stayed the same. The log does
-not store the TTL, so it cannot distinguish renewals with identical timestamps.
+deadline from before a renewal even when the epoch and token stayed the same. New accepted decisions, including migration baselines, bind
+the token, TTL, expiry, claim and start times with a private digest, even for same-time renewals.
+Decisions predating this upgrade lack that digest and rely on the original recorded fields
+until the next accepted decision. A consistent rollback of both tables remains undetectable.
 If any check fails, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
 Rejected attempts do not override an accepted decision or prevent a first lease at epoch 1.

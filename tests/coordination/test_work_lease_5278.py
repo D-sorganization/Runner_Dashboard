@@ -635,6 +635,8 @@ def test_ambiguous_pre_upgrade_repo_case_never_picks_a_holder(tmp_path: Path) ->
         "started_at,lease_token) VALUES ('runner_dashboard','issue',5278,'other','b','rival',30,?,?,?,'other-token')",
         (now[0] + 30, now[0], now[0]),
     )
+    # Both spellings must predate the log for this to be a valid legacy collision.
+    svc._db.execute("DROP TABLE work_lease_log")
     client, reopened, _ = _world(tmp_path)
     before = reopened.list_leases()
     assert len(before) == 2
@@ -869,6 +871,7 @@ def test_work_decision_uses_clock_after_history_lookup(tmp_path: Path, action: s
         elif action == "renew":
             refused = _c(client, lease_token=previous["lease_token"])
             assert refused.status_code == 409 and "lease_expired" in refused.json()["detail"]
+            svc._db.set_trace_callback(None)  # Listing now reads history too.
             assert svc.list_leases() == []
         else:
             minted = _c(client, run_id="next")

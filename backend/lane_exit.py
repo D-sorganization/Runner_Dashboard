@@ -117,6 +117,13 @@ def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
     _work_lease_time(row[9], "started_at")
 
 
+def _lease_binding(row: tuple[Any, ...]) -> str:
+    """Bind private token and timing without publishing credentials in the decision log."""
+    if not isinstance(row[12], str) or type(row[6]) is not int:
+        raise LeaseConflictError("invalid work lease history fields")
+    return hashlib.sha256(json.dumps((*row[6:10], row[12])).encode()).hexdigest()
+
+
 def _work_lease_epoch(value: object) -> int:
     """A persisted epoch must be a positive SQLite integer, never the absent-row sentinel."""
     if type(value) is not int or not 1 <= value <= _MAX_SQLITE_INTEGER:
@@ -680,85 +687,115 @@ class LaneExitService:
                 raise LeaseConflictError(err)
 
     def list_leases(self, repo: str | None = None) -> list[dict[str, object]]:
-        with self._mu:
+        with self._mu, self._db:
+            self._db.execute("BEGIN")
+            where = f" WHERE {_WL_REPO}" if repo else ""
+            keys = "repo COLLATE NOCASE, item_type, item_number"
+            sql = f"SELECT {keys} FROM work_leases{where} UNION SELECT {keys} FROM work_lease_log{where}"
+            rows = []
+            for key in self._db.execute(sql, (repo, repo) if repo else ()):
+                rows.extend(self._validated_rows(key))
             now = _work_lease_time(self._clock(), "clock")
-            # Unknown states must surface as conflicts, even when their deadlines have passed.
-            sql = f"SELECT {_WL_COLS} FROM work_leases WHERE state IS NOT 'released'" + (
-                f" AND {_WL_REPO}" if repo else ""
-            )
-            rows = self._db.execute(sql + " ORDER BY repo, item_type, item_number", (repo,) if repo else ()).fetchall()
-        leases = []
-        for row in rows:
-            _validate_work_lease_row(row)
-            if not is_expired(row[7], now=now):
-                leases.append(self._wl_view(row, tok=False))
-        return leases
+            return [
+                self._wl_view(r, tok=False) for r in sorted(rows) if r[11] == "active" and not is_expired(r[7], now=now)
+            ]
 
     def _wl_resolve(self, key: tuple[str, str, int]) -> tuple[tuple[str, str, int], tuple[Any, ...] | None, bool]:
-        """Resolve the stored spelling under BEGIN IMMEDIATE before any upsert.
+        rows = self._validated_rows(key)
+        if len(rows) != 1:
+            return key, None, bool(rows)
+        return rows[0][:3], rows[0], False
 
-        The primary key is case-sensitive. Reuse an existing spelling for the
-        whole epoch history, and never choose between two pre-upgrade rows.
-        """
-        sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}"
-        row = None
-        ambiguous = False
-        for match in self._db.execute(sql, key):
-            # A corrupt alias must abort the transaction before we log a rejection.
-            _validate_work_lease_row(match)
-            ambiguous = row is not None
-            row = match
-        if ambiguous:
-            return key, None, True
-        self._check_work_lease_history(key, row)
-        if row is None:
-            return key, None, False
-        return (row[0], key[1], key[2]), row, False
+    def _validated_rows(self, key: tuple[str, str, int]) -> list[tuple[Any, ...]]:
+        rows = self._db.execute(f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}", key).fetchall()
+        for row in rows:
+            _validate_work_lease_row(row)
+            _work_lease_epoch(row[10])
+        if len(rows) > 1:
+            # Only independently baselined spellings can represent a pre-upgrade collision.
+            for row in rows:
+                self._check_work_lease_history(row[:3], row, exact=True)
+        else:
+            self._check_work_lease_history(key, rows[0] if rows else None)
+        return rows
 
-    def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
-        """Fence writes against partial restores using the last accepted decision in this transaction."""
-        latest = self._db.execute(
-            f"SELECT event, epoch, at, {_WL_IDENTITY} FROM work_lease_log "
-            f"WHERE {_WL_W} AND outcome='accepted' ORDER BY id DESC LIMIT 1",
-            key,
-        ).fetchone()
-        if row is None:
-            # Rejections can precede the first mint.
-            if latest is not None:
-                raise LeaseConflictError("missing work lease for accepted history")
+    def _check_work_lease_history(
+        self, key: tuple[str, str, int], row: tuple[Any, ...] | None, *, exact: bool = False
+    ) -> None:
+        """Replay in decision order so corrupt outcomes and backward epochs cannot disappear."""
+        where = _WL_W + (" AND repo=?" if exact else "")
+        sql = (
+            f"SELECT event,outcome,epoch,prev_epoch,reason, at, binding, {_WL_IDENTITY} "
+            f"FROM work_lease_log WHERE {where} ORDER BY id"
+        )
+        current = 0
+        last = ""
+        identity = None
+        conflict = "ambiguous_repo history conflict" if exact else "work lease conflicts with accepted history"
+        for record in self._db.execute(sql, (*key, key[0]) if exact else key):
+            if len(record) != _WL_LOG_ROW_LEN + 2:
+                raise LeaseConflictError(conflict)
+            event, outcome, epoch, prev, reason, at, binding, *actor = record
+            _work_lease_time(at, "history time")
+            if outcome == "rejected" and _valid_rejected_epochs(event, reason, epoch, prev, current):
+                continue
+            if outcome != "accepted":
+                raise LeaseConflictError(conflict)
+            ep = _work_lease_epoch(epoch)
+            if event in ("minted", "baseline"):
+                if (
+                    type(prev) is not int
+                    or prev != ep - 1
+                    or (event == "baseline" and current)
+                    or (event == "minted" and (ep != current + 1 or last not in ("", "released", "abandoned")))
+                ):
+                    raise LeaseConflictError(conflict)
+                current, identity = ep, actor
+            elif (
+                event not in ("renewed", "released", "abandoned")
+                or ep != current
+                or actor != identity
+                or last in ("released", "abandoned")
+            ):
+                raise LeaseConflictError(conflict)
+            last, decision, digest = event, at, binding
+        if not current:
+            if row is not None:
+                raise LeaseConflictError(
+                    "ambiguous_repo missing history" if exact else "missing accepted history for work lease"
+                )
             return
-        epoch = _work_lease_epoch(row[10])
-        if latest is None:
-            raise LeaseConflictError("missing accepted history for work lease")
-        # Abandonment and its successor mint always commit together.
-        events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
-        event, logged_epoch, decided_at, *identity = latest
-        # Mint and renewal write the same clock sample to claimed_at and the log.
-        # A migration baseline records import time instead of the original claim time.
+        if row is None:
+            raise LeaseConflictError("missing work lease for accepted history")
+        _validate_work_lease_row(row)
         if (
-            event not in events
-            or _work_lease_epoch(logged_epoch) != epoch
+            current != _work_lease_epoch(row[10])
             or identity != [*row[3:6], row[13]]
-            or (event in ("minted", "renewed") and decided_at != row[8])
+            or last == "abandoned"
+            or (last == "released") != (row[11] == "released")
+            or (last in ("minted", "renewed") and decision != row[8])
+            or (digest != "legacy" and digest != _lease_binding(row))
         ):
-            raise LeaseConflictError("work lease conflicts with accepted history")
+            raise LeaseConflictError(conflict)
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):
+            already_in_transaction = self._db.in_transaction
             try:
-                already_in_transaction = self._db.in_transaction
-                try:
-                    self._db.execute("BEGIN IMMEDIATE")
-                    res = body()
-                    self._db.execute("COMMIT")
-                    return res
-                except BaseException:
-                    # Cancellation can surface as BEGIN returns with the writer lock.
-                    # A refused nested BEGIN must not roll back the caller's work.
-                    if not already_in_transaction and self._db.in_transaction:
+                self._db.execute("BEGIN IMMEDIATE")
+                res = body()
+                self._db.execute("COMMIT")
+                return res
+            except BaseException as exc:
+                # Never roll back an outer transaction or retry a failed rollback.
+                if not already_in_transaction and self._db.in_transaction:
+                    try:
                         self._db.execute("ROLLBACK")
+                    except sqlite3.Error as rollback:
+                        log.exception("Work lease rollback failed")
+                        raise exc from rollback
+                if not isinstance(exc, sqlite3.OperationalError):
                     raise
-            except sqlite3.OperationalError as exc:
                 if ("locked" not in str(exc).lower() and "busy" not in str(exc).lower()) or i == 7:
                     raise
                 time.sleep(0.02 * (2**i))
@@ -778,6 +815,9 @@ class LaneExitService:
                 "epoch INTEGER NOT NULL, prev_epoch INTEGER, holder TEXT, lane_id TEXT, run_id TEXT, head_sha TEXT, "
                 "reason TEXT, at REAL NOT NULL)"
             )
+            if "binding" not in {r[1] for r in self._db.execute("PRAGMA table_info(work_lease_log)")}:
+                self._db.execute("ALTER TABLE work_lease_log ADD COLUMN binding TEXT")
+                self._db.execute("UPDATE work_lease_log SET binding='legacy'")
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_wl_repo ON work_leases (repo COLLATE NOCASE, item_type, item_number)"
             )
@@ -803,10 +843,16 @@ class LaneExitService:
         self._wl_tx(_init)
 
     def _wl_log(self, values: tuple[Any, ...]) -> None:
+        binding = None
+        if values[4] == "accepted":
+            row = self._db.execute(
+                f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W} AND repo=?", (*values[:3], values[0])
+            ).fetchone()
+            binding = _lease_binding(row)
         self._db.execute(
             "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
-            "holder, lane_id, run_id, head_sha, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            values,
+            "holder, lane_id, run_id, head_sha, reason, at, binding) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*values, binding),
         )
 
     @staticmethod
@@ -845,12 +891,16 @@ class LaneExitService:
                 f"FROM work_lease_log WHERE {_WL_W} ORDER BY id ASC LIMIT ?"
             )
             rows = self._db.execute(sql, (*k, cap + 1)).fetchall()
-            epochs = self._db.execute(
-                f"SELECT epoch, state, {_WL_IDENTITY} FROM work_leases WHERE {_WL_W} LIMIT 2", k
-            ).fetchall()
+            epochs = self._db.execute(f"SELECT epoch, {_WL_COLS} FROM work_leases WHERE {_WL_W} LIMIT 2", k).fetchall()
+            conflict = None
+            if len(epochs) <= 1 and len(rows) <= cap:
+                try:
+                    self._check_work_lease_history(k, epochs[0][1:] if epochs else None)
+                except LeaseConflictError as exc:
+                    conflict = str(exc)
         if len(epochs) > 1:
             return ["ambiguous_repo"]
-        live = epochs[0] if epochs else None
+        live = (epochs[0][0], epochs[0][12], *epochs[0][4:7], epochs[0][14]) if epochs else None
         bad, known, prevs, last_ep = ([f"claim log exceeded {cap}"] if len(rows) > cap else []), set(), set(), 0
         closed_by = ""
         minted_identity: tuple[object, ...] | None = None
@@ -932,7 +982,7 @@ class LaneExitService:
         if live is None:
             if known:
                 bad.append(f"missing work lease for logged epoch {last_ep}")
-            return bad
+            return bad or ([conflict] if conflict else [])
 
         valid_state = _valid_work_lease_state(live[1])
         if type(live[0]) is not int or not 1 <= live[0] <= _MAX_SQLITE_INTEGER:
@@ -952,7 +1002,7 @@ class LaneExitService:
             bad.append(f"abandoned epoch={last_ep} without successor")
         if not valid_state or (complete and closed_by != "abandoned" and live[1] != (closed_by or "active")):
             bad.append(f"work lease row state mismatch epoch={live[0]}")
-        return bad
+        return bad or ([conflict] if conflict else [])
 
     def _record(self, payload: Mapping[str, object]) -> dict[str, object]:
         exit_row = _parse_exit(payload)

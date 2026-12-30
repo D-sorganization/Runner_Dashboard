@@ -87,7 +87,7 @@ def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitServic
     held = {**CLAIM, "lease_token": token, "expect_epoch": MAX_EPOCH}
     assert service.claim(held)["epoch"] == MAX_EPOCH
     if expired:
-        service._db.execute("UPDATE work_leases SET expires_at=99")
+        service._clock = lambda: 130.0
     else:
         service.release(held)
     before = service._db.execute("SELECT * FROM work_leases").fetchone()
@@ -394,3 +394,89 @@ def test_work_lease_writer_requires_consistent_history(service: LaneExitService,
     assert not service._db.in_transaction
     assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
     assert service.work_lease_log(*KEY) == history
+
+
+@pytest.mark.parametrize(
+    "damage", ["alias", "case", "blob", "rejected", "reordered", "time", "token", "expiry", "start", "baseline"]
+)
+def test_restore_fence(service: LaneExitService, damage: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    db = service._db
+    if damage == "alias":
+        service.release({**CLAIM, "lease_token": token})
+        db.execute("UPDATE work_leases SET state='active'")
+        row = db.execute("SELECT * FROM work_leases").fetchone()
+        db.execute("INSERT INTO work_leases VALUES (" + ",".join("?" for _ in row) + ")", ("project", *row[1:]))
+    elif damage in ("case", "blob", "rejected"):
+        db.execute("DELETE FROM work_leases")
+        db.execute(
+            "UPDATE work_lease_log SET outcome=?",
+            ({"case": "ACCEPTED", "blob": b"accepted", "rejected": "rejected"}[damage],),
+        )
+    elif damage == "reordered":
+        db.execute(
+            "INSERT INTO work_lease_log(id,repo,item_type,item_number,event,outcome,epoch,prev_epoch,at) "
+            "VALUES(0,'Project','issue',42,'minted','accepted',2,1,99)"
+        )
+    elif damage == "time":
+        db.execute("UPDATE work_lease_log SET at=?", (float("inf"),))
+        assert service.verify_work_lease_lineage(*KEY)
+    else:
+        if damage == "baseline":
+            db.execute("DROP TABLE work_lease_log")
+            service._init_work_leases()
+        db.execute(
+            {
+                "token": "UPDATE work_leases SET lease_token='fake'",
+                "expiry": "UPDATE work_leases SET expires_at=101",
+                "start": "UPDATE work_leases SET started_at=99",
+                "baseline": "UPDATE work_leases SET claimed_at=99",
+            }[damage]
+        )
+    before = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError):
+        service.claim({**CLAIM, "run_id": "next"})
+    assert service.work_lease_log(*KEY) == before
+    assert not db.in_transaction
+
+
+@pytest.mark.parametrize("damage", ["missing", "stale", "claimed"])
+def test_read_restore_fence(service: LaneExitService, damage: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    if damage == "stale":
+        service.release({**CLAIM, "lease_token": token})
+    service._db.execute(
+        {
+            "missing": "DELETE FROM work_leases",
+            "stale": "UPDATE work_leases SET state='active'",
+            "claimed": "UPDATE work_leases SET claimed_at=99",
+        }[damage]
+    )
+    assert service.verify_work_lease_lineage(*KEY)
+    with pytest.raises(LeaseConflictError):
+        service.list_leases("project")
+
+
+def test_rollback_busy_preserves_conflict(service: LaneExitService, monkeypatch: pytest.MonkeyPatch) -> None:
+    db = service._db
+
+    class Busy:
+        def close(self) -> None:
+            db.close()
+
+        @property
+        def in_transaction(self) -> bool:
+            return db.in_transaction
+
+        def execute(self, sql: str) -> sqlite3.Cursor:
+            if sql == "ROLLBACK":
+                raise sqlite3.OperationalError("busy")
+            return db.execute(sql)
+
+    monkeypatch.setattr(service, "_db", Busy())
+
+    def conflict() -> None:
+        raise LeaseConflictError("original")
+
+    with pytest.raises(LeaseConflictError, match="original"):
+        service._wl_tx(conflict)
