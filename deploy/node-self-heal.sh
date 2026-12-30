@@ -113,16 +113,7 @@ if [[ -f "${ENV_CHECK}" ]]; then
   fi
 fi
 
-# 3. Verify local Runner Dashboard HTTP health (unauthenticated /health) and restart if hung
-health_ok=0
-for _ in 1 2; do
-  if curl -fsS --max-time 8 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
-    health_ok=1
-    break
-  fi
-  sleep 2
-done
-
+# Probe HTTP after drive recovery, which can replace the dashboard process.
 mount_status=healthy
 if [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]]; then
   mount_status=deferred
@@ -135,6 +126,16 @@ if [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]]; then
     *) healed_actions+=("alert:drvfs:${mount_status}") ;;
   esac
 fi
+
+# 3. Verify local Runner Dashboard HTTP health (unauthenticated /health) and restart if hung
+health_ok=0
+for _ in 1 2; do
+  if curl -fsS --max-time 8 "http://127.0.0.1:${PORT}/health" >/dev/null 2>&1; then
+    health_ok=1
+    break
+  fi
+  sleep 2
+done
 
 if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 && "${mount_status}" == healthy ]] && ! deploy_unit_busy; then
   LOOPBACK_GUARD="${SCRIPT_DIR}/loopback_bind_guard.py"
