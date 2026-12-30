@@ -4,6 +4,7 @@ import errno
 import sqlite3
 import sys
 from pathlib import Path
+from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
 import pytest
@@ -97,12 +98,14 @@ def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path
         store.close()
 
 
-def test_probe_reads_both_views_with_timeout(monkeypatch):
+@pytest.mark.parametrize("root,service", [(0, errno.EIO), (errno.ETIMEDOUT, errno.EIO), (errno.EIO, errno.ETIMEDOUT)])
+def test_probe_reads_both_views_with_timeout(monkeypatch, root, service):
     import drvfs_helper as helper
 
-    run = Mock(side_effect=[b"12\n", b"0\n", b"5\n", b"12\n"])
+    probes = [TimeoutExpired("stat", 4) if n == errno.ETIMEDOUT else str(n).encode() for n in (root, service)]
+    run = Mock(side_effect=[b"12\n", *probes, b"12\n"])
     monkeypatch.setattr(helper.subprocess, "check_output", run)
-    assert helper.inspect_mounts() == (12, 0, errno.EIO)
+    assert helper.inspect_mounts() == (12, root, service)
     assert [call.args[0][-1] for call in run.call_args_list[1:3]] == ["/mnt/c/Users", "/proc/12/root/mnt/c/Users"]
     assert all(0 < call.kwargs["timeout"] <= 5 for call in run.call_args_list)
 
