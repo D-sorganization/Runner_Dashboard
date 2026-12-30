@@ -929,6 +929,23 @@ def test_restored_alias_cannot_log_an_ambiguous_refusal(tmp_path: Path, action: 
     svc._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
     svc._db.execute("UPDATE snapshot SET repo='runner_dashboard', holder='other', run_id='rival'")
     svc._db.execute("INSERT INTO work_leases SELECT * FROM snapshot")
+    _assert_history_conflict(client, svc, token, action)
+
+
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+def test_baseline_cannot_follow_a_rejection(tmp_path: Path, action: str) -> None:
+    client, svc, _ = _world(tmp_path)
+    assert _c(client, expect_epoch=1).status_code == 409
+    # A first mint is legal after a rejection. A migration can only seed an empty history.
+    token = _c(client).json()["lease_token"]
+    key = ("Runner_Dashboard", "issue", 5278)
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_lease_log SET event='baseline', reason='pre_upgrade' WHERE event='minted'")
+    assert "invalid baseline at decision 2" in svc.verify_work_lease_lineage(*key)
+    _assert_history_conflict(client, svc, token, action)
+
+
+def _assert_history_conflict(client: TestClient, svc: LaneExitService, token: str, action: str) -> None:
     key = ("RUNNER_DASHBOARD", "issue", 5278)
     before = svc._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall()
     history = svc.work_lease_log(*key)
