@@ -150,9 +150,15 @@ def test_helper_limits_repair_to_confirmed_c_drive(monkeypatch, source):
         run.assert_not_called()
 
 
-def test_dead_root_must_recover_before_restart(recovery, tmp_path):
+def test_dead_root_blocks_overlapping_repair_and_service_restart(recovery, tmp_path):
+    def overlap(*args):
+        recovery.command.side_effect = None
+        assert recovery.heal(tmp_path) == "deferred"
+
+    recovery.command.side_effect = overlap
     recovery.inspect_mounts.return_value = DEAD
     assert recovery.heal(tmp_path) == "failed"
+    assert (tmp_path / "drvfs-attempts").read_text() == "1 0"
     recovery.command.assert_called_once_with(recovery.HELPER, "repair")
     recovery.fetch_staff_activity.assert_not_called()
 
