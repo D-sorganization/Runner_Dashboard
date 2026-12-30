@@ -211,7 +211,7 @@ async def activity_summary(
     try:
         database = default_db_path()
         paused = admission_paused(database)
-        counts = activity_summary_counts(database)
+        counts = activity_summary_counts(database, require_known=paused)
     except (ActivitySummaryUnavailable, OSError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {**counts, "admission_paused": paused, "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}

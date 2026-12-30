@@ -33,7 +33,7 @@ def recovery(store, monkeypatch):
         db.execute("CREATE TABLE IF NOT EXISTS messages (author_kind TEXT, delivery TEXT)")
     monkeypatch.setattr(recovery, "inspect_mounts", Mock(return_value=STALE))
     monkeypatch.setattr(recovery, "command", Mock())
-    monkeypatch.setattr(recovery, "fetch_staff_activity", Mock(return_value=0))
+    monkeypatch.setattr(recovery.activity, "fetch_staff_activity", Mock(return_value=0))
     return recovery
 
 
@@ -44,16 +44,12 @@ def test_only_remount_dead_root_then_verify_new_namespace(recovery, tmp_path, ro
     assert recovery.heal(tmp_path) == "recovered"
     expected = ["repair"] if root else []
     assert [c.args[-1] for c in recovery.command.call_args_list] == [*expected, "runner-dashboard.service"]
-    assert recovery.fetch_staff_activity.call_args.kwargs["require_fence"]
+    assert recovery.activity.fetch_staff_activity.call_args.kwargs["require_fence"]
 
 
 @pytest.mark.parametrize("current", [(34, 0, errno.EIO), (12, 0, 0), DEAD, (12, 0, errno.ENOENT)])
 def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, current):
-    def idle(*args, **kwargs):
-        recovery.inspect_mounts.return_value = current
-        return 0
-
-    recovery.fetch_staff_activity.side_effect = idle
+    recovery.inspect_mounts.side_effect = [STALE, current]
     assert recovery.heal(tmp_path) == "deferred"
     recovery.command.assert_not_called()
     assert not (tmp_path / "drvfs-attempts").exists()
@@ -61,8 +57,8 @@ def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, curre
 
 @pytest.mark.parametrize("count", [2, None, False, "unavailable"])
 def test_busy_or_unknown_never_restarts(recovery, tmp_path, count):
-    result = recovery.ActivityUnavailableError() if count == "unavailable" else count
-    recovery.fetch_staff_activity.side_effect = [result] * 4
+    result = recovery.activity.ActivityUnavailableError() if count == "unavailable" else count
+    recovery.activity.fetch_staff_activity.side_effect = [result] * 4
     for _ in range(4):
         assert recovery.heal(tmp_path) == "deferred"
     recovery.command.assert_not_called()
@@ -84,6 +80,7 @@ def test_stale_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path):
     assert recovery.command.call_count == 3
     recovery.inspect_mounts.return_value = (34, 0, 0)
     assert recovery.heal(tmp_path) == "healthy"
+    assert not (tmp_path / "drvfs-attempts").exists()
 
 
 def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path, store):
@@ -104,7 +101,7 @@ def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path
             store.compare_and_set_run_status("paused", expected="needs_input", status="running")
         return 0
 
-    recovery.fetch_staff_activity.side_effect = recovery.command.side_effect = race
+    recovery.activity.fetch_staff_activity.side_effect = recovery.command.side_effect = race
     recovery.inspect_mounts.side_effect = [STALE, STALE, (34, 0, 0)]
     assert recovery.heal(tmp_path) == "recovered"
     store.create_run(new)
@@ -154,7 +151,7 @@ def test_dead_root_blocks_overlapping_repair_and_service_restart(recovery, tmp_p
     assert recovery.heal(tmp_path) == "failed"
     assert (tmp_path / "drvfs-attempts").read_text() == "1 0"
     recovery.command.assert_called_once_with(recovery.HELPER, "repair")
-    recovery.fetch_staff_activity.assert_not_called()
+    recovery.activity.fetch_staff_activity.assert_not_called()
 
 
 def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch, store):
@@ -165,24 +162,18 @@ def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch,
     recovery.command.assert_not_called()
 
 
-def test_successful_last_remount_preserves_restart_after_staff_deferral(recovery, tmp_path):
-    recovery.inspect_mounts.side_effect = [DEAD] * 5 + [STALE] * 3 + [(34, 0, 0)]
-    recovery.fetch_staff_activity.side_effect = [1, 0]
-    assert [recovery.heal(tmp_path) for _ in range(2)] == ["failed", "failed"]
+@pytest.mark.parametrize("after_repair,expected", [(DEAD, "failed"), (STALE, "deferred")])
+def test_remount_limit_preserves_idle_restart_and_resets_on_health(recovery, tmp_path, after_repair, expected):
+    recovery.inspect_mounts.side_effect = [DEAD, after_repair] * 2 + [DEAD, STALE, DEAD]
+    recovery.activity.fetch_staff_activity.return_value = 1
+    assert [recovery.heal(tmp_path) for _ in range(2)] == [expected, expected]
     assert recovery.heal(tmp_path) == "deferred"
-    assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
-    assert recovery.heal(tmp_path) == "recovered"
-    assert recovery.command.call_args.args[-1] == "runner-dashboard.service"
-
-
-def test_recurring_root_failure_stops_remounts_while_staff_are_busy(recovery, tmp_path):
-    recovery.inspect_mounts.side_effect = [DEAD, STALE] * 4
-    recovery.fetch_staff_activity.return_value = 1
-    assert [recovery.heal(tmp_path) for _ in range(3)] == ["deferred"] * 3
     assert recovery.heal(tmp_path) == "alert"
     assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
-    recovery.inspect_mounts.side_effect = [(34, 0, 0), DEAD, (34, 0, 0)]
-    assert recovery.heal(tmp_path) == "healthy"
+    recovery.activity.fetch_staff_activity.return_value = 0
+    recovery.inspect_mounts.side_effect = [STALE, STALE, (34, 0, 0), DEAD, (34, 0, 0)]
+    assert recovery.heal(tmp_path) == "recovered"
+    assert recovery.command.call_args.args[-1] == "runner-dashboard.service"
     assert recovery.heal(tmp_path) == "recovered"
 
 
@@ -191,7 +182,6 @@ def test_invalid_retry_state_blocks_repair_and_restart(recovery, tmp_path, saved
     state = tmp_path / "drvfs-attempts"
     state.write_text(saved)
     recovery.inspect_mounts.return_value = DEAD if saved.startswith("-") else STALE
-    result = recovery.heal(tmp_path)
+    assert recovery.heal(tmp_path) == "alert"
     recovery.command.assert_not_called()
-    assert result == "alert"
     assert state.read_text() == saved

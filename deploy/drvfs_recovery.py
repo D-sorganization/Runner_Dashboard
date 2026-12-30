@@ -7,12 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from node_auto_deploy.activity import (
-    ActivityUnavailableError,
-    fetch_staff_activity,
-    local_activity_count,
-    staff_database_path,
-)
+from node_auto_deploy import activity
 from staff.run_admission import admission
 
 HELPER = "/usr/local/sbin/rd-drvfs"
@@ -35,7 +30,7 @@ def heal(directory: Path) -> str:
     try:
         with admission(state, exclusive=True):
             return _heal(state)
-    except (BlockingIOError, ActivityUnavailableError):
+    except (BlockingIOError, activity.ActivityUnavailableError):
         return "deferred"
 
 
@@ -72,13 +67,13 @@ def _heal(state: Path) -> str:
         if not service:
             state.unlink()
             return "recovered"
-    database = staff_database_path()
+    database = activity.staff_database_path()
     # Avoid disrupting active work. The authoritative second count is under lock.
-    if local_activity_count(database):
+    if activity.local_activity_count(database):
         return "deferred"
     with admission(database, exclusive=True):
         url = "http://127.0.0.1:" + os.environ.get("DASHBOARD_PORT", "8321")
-        count = fetch_staff_activity(url, os.environ.get("HUB_FLEET_TOKEN"), database, require_fence=True)
+        count = activity.fetch_staff_activity(url, os.environ.get("HUB_FLEET_TOKEN"), database, require_fence=True)
         if type(count) is not int or count != 0 or inspect_mounts() != (pid, 0, errno.EIO):
             return "deferred"
         save_attempts(remounts, restarts + 1)

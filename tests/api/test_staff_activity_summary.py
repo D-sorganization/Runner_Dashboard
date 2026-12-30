@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -98,14 +99,12 @@ def test_activity_summary_does_not_initialise_runner_or_providers(
 def test_activity_reports_exclusive_admission_lock(client, activity_db, status):
     from staff.run_admission import admission
 
-    with _database(activity_db) as db:
+    with closing(_database(activity_db)) as db, db:
         db.execute("INSERT INTO runs VALUES ('r1', ?)", (status,))
-    db.close()
     url = "/api/staff/activity/summary"
     with admission(activity_db, exclusive=True):
         response = client.get(url)
-        if status in ("succeeded", "needs_input"):
+        assert response.status_code == (200 if status in ("succeeded", "needs_input") else 503)
+        if response.is_success:
             assert response.json()["admission_paused"] is True
-        else:
-            assert response.status_code == 503
     assert client.get(url).json()["admission_paused"] is False
