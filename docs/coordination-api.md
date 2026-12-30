@@ -404,6 +404,7 @@ not store the TTL, so it cannot distinguish renewals with identical timestamps.
 If any check fails, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
 Valid rejections do not override an accepted decision or prevent a first lease at epoch 1.
+A migration baseline must be the first decision, even if the earlier entries were all rejections.
 The writer reads the key’s decisions in order and retains only the latest accepted decision.
 A release or renewal marked as rejected is inconsistent and blocks writes. The lineage
 audit reports at most 100,000 decisions. That limit does not prevent a valid release.

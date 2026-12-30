@@ -758,7 +758,8 @@ class LaneExitService:
         latest = None
         cur_epoch, closed = 0, False
         cur_identity: list[object] | None = None
-        for _, event, outcome, epoch, prev_epoch, reason, at, *identity in rows:
+        for decision, row in enumerate(rows, start=1):
+            _, event, outcome, epoch, prev_epoch, reason, at, *identity = row
             decided_at = _work_lease_time(at, "history at")
             if outcome == "rejected":
                 if event not in _WL_REJECTED_EVENTS or not _valid_rejected_epochs(
@@ -774,7 +775,7 @@ class LaneExitService:
                     raise LeaseConflictError("work lease history mint epoch is corrupt")
                 if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
                     raise LeaseConflictError("work lease history mint actor is corrupt")
-                if event == "baseline" and latest is not None:
+                if event == "baseline" and decision != 1:
                     raise LeaseConflictError("work lease history baseline is corrupt")
                 if event == "minted" and (ep != cur_epoch + 1 or (latest is not None and not closed)):
                     raise LeaseConflictError("work lease history mint is corrupt")
