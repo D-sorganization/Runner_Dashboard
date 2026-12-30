@@ -48,7 +48,7 @@ def _fake(login: str, body: str, *, reason: str = "", reviews: list[dict[str, An
         queue_events=[(REMOVED_AT, "removed_from_merge_queue", reason, "")],
         issue_comments=[{"created_at": RETRY_AT, "body": body, "user": {"login": login}}],
         reviews=[_pass_review(CLAUDE_BOT, _ago(1)), *(reviews or [])],
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         head_date=HEAD_DATE,
     )
 

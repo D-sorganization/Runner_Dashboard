@@ -637,6 +637,37 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return [str(item["sha"]) for item in _commit_rows(run, repo, pr) if item.get("sha")]
 
 
+def _reviews_and_author_families(
+    pull: _PullRequest,
+    author_model: str,
+    commits: Sequence[dict[str, Any]],
+    comments: Sequence[dict[str, Any]],
+    review_rows: Sequence[dict[str, Any]],
+) -> tuple[list[Any], frozenset[str], str]:
+    """``(verdict rows, model families that wrote the pull, refusal)`` (RM #3431/#3436, #5615).
+
+    Pre: every row list was read completely. Post: ``refusal`` is a hold reason when a
+    commit's ``Model:`` trailer names no known family. A shared general-App PASS is a row
+    only when ``shared_login_pass_counts`` accepts it against all of these rows.
+    """
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        SharedLoginEvidence,
+        author_label_models,
+        parse_github_reviews,
+        parse_issue_comments,
+    )
+    from shared_scripts.model_families import author_families_or_refusal  # noqa: PLC0415
+
+    author = pull.author_login
+    families, refusal = author_families_or_refusal(commits, author, author_model, *author_label_models(pull.labels))
+    evidence = SharedLoginEvidence(pull.head_sha, commits, (*comments, *review_rows), families)
+    reviews = [
+        *parse_issue_comments(comments, pr_number=pull.number, author_login=author, evidence=evidence),
+        *parse_github_reviews(review_rows, author_login=author, evidence=evidence),
+    ]
+    return reviews, families, refusal
+
+
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
 ) -> tuple[list[str], str, str, str, str, str]:
@@ -663,8 +694,6 @@ def _independent_review_state(
         contributors_from_commits,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
-        parse_github_reviews,
-        parse_issue_comments,
         resolve_author_model,
     )
 
@@ -692,24 +721,18 @@ def _independent_review_state(
         commit_messages=messages,
         author_login=pull.author_login,
     )
-    reviews = [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(review_rows)]
-    reasons = independent_review_hold_reason(
-        reviews,
-        head_sha=pull.head_sha,
-        author_model=author_model,
-        labels=pull.labels,
-        known_shas=known_shas,
-        author_login=pull.author_login,
-        contributors=contributors,
-    )
+    reviews, families, refusal = _reviews_and_author_families(pull, author_model, commits, comments, review_rows)
+    selection: dict[str, Any] = {
+        "head_sha": pull.head_sha,
+        "author_model": author_model,
+        "author_login": pull.author_login,
+        "contributors": contributors,
+        "author_families": families,
+    }
+    reasons = [refusal] if refusal else []
+    reasons += independent_review_hold_reason(reviews, labels=pull.labels, known_shas=known_shas, **selection)
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
-    winner, approval_link = latest_independent_verdict_record_at_head(
-        reviews,
-        head_sha=pull.head_sha,
-        author_model=author_model,
-        author_login=pull.author_login,
-        contributors=contributors,
-    )
+    winner, approval_link = latest_independent_verdict_record_at_head(reviews, **selection)
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
     stale_pass = (
         ""
@@ -1569,7 +1592,7 @@ def _ejection_stop_evaluator() -> Callable[..., str] | None:
     return _merge_shepherd_symbol("same_head_ejection_stop")
 
 
-def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -> str:
+def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None, pass_author_login: str = "") -> str:
     """The #4831 supersession stamp the canonical evaluator expects, or ``""``.
 
     Pre: ``pass_created_at`` is the UTC stamp of the independent exact-head PASS
@@ -1581,6 +1604,11 @@ def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -
     restated so the guard and the planner can never disagree (#4831).
     """
     if not pass_created_at:
+        return ""
+    _repo_root_on_path()
+    from shared_scripts.independent_exact_head_review import is_shared_reviewer_login  # noqa: PLC0415
+
+    if is_shared_reviewer_login(pass_author_login):
         return ""
     try:
         from coordination.merge_shepherd_exact_head import (  # noqa: PLC0415
@@ -2071,6 +2099,8 @@ def requeue_suppression_reason(
     ejection stop (``ejection_cap_unchanged_head``), all anchored to this head.
     A head the ledger already records is refused before any live read, so the
     callers that only share the ledger block it even when ``gh`` is failing.
+    A PASS from the shared general App supersedes no dequeue: that login does not prove
+    which reviewer changed their mind, and the shepherd would undo the arm (#5615).
     When the evidence cannot be read and the ledger is silent, ``""`` is
     returned: this gate never blocks an arm its callers made before #4784, and
     never invents a hold from a failed read. When both the #4678 evaluator and
@@ -2116,7 +2146,7 @@ def requeue_suppression_reason(
         )
     evaluate = _requeue_evidence_evaluator()
     if evaluate is not None:
-        stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at)
+        stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at, pass_author_login=pass_author_login)
         if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
             stamp = ""
         try:

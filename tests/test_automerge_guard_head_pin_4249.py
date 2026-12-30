@@ -20,7 +20,7 @@ from tests.test_automerge_guard import (
 )
 
 OTHER_SHA = "b" * 40
-AUTHOR_LABEL = "agent-model:agy-desk-001"
+AUTHOR_LABEL = "agent-model:codex-desk-001"
 
 
 def _merge_call(fake: FakeGh) -> list[str]:

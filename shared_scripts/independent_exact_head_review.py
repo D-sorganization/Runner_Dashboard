@@ -4,9 +4,16 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
+
+from shared_scripts.model_families import (
+    declared_review_families,
+    every_commit_family,
+    families_in,
+    review_families,
+)
 
 INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
 
@@ -28,7 +35,9 @@ TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN, *FL
 #: Fleet Apps whose *objections* are authenticated but whose approvals are not. Every lane can
 #: publish through the shared fleet bot, so its PASS names no provider and stays untrusted
 #: (#4323); a FIX-NEEDED it files is still a real veto and must hold the head (RM#3152, GM#5994).
-VETO_ONLY_PUBLISHER_LOGINS = frozenset({"d-sorggeneralagent[bot]"})
+#: One exception: ``shared_login_pass_counts`` decides each PASS on its own (RM #3436, #5615).
+SHARED_REVIEWER_LOGIN = "d-sorggeneralagent[bot]"
+VETO_ONLY_PUBLISHER_LOGINS = frozenset({SHARED_REVIEWER_LOGIN})
 
 #: Provider ids and lane-id words that name a family, mirroring ``staff.review.PROVIDER_FAMILY``.
 #: The backend copy cannot import this module and this one cannot import the backend (#4359),
@@ -139,6 +148,11 @@ _REVIEWER_MODEL = re.compile(
     r"|(?P<model>[a-z0-9][a-z0-9._-]*))[ \t]*\)",
     re.IGNORECASE,
 )
+#: The marker line a shared-login PASS needs: it opens its line and names a model in a code span.
+_SHARED_LOGIN_MARKER = re.compile(
+    rf"^[ \t#*_]*{re.escape(INDEPENDENT_REVIEW_MARKER)}[ \t]*\([^)\n]*/[ \t]*`[^`\n]+`[ \t]*\)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
 _AGENT_LABEL = re.compile(r"^agent:(.+)$", re.IGNORECASE)
 _MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
@@ -166,6 +180,21 @@ class IndependentHeadReview:
     reviewer_login: str = ""
     source_id: str = ""
     source_snippet: str = ""
+    reviewer_families: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True)
+class SharedLoginEvidence:
+    """What a gate must have read before a shared-login PASS can count.
+
+    ``commits`` are the raw REST commit rows, ``author_families`` any families the
+    gate knows from other signals, and ``posts`` every comment and review it read.
+    """
+
+    head_sha: str
+    commits: Any
+    posts: Sequence[Any]
+    author_families: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -257,6 +286,17 @@ def author_model_from_labels(labels: Sequence[str]) -> str:
         if match:
             return match.group(1).strip()
     return ""
+
+
+def author_label_models(labels: Sequence[str]) -> list[str]:
+    """Every model or agent named by an ``agent:`` or ``agent-model:`` label."""
+    found: list[str] = []
+    for label in labels:
+        lowered = label.strip().lower()
+        match = _AGENT_MODEL_LABEL.match(lowered) or _AGENT_LABEL.match(lowered)
+        if match:
+            found.append(match.group(1).strip())
+    return found
 
 
 def author_model_from_commit_messages(messages: Sequence[str]) -> str:
@@ -432,18 +472,13 @@ def _line_snippet(text: str, pos: int = 0) -> str:
 
 
 def _with_source(row: IndependentHeadReview, *, source_id: str = "", source_snippet: str = "") -> IndependentHeadReview:
-    if not source_id and not source_snippet:
-        return row
-    return IndependentHeadReview(
-        verdict=row.verdict,
-        head_sha=row.head_sha,
-        reviewer_model=row.reviewer_model,
-        created_at=row.created_at,
-        html_url=row.html_url,
-        reviewer_login=row.reviewer_login,
-        source_id=source_id or row.source_id,
-        source_snippet=source_snippet or row.source_snippet,
-    )
+    return replace(row, source_id=source_id or row.source_id, source_snippet=source_snippet or row.source_snippet)
+
+
+def _with_families(row: IndependentHeadReview, body: str) -> IndependentHeadReview:
+    """``row`` carrying every model family its login, marker and ``Model:`` lines name."""
+    families = review_families(row.reviewer_login, body) | families_in(row.reviewer_model)
+    return replace(row, reviewer_families=families)
 
 
 def _format_veto_reason(head_sha: str, row: IndependentHeadReview | None) -> str:
@@ -661,13 +696,86 @@ def _paired_field_veto(segment: str) -> tuple[str, str] | None:
     return (verdict, commit) if commit and verdict else None
 
 
+def is_shared_reviewer_login(login: str) -> bool:
+    """True only for the general fleet App, which several model families share."""
+    return login.strip().casefold() == SHARED_REVIEWER_LOGIN.casefold()
+
+
+def _verdict_prose(text: str) -> str:
+    """Drop fenced blocks and blockquotes. Keep inline code, where live verdicts are written."""
+    return _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", text))
+
+
+def _last_marker_line(prose: str) -> str:
+    """The whole line holding the last review marker, or ``""``."""
+    lines = [line for line in prose.splitlines() if INDEPENDENT_REVIEW_MARKER.casefold() in line.casefold()]
+    return lines[-1] if lines else ""
+
+
+def _objects_to_head(post: Any, head_sha: str) -> bool:
+    """True for a live objection at ``head_sha`` in any form this module reads, or an unreadable post."""
+    if not isinstance(post, Mapping):
+        return True
+    state = str(post.get("state") or "").strip().upper()
+    if state == "CHANGES_REQUESTED" and head_sha_matches(str(post.get("commit_id") or ""), head_sha):
+        return True
+    prose = _verdict_prose(str(post.get("body") or ""))
+    cited = [
+        match.group("sha") for match in _VERDICT_AT_SHA.finditer(prose) if match["verdict"].upper() in VETO_VERDICTS
+    ]
+    paired = _paired_field_veto(prose)
+    if paired is not None:
+        cited.append(paired[1])
+    staff = parse_staff_result_comment(prose, reviewer_login=comment_author_login(post))
+    if staff is not None and staff.verdict in VETO_VERDICTS:
+        cited.append(staff.head_sha)
+    return any(head_sha_matches(sha, head_sha) for sha in cited)
+
+
+def shared_login_pass_counts(item: Mapping[str, Any], *, author_login: str, evidence: SharedLoginEvidence) -> bool:
+    """True when ``item`` is a shared-login PASS that may bind the head (RM #3436, #5615).
+
+    Pre: ``item`` was published by ``SHARED_REVIEWER_LOGIN``. Post: True only for
+    a live PASS at the full head SHA under a marker line whose model family is
+    known and wrote no commit, on a pull another login opened, with every commit
+    attributed to a family and no objection at the head from anyone.
+    """
+    author = author_login.strip()
+    if not author or is_shared_reviewer_login(author):
+        return False
+    if str(item.get("state") or "APPROVED").upper() not in {"APPROVED", "COMMENTED"}:
+        return False
+    body = str(item.get("body") or "")
+    prose = _verdict_prose(body)
+    parsed = parse_independent_review_comment(prose)
+    if parsed is None or _SHARED_LOGIN_MARKER.match(_last_marker_line(prose)) is None:
+        return False
+    head = normalize_model_token(evidence.head_sha)
+    if parsed.verdict != ACCEPT_VERDICT or normalize_model_token(parsed.head_sha) != head:
+        return False
+    written_by = every_commit_family(evidence.commits)
+    reviewed_by = declared_review_families(parsed.reviewer_model, body)
+    if not written_by or not reviewed_by:
+        return False
+    if reviewed_by & (written_by | evidence.author_families):
+        return False
+    return not any(_objects_to_head(post, head) for post in (item, *evidence.posts))
+
+
 def _parse_published_verdict(
-    item: Mapping[str, Any], *, created_at: str, pr_number: int | None = None, staff_result: bool = False
+    item: Mapping[str, Any],
+    *,
+    created_at: str,
+    pr_number: int | None = None,
+    staff_result: bool = False,
+    author_login: str = "",
+    evidence: SharedLoginEvidence | None = None,
 ) -> IndependentHeadReview | None:
     """Verdict row from a comment or review, honoured only for an authenticated fleet publisher.
 
     Trusted publishers contribute every verdict. Veto-only publishers contribute objections
-    and their own retractions, never approvals.
+    and their own retractions; their PASS needs ``evidence`` that satisfies
+    :func:`shared_login_pass_counts`.
     With ``staff_result`` an unmarked ``STAFF_RESULT`` line is read as a fallback (#4884).
     """
     login = comment_author_login(item)
@@ -687,19 +795,32 @@ def _parse_published_verdict(
         )
     if parsed is not None and commit_id and not head_sha_matches(parsed.head_sha, commit_id):
         return None
-    if parsed is None or (not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}):
+    if parsed is None:
         return None
+    if not trusted and parsed.verdict not in VETO_VERDICTS | {WITHDRAWN_VERDICT}:
+        if evidence is None or not shared_login_pass_counts(item, author_login=author_login, evidence=evidence):
+            return None
     snippet = _line_snippet(body, body.rfind(parsed.head_sha[:7]) if parsed.head_sha else 0)
-    return _with_source(parsed, source_id=source_id, source_snippet=snippet)
+    return _with_families(_with_source(parsed, source_id=source_id, source_snippet=snippet), body)
 
 
 def parse_issue_comments(
-    comments: Sequence[Mapping[str, Any]], *, pr_number: int | None = None
+    comments: Sequence[Mapping[str, Any]],
+    *,
+    pr_number: int | None = None,
+    author_login: str = "",
+    evidence: SharedLoginEvidence | None = None,
 ) -> list[IndependentHeadReview]:
+    """Verdict rows from REST issue comments. Without ``evidence`` no shared-login PASS counts."""
     rows: list[IndependentHeadReview] = []
     for item in comments:
         parsed = _parse_published_verdict(
-            item, created_at=str(item.get("created_at") or ""), pr_number=pr_number, staff_result=True
+            item,
+            created_at=str(item.get("created_at") or ""),
+            pr_number=pr_number,
+            staff_result=True,
+            author_login=author_login,
+            evidence=evidence,
         )
         if parsed is not None:
             rows.append(parsed)
@@ -711,6 +832,7 @@ def verdict_is_independent(
     author_model: str,
     *,
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether a verdict row stands independent of every lane that wrote the PR.
 
@@ -722,7 +844,10 @@ def verdict_is_independent(
     merge shepherd gates on, so an identical model id is never laundered by a reviewer
     App that authenticates for another provider. A hub relay names no provider, so its
     unparseable-model rows stay inert (AD#5933 replay, #4884).
+    A row sharing any of ``author_families`` is never independent (RM #3431, #5615).
     """
+    if row.reviewer_families & author_families:
+        return False
     if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
         return False
     if normalize_model_token(row.reviewer_model):
@@ -737,6 +862,7 @@ def non_author_pass_for_unknown_author(
     author_login: str,
     *,
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether ``row`` is a PASS provably filed by someone other than a modelless author (#4954).
 
@@ -748,8 +874,11 @@ def non_author_pass_for_unknown_author(
     commenter cannot forge; the hub relay stays excluded because it republishes other
     reviewers' verdicts, which could be the author's own (#4746). An empty author login
     compares against nothing, so callers without one keep the fail-closed hold.
-    A commit contributor is never a non-author (#5336).
+    A commit contributor is never a non-author (#5336), nor is a row sharing any of
+    ``author_families`` (RM #3431, #5615).
     """
+    if row.reviewer_families & author_families:
+        return False
     if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
         return False
     if row.verdict != ACCEPT_VERDICT:
@@ -759,7 +888,12 @@ def non_author_pass_for_unknown_author(
     return bool(reviewer_login_family(reviewer)) and bool(author) and reviewer != author
 
 
-def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[IndependentHeadReview]:
+def parse_github_reviews(
+    reviews: Sequence[Mapping[str, Any]],
+    *,
+    author_login: str = "",
+    evidence: SharedLoginEvidence | None = None,
+) -> list[IndependentHeadReview]:
     """Verdict rows from GitHub PR review objects (the REST ``/pulls/{pr}/reviews`` shape).
 
     A CHANGES_REQUESTED submission is a formal objection bound to its commit whatever
@@ -768,7 +902,8 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
     contributes only marker verdicts from trusted publishers, the same rule as issue
     comments (#4323). An APPROVED submission adds the markerless verdict line too,
     because the lane's own approval click already pins the commit it judged (#4954).
-    DISMISSED says nothing about an objection.
+    DISMISSED says nothing about an objection. Without ``evidence`` no shared-login
+    PASS counts.
     """
     rows: list[IndependentHeadReview] = []
     for item in reviews:
@@ -800,9 +935,10 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
             continue
         if state not in {"COMMENTED", "APPROVED"}:
             continue
-        parsed = _parse_published_verdict(item, created_at=created_at)
+        parsed = _parse_published_verdict(item, created_at=created_at, author_login=author_login, evidence=evidence)
         if parsed is None and state == "APPROVED":
             parsed = _unmarked_approval_verdict(item, created_at=created_at, html_url=html_url)
+            parsed = _with_families(parsed, body) if parsed is not None else None
         if parsed is not None:
             rows.append(parsed)
     return rows
@@ -1045,6 +1181,7 @@ def latest_independent_verdict_record_at_head(
     author_model: str,
     author_login: str = "",
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> tuple[IndependentHeadReview | None, str]:
     """The verdict row governing ``head_sha``, or ``None`` with the reason.
 
@@ -1061,7 +1198,7 @@ def latest_independent_verdict_record_at_head(
             row
             for row in reviews
             if row.verdict == ACCEPT_VERDICT
-            and verdict_is_independent(row, author_model, contributors=contributors)
+            and verdict_is_independent(row, author_model, contributors=contributors, author_families=author_families)
             and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
             and head_sha_matches(row.head_sha, head_sha)
         ]
@@ -1070,7 +1207,9 @@ def latest_independent_verdict_record_at_head(
             row
             for row in reviews
             if head_sha_matches(row.head_sha, head_sha)
-            and non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
+            and non_author_pass_for_unknown_author(
+                row, author_login, contributors=contributors, author_families=author_families
+            )
         ]
     if not eligible:
         return None, "no_independent_verdict_at_head"
@@ -1085,6 +1224,7 @@ def latest_independent_verdict_at_head(
     author_model: str,
     author_login: str = "",
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> tuple[str | None, str]:
     """The verdict governing ``head_sha`` (a standing objection outranks a later PASS), or (None, detail)."""
     row, detail = latest_independent_verdict_record_at_head(
@@ -1093,6 +1233,7 @@ def latest_independent_verdict_at_head(
         author_model=author_model,
         author_login=author_login,
         contributors=contributors,
+        author_families=author_families,
     )
     return (row.verdict if row is not None else None), detail
 
@@ -1139,17 +1280,23 @@ def _pass_clears_review_abort_barrier(
     author_model: str,
     author_login: str,
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> bool:
     """Whether ``row`` is an independent re-review able to clear an abort barrier (#4992).
 
     Mirrors :func:`latest_independent_verdict_record_at_head`; with no author model only a
-    fleet App PASS other than the author's own binds (#4954).
+    fleet App PASS other than the author's own binds (#4954). A shared-login PASS never
+    clears the barrier: the login does not prove which lane re-ran the review (#5615).
     """
+    if is_shared_reviewer_login(row.reviewer_login):
+        return False
     if author_model:
         return verdict_is_independent(
-            row, author_model, contributors=contributors
+            row, author_model, contributors=contributors, author_families=author_families
         ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
-    return non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
+    return non_author_pass_for_unknown_author(
+        row, author_login, contributors=contributors, author_families=author_families
+    )
 
 
 def _format_review_abort_reason(head_sha: str, row: IndependentHeadReview) -> str:
@@ -1168,6 +1315,7 @@ def _review_abort_barrier_reason(
     author_model: str,
     author_login: str,
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> str | None:
     """Hold reason for an abort at ``head_sha``, or ``None`` once re-reviewed.
 
@@ -1194,6 +1342,7 @@ def _review_abort_barrier_reason(
             author_model=author_model,
             author_login=author_login,
             contributors=contributors,
+            author_families=author_families,
         )
         and (stamp := parse_utc_stamp(row.created_at)) is not None
         and stamp > abort_stamp
@@ -1213,6 +1362,7 @@ def independent_review_hold_reason(
     known_shas: Sequence[str] = (),
     author_login: str = "",
     contributors: Sequence[PullContributor] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> list[str]:
     """Signal 5: independent exact-head verdicts at the current head gate arm and merge.
 
@@ -1223,7 +1373,8 @@ def independent_review_hold_reason(
     used to hold any head unreadably; now a PASS published by a fleet App login
     other than the author's own binds it, and only that fallback clears it (#4954).
     ``contributors`` names every lane that wrote a commit on the branch, so a verdict
-    filed by any of them is never independent (#5336).
+    filed by any of them is never independent (#5336). ``author_families`` are the model
+    families that wrote the pull; a PASS sharing one never counts (RM #3431, #5615).
     """
     if unreadable:
         return ["independent exact-head review state is unreadable"]
@@ -1239,6 +1390,7 @@ def independent_review_hold_reason(
         author_model=author_model,
         author_login=author_login,
         contributors=contributors,
+        author_families=author_families,
     )
     if barrier:
         return [barrier] + unbound
@@ -1252,6 +1404,7 @@ def independent_review_hold_reason(
             author_model="",
             author_login=author_login,
             contributors=contributors,
+            author_families=author_families,
         )
         if row is not None:
             return unbound
@@ -1262,6 +1415,7 @@ def independent_review_hold_reason(
         author_model=author_model,
         author_login=author_login,
         contributors=contributors,
+        author_families=author_families,
     )
     if row is not None and row.verdict in VETO_VERDICTS:
         return [_format_veto_reason(head_sha, row)] + unbound

@@ -48,7 +48,7 @@ from tests.unit.test_safe_arm_pr_4919 import REPO, safe_arm_pr
 
 pytestmark = pytest.mark.unit
 
-AUTHOR_LABEL = "agent-model:agy-desk-001"
+AUTHOR_LABEL = "agent-model:codex-desk-001"
 STAMP = "%Y-%m-%dT%H:%M:%SZ"
 #: The supersession stamp is TTL-checked against the wall clock, so queue events
 #: are replayed relative to now rather than at a frozen calendar date.
