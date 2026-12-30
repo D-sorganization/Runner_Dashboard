@@ -14,7 +14,6 @@ from staff.store import RunRecord, RunStore
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
 
-
 STALE = (12, 0, errno.EIO)
 DEAD = (12, errno.EIO, errno.EIO)
 
@@ -93,6 +92,10 @@ def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path
     store.create_run(waiting)
 
     def race(*args, **kwargs):
+        import fcntl
+
+        with Path(f"{store.path}.admission").open("a") as guard, pytest.raises(BlockingIOError):
+            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
         with pytest.raises(BlockingIOError):
             store.create_run(new)
         with pytest.raises(BlockingIOError):
@@ -117,15 +120,6 @@ def test_probe_reads_both_views_with_timeout(monkeypatch, root, service):
     assert helper.inspect_mounts() == (12, root, service)
     assert [call.args[0][-1] for call in run.call_args_list[1:3]] == ["/mnt/c/Users", "/proc/12/root/mnt/c/Users"]
     assert all(0 < call.kwargs["timeout"] <= 5 for call in run.call_args_list)
-
-
-def test_exclusive_restart_guard_blocks_existing_run_store(store):
-    import fcntl
-
-    with Path(f"{store.path}.admission").open("a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        with pytest.raises(BlockingIOError):
-            store.create_run(RunRecord("race", "role", "agent", None, "m", "repo", "prompt", "", ""))
 
 
 @pytest.mark.parametrize("source", [r"C:\134", r"D:\134", "tmpfs"])
@@ -165,8 +159,9 @@ def test_dead_root_blocks_overlapping_repair_and_service_restart(recovery, tmp_p
 
 def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch, store):
     store.create_run(RunRecord("busy", "role", "agent", None, "m", "repo", "prompt", "", ""))
-    monkeypatch.setattr(recovery, "admission", Mock(side_effect=AssertionError("queued run")))
+    monkeypatch.setattr(recovery, "admission", Mock(wraps=recovery.admission))
     assert recovery.heal(tmp_path) == "deferred"
+    recovery.admission.assert_called_once_with(tmp_path / "drvfs-attempts", exclusive=True)
     recovery.command.assert_not_called()
 
 

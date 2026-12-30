@@ -7,8 +7,8 @@ from pathlib import Path
 
 
 @contextmanager
-def admission(database: Path, *, exclusive: bool = False, active: bool = True) -> Iterator[None]:
-    """Hold across the autocommit or the entire idle-check/restart interval."""
+def admission(resource: Path, *, exclusive: bool = False, active: bool = True) -> Iterator[None]:
+    """Lock a stable sidecar even when the protected file is replaced."""
     if not active or sys.platform != "linux":
         if exclusive:
             raise OSError("restart fencing requires Linux")
@@ -17,7 +17,7 @@ def admission(database: Path, *, exclusive: bool = False, active: bool = True) -
     import fcntl
 
     # Never open and close the SQLite inode here: that could release SQLite's POSIX locks.
-    with Path(f"{database.resolve()}.admission").open("a") as guard:
+    with Path(f"{resource.resolve()}.admission").open("a") as guard:
         fcntl.flock(guard, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
         yield
 

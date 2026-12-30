@@ -4,6 +4,7 @@ import errno
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 from node_auto_deploy.activity import (
@@ -29,8 +30,16 @@ def inspect_mounts() -> tuple[int, int, int]:
 
 
 def heal(directory: Path) -> str:
-    """Count attempted repairs, never charge staff deferrals against the retry budget."""
+    """Serialize probes, repairs and retry accounting without blocking staff."""
     state = directory / "drvfs-attempts"
+    try:
+        with admission(state, exclusive=True):
+            return _heal(state)
+    except (BlockingIOError, ActivityUnavailableError):
+        return "deferred"
+
+
+def _heal(state: Path) -> str:
     pid, root, service = inspect_mounts()
     if root == service == 0:
         state.unlink(missing_ok=True)
@@ -64,23 +73,16 @@ def heal(directory: Path) -> str:
             state.unlink()
             return "recovered"
     database = staff_database_path()
-    try:
-        # Avoid disrupting active work. The authoritative second count is under lock.
-        if local_activity_count(database):
-            return "deferred"
-        with admission(database, exclusive=True):
-            count = fetch_staff_activity(
-                "http://127.0.0.1:" + os.environ.get("DASHBOARD_PORT", "8321"),
-                os.environ.get("HUB_FLEET_TOKEN"),
-                database,
-                require_fence=True,
-            )
-            if type(count) is not int or count != 0 or inspect_mounts() != (pid, 0, errno.EIO):
-                return "deferred"
-            save_attempts(remounts, restarts + 1)
-            command("/usr/bin/systemctl", "restart", "runner-dashboard.service")
-    except (ActivityUnavailableError, BlockingIOError):
+    # Avoid disrupting active work. The authoritative second count is under lock.
+    if local_activity_count(database):
         return "deferred"
+    with admission(database, exclusive=True):
+        url = "http://127.0.0.1:" + os.environ.get("DASHBOARD_PORT", "8321")
+        count = fetch_staff_activity(url, os.environ.get("HUB_FLEET_TOKEN"), database, require_fence=True)
+        if type(count) is not int or count != 0 or inspect_mounts() != (pid, 0, errno.EIO):
+            return "deferred"
+        save_attempts(remounts, restarts + 1)
+        command("/usr/bin/systemctl", "restart", "runner-dashboard.service")
     new_pid, root, service = inspect_mounts()
     if new_pid == pid or root or service:
         return "failed"
@@ -89,8 +91,6 @@ def heal(directory: Path) -> str:
 
 
 if __name__ == "__main__":
-    import sys
-
     try:
         result = heal(Path.home() / ".config/runner-dashboard")
     except (OSError, ValueError, subprocess.SubprocessError):
