@@ -188,3 +188,14 @@ def test_recurring_root_failure_stops_remounts_while_staff_are_busy(recovery, tm
     recovery.inspect_mounts.side_effect = [(34, 0, 0), DEAD, (34, 0, 0)]
     assert recovery.heal(tmp_path) == "healthy"
     assert recovery.heal(tmp_path) == "recovered"
+
+
+@pytest.mark.parametrize("saved", ["-1 0", "0 -1", "4 0", "1", "0 0 0", "bad"])
+def test_invalid_retry_state_blocks_repair_and_restart(recovery, tmp_path, saved):
+    state = tmp_path / "drvfs-attempts"
+    state.write_text(saved)
+    recovery.inspect_mounts.return_value = DEAD if saved.startswith("-") else STALE
+    result = recovery.heal(tmp_path)
+    recovery.command.assert_not_called()
+    assert result == "alert"
+    assert state.read_text() == saved
