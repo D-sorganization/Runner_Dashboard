@@ -1,6 +1,7 @@
 """Only simulated namespace and service operations. Never touch a real mount."""
 
 import errno
+import sqlite3
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -17,6 +18,10 @@ def recovery(tmp_path, monkeypatch):
     import drvfs_recovery as recovery
 
     monkeypatch.setenv("STAFF_RUNS_DB", str(tmp_path / "staff.db"))
+    RunStore(tmp_path / "staff.db").close()
+    db = sqlite3.connect(tmp_path / "staff.db")
+    db.execute("CREATE TABLE IF NOT EXISTS messages (author_kind TEXT, delivery TEXT)")
+    db.close()
     monkeypatch.setattr(recovery, "inspect_mounts", Mock(return_value=(12, 0, errno.EIO)))
     monkeypatch.setattr(recovery, "command", Mock())
     monkeypatch.setattr(recovery, "fetch_staff_activity", Mock(return_value=0))

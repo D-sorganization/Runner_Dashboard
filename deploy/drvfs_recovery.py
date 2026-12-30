@@ -5,7 +5,12 @@ import os
 import subprocess
 from pathlib import Path
 
-from node_auto_deploy.activity import ActivityUnavailableError, fetch_staff_activity, staff_database_path
+from node_auto_deploy.activity import (
+    ActivityUnavailableError,
+    fetch_staff_activity,
+    local_activity_count,
+    staff_database_path,
+)
 from staff.run_admission import admission
 
 HELPER = "/usr/local/sbin/rd-drvfs"
@@ -51,6 +56,9 @@ def heal(directory: Path) -> str:
             return "recovered"
     database = staff_database_path()
     try:
+        # Avoid disrupting active work. The authoritative second count is under lock.
+        if local_activity_count(database):
+            return "deferred"
         with admission(database, exclusive=True):
             count = fetch_staff_activity(
                 "http://127.0.0.1:" + os.environ.get("DASHBOARD_PORT", "8321"),
