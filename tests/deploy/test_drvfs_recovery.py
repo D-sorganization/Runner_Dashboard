@@ -3,6 +3,7 @@
 import errno
 import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock
@@ -14,16 +15,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
 
 
+STALE = (12, 0, errno.EIO)
+DEAD = (12, errno.EIO, errno.EIO)
+
+
 @pytest.fixture
-def recovery(tmp_path, monkeypatch):
+def store(tmp_path):
+    with closing(RunStore(tmp_path / "staff.db")) as db:
+        yield db
+
+
+@pytest.fixture
+def recovery(store, monkeypatch):
     import drvfs_recovery as recovery
 
-    monkeypatch.setenv("STAFF_RUNS_DB", str(tmp_path / "staff.db"))
-    RunStore(tmp_path / "staff.db").close()
-    db = sqlite3.connect(tmp_path / "staff.db")
-    db.execute("CREATE TABLE IF NOT EXISTS messages (author_kind TEXT, delivery TEXT)")
-    db.close()
-    monkeypatch.setattr(recovery, "inspect_mounts", Mock(return_value=(12, 0, errno.EIO)))
+    monkeypatch.setenv("STAFF_RUNS_DB", str(store.path))
+    with closing(sqlite3.connect(store.path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS messages (author_kind TEXT, delivery TEXT)")
+    monkeypatch.setattr(recovery, "inspect_mounts", Mock(return_value=STALE))
     monkeypatch.setattr(recovery, "command", Mock())
     monkeypatch.setattr(recovery, "fetch_staff_activity", Mock(return_value=0))
     return recovery
@@ -31,15 +40,24 @@ def recovery(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("root", [0, errno.EIO])
 def test_only_remount_dead_root_then_verify_new_namespace(recovery, tmp_path, root):
-    views = [(12, root, errno.EIO)]
-    if root:
-        views.append((12, 0, errno.EIO))
-    recovery.inspect_mounts.side_effect = [*views, (34, 0, 0)]
+    views = [DEAD] if root else []
+    recovery.inspect_mounts.side_effect = [*views, STALE, STALE, (34, 0, 0)]
     assert recovery.heal(tmp_path) == "recovered"
-    assert [c.args[-1] for c in recovery.command.call_args_list] == (["repair"] if root else []) + [
-        "runner-dashboard.service"
-    ]
+    expected = ["repair"] if root else []
+    assert [c.args[-1] for c in recovery.command.call_args_list] == [*expected, "runner-dashboard.service"]
     assert recovery.fetch_staff_activity.call_args.kwargs["require_fence"]
+
+
+@pytest.mark.parametrize("current", [(34, 0, errno.EIO), (12, 0, 0), DEAD, (12, 0, errno.ENOENT)])
+def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, current):
+    def idle(*args, **kwargs):
+        recovery.inspect_mounts.return_value = current
+        return 0
+
+    recovery.fetch_staff_activity.side_effect = idle
+    assert recovery.heal(tmp_path) == "deferred"
+    recovery.command.assert_not_called()
+    assert not (tmp_path / "drvfs-attempts").exists()
 
 
 @pytest.mark.parametrize("count", [2, None, False])
@@ -65,7 +83,7 @@ def test_non_io_errors_are_not_permission_to_repair(recovery, tmp_path, code):
 
 def test_stale_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path):
     for _ in range(3):
-        recovery.inspect_mounts.side_effect = [(12, 0, errno.EIO), (12, 0, 0)]
+        recovery.inspect_mounts.side_effect = [STALE, STALE, (12, 0, 0)]
         assert recovery.heal(tmp_path) == "failed"
     recovery.inspect_mounts.side_effect = None
     assert recovery.heal(tmp_path) == "alert"
@@ -74,8 +92,7 @@ def test_stale_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path):
     assert recovery.heal(tmp_path) == "healthy"
 
 
-def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path):
-    store = RunStore(tmp_path / "staff.db")
+def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path, store):
     waiting = RunRecord("paused", "role", "agent", None, "m", "repo", "prompt", "", "", status="needs_input")
     new = RunRecord("new", "role", "agent", None, "m", "repo", "prompt", "", "")
     store.create_run(waiting)
@@ -90,12 +107,9 @@ def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path
         return 0
 
     recovery.fetch_staff_activity.side_effect = recovery.command.side_effect = race
-    recovery.inspect_mounts.side_effect = [(12, 0, errno.EIO), (34, 0, 0)]
-    try:
-        assert recovery.heal(tmp_path) == "recovered"
-        store.create_run(new)
-    finally:
-        store.close()
+    recovery.inspect_mounts.side_effect = [STALE, STALE, (34, 0, 0)]
+    assert recovery.heal(tmp_path) == "recovered"
+    store.create_run(new)
 
 
 @pytest.mark.parametrize("root,service", [(0, errno.EIO), (errno.ETIMEDOUT, errno.EIO), (errno.EIO, errno.ETIMEDOUT)])
@@ -110,18 +124,13 @@ def test_probe_reads_both_views_with_timeout(monkeypatch, root, service):
     assert all(0 < call.kwargs["timeout"] <= 5 for call in run.call_args_list)
 
 
-def test_exclusive_restart_guard_blocks_existing_run_store(tmp_path):
+def test_exclusive_restart_guard_blocks_existing_run_store(store):
     import fcntl
 
-    db = tmp_path / "runs.db"
-    store = RunStore(db)
-    try:
-        with (tmp_path / "runs.db.admission").open("a") as guard:
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            with pytest.raises(BlockingIOError):
-                store.create_run(RunRecord("race", "role", "agent", None, "m", "repo", "prompt", "", ""))
-    finally:
-        store.close()
+    with Path(f"{store.path}.admission").open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        with pytest.raises(BlockingIOError):
+            store.create_run(RunRecord("race", "role", "agent", None, "m", "repo", "prompt", "", ""))
 
 
 @pytest.mark.parametrize("source", [r"C:\134", r"D:\134", "tmpfs"])
@@ -147,27 +156,21 @@ def test_helper_limits_repair_to_confirmed_c_drive(monkeypatch, source):
 
 
 def test_dead_root_must_recover_before_restart(recovery, tmp_path):
-    recovery.inspect_mounts.return_value = (12, errno.EIO, errno.EIO)
+    recovery.inspect_mounts.return_value = DEAD
     assert recovery.heal(tmp_path) == "failed"
     recovery.command.assert_called_once_with(recovery.HELPER, "repair")
     recovery.fetch_staff_activity.assert_not_called()
 
 
-def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch):
-    store = RunStore(tmp_path / "staff.db")
-    try:
-        store.create_run(RunRecord("busy", "role", "agent", None, "m", "repo", "prompt", "", ""))
-        guard = Mock(side_effect=AssertionError("do not interfere with a queued run"))
-        monkeypatch.setattr(recovery, "admission", guard)
-        assert recovery.heal(tmp_path) == "deferred"
-        recovery.command.assert_not_called()
-    finally:
-        store.close()
+def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch, store):
+    store.create_run(RunRecord("busy", "role", "agent", None, "m", "repo", "prompt", "", ""))
+    monkeypatch.setattr(recovery, "admission", Mock(side_effect=AssertionError("queued run")))
+    assert recovery.heal(tmp_path) == "deferred"
+    recovery.command.assert_not_called()
 
 
 def test_successful_last_remount_preserves_restart_after_staff_deferral(recovery, tmp_path):
-    dead, stale = (12, errno.EIO, errno.EIO), (12, 0, errno.EIO)
-    recovery.inspect_mounts.side_effect = [dead, dead, dead, dead, dead, stale, stale, (34, 0, 0)]
+    recovery.inspect_mounts.side_effect = [DEAD] * 5 + [STALE] * 3 + [(34, 0, 0)]
     recovery.fetch_staff_activity.side_effect = [1, 0]
     assert [recovery.heal(tmp_path) for _ in range(2)] == ["failed", "failed"]
     assert recovery.heal(tmp_path) == "deferred"
@@ -177,12 +180,11 @@ def test_successful_last_remount_preserves_restart_after_staff_deferral(recovery
 
 
 def test_recurring_root_failure_stops_remounts_while_staff_are_busy(recovery, tmp_path):
-    dead, stale = (12, errno.EIO, errno.EIO), (12, 0, errno.EIO)
-    recovery.inspect_mounts.side_effect = [dead, stale] * 4
+    recovery.inspect_mounts.side_effect = [DEAD, STALE] * 4
     recovery.fetch_staff_activity.return_value = 1
     assert [recovery.heal(tmp_path) for _ in range(3)] == ["deferred"] * 3
     assert recovery.heal(tmp_path) == "alert"
     assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
-    recovery.inspect_mounts.side_effect = [(34, 0, 0), dead, (34, 0, 0)]
+    recovery.inspect_mounts.side_effect = [(34, 0, 0), DEAD, (34, 0, 0)]
     assert recovery.heal(tmp_path) == "healthy"
     assert recovery.heal(tmp_path) == "recovered"
