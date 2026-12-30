@@ -82,6 +82,8 @@ def test_no_truncated_migration_baseline(service: LaneExitService) -> None:
 def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitService, expired: bool) -> None:
     token = service.claim(CLAIM)["lease_token"]
     service._db.execute("UPDATE work_leases SET epoch=?", (MAX_EPOCH,))
+    service._db.execute("UPDATE work_lease_log SET event='baseline', epoch=?, prev_epoch=?", (MAX_EPOCH, MAX_EPOCH - 1))
+    assert service.verify_work_lease_lineage(*KEY) == []
     held = {**CLAIM, "lease_token": token, "expect_epoch": MAX_EPOCH}
     assert service.claim(held)["epoch"] == MAX_EPOCH
     if expired:
@@ -161,7 +163,7 @@ def test_unknown_state_rolls_back_migration_baseline(service: LaneExitService) -
     assert not service._db.execute("SELECT 1 FROM sqlite_master WHERE name='work_lease_log'").fetchone()
 
 
-@pytest.mark.parametrize("bad", [float("-inf"), float("inf"), "broken", "2020-01-01", b"99"])
+@pytest.mark.parametrize("bad", [float("-inf"), float("inf"), 1e31, "broken", "2020-01-01", b"99"])
 def test_bad_deadline_is_neither_vacancy_nor_renewable(service: LaneExitService, bad: object) -> None:
     token = service.claim(CLAIM)["lease_token"]
     service._db.execute("UPDATE work_leases SET expires_at=?", (bad,))
@@ -242,11 +244,10 @@ def test_clock_must_produce_a_future_deadline(service: LaneExitService, now: flo
     payload = dict(CLAIM)
     if renew:
         payload["lease_token"] = service.claim(CLAIM)["lease_token"]
-        service._db.execute("UPDATE work_leases SET expires_at=1e31")
     before = service._db.execute("SELECT * FROM work_leases").fetchall()
     history = service.work_lease_log(*KEY)
     service._clock = lambda: now
-    with pytest.raises(LeaseConflictError, match="clock|deadline"):
+    with pytest.raises(LeaseConflictError, match="clock"):
         service.claim(payload)
     assert not service._db.in_transaction
     assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
@@ -255,7 +256,9 @@ def test_clock_must_produce_a_future_deadline(service: LaneExitService, now: flo
 
 def test_exact_deadline_still_allows_reclaim(service: LaneExitService) -> None:
     first = service.claim(CLAIM)
-    service._clock = lambda: first["expires_at"]
+    deadline = first["expires_at"]
+    assert isinstance(deadline, float)
+    service._clock = lambda: deadline
     assert service.list_leases() == []
     second = service.claim({**CLAIM, "run_id": "two", "expect_epoch": 1})
     assert second["epoch"] == 2
@@ -308,8 +311,11 @@ def test_validate_all_states_before_backfilling_any_token(service: LaneExitServi
 
 
 @pytest.mark.parametrize("repo", ["Project", "project", "PROJECT"])
-@pytest.mark.parametrize("action", ["claim", "release"])
-def test_bad_alias_precedes_ambiguity_without_logging(service: LaneExitService, repo: str, action: str) -> None:
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+@pytest.mark.parametrize("field", ["state", "epoch"])
+def test_bad_alias_precedes_ambiguity_without_logging(
+    service: LaneExitService, repo: str, action: str, field: str
+) -> None:
     token = service.claim(CLAIM)["lease_token"]
     for alias in ("project", "PROJECT"):
         service._db.execute(
@@ -317,17 +323,23 @@ def test_bad_alias_precedes_ambiguity_without_logging(service: LaneExitService, 
             "VALUES (?, 'issue',42,'other','lane','two',30,130,100)",
             (alias,),
         )
-    _damage_state(service, "unknown", repo)
+    if field == "epoch":
+        service._db.execute("UPDATE work_leases SET epoch=1.5 WHERE repo=?", (repo,))
+    else:
+        _damage_state(service, "unknown", repo)
     before = service._db.execute("SELECT * FROM work_leases").fetchall()
     history = service.work_lease_log(*KEY)
-    with pytest.raises(LeaseConflictError, match="state"):
+    with pytest.raises(LeaseConflictError) as exc:
         if action == "claim":
             service.claim(CLAIM)
+        elif action == "renew":
+            service.claim({**CLAIM, "lease_token": token})
         else:
             service.release({**CLAIM, "lease_token": token})
     assert service.work_lease_log(*KEY) == history
     assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
     assert not service._db.in_transaction
+    assert field in str(exc.value)
 
 
 @pytest.mark.parametrize("history", ["missing", "different_epoch", "capped"])
@@ -362,3 +374,129 @@ def test_state_requires_exact_text_type(service: LaneExitService) -> None:
     with pytest.raises(LeaseConflictError, match="state"):
         service.list_leases()
     assert any("state" in error for error in service.verify_work_lease_lineage(*KEY))
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        "UPDATE work_leases SET epoch=2",
+        "UPDATE work_leases SET state='released'",
+        "UPDATE work_leases SET holder='other'",
+        "UPDATE work_leases SET lane_id='other'",
+        "UPDATE work_leases SET run_id='other'",
+        "UPDATE work_leases SET head_sha='other'",
+        "DELETE FROM work_lease_log",
+        "UPDATE work_lease_log SET event='abandoned'",
+        "UPDATE work_lease_log SET event='unrecognized'",
+        "UPDATE work_lease_log SET epoch=1.5",
+    ],
+)
+def test_work_lease_writer_requires_consistent_history(service: LaneExitService, damage: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    held = {**CLAIM, "lease_token": token}
+    assert service.claim(held)["epoch"] == 1
+    with pytest.raises(LeaseConflictError, match="held"):
+        service.claim({**CLAIM, "holder": "other"})
+    service._db.execute(damage)
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history|epoch"):
+        service.release(held)
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def _forge_latest_mint(service: LaneExitService) -> str:
+    """Restore the epoch-1 row after epoch 2 was minted, with a forged late mint on top."""
+    token = service.claim(CLAIM)["lease_token"]
+    assert isinstance(token, str)
+    service._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    service.release({**CLAIM, "lease_token": token})
+    service.claim({**CLAIM, "run_id": "two"})
+    return token
+
+
+@pytest.mark.parametrize("corrupt_outcome", [False, True])
+def test_reordered_log_cannot_restore_superseded_lease(service: LaneExitService, corrupt_outcome: bool) -> None:
+    token = _forge_latest_mint(service)
+    if corrupt_outcome:
+        # A BINARY outcome='accepted' filter silently drops this epoch-2 decision.
+        service._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED' WHERE event='minted' AND epoch=2")
+    service._db.execute(
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,prev_epoch,"
+        "holder,lane_id,run_id,head_sha,reason,at) SELECT repo,item_type,item_number,'minted','accepted',"
+        "epoch,prev_epoch,holder,lane_id,run_id,head_sha,reason,at FROM work_lease_log "
+        "WHERE event='minted' AND outcome='accepted' ORDER BY id LIMIT 1"
+    )
+    service._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim({**CLAIM, "lease_token": token})
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_duplicate_mint_in_partial_log_cannot_authorize_renewal(service: LaneExitService) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute(
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,prev_epoch,"
+        "holder,lane_id,run_id,head_sha,reason,at) SELECT repo,item_type,item_number,event,outcome,epoch,"
+        "prev_epoch,holder,lane_id,run_id,head_sha,reason,at FROM work_lease_log ORDER BY id LIMIT 1"
+    )
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim({**CLAIM, "lease_token": token})
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_ambiguous_alias_must_not_mutate_log_before_history_check(service: LaneExitService) -> None:
+    service.claim(CLAIM)
+    service._db.execute(
+        "INSERT INTO work_leases (repo,item_type,item_number,holder,lane_id,run_id,ttl_sec,expires_at,"
+        "claimed_at,started_at,lease_token) VALUES ('project','issue',42,'other','lane','rival',30,130,100,100,'x')"
+    )
+    service._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED'")
+    history = service.work_lease_log(*KEY)
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim(CLAIM)
+    assert not service._db.in_transaction
+    assert service.work_lease_log(*KEY) == history
+
+
+@pytest.mark.parametrize("event", ["released", "renewed"])
+def test_rejected_outcome_cannot_hide_an_accepted_decision(service: LaneExitService, event: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    held = {**CLAIM, "lease_token": token}
+    service._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    if event == "released":
+        service.release(held)
+    else:
+        service._clock = lambda: 101.0
+        service.claim(held)
+    service._db.execute("UPDATE work_lease_log SET outcome='rejected' WHERE event=?", (event,))
+    service._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim(held)
+
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_audit_limit_cannot_lock_a_healthy_lease(service: LaneExitService) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000) "
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,holder,lane_id,run_id,reason,at) "
+        "SELECT 'Project','issue',42,'held','rejected',1,'other','lane','two','held',100 FROM seq"
+    )
+    service.release({**CLAIM, "lease_token": token})
+    assert service.work_lease_log(*KEY, limit=1)[0]["event"] == "released"

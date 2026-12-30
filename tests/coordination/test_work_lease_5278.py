@@ -806,3 +806,158 @@ def test_missing_work_lease_only_blocks_its_own_key_with_accepted_history(tmp_pa
     assert _c(client, expect_epoch=0).json()["epoch"] == 1
     assert _c(client, item_type="pr", head_sha=SHA_A, repo="other").json()["epoch"] == 1
     assert _c(client, item_type="pr", head_sha=SHA_A, item_number=1).json()["epoch"] == 1
+
+
+@pytest.mark.parametrize("operation", ["reclaim", "renew", "release"])
+@pytest.mark.parametrize("same_epoch_renewal", [False, True])
+def test_restored_work_lease_cannot_overrule_newer_decisions(
+    tmp_path: Path, operation: str, same_epoch_renewal: bool
+) -> None:
+    client, svc, clock = _world(tmp_path)
+    key = ("Runner_Dashboard", "issue", 5278)
+    token = _c(client).json()["lease_token"]
+    if operation == "reclaim" and not same_epoch_renewal:
+        assert _r(client, token).status_code == 204
+    svc._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    if same_epoch_renewal:
+        # A restore can erase an extension or bring back a longer deadline on the same token.
+        clock[0] += 10
+        extend = operation == "reclaim"
+        renewed = _c(client, lease_token=token, ttl_sec=60 if extend else 5)
+        assert renewed.json()["lease_token"] == token
+        clock[0] += 20 if extend else 5
+    elif operation == "reclaim":
+        assert _c(client, run_id="second").json()["epoch"] == 2
+    else:
+        assert _r(client, token).status_code == 204
+    assert _c(client, expect_epoch=99).status_code == 409
+    svc._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = svc._db.execute("SELECT * FROM work_leases").fetchone()
+    history = svc.work_lease_log(*key)
+
+    alias = "runner_dashboard"
+    if operation == "reclaim":
+        result = _c(client, repo=alias, run_id="third", expect_epoch=1)
+    elif operation == "renew":
+        result = _c(client, repo=alias, lease_token=token)
+    else:
+        result = _r(client, token, repo=alias)
+    assert result.status_code == 409, result.text
+    assert "history" in result.json()["detail"]
+    assert token not in result.text
+    assert not svc._db.in_transaction
+    assert svc._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert svc.work_lease_log(*key) == history
+    assert _c(client, item_type="pr", head_sha=SHA_A).status_code == 200
+
+
+@pytest.mark.parametrize("action", ["first", "renew", "reclaim", "release"])
+def test_work_decision_uses_clock_after_history_lookup(tmp_path: Path, action: str) -> None:
+    """The previous grant reaches its exact deadline while the writer reads history."""
+    client, svc, clock = _world(tmp_path)
+    previous = _c(client).json() if action != "first" else {}
+    clock[0] += 29
+
+    def delay(sql: str) -> None:
+        if sql.startswith("SELECT") and "FROM work_lease_log" in sql:
+            clock[0] += 1
+
+    svc._db.set_trace_callback(delay)
+    try:
+        if action == "release":
+            assert _r(client, previous["lease_token"]).status_code == 204
+        elif action == "renew":
+            refused = _c(client, lease_token=previous["lease_token"])
+            assert refused.status_code == 409 and "lease_expired" in refused.json()["detail"]
+            assert svc.list_leases() == []
+        else:
+            minted = _c(client, run_id="next")
+            assert minted.status_code == 200, minted.text
+            assert minted.json()["epoch"] == (2 if previous else 1)
+            assert minted.json()["expires_at"] == clock[0] + 30
+    finally:
+        svc._db.set_trace_callback(None)
+    assert svc.work_lease_log("Runner_Dashboard", "issue", 5278)[-1]["at"] == clock[0]
+    assert svc.verify_work_lease_lineage("Runner_Dashboard", "issue", 5278) == []
+
+
+@pytest.mark.parametrize("origin", ["baseline", "minted"])
+def test_independent_case_histories_refuse_and_log_without_picking_a_holder(tmp_path: Path, origin: str) -> None:
+    db = tmp_path / "le.sqlite3"
+    _seed_legacy_lease(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "INSERT INTO work_leases SELECT lower(repo),item_type,item_number,'other','b','rival',"
+            "ttl_sec,expires_at,claimed_at FROM work_leases"
+        )
+    conn.close()
+    client, svc, _ = _world(tmp_path)
+    if origin == "minted":
+        svc._db.execute("UPDATE work_lease_log SET event='minted', reason='fresh'")
+    key = ("Runner_Dashboard", "issue", 77)
+    before = svc.list_leases()
+    assert len(before) == 2
+    assert [row["event"] for row in svc.work_lease_log(*key)] == [origin, origin]
+    for response in (
+        _c(client, repo="RUNNER_DASHBOARD", item_number=77),
+        _c(client, item_number=77, lease_token="old"),
+        _r(client, "old", repo="runner_dashboard", item_number=77),
+    ):
+        assert response.status_code == 409
+        assert "ambiguous_repo" in response.json()["detail"]
+    assert svc.list_leases() == before
+    history = svc.work_lease_log(*key)
+    assert [(row["outcome"], row["reason"]) for row in history[2:]] == [("rejected", "ambiguous_repo")] * 3
+    assert svc.verify_work_lease_lineage(*key) == ["ambiguous_repo"]
+
+    # Damage the later spelling. No rejection may be appended before both streams pass.
+    svc._db.execute("UPDATE work_lease_log SET outcome='ACCEPTED' WHERE repo='runner_dashboard' AND epoch=1")
+    damaged = svc.work_lease_log(*key)
+    with pytest.raises(LeaseConflictError, match="history"):
+        svc.claim(_b(item_number=77))
+    assert svc.work_lease_log(*key) == damaged
+
+
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+def test_restored_alias_cannot_log_an_ambiguous_refusal(tmp_path: Path, action: str) -> None:
+    client, svc, _ = _world(tmp_path)
+    token = _c(client).json()["lease_token"]
+    svc._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    assert _r(client, token).status_code == 204
+    assert _c(client, run_id="next").json()["epoch"] == 2
+    # Restore the old holder alongside an independent legacy spelling.
+    svc._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    svc._db.execute("UPDATE snapshot SET repo='runner_dashboard', holder='other', run_id='rival'")
+    svc._db.execute("INSERT INTO work_leases SELECT * FROM snapshot")
+    _assert_history_conflict(client, svc, token, action)
+
+
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+def test_baseline_cannot_follow_a_rejection(tmp_path: Path, action: str) -> None:
+    client, svc, _ = _world(tmp_path)
+    assert _c(client, expect_epoch=1).status_code == 409
+    # A first mint is legal after a rejection. A migration can only seed an empty history.
+    token = _c(client).json()["lease_token"]
+    key = ("Runner_Dashboard", "issue", 5278)
+    assert svc.verify_work_lease_lineage(*key) == []
+    svc._db.execute("UPDATE work_lease_log SET event='baseline', reason='pre_upgrade' WHERE event='minted'")
+    assert "invalid baseline at decision 2" in svc.verify_work_lease_lineage(*key)
+    _assert_history_conflict(client, svc, token, action)
+
+
+def _assert_history_conflict(client: TestClient, svc: LaneExitService, token: str, action: str) -> None:
+    key = ("RUNNER_DASHBOARD", "issue", 5278)
+    before = svc._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall()
+    history = svc.work_lease_log(*key)
+
+    if action == "release":
+        response = _r(client, token, repo=key[0])
+    elif action == "renew":
+        response = _c(client, lease_token=token, repo=key[0])
+    else:
+        response = _c(client, run_id="third", repo=key[0])
+
+    assert response.status_code == 409
+    assert svc.work_lease_log(*key) == history
+    assert "history" in response.json()["detail"]
+    assert svc._db.execute("SELECT * FROM work_leases ORDER BY repo").fetchall() == before
