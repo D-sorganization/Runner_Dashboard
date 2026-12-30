@@ -100,6 +100,7 @@ def test_path_deadline_outside_portable_utc_range_never_persists(store: PathLeas
 def test_last_epoch_can_renew_and_release_but_has_no_successor(store: PathLeaseStore, expired: bool) -> None:
     lease = store.acquire(*KEY, "a", 60)
     store._db.execute("UPDATE path_leases SET epoch=?", (MAX_SQLITE_INTEGER,))
+    store._db.execute("UPDATE path_lease_log SET epoch=?", (MAX_SQLITE_INTEGER,))
     assert store.renew(lease.lease_id, "a", 120).epoch == MAX_SQLITE_INTEGER
     if expired:
         store._db.execute("UPDATE path_leases SET expires_at=0")
