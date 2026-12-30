@@ -1,0 +1,79 @@
+"""Unprivileged self-heal coordinator for the WSL system unit."""
+
+import errno
+import os
+import subprocess
+from pathlib import Path
+
+from node_auto_deploy.activity import ActivityUnavailableError, fetch_staff_activity, staff_database_path
+from staff.run_admission import admission
+
+HELPER = "/usr/local/sbin/rd-drvfs"
+
+
+def command(*args: str) -> str:
+    return subprocess.check_output(["/usr/bin/sudo", "-n", *args], timeout=45, text=True).strip()
+
+
+def inspect_mounts() -> tuple[int, int, int]:
+    pid, root, service = map(int, command(HELPER, "inspect").split())
+    return pid, root, service
+
+
+def heal(directory: Path) -> str:
+    """Count attempted repairs, never charge staff deferrals against the retry budget."""
+    state = directory / "drvfs-attempts"
+    pid, root, service = inspect_mounts()
+    if root == service == 0:
+        state.unlink(missing_ok=True)
+        return "healthy"
+    attempts = int(state.read_text()) if state.exists() else 0
+    if attempts >= 3:
+        return "alert"
+    if root not in (0, errno.EIO) or (not root and service != errno.EIO):
+        return "unknown"
+
+    def record_attempt() -> None:
+        temp = state.with_suffix(".tmp")
+        temp.write_text(str(attempts + 1))
+        temp.replace(state)
+
+    if root:
+        record_attempt()
+        command(HELPER, "repair")
+        pid, root, service = inspect_mounts()
+        if root or service not in (0, errno.EIO):
+            return "failed"
+        if not service:
+            state.unlink()
+            return "recovered"
+    database = staff_database_path()
+    try:
+        with admission(database, exclusive=True):
+            count = fetch_staff_activity(
+                "http://127.0.0.1:" + os.environ.get("DASHBOARD_PORT", "8321"),
+                os.environ.get("HUB_FLEET_TOKEN"),
+                database,
+                require_fence=True,
+            )
+            if type(count) is not int or count != 0:
+                return "deferred"
+            record_attempt()
+            command("/usr/bin/systemctl", "restart", "runner-dashboard.service")
+    except (ActivityUnavailableError, BlockingIOError):
+        return "deferred"
+    new_pid, root, service = inspect_mounts()
+    if new_pid == pid or root or service:
+        return "failed"
+    state.unlink()
+    return "recovered"
+
+
+if __name__ == "__main__":
+    import sys
+
+    try:
+        result = heal(Path.home() / ".config/runner-dashboard")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        result = "failed"
+    sys.stdout.write(result + "\n")

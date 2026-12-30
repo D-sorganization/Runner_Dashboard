@@ -114,3 +114,32 @@ def test_exclusive_restart_guard_blocks_existing_run_store(tmp_path):
                 store.create_run(RunRecord("race", "role", "agent", None, "m", "repo", "prompt", "", ""))
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("source", [r"C:\134", r"D:\134", "tmpfs"])
+def test_helper_limits_repair_to_confirmed_c_drive(monkeypatch, source):
+    import drvfs_helper as helper
+
+    row = f"25 1 0:2 / /mnt/c rw - 9p {source} rw,aname=drvfs"
+    monkeypatch.setattr(Path, "read_text", lambda _: row)
+    run = Mock()
+    monkeypatch.setattr(helper.subprocess, "run", run)
+    monkeypatch.setattr(helper, "probe", lambda _: errno.ENOENT)
+    with pytest.raises(RuntimeError):
+        helper.repair()
+    run.assert_not_called()
+    monkeypatch.setattr(helper, "probe", lambda _: errno.EIO)
+    if source == r"C:\134":
+        helper.repair()
+        assert [c.args[0][0] for c in run.call_args_list] == ["/usr/bin/umount", "/usr/bin/mount"]
+    else:
+        with pytest.raises(RuntimeError):
+            helper.repair()
+        run.assert_not_called()
+
+
+def test_dead_root_must_recover_before_restart(recovery, tmp_path):
+    recovery.inspect_mounts.return_value = (12, errno.EIO, errno.EIO)
+    assert recovery.heal(tmp_path) == "failed"
+    recovery.command.assert_called_once_with(recovery.HELPER, "repair")
+    recovery.fetch_staff_activity.assert_not_called()

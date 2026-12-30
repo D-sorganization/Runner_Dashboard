@@ -15,6 +15,7 @@ from activity_producers import record_staff_run_activity
 from coordination.claim_state import validate_lease_token
 from staff.dispatcher_metrics import dispatcher_origin
 from staff.redaction import redact_value
+from staff.run_admission import admission
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
 from staff.run_schema import _ADDED_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
 from staff.run_status import (  # noqa: F401 — re-exported for importers
@@ -193,7 +194,7 @@ class RunStore:
         assert rec.status in RUN_STATUSES, rec.status  # noqa: S101
         cols = ", ".join(_COLUMNS)
         marks = ", ".join("?" for _ in _COLUMNS)
-        with self._lock:
+        with self._lock, admission(self.path, active=rec.status in ACTIVE_STATUSES):
             self._conn.execute(
                 f"INSERT INTO runs ({cols}) VALUES ({marks})",
                 tuple(_stored_run_value(c, getattr(rec, c)) for c in _COLUMNS),
@@ -206,7 +207,7 @@ class RunStore:
         unknown = set(fields) - set(_COLUMNS)
         assert not unknown, f"unknown columns: {unknown}"  # noqa: S101
         sets = ", ".join(f"{k} = ?" for k in fields)
-        with self._lock:
+        with self._lock, admission(self.path, active=fields.get("status") in ACTIVE_STATUSES):
             if "status" in fields:
                 assert fields["status"] in RUN_STATUSES, fields["status"]  # noqa: S101
                 row = self._conn.execute("SELECT status FROM runs WHERE id = ?", (run_id,)).fetchone()
@@ -243,7 +244,7 @@ class RunStore:
         unknown = set(merged) - set(_COLUMNS)
         assert not unknown, f"unknown columns: {unknown}"  # noqa: S101
         sets = ", ".join(f"{k} = ?" for k in merged)
-        with self._lock:
+        with self._lock, admission(self.path, active=status in ACTIVE_STATUSES):
             values = tuple(_stored_run_value(k, v) for k, v in merged.items())
             cur = self._conn.execute(
                 f"UPDATE runs SET {sets} WHERE id = ? AND status = ?",  # noqa: S608

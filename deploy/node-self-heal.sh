@@ -123,7 +123,20 @@ for _ in 1 2; do
   sleep 2
 done
 
-if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 ]] && ! deploy_unit_busy; then
+mount_status=healthy
+if [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]]; then
+  mount_status=deferred
+  if [[ "${env_file_ok}" -eq 1 ]] && ! deploy_busy; then
+    mount_status="$(PYTHONPATH="${DEPLOY_DIR}/backend" "${PYTHON_BIN}" "${DEPLOY_DIR}/deploy/drvfs_recovery.py" || echo failed)"
+  fi
+  case "${mount_status}" in
+    healthy) ;;
+    recovered) healed_actions+=("recovered_drvfs") ;;
+    *) healed_actions+=("alert:drvfs:${mount_status}") ;;
+  esac
+fi
+
+if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 && "${mount_status}" == healthy ]] && ! deploy_unit_busy; then
   LOOPBACK_GUARD="${SCRIPT_DIR}/loopback_bind_guard.py"
   if [[ ! -f "${LOOPBACK_GUARD}" && -f "${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py" ]]; then
     LOOPBACK_GUARD="${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py"
@@ -216,7 +229,7 @@ except json.JSONDecodeError:
 actions = [a for a in sys.argv[7:] if a]
 payload = {
     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-    "healthy": health_ok and credential_sync_ok and env_file_ok,
+    "healthy": health_ok and credential_sync_ok and env_file_ok and not any(a.startswith("alert:drvfs:") for a in actions),
     "http_healthy": health_ok,
     "credential_sync_ok": credential_sync_ok,
     "credential_sync_error": credential_sync_error or None,
