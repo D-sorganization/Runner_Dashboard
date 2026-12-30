@@ -10,9 +10,12 @@ import os
 import sys
 from pathlib import Path
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(_REPO_ROOT / "backend") not in sys.path:
-    sys.path.insert(0, str(_REPO_ROOT / "backend"))
+_BACKEND = Path(__file__).resolve().parents[1] / "backend"
+# The self-heal installer copies this script away from the repo, so use the deployed backend.
+if not _BACKEND.is_dir() and os.environ.get("RUNNER_DASHBOARD_DEPLOY_DIR"):
+    _BACKEND = Path(os.environ["RUNNER_DASHBOARD_DEPLOY_DIR"]) / "backend"
+if str(_BACKEND) not in sys.path:
+    sys.path.insert(0, str(_BACKEND))
 
 from agent_worktree_hygiene import (  # noqa: E402
     DEFAULT_MIN_AGE_HOURS,

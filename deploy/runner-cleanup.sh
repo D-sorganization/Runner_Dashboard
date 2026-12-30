@@ -433,7 +433,7 @@ cleanup_runner_workdir() {
         done
     if [[ -d "$work_dir/_temp" ]]; then
         find "$work_dir/_temp" -mindepth 1 -mtime +"$RUNNER_TEMP_DAYS" \
-            -print0 | while IFS= read -r -d '' path; do
+            -prune -print0 | while IFS= read -r -d '' path; do
                 delete_path "$path"
             done
     fi
