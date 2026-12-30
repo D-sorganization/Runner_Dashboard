@@ -20,9 +20,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -722,31 +724,37 @@ class LaneExitService:
             ambiguous = row is not None
             row = match
         if ambiguous:
-            # Validate the whole log before the caller records an ambiguous
-            # rejection; a corrupt history aborts the transaction unlogged.
-            self._validate_work_lease_history(key)
+            # Older case-sensitive writers could mint epoch 1 once per spelling.
+            # Check every stream before logging a rejection, never pick a winner.
+            rows = self._work_lease_decisions(key, by_spelling=True)
+            for _, history in groupby(rows, key=itemgetter(0)):
+                self._validate_work_lease_history(history)
             return key, None, True
         self._check_work_lease_history(key, row)
         if row is None:
             return key, None, False
         return (row[0], key[1], key[2]), row, False
 
-    def _validate_work_lease_history(self, key: tuple[str, str, int]) -> tuple[str, int, float, list[object]] | None:
+    def _work_lease_decisions(self, key: tuple[str, str, int], *, by_spelling: bool = False) -> sqlite3.Cursor:
+        order = "repo COLLATE BINARY, id" if by_spelling else "id"
+        return self._db.execute(
+            f"SELECT repo, event, outcome, epoch, prev_epoch, reason, at, {_WL_IDENTITY} FROM work_lease_log "
+            f"WHERE {_WL_W} ORDER BY {order}",
+            key,
+        )
+
+    @staticmethod
+    def _validate_work_lease_history(rows: Iterable[tuple[Any, ...]]) -> tuple[str, int, float, list[object]] | None:
         """Stream decisions in order, retaining only the last valid grant or closure.
 
         A valid rejection never changes ownership. Check event and outcome together
         so a mislabeled release cannot disappear from the writer's snapshot.
         The separate lineage audit has a reporting limit, not a lease lifetime.
         """
-        rows = self._db.execute(
-            f"SELECT event, outcome, epoch, prev_epoch, reason, at, {_WL_IDENTITY} FROM work_lease_log "
-            f"WHERE {_WL_W} ORDER BY id",
-            key,
-        )
         latest = None
         cur_epoch, closed = 0, False
         cur_identity: list[object] | None = None
-        for event, outcome, epoch, prev_epoch, reason, at, *identity in rows:
+        for _, event, outcome, epoch, prev_epoch, reason, at, *identity in rows:
             decided_at = _work_lease_time(at, "history at")
             if outcome == "rejected":
                 if event not in _WL_REJECTED_EVENTS or not _valid_rejected_epochs(
@@ -777,7 +785,7 @@ class LaneExitService:
 
     def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
         """Fence writes against partial restores using accepted history in this transaction."""
-        latest = self._validate_work_lease_history(key)
+        latest = self._validate_work_lease_history(self._work_lease_decisions(key))
         if row is None:
             # Rejections can precede the first mint.
             if latest is not None:

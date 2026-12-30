@@ -363,7 +363,10 @@ Repository names match without regard to ASCII case, including in the lease list
 keeps its original spelling across renewals and later epochs. Owner prefixes remain significant,
 and issues and PRs have separate keys. If older data contains multiple spellings for the same key,
 claim, renewal and release return **409** `ambiguous_repo`. Stop work on that key until an operator
-reconciles the conflicting histories. Neither row is deleted automatically.
+reconciles the conflicting histories. Neither row is deleted automatically. Before logging
+the rejection, the writer checks each spelling’s decisions independently in insertion order.
+Two older writers can each have a valid first epoch. A malformed decision in either history
+blocks the write and leaves the log unchanged.
 
 Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 through 86400) and any
 `expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
