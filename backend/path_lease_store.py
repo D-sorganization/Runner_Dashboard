@@ -70,35 +70,42 @@ class LeaseConflictError(RuntimeError):
     """Another owner holds the lease, or the caller's lease id/ownership is stale."""
 
 
+class InvalidLeaseInputError(ValueError):
+    """A caller supplied an invalid lease argument."""
+
+
 class _AmbiguousRepoError(LeaseConflictError):
     """Legacy case aliases have separate rows and require a logged rejection."""
 
 
 def _require_text(field: str, value: str) -> None:
     """A claim-key/identity text field is a non-blank ``str``; anything else raises before any write."""
-    if isinstance(value, bool) or not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{field} must be a non-blank string, got {value!r}")
+    if not isinstance(value, str) or not value.strip():
+        raise InvalidLeaseInputError(f"{field} must be a non-blank string, got {value!r}")
+    path = value.replace("\\", "/")
+    if path.startswith("/") or ".." in path.split("/") or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise InvalidLeaseInputError(f"invalid {field}")
 
 
 def _require_positive_ttl(ttl_seconds: float) -> None:
     """Refuse a TTL that would write an already-dead lease and still report a win."""
     if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, (int, float)):
-        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+        raise InvalidLeaseInputError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
     try:
         finite = math.isfinite(ttl_seconds)
     except OverflowError:  # huge int: unrepresentable as float, so not finite here
         finite = False
-    if not finite or ttl_seconds <= 0:
-        raise ValueError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
+    if not finite or not 0 < ttl_seconds <= MAX_SQLITE_INTEGER:
+        raise InvalidLeaseInputError(f"ttl_seconds must be a positive finite number, got {ttl_seconds!r}")
 
 
 def _lease_deadline(now: float, ttl_seconds: float) -> float:
     """A positive TTL must advance the transaction clock even after float rounding."""
     if portable_lease_seconds(now) is None:
-        raise ValueError("ttl_seconds requires a valid UTC clock")
+        raise InvalidLeaseInputError("ttl_seconds requires a valid UTC clock")
     deadline = now + ttl_seconds
     if portable_lease_seconds(deadline) is None or deadline <= now:
-        raise ValueError("ttl_seconds must produce a finite deadline after the current time")
+        raise InvalidLeaseInputError("ttl_seconds must produce a finite deadline after the current time")
     return deadline
 
 
@@ -106,7 +113,10 @@ def _require_expect_epoch(expect_epoch: int | None) -> None:
     """Only an absent key can have expected epoch zero."""
     if expect_epoch is None or (type(expect_epoch) is int and expect_epoch == 0):
         return
-    require_sqlite_int(expect_epoch, "expect_epoch")
+    try:
+        require_sqlite_int(expect_epoch, "expect_epoch")
+    except ValueError as exc:
+        raise InvalidLeaseInputError(str(exc)) from exc
 
 
 def _is_held(row: tuple[Any, ...]) -> bool:
@@ -135,7 +145,7 @@ def _stored_epoch(value: object, *, reclaimed: bool = False) -> int:
 def _require_claim_log_limit(limit: int) -> None:
     """A claim-log page size is a plain ``int`` in ``1..1000``; anything else raises."""
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 1000:
-        raise ValueError(f"limit must be an int in 1..1000, got {limit!r}")
+        raise InvalidLeaseInputError(f"limit must be an int in 1..1000, got {limit!r}")
 
 
 def _require_run_id(run_id: str | None) -> None:
@@ -143,7 +153,7 @@ def _require_run_id(run_id: str | None) -> None:
     if run_id is None:
         return
     if not isinstance(run_id, str) or not run_id.strip():
-        raise ValueError(f"run_id must be None or a non-blank string, got {run_id!r}")
+        raise InvalidLeaseInputError(f"run_id must be None or a non-blank string, got {run_id!r}")
 
 
 @dataclass(frozen=True)
@@ -277,6 +287,7 @@ class PathLeaseStore:
         except ValueError as exc:
             raise LeaseConflictError("invalid path lease successor key") from exc
         epoch = _stored_epoch(successor, reclaimed=True) - 1
+        self._lookup(repo, scope)
         self._log(repo, scope, operation, "rejected", owner, lease_id, epoch, "stale_token")
 
     # -- reads ----------------------------------------------------------------
@@ -293,22 +304,75 @@ class PathLeaseStore:
 
     def read_all(self) -> list[PathLeaseRecord]:
         """Return active leases only after validating every retained generation."""
-        with self._lock, closing(self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases")) as rows:
+
+        def snapshot() -> list[PathLeaseRecord]:
+            missing = self._execute(
+                "SELECT 1 FROM path_lease_log AS l WHERE outcome IS NOT 'rejected' AND NOT EXISTS"
+                " (SELECT 1 FROM path_leases AS p WHERE p.repo = l.repo COLLATE NOCASE AND p.scope = l.scope) LIMIT 1"
+            ).fetchone()
+            if missing:
+                raise LeaseConflictError("missing path lease for accepted history")
             now = time.time()
-            return [record for row in rows if (record := self._active_record(row, now)) is not None]
+            active = []
+            with closing(self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases")) as rows:
+                for row in rows:
+                    self._verify_token(row, allow_collision=True)
+                    if (record := self._active_record(row, now)) is not None:
+                        active.append(record)
+            return active
+
+        return self._in_transaction(snapshot, read_only=True)
+
+    def _verify_history(self, repo: str, scope: str, row: tuple[Any, ...] | None, *, collision: bool = False) -> None:
+        """Compare against the last decision in the caller's transaction, ignoring only explicit rejections."""
+        sql = f"SELECT event, outcome, owner, lease_id, epoch FROM path_lease_log WHERE {_KEY}"
+        sql += " AND outcome IS NOT 'rejected'"
+        params: tuple[Any, ...] = (repo, scope)
+        if collision and row is not None:
+            sql += " AND lease_id = ?"
+            params += (row[0],)
+        latest = self._execute(sql + " ORDER BY id DESC LIMIT 1", params).fetchone()
+        if row is None:
+            if latest is not None:
+                raise LeaseConflictError(f"missing path lease for accepted history at {repo}:{scope}")
+            return
+        held = _is_held(row)
+        epoch = _stored_epoch(row[6])
+        if latest is None:
+            if epoch != 1:
+                raise LeaseConflictError("missing path lease epoch history")
+            return
+        event, outcome, owner, token, logged_epoch = latest
+        expected = ("minted", "reclaimed", "renewed") if held else ("released",)
+        if (
+            outcome != "accepted"
+            or event not in expected
+            or _stored_epoch(logged_epoch, reclaimed=event == "reclaimed") != epoch
+            or (owner, token) != (row[3], row[0])
+        ):
+            raise LeaseConflictError("path lease contradicts accepted history")
+
+    def _verify_token(self, row: tuple[Any, ...], *, allow_collision: bool) -> None:
+        """Only enumeration and holder release may address legacy case collisions by token."""
+        repo, scope = row[1:3]
+        collision = (
+            self._execute(
+                f"SELECT 1 FROM path_leases WHERE {_KEY} AND lease_id != ? LIMIT 1", (repo, scope, row[0])
+            ).fetchone()
+            is not None
+        )
+        if collision and not allow_collision:
+            raise _AmbiguousRepoError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
+        self._verify_history(repo, scope, row, collision=collision)
 
     def _lookup(self, repo: str, scope: str) -> tuple[Any, ...] | None:
         """Under the caller's lock, never choose between colliding legacy histories."""
         rows = self._execute(f"SELECT {_FULL_COLUMNS} FROM path_leases WHERE {_KEY} LIMIT 2", (repo, scope)).fetchall()
         if len(rows) > 1:
             raise _AmbiguousRepoError(f"ambiguous_repo: multiple path leases for {repo}:{scope}")
-        if rows:
-            return rows[0]
-        # A rejected first attempt leaves history but does not establish a generation.
-        sql = f"SELECT 1 FROM path_lease_log WHERE {_KEY} AND outcome='accepted' LIMIT 1"
-        if self._execute(sql, (repo, scope)).fetchone() is not None:
-            raise LeaseConflictError(f"missing path lease for accepted history at {repo}:{scope}")
-        return None
+        row = rows[0] if rows else None
+        self._verify_history(repo, scope, row)
+        return row
 
     def check(self, repo: str, scope: str) -> PathLeaseRecord | None:
         """Return the live lease or None. Refuse ambiguous keys and unknown states."""
@@ -467,8 +531,13 @@ class PathLeaseStore:
                 self._log_superseded(lease_id, owner, operation)
                 return f"no lease with id {lease_id!r}", None
 
-            held = _is_held(raw)
             rec = self._row_to_record(raw)
+            try:
+                self._verify_token(raw, allow_collision=deadline is None)
+            except _AmbiguousRepoError as exc:
+                self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
+                return str(exc), None
+            held = _is_held(raw)
             reason = None
             if rec.owner != owner:
                 reason = "conflicting_owner"
@@ -487,11 +556,6 @@ class PathLeaseStore:
             else:
                 # A token can retire its own row even if a legacy writer created
                 # an alias. Extending a grant requires an unambiguous key.
-                try:
-                    self._lookup(rec.repo, rec.scope)
-                except _AmbiguousRepoError as exc:
-                    self._log(rec.repo, rec.scope, operation, "rejected", owner, lease_id, rec.epoch, "ambiguous_repo")
-                    return str(exc), None
                 self._db.execute("UPDATE path_leases SET expires_at = ? WHERE lease_id = ?", (deadline, lease_id))
                 rec = replace(rec, expires_at=deadline)
                 event = "renewed"
