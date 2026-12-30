@@ -143,3 +143,15 @@ def test_dead_root_must_recover_before_restart(recovery, tmp_path):
     assert recovery.heal(tmp_path) == "failed"
     recovery.command.assert_called_once_with(recovery.HELPER, "repair")
     recovery.fetch_staff_activity.assert_not_called()
+
+
+def test_busy_store_is_not_fenced_while_polling(recovery, tmp_path, monkeypatch):
+    store = RunStore(tmp_path / "staff.db")
+    try:
+        store.create_run(RunRecord("busy", "role", "agent", None, "m", "repo", "prompt", "", ""))
+        guard = Mock(side_effect=AssertionError("do not interfere with a queued run"))
+        monkeypatch.setattr(recovery, "admission", guard)
+        assert recovery.heal(tmp_path) == "deferred"
+        recovery.command.assert_not_called()
+    finally:
+        store.close()
