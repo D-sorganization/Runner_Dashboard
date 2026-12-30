@@ -75,18 +75,14 @@ _WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
-_WL_LOG_EVENTS = frozenset(
+_WL_ACCEPTED_EVENTS = frozenset({"baseline", "minted", "renewed", "released", "abandoned"})
+_WL_REJECTED_EVENTS = frozenset(
     {
-        "abandoned",
         "ambiguous_repo",
-        "baseline",
         "head_mismatch",
         "held",
         "lease_expired",
-        "minted",
         "release",
-        "released",
-        "renewed",
         "stale_read",
         "stale_token",
         "token_required",
@@ -735,47 +731,40 @@ class LaneExitService:
             return key, None, False
         return (row[0], key[1], key[2]), row, False
 
-    def _validate_work_lease_history(self, key: tuple[str, str, int]) -> list[tuple[object, int, object, list[object]]]:
-        """Return accepted decisions after validating every log row for the key.
+    def _validate_work_lease_history(self, key: tuple[str, str, int]) -> tuple[str, int, float, list[object]] | None:
+        """Stream decisions in order, retaining only the last valid grant or closure.
 
-        Rows are read without an ``outcome='accepted'`` filter: a corrupt
-        outcome (for example ``'ACCEPTED'``) must fail closed here instead
-        of being silently skipped by a BINARY comparison. Accepted rows
-        must also form a legal mint/renew/close sequence, so a forged late
-        mint cannot hide an earlier superseding decision.
+        A valid rejection never changes ownership. Check event and outcome together
+        so a mislabeled release cannot disappear from the writer's snapshot.
+        The separate lineage audit has a reporting limit, not a lease lifetime.
         """
-        cap = 100_000
         rows = self._db.execute(
-            f"SELECT event, outcome, epoch, prev_epoch, at, {_WL_IDENTITY} FROM work_lease_log "
-            f"WHERE {_WL_W} ORDER BY id ASC LIMIT ?",
-            (*key, cap + 1),
-        ).fetchall()
-        if len(rows) > cap:
-            raise LeaseConflictError("work lease history exceeds the supported limit")
-        accepted: list[tuple[object, int, object, list[object]]] = []
+            f"SELECT event, outcome, epoch, prev_epoch, reason, at, {_WL_IDENTITY} FROM work_lease_log "
+            f"WHERE {_WL_W} ORDER BY id",
+            key,
+        )
+        latest = None
         cur_epoch, closed = 0, False
         cur_identity: list[object] | None = None
-        for event, outcome, epoch, prev_epoch, at, *identity in rows:
-            if event not in _WL_LOG_EVENTS or outcome not in ("accepted", "rejected"):
-                raise LeaseConflictError("work lease history is corrupt")
-            _work_lease_time(at, "history at")
+        for event, outcome, epoch, prev_epoch, reason, at, *identity in rows:
+            decided_at = _work_lease_time(at, "history at")
             if outcome == "rejected":
-                if (
-                    type(epoch) is not int
-                    or not 0 <= epoch <= _MAX_SQLITE_INTEGER
-                    or not (prev_epoch is None or (type(prev_epoch) is int and 0 <= prev_epoch <= _MAX_SQLITE_INTEGER))
+                if event not in _WL_REJECTED_EVENTS or not _valid_rejected_epochs(
+                    event, reason, epoch, prev_epoch, cur_epoch
                 ):
-                    raise LeaseConflictError("work lease history rejected epoch is corrupt")
+                    raise LeaseConflictError("work lease history rejection is corrupt")
                 continue
+            if outcome != "accepted" or event not in _WL_ACCEPTED_EVENTS:
+                raise LeaseConflictError("work lease history decision is corrupt")
             ep = _work_lease_epoch(epoch)
             if event in ("baseline", "minted"):
                 if type(prev_epoch) is not int or prev_epoch != ep - 1:
                     raise LeaseConflictError("work lease history mint epoch is corrupt")
                 if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
                     raise LeaseConflictError("work lease history mint actor is corrupt")
-                if event == "baseline" and accepted:
+                if event == "baseline" and latest is not None:
                     raise LeaseConflictError("work lease history baseline is corrupt")
-                if event == "minted" and (ep != cur_epoch + 1 or (accepted and not closed)):
+                if event == "minted" and (ep != cur_epoch + 1 or (latest is not None and not closed)):
                     raise LeaseConflictError("work lease history mint is corrupt")
                 cur_identity, closed = identity, False
             elif prev_epoch is not None or ep != cur_epoch or identity != cur_identity or closed:
@@ -783,23 +772,23 @@ class LaneExitService:
             elif event in ("released", "abandoned"):
                 closed = True
             cur_epoch = ep
-            accepted.append((event, ep, at, identity))
-        return accepted
+            latest = (event, ep, decided_at, identity)
+        return latest
 
     def _check_work_lease_history(self, key: tuple[str, str, int], row: tuple[Any, ...] | None) -> None:
         """Fence writes against partial restores using accepted history in this transaction."""
-        accepted = self._validate_work_lease_history(key)
+        latest = self._validate_work_lease_history(key)
         if row is None:
             # Rejections can precede the first mint.
-            if accepted:
+            if latest is not None:
                 raise LeaseConflictError("missing work lease for accepted history")
             return
         epoch = _work_lease_epoch(row[10])
-        if not accepted:
+        if latest is None:
             raise LeaseConflictError("missing accepted history for work lease")
         # Abandonment and its successor mint always commit together.
         events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
-        event, logged_epoch, decided_at, identity = accepted[-1]
+        event, logged_epoch, decided_at, identity = latest
         # Mint and renewal write the same clock sample to claimed_at and the log.
         # A migration baseline records import time instead of the original claim time.
         if (

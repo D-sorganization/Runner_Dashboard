@@ -399,7 +399,10 @@ deadline from before a renewal even when the epoch and token stayed the same. Th
 not store the TTL, so it cannot distinguish renewals with identical timestamps.
 If any check fails, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
-Rejected attempts do not override an accepted decision or prevent a first lease at epoch 1.
+Valid rejections do not override an accepted decision or prevent a first lease at epoch 1.
+The writer reads the key’s decisions in order and retains only the latest accepted decision.
+A release or renewal marked as rejected is inconsistent and blocks writes. The lineage
+audit reports at most 100,000 decisions. That limit does not prevent a valid release.
 The writer reads the hub clock after checking history. If the lease expires during the lookup,
 the old token cannot renew and a new run can claim the next epoch.
 
