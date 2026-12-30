@@ -454,3 +454,37 @@ def test_ambiguous_alias_must_not_mutate_log_before_history_check(service: LaneE
         service.claim(CLAIM)
     assert not service._db.in_transaction
     assert service.work_lease_log(*KEY) == history
+
+
+@pytest.mark.parametrize("event", ["released", "renewed"])
+def test_rejected_outcome_cannot_hide_an_accepted_decision(service: LaneExitService, event: str) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    held = {**CLAIM, "lease_token": token}
+    service._db.execute("CREATE TEMP TABLE snapshot AS SELECT * FROM work_leases")
+    if event == "released":
+        service.release(held)
+    else:
+        service._clock = lambda: 101.0
+        service.claim(held)
+    service._db.execute("UPDATE work_lease_log SET outcome='rejected' WHERE event=?", (event,))
+    service._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM snapshot")
+    before = service._db.execute("SELECT * FROM work_leases").fetchone()
+    history = service.work_lease_log(*KEY)
+
+    with pytest.raises(LeaseConflictError, match="history"):
+        service.claim(held)
+
+    assert not service._db.in_transaction
+    assert service._db.execute("SELECT * FROM work_leases").fetchone() == before
+    assert service.work_lease_log(*KEY) == history
+
+
+def test_audit_limit_cannot_lock_a_healthy_lease(service: LaneExitService) -> None:
+    token = service.claim(CLAIM)["lease_token"]
+    service._db.execute(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100000) "
+        "INSERT INTO work_lease_log (repo,item_type,item_number,event,outcome,epoch,holder,lane_id,run_id,reason,at) "
+        "SELECT 'Project','issue',42,'held','rejected',1,'other','lane','two','held',100 FROM seq"
+    )
+    service.release({**CLAIM, "lease_token": token})
+    assert service.work_lease_log(*KEY, limit=1)[0]["event"] == "released"
