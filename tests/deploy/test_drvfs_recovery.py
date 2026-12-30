@@ -171,3 +171,15 @@ def test_successful_last_remount_preserves_restart_after_staff_deferral(recovery
     assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
     assert recovery.heal(tmp_path) == "recovered"
     assert recovery.command.call_args.args[-1] == "runner-dashboard.service"
+
+
+def test_recurring_root_failure_stops_remounts_while_staff_are_busy(recovery, tmp_path):
+    dead, stale = (12, errno.EIO, errno.EIO), (12, 0, errno.EIO)
+    recovery.inspect_mounts.side_effect = [dead, stale] * 4
+    recovery.fetch_staff_activity.return_value = 1
+    assert [recovery.heal(tmp_path) for _ in range(3)] == ["deferred"] * 3
+    assert recovery.heal(tmp_path) == "alert"
+    assert [call.args[-1] for call in recovery.command.call_args_list] == ["repair"] * 3
+    recovery.inspect_mounts.side_effect = [(34, 0, 0), dead, (34, 0, 0)]
+    assert recovery.heal(tmp_path) == "healthy"
+    assert recovery.heal(tmp_path) == "recovered"
