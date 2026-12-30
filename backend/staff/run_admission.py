@@ -24,6 +24,8 @@ def admission(database: Path, *, exclusive: bool = False, active: bool = True) -
 
 def admission_paused(database: Path) -> bool:
     """A live acknowledgement prevents an older service from being restarted."""
+    if not Path(f"{database.resolve()}.admission").exists():
+        return False
     try:
         with admission(database):
             return False

@@ -57,9 +57,9 @@ from staff.models import (
 )
 from staff.rm_sync import source_status as source_status  # noqa: F401
 from staff.role_avatar_paths import avatar_url_for
+from staff.run_admission import admission_paused
 from staff.runner import get_runner
 from staff.scheduler import get_scheduler
-from staff.run_admission import admission_paused
 from staff.store import ACTIVE_STATUSES, RUN_STATUSES, default_db_path
 from staff.summary_view import build_staff_summary
 

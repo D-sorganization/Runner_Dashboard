@@ -12,7 +12,9 @@ HELPER = "/usr/local/sbin/rd-drvfs"
 
 
 def command(*args: str) -> str:
-    return subprocess.check_output(["/usr/bin/sudo", "-n", *args], timeout=45, text=True).strip()
+    # Let systemd finish its stop/start job before releasing the admission lock.
+    timeout = 45 if args[0] == HELPER else None
+    return subprocess.check_output(["/usr/bin/sudo", "-n", *args], timeout=timeout, text=True).strip()
 
 
 def inspect_mounts() -> tuple[int, int, int]:
