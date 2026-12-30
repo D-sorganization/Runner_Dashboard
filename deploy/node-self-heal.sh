@@ -37,7 +37,10 @@ fi
 credential_sync_ok=1
 credential_sync_error=""
 if [[ -f "${SYNC_SCRIPT}" ]]; then
-  if sync_out="$("${PYTHON_BIN}" "${SYNC_SCRIPT}" 2>/dev/null)"; then
+  # Sync reads /mnt/c before recovery can probe it.
+  sync_cmd=("${PYTHON_BIN}" "${SYNC_SCRIPT}")
+  [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]] && sync_cmd=(timeout -k 2s 30s "${sync_cmd[@]}")
+  if sync_out="$("${sync_cmd[@]}" 2>/dev/null)"; then
     if echo "${sync_out}" | grep -q '"\/'; then
       healed_actions+=("synced_provider_credentials")
     fi
