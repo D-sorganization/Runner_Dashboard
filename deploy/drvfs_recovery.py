@@ -67,7 +67,7 @@ def heal(directory: Path) -> str:
                 database,
                 require_fence=True,
             )
-            if type(count) is not int or count != 0:
+            if type(count) is not int or count != 0 or inspect_mounts() != (pid, 0, errno.EIO):
                 return "deferred"
             save_attempts(remounts, restarts + 1)
             command("/usr/bin/systemctl", "restart", "runner-dashboard.service")

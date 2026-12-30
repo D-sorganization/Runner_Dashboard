@@ -21,11 +21,10 @@ staff database and the watchdog runs in PID 1's mount namespace. Leave
    Expect the MainPID and two zero errno values. Set `RD_DRVFS_RECOVERY=1`
    in the watchdog environment and refresh it with `deploy/install-node-self-heal.sh`.
 
-The timer logs `alert:drvfs:deferred` for busy or unavailable activity and
-marks the node degraded even when HTTP works. Only EIO permits repair.
-If mounting fails after detachment, inspect and restore the C drive manually.
-The watchdog allows up to three remounts and three restarts per incident.
-Waiting for staff does not consume a restart. Both counters reset only when
-both views are healthy. Check the new MainPID, both probe results and
-`self-heal-status.json` before declaring recovery. To roll back, unset the
-flag before removing the three grants and the helper.
+Busy or unknown activity, a changed PID or a changed fault after the idle
+check yields `alert:drvfs:deferred` and degraded status even with healthy HTTP.
+Only EIO permits repair. Restore the drive manually if remounting fails.
+Each incident allows three remounts and three restarts. Deferrals cost no
+restart. Both counters reset when both views are healthy. Verify the new
+MainPID, probes and `self-heal-status.json`. To roll back, unset the flag
+before removing the grants and helper.
