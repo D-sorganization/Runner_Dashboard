@@ -309,8 +309,11 @@ def test_validate_all_states_before_backfilling_any_token(service: LaneExitServi
 
 
 @pytest.mark.parametrize("repo", ["Project", "project", "PROJECT"])
-@pytest.mark.parametrize("action", ["claim", "release"])
-def test_bad_alias_precedes_ambiguity_without_logging(service: LaneExitService, repo: str, action: str) -> None:
+@pytest.mark.parametrize("action", ["claim", "renew", "release"])
+@pytest.mark.parametrize("field", ["state", "epoch"])
+def test_bad_alias_precedes_ambiguity_without_logging(
+    service: LaneExitService, repo: str, action: str, field: str
+) -> None:
     token = service.claim(CLAIM)["lease_token"]
     for alias in ("project", "PROJECT"):
         service._db.execute(
@@ -318,17 +321,23 @@ def test_bad_alias_precedes_ambiguity_without_logging(service: LaneExitService, 
             "VALUES (?, 'issue',42,'other','lane','two',30,130,100)",
             (alias,),
         )
-    _damage_state(service, "unknown", repo)
+    if field == "epoch":
+        service._db.execute("UPDATE work_leases SET epoch=1.5 WHERE repo=?", (repo,))
+    else:
+        _damage_state(service, "unknown", repo)
     before = service._db.execute("SELECT * FROM work_leases").fetchall()
     history = service.work_lease_log(*KEY)
-    with pytest.raises(LeaseConflictError, match="state"):
+    with pytest.raises(LeaseConflictError) as exc:
         if action == "claim":
             service.claim(CLAIM)
+        elif action == "renew":
+            service.claim({**CLAIM, "lease_token": token})
         else:
             service.release({**CLAIM, "lease_token": token})
     assert service.work_lease_log(*KEY) == history
     assert service._db.execute("SELECT * FROM work_leases").fetchall() == before
     assert not service._db.in_transaction
+    assert field in str(exc.value)
 
 
 @pytest.mark.parametrize("history", ["missing", "different_epoch", "capped"])
