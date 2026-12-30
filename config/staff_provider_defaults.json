@@ -2,7 +2,7 @@
   "schema_version": "staff-provider-defaults.v1",
   "default_models": {
     "codex": "gpt-6-luna",
-    "antigravity": "gemini-3.8-flash-high",
+    "antigravity": "gemini-helium-high",
     "cursor-agent": "grok-4.7-high"
   }
 }

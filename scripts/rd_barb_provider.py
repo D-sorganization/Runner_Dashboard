@@ -57,7 +57,7 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     ),
     "bob": (
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
         FailoverStep("cursor-agent", None),
         FailoverStep("codex", "gpt-6.1-sol"),
     ),
@@ -83,7 +83,7 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     ),
     "expert-panel": (
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
         FailoverStep("cursor-agent", None),
         FailoverStep("codex", "gpt-6.1-sol"),
     ),
@@ -99,7 +99,7 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     ),
     "fleet-dispatcher": (
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
         FailoverStep("cursor-agent", None),
         FailoverStep("codex", "gpt-6.1-sol"),
     ),
@@ -136,19 +136,19 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     "oss-scout": (
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
     ),
     "pm-affinedrift": (
         FailoverStep("claude", "claude-opus-5-5"),
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("cursor-agent", None),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
     ),
     "pm-gasification": (
         FailoverStep("claude", "claude-opus-5-5"),
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("cursor-agent", None),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
     ),
     "pm-sidekick": (
         FailoverStep("claude", "claude-opus-5-5"),
@@ -194,7 +194,7 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     "research-scout": (
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
     ),
     "sanitation": (
         FailoverStep("codex", "gpt-6.1-sol"),
@@ -209,7 +209,7 @@ PERSONA_ROLE_CHAINS: dict[str, tuple[FailoverStep, ...]] = {
     "tooling-scout": (
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("claude", "claude-opus-5-5"),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
     ),
     "vision-quest": (
         FailoverStep("claude", "claude-opus-5-5"),

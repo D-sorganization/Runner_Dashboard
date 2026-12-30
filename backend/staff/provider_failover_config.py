@@ -65,7 +65,7 @@ def _builtin_chain() -> tuple[FailoverStep, ...]:
         FailoverStep("codex", "gpt-6.1-sol"),
         FailoverStep("claude", "claude-opus-5-5"),
         FailoverStep("anthropic-api", None),
-        FailoverStep("antigravity", "gemini-3.8-flash-high"),
+        FailoverStep("antigravity", "gemini-helium-high"),
         FailoverStep("cursor-agent", None),
     )
 

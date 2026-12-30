@@ -42,7 +42,7 @@ def test_provider_registry_contains_antigravity_with_models() -> None:
     assert entry.auth_mode == "local"
     assert entry.models == _ANTIGRAVITY_MODELS
     assert len(entry.models) >= 2
-    assert "gemini-3.8-flash-high" in entry.models
+    assert "gemini-helium-high" in entry.models
     assert "gemini-4-argon-high" in entry.models
 
 
@@ -75,7 +75,7 @@ def test_resolve_child_executor_with_pinned_antigravity() -> None:
 @pytest.mark.unit
 def test_antigravity_adapter_build_command_with_valid_model() -> None:
     adapter = adapters_mod.ADAPTERS["antigravity"]
-    argv = adapter.build_command("run tests", "/tmp/repo", model="gemini-3.8-flash-high")
+    argv = adapter.build_command("run tests", "/tmp/repo", model="gemini-helium-high")
     assert argv[0] == "agy"
     assert "--print" in argv
     assert argv[argv.index("--print") + 1] == "run tests"
@@ -86,7 +86,7 @@ def test_antigravity_adapter_build_command_with_valid_model() -> None:
     assert "--mode" in argv
     assert argv[argv.index("--mode") + 1] == "auto"
     assert "--model" in argv
-    assert argv[argv.index("--model") + 1] == "gemini-3.8-flash-high"
+    assert argv[argv.index("--model") + 1] == "gemini-helium-high"
 
 
 @pytest.mark.unit
@@ -104,7 +104,7 @@ def test_antigravity_adapter_build_command_default_model() -> None:
     adapter = adapters_mod.ADAPTERS["antigravity"]
     argv = adapter.build_command("run tests", "/tmp/repo", model=None)
     assert "--model" in argv
-    assert argv[argv.index("--model") + 1] == "gemini-3.8-flash-high"
+    assert argv[argv.index("--model") + 1] == "gemini-helium-high"
 
 
 @pytest.mark.unit
@@ -147,7 +147,7 @@ def test_antigravity_parse_line_extracts_result_text_and_usage() -> None:
 def test_antigravity_pricing_token_cost_estimation() -> None:
     usd, method = estimate_cost(
         "antigravity",
-        "gemini-3.8-flash-high",
+        "gemini-helium-high",
         input_tokens=1_000_000,
         output_tokens=100_000,
     )

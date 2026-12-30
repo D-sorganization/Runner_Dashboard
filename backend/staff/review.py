@@ -194,7 +194,7 @@ SHARED_FLEET_PROVIDER = "fleet"
 # Alternates must be CLI-accepted ids or aliases; a provider without an entry reviews on its default model.
 ALTERNATE_MODELS: dict[str, str] = {
     "claude": "haiku",
-    "antigravity": "gemini-3.8-flash-medium",
+    "antigravity": "gemini-helium-medium",
 }
 
 #: Reviewer preference by risk tier: Opus [anthropic], Codex [openai], Neon [google], then the

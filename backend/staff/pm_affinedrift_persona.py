@@ -44,7 +44,7 @@ PM_AFFINEDRIFT_FAILOVER_CHAIN: tuple[FailoverStep, ...] = (
     FailoverStep("claude", "claude-opus-5-5"),
     FailoverStep("codex", "gpt-6.1-sol"),
     FailoverStep("cursor-agent", None),
-    FailoverStep("antigravity", "gemini-3.8-flash-high"),
+    FailoverStep("antigravity", "gemini-helium-high"),
 )
 
 

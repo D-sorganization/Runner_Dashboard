@@ -209,11 +209,10 @@ _ANTIGRAVITY_MODELS = (
     "gemini-4-neon",
     "gemini-4-carbon",
     "gemini-helium",
-    "gemini-3.8-flash",
-    "gemini-3.8-flash-high",
+    "gemini-helium-medium",
+    "gemini-helium-high",
     "gemini-4-argon-high",
     "gemini-4-argon-medium",
-    "gemini-3.8-flash-medium",
 )
 _QWEN_MODELS = (
     "qwen3.8-flash",

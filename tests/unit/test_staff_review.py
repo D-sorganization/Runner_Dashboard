@@ -86,7 +86,7 @@ class TestProviderSelection:
 
     def test_alternate_models_has_no_stale_2024_or_default_alternate(self) -> None:
         """No value in ALTERNATE_MODELS contains '2024' and none equals 'default-alternate'."""
-        assert ALTERNATE_MODELS == {"claude": "haiku", "antigravity": "gemini-3.8-flash-medium"}
+        assert ALTERNATE_MODELS == {"claude": "haiku", "antigravity": "gemini-helium-medium"}
         for model in ALTERNATE_MODELS.values():
             assert "2024" not in model
             assert model != "default-alternate"

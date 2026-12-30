@@ -58,7 +58,7 @@ def test_pm_gasification_resolved_chain_puts_opus_5_5_first_and_override_emits_o
 
 def test_pm_gasification_antigravity_is_ordered_last_resort_fallback(tmp_path: Path) -> None:
     """#5066: quota exhaustion of claude/codex/cursor-agent must still leave antigravity."""
-    antigravity = FailoverStep("antigravity", "gemini-3.8-flash-high")
+    antigravity = FailoverStep("antigravity", "gemini-helium-high")
     assert [s.provider for s in pg.PM_GASIFICATION_FAILOVER_CHAIN] == [
         "claude",
         "codex",

@@ -49,7 +49,7 @@ $lanes = @(
   @{ lane='codex-desk-1';      host='node-b'; prov='codex';  model='gpt-6.1-terra'; role='backlog-completion'; ud=$false },
   @{ lane='codex-desk-test';   host='node-b'; prov='codex';  model='gpt-6.1-terra'; role='backlog-completion'; ud=$false },
   @{ lane='claude-desk-1';     host='node-b'; prov='claude'; model='sonnet';        role='backlog-completion'; ud=$false },
-  @{ lane='agy-desk-1';        host='node-b'; prov='agy';    model='gemini-3.8-flash'; role='backlog-completion'; ud=$false },
+  @{ lane='agy-desk-1';        host='node-b'; prov='agy';    model='gemini-helium-medium'; role='backlog-completion'; ud=$false },
   @{ lane='codex-oglaptop-1';  host='node-c'; prov='codex';  model='gpt-6.1-terra'; role='backlog-completion'; ud=$false },
   @{ lane='codex-oglaptop-2';  host='node-c'; prov='codex';  model='gpt-6.1-terra'; role='backlog-completion'; ud=$false },
   @{ lane='claude-oglaptop-1'; host='node-c'; prov='claude'; model='sonnet';        role='backlog-completion'; ud=$false }
