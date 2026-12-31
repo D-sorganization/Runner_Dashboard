@@ -37,17 +37,20 @@ def ensure_repo_slug(repo: str) -> str:
     return repo
 
 
-def _parse_iso_utc(raw: Any) -> datetime | None:
-    if not isinstance(raw, str) or not raw.strip():
+def _parse_iso_utc(raw: object) -> datetime | None:
+    """Require a time of day and a representable UTC instant for each endpoint."""
+    if not isinstance(raw, str):
         return None
     text = raw.strip()
-    if text.endswith("Z"):
-        text = f"{text[:-1]}+00:00"
+    # fromisoformat infers midnight for a bare date and accepts '+' as a
+    # separator, so even a date with only an offset can look like a start.
+    if not any(separator in text for separator in ("T", "t", " ")):
+        return None
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+    except (ValueError, OverflowError):
         return None
-    return parsed.astimezone(UTC) if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
 
 
 async def fetch_completed_merge_group_runs(
