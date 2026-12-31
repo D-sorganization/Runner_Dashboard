@@ -244,10 +244,7 @@ def test_renewal_before_release_preserves_claims(
         renew("classification")
         return "expired"
 
-    def mirror(*args: str) -> ScriptResult:
-        leases.release_calls.append({"module": args[0]})
-        return ScriptResult(0, '{"ok":true}', "")
-
+    mirror = Mock(return_value=ScriptResult(0, '{"ok":true}', ""))
     store = claim_state.ClaimStateStore(db_path.with_name("claims.db"))
 
     if during == "revision":
@@ -271,6 +268,7 @@ def test_renewal_before_release_preserves_claims(
     monkeypatch.setattr(claims_mod, "run_module", mirror)
     with closing(store):
         result = reaper.reap_once(allows_reap=ready)
+    mirror.assert_not_called()
     assert leases.release_calls == []
     assert result["released_claims"] == 0
     sweep.assert_called_once_with()

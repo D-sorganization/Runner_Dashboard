@@ -581,11 +581,11 @@ def release(
     agent+session fallback (#5278). The only token-less close is the hub-side
     ``force=True`` path: it mirrors the release for ``agent``/``session`` and
     closes that holder's current epoch as one logged ``force_released``
-    decision. The optional before_release guard must be local and repeatable.
-    Force closes recheck it under the writer lock after the mirror returns.
-    A force release naming a holder who no longer holds the lease
+    decision. A force release naming a holder who no longer holds the lease
     is refused (``StaleLeaseTokenError``, one rejected force entry) before any
     GitHub write, so it can never retire a successor's epoch.
+    The optional before_release guard must be local and repeatable. Force
+    closes recheck it under the writer lock after the mirror returns.
     A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
