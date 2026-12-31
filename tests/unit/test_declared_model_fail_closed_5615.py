@@ -178,3 +178,54 @@ def test_family_readers_accept_every_line_ending(ending: str) -> None:
     assert "unmapped_author_family" in author_families_or_refusal([commit])[1]
     lane = _commit(MUSE, CODEX) | {"commit": {"message": ending.join(["fix: x", "", "Agent-Id: desk-001"])}}
     assert every_commit_family([lane]) == frozenset()
+
+
+# --- 4. A folded value ends at the next declaration or list item ---------------------
+
+
+@pytest.mark.parametrize(
+    "trailers",
+    [
+        "  - Model: muse\n  - Model: mystery-9000",
+        "  - Model: mystery-9000\n  - Agent-Id: codex",
+        "  Model: mystery-9000\n  Co-Authored-By: Claude <noreply@anthropic.com>",
+        "- Model: mystery-9000\n  - Reviewer model: grok",
+        "- Model: mystery-9000\n  reviewer_model: grok",
+        "  - Model: mystery-9000\n  - tested with codex",
+        "  1. Model: mystery-9000\n  2. tested with codex",
+    ],
+)
+@ENDINGS
+def test_indented_list_never_hides_an_unmapped_commit_model(gate: Gate, trailers: str, ending: str) -> None:
+    commit = _commit(trailers.replace("\n", ending))
+    assert "unmapped_author_family" in author_families_or_refusal([commit])[1]
+    assert not gate([commit], _post(_body()))
+
+
+@pytest.mark.parametrize(
+    "trailers",
+    ["Model: muse\n  -ember-1.1", "Model: claude\n  opus-5-6", "  - Model: muse\n  - Agent-Id: codex"],
+)
+def test_genuine_folded_identifier_still_resolves(trailers: str) -> None:
+    assert not author_families_or_refusal([_commit(trailers)])[1]
+
+
+# --- 5. Every spelling of the reviewer-model key is read -----------------------------
+
+KEYS = pytest.mark.parametrize(
+    "key",
+    ["reviewer_model", "Reviewer-Model", "- reviewer_model", "**Reviewer_Model**", "ReviewerModel"],
+)
+
+
+@KEYS
+@pytest.mark.parametrize("model", ["mystery-9000", "muse-ember-1.1"], ids=["unmapped", "author-family"])
+def test_reviewer_model_key_variants_are_refused(gate: Gate, key: str, model: str) -> None:
+    body = _body().replace("Reviewer model: grok", f"{key}: {model}")
+    assert not gate([_commit()], _post(body))
+
+
+@KEYS
+def test_reviewer_model_key_variants_of_an_unrelated_family_count(gate: Gate, key: str) -> None:
+    body = _body().replace("Reviewer model: grok", f"{key}: grok")
+    assert gate([_commit()], _post(body))
