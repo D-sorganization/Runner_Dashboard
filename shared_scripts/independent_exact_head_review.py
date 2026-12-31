@@ -10,6 +10,7 @@ from typing import Any
 
 from shared_scripts.live_markdown import has_stray_control, live_markdown, with_lf_endings
 from shared_scripts.model_families import (
+    UNMAPPED_FAMILY,
     declared_review_families,
     every_commit_family,
     families_in,
@@ -490,9 +491,19 @@ def _with_source(row: IndependentHeadReview, *, source_id: str = "", source_snip
 
 
 def _with_families(row: IndependentHeadReview, body: str) -> IndependentHeadReview:
-    """``row`` carrying every model family its login, marker and ``Model:`` lines name."""
-    families = review_families(row.reviewer_login, body) | families_in(row.reviewer_model)
+    """``row`` carrying every model family its login, marker and ``Model:`` lines name.
+
+    A login filed in place of a missing model declares nothing, so it is not read as one.
+    """
+    families = review_families(row.reviewer_login, body)
+    if row.reviewer_model != row.reviewer_login:
+        families |= families_in(row.reviewer_model)
     return replace(row, reviewer_families=families)
+
+
+def _declares_unmapped_model(row: IndependentHeadReview) -> bool:
+    """True when ``row`` names a model of no known family, so it can never clear a gate (#5615)."""
+    return UNMAPPED_FAMILY in row.reviewer_families
 
 
 def _format_veto_reason(head_sha: str, row: IndependentHeadReview | None) -> str:
@@ -631,7 +642,7 @@ def _unmarked_approval_verdict(
     login = comment_author_login(item)
     if not reviewer_login_family(login):
         return None
-    text = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", str(item.get("body") or "")))
+    text = _verdict_prose(with_lf_endings(str(item.get("body") or "")))
     match = None
     line = ""
     for candidate in reversed(text.splitlines()):
@@ -860,7 +871,7 @@ def _parse_published_verdict(
     trusted = is_trusted_independent_reviewer_comment(item)
     if not trusted and login.lower() not in VETO_ONLY_PUBLISHER_LOGINS:
         return None
-    body = str(item.get("body") or "")
+    body = with_lf_endings(str(item.get("body") or ""))
     html_url = str(item.get("html_url") or "")
     source_id = str(item.get("id") or item.get("node_id") or "")
     parsed = parse_independent_review_comment(body, created_at=created_at, html_url=html_url, reviewer_login=login)
@@ -924,9 +935,10 @@ def verdict_is_independent(
     merge shepherd gates on, so an identical model id is never laundered by a reviewer
     App that authenticates for another provider. A hub relay names no provider, so its
     unparseable-model rows stay inert (AD#5933 replay, #4884).
-    A row sharing any of ``author_families`` is never independent (RM #3431, #5615).
+    A row sharing any of ``author_families`` is never independent (RM #3431, #5615), nor is
+    one that declares an unmapped model.
     """
-    if row.reviewer_families & author_families:
+    if _declares_unmapped_model(row) or row.reviewer_families & author_families:
         return False
     if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
         return False
@@ -955,9 +967,9 @@ def non_author_pass_for_unknown_author(
     reviewers' verdicts, which could be the author's own (#4746). An empty author login
     compares against nothing, so callers without one keep the fail-closed hold.
     A commit contributor is never a non-author (#5336), nor is a row sharing any of
-    ``author_families`` (RM #3431, #5615).
+    ``author_families`` (RM #3431, #5615) or declaring an unmapped model.
     """
-    if row.reviewer_families & author_families:
+    if _declares_unmapped_model(row) or row.reviewer_families & author_families:
         return False
     if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
         return False
@@ -1071,9 +1083,12 @@ def _latest_withdrawals(
     Keying by model alone lost a retraction whenever two trusted bots published a WITHDRAWN naming
     the same model token: only the later stamp survived, so the first publisher's own retraction
     was gone and its veto came back to life (#4818, relayed at RD#4805 ``bbe2c18a``).
+    A retraction that declares an unmapped model retires nothing (#5615).
     """
     latest: dict[tuple[str, str], datetime] = {}
     for row in reviews:
+        if _declares_unmapped_model(row):
+            continue
         if row.verdict != WITHDRAWN_VERDICT or not row.reviewer_model or not head_sha_matches(row.head_sha, head_sha):
             continue
         stamp = parse_utc_stamp(row.created_at)
@@ -1097,10 +1112,13 @@ def _latest_self_approvals(
     hub relay republishes other reviewers' verdicts, which is why a PASS it carries under the same
     model token as its own earlier objection still answers nothing (#4746). A lane's own App bot
     can neither forge another lane's login nor disown its own, so the login is the identity that
-    makes a later approval the reviewer's last word.
+    makes a later approval the reviewer's last word. A PASS that declares an unmapped model
+    cannot approve, so it answers no objection either (#5615).
     """
     stamps: dict[str, datetime] = {}
     for row in reviews:
+        if _declares_unmapped_model(row):
+            continue
         if row.verdict != ACCEPT_VERDICT or not head_sha_matches(row.head_sha, head_sha):
             continue
         login = normalize_model_token(row.reviewer_login)

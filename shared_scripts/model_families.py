@@ -13,6 +13,8 @@ import re
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
+from shared_scripts.live_markdown import with_lf_endings
+
 #: Substrings of a bot login or declared model id, and the family each one names.
 _FAMILY_TOKENS: tuple[tuple[str, str], ...] = (
     ("openai", "openai"),
@@ -44,9 +46,10 @@ _O_SERIES = re.compile(r"(?<![a-z0-9._-])o[1-9](?![a-z0-9])")
 #: it is in every author set and a review carrying it is never independent.
 UNMAPPED_FAMILY = "unmapped"
 
-# A trailer or declaration may sit behind a BOM, a bullet, bold or a code span.
-# A ``>`` quote is somebody else's text and never matches.
-_LEAD = r"^[\ufeff\s*_`-]*"
+# A trailer or declaration may sit behind a BOM, a list marker of any kind, a task
+# box, a heading, bold or a code span. A ``>`` quote is somebody else's text and never
+# matches. The lead stays on one line and is possessive, so a long body costs linear time.
+_LEAD = r"^(?:[^\S\n]|[\ufeff*_`#+-]|[0-9]{1,9}[.)]|\[[xX \t]?\])*+"
 _FLAGS = re.IGNORECASE | re.MULTILINE
 # A value left blank on its own line is read from the next one with text, as
 # ``author_model_from_commit_messages`` does. Git also folds indented lines into it.
@@ -56,6 +59,11 @@ _COMMIT_MODEL = re.compile(_LEAD + "Model" + _FOLDED_VALUE, _FLAGS)
 _COMMIT_LANE = re.compile(_LEAD + "Agent-Id" + _FOLDED_VALUE, _FLAGS)
 _COMMIT_COAUTHOR = re.compile(_LEAD + "Co-Authored-By" + _FOLDED_VALUE, _FLAGS)
 _REVIEW_MODEL = re.compile(_LEAD + r"(?:Reviewer[ \t]+)?Model" + _VALUE, _FLAGS)
+
+
+def _declared(pattern: re.Pattern[str], text: str) -> list[str]:
+    """Every value ``pattern`` declares in ``text``, whether its lines end in CRLF, CR or LF."""
+    return pattern.findall(with_lf_endings(text))
 
 
 def _known_families(text: str) -> frozenset[str]:
@@ -119,12 +127,12 @@ def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str
     families: set[str] = set()
     unmapped: list[str] = []
     for message in messages:
-        for value in _COMMIT_MODEL.findall(message):
+        for value in _declared(_COMMIT_MODEL, message):
             named = _known_families(value)
             families |= named
             if not named:
                 unmapped.append(value.strip())
-        for value in (*_COMMIT_LANE.findall(message), *_COMMIT_COAUTHOR.findall(message)):
+        for value in (*_declared(_COMMIT_LANE, message), *_declared(_COMMIT_COAUTHOR, message)):
             families |= _known_families(value)
             if "@anthropic.com" in value.lower():
                 families.add("anthropic")
@@ -166,8 +174,8 @@ def author_families_or_refusal(commits: Any, *signals: str) -> tuple[frozenset[s
 
 def _lane_without_family(message: str) -> bool:
     """True when an ``Agent-Id:`` names no known family and no ``Model:`` says which it is."""
-    unknown = any(not _known_families(lane) for lane in _COMMIT_LANE.findall(message))
-    return unknown and _COMMIT_MODEL.search(message) is None
+    unknown = any(not _known_families(lane) for lane in _declared(_COMMIT_LANE, message))
+    return unknown and not _declared(_COMMIT_MODEL, message)
 
 
 def every_commit_family(commits: Any) -> frozenset[str]:
@@ -190,7 +198,7 @@ def declared_review_families(marker_model: str, body: str) -> frozenset[str]:
 
     Post: empty when any of those values names no known family.
     """
-    named = [_known_families(v) for v in (marker_model, *_REVIEW_MODEL.findall(body))]
+    named = [_known_families(v) for v in (marker_model, *_declared(_REVIEW_MODEL, body))]
     return frozenset().union(*named) if all(named) else frozenset()
 
 
@@ -200,5 +208,5 @@ def review_families(login: str, body: str) -> frozenset[str]:
     Post: a declared value naming no known family adds ``UNMAPPED_FAMILY``; the
     login's family never stands in for it.
     """
-    declared = (families_in(value) for value in _REVIEW_MODEL.findall(body))
+    declared = (families_in(value) for value in _declared(_REVIEW_MODEL, body))
     return _known_families(login).union(*declared)

@@ -1,0 +1,180 @@
+"""An unmapped or oddly written model declaration never clears the arm gate (#5615).
+
+Review 6571909563 of PR 5616 found three ways past the first rule: an ineligible PASS
+retired a standing objection, a ``+`` bullet hid a ``Model:`` line, and CR line endings
+hid one from every publisher but the shared login.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from shared_scripts.independent_exact_head_review import parse_issue_comments, unresolved_veto_at_head
+from shared_scripts.model_families import (
+    UNMAPPED_FAMILY,
+    author_families_or_refusal,
+    declared_review_families,
+    every_commit_family,
+    review_families,
+)
+from tests.unit.test_general_bot_exact_head_pass_5615 import (
+    CLAUDE,
+    CODEX,
+    GENERAL,
+    HEAD,
+    MARKER,
+    MUSE,
+    Gate,
+    Item,
+    _body,
+    _commit,
+    _on_comments,
+    _on_reviews,
+    _post,
+)
+
+pytestmark = pytest.mark.unit
+
+GEMINI = "d-sorggeminiagent[bot]"
+MYSTERY = "Model: mystery-9000"
+ENDINGS = pytest.mark.parametrize("ending", ["\r\n", "\n", "\r"], ids=["crlf", "lf", "cr"])
+
+
+@pytest.fixture(params=[_on_comments, _on_reviews], ids=["comments", "reviews"])
+def gate(request: pytest.FixtureRequest) -> Gate:
+    """Return True when the guard records an exact-head PASS."""
+    return request.param  # type: ignore[no-any-return]
+
+
+def _signed(model: str, login: str, hour: int, verdict: str = "PASS", extra: str = "") -> Item:
+    body = _body(MARKER.replace("grok-4.7-high", model), f"{verdict} @{HEAD}", extra)
+    return _post(body.replace("model: grok", f"model: {model}"), login, hour)
+
+
+def _claude(hour: int, verdict: str = "PASS", extra: str = "", model: str = "claude-opus-5-6") -> Item:
+    return _signed(model, CLAUDE, hour, verdict, extra)
+
+
+def _ended(post: Item, ending: str) -> Item:
+    return post | {"body": post["body"].replace("\r\n", "\n").replace("\n", ending)}
+
+
+# --- 1. A post that cannot approve cannot retire an objection either ----------------
+
+
+@pytest.mark.parametrize("verdict", ["PASS", "WITHDRAWN"])
+@pytest.mark.parametrize("extra", [MYSTERY, f"+ {MYSTERY}", f"\r{MYSTERY}"], ids=["plain", "plus", "cr"])
+def test_unmapped_answer_never_retires_the_reviewers_objection(gate: Gate, verdict: str, extra: str) -> None:
+    objection, other_pass = _claude(7, "FIX-NEEDED"), _signed("gemini-4", GEMINI, 8)
+    assert not gate([_commit()], objection, other_pass)
+    assert not gate([_commit()], objection, other_pass, _claude(9, verdict, extra))
+    assert gate([_commit()], objection, other_pass, _claude(9, verdict))
+
+
+def test_answer_under_an_unmapped_marker_model_never_retires_an_objection(gate: Gate) -> None:
+    posts = [_claude(7, "FIX-NEEDED"), _signed("gemini-4", GEMINI, 8), _claude(9, model="mystery-9000")]
+    assert not gate([_commit()], *posts)
+
+
+def test_later_valid_review_by_the_objector_still_clears(gate: Gate) -> None:
+    objection, unmapped = _claude(7, "FIX-NEEDED"), _claude(8, extra=MYSTERY)
+    assert not gate([_commit()], objection, unmapped)
+    assert gate([_commit()], objection, unmapped, _claude(9))
+    assert gate([_commit()], objection, _claude(8), _claude(9, extra=MYSTERY))
+
+
+def test_unmapped_pass_never_wins_selection(gate: Gate) -> None:
+    assert not gate([_commit()], _claude(9, extra=MYSTERY))
+
+
+def test_unnamed_withdrawal_by_the_shared_login_still_answers_its_own_objection() -> None:
+    """The login filed in place of a missing model is not a declared, unmapped model."""
+    bare = "Independent Exact-Head Acceptance Review\n\n{} @" + HEAD
+    posts = [_post(bare.format("FIX-NEEDED"), GENERAL, 7), _post(bare.format("WITHDRAWN"), GENERAL, 8)]
+    assert unresolved_veto_at_head(parse_issue_comments(posts[:1]), head_sha=HEAD)
+    assert unresolved_veto_at_head(parse_issue_comments(posts), head_sha=HEAD) is None
+
+
+# --- 2. Every list marker reads the same --------------------------------------------
+
+LEADS = pytest.mark.parametrize(
+    "lead",
+    [
+        "- ",
+        "* ",
+        "+ ",
+        "1. ",
+        "1) ",
+        "123456789. ",
+        "  + ",
+        "- + ",
+        "+ 2. ",
+        "+ **",
+        "- [ ] ",
+        "+ [x] ",
+        "1. [X] ",
+        "## ",
+    ],
+)
+
+
+@LEADS
+@pytest.mark.parametrize("model", ["mystery-9000", "muse-ember-1.1"], ids=["unmapped", "author-family"])
+def test_listed_review_model_is_refused(gate: Gate, lead: str, model: str) -> None:
+    assert not gate([_commit()], _post(_body(extra=f"{lead}Model: {model}")))
+    assert not gate([_commit()], _claude(8, extra=f"{lead}Reviewer model: {model}"))
+
+
+@LEADS
+def test_listed_model_of_the_reviewers_family_still_counts(gate: Gate, lead: str) -> None:
+    assert gate([_commit()], _post(_body(extra=f"{lead}Model: grok-4.7")))
+
+
+@LEADS
+def test_listed_commit_trailer_is_read(lead: str) -> None:
+    assert "unmapped_author_family" in author_families_or_refusal([_commit(f"{lead}{MYSTERY}")])[1]
+    for name in ("Model", "Agent-Id", "Co-Authored-By"):
+        assert "xai" in author_families_or_refusal([_commit(f"{lead}{name}: grok-4.7")])[0]
+    assert every_commit_family([_commit(f"{lead}Agent-Id: desk-001")]) == frozenset()
+
+
+@pytest.mark.parametrize("lead", ["> ", "+ > ", "1. > ", "The + ", "v1. ", "a) "])
+def test_quoted_or_prose_mention_is_still_not_a_declaration(lead: str) -> None:
+    assert review_families(CLAUDE, f"{lead}{MYSTERY}") == {"anthropic"}
+
+
+# --- 3. CRLF, CR and LF read the same for every publisher ---------------------------
+
+
+@ENDINGS
+@pytest.mark.parametrize("model", ["mystery-9000", "muse-ember-1.1"], ids=["unmapped", "author-family"])
+@pytest.mark.parametrize("name", ["claude", "gemini", "general"])
+def test_declared_model_is_read_at_every_line_ending(gate: Gate, name: str, model: str, ending: str) -> None:
+    signed = {"claude": ("claude-opus-5-6", CLAUDE), "gemini": ("gemini-4", GEMINI), "general": ("grok-4.7", GENERAL)}
+    assert gate([_commit()], _ended(_signed(*signed[name], 8), ending))
+    assert not gate([_commit()], _ended(_signed(*signed[name], 8, extra=f"Model: {model}"), ending))
+
+
+@ENDINGS
+def test_markerless_approval_reads_its_model_line_at_every_line_ending(ending: str) -> None:
+    post = _post(f"Verdict: PASS @{HEAD}\n", CLAUDE)
+    assert _on_reviews([_commit()], _ended(post, ending))
+    assert not _on_reviews([_commit()], _ended(post | {"body": f"{post['body']}{MYSTERY}\n"}, ending))
+
+
+@ENDINGS
+def test_quoted_line_never_hides_a_trusted_objection(ending: str) -> None:
+    text = f"> quoted\n\nSTAFF_RESULT: review changes #7 @{HEAD}"
+    objection = _ended(_post(text, GEMINI, 9), ending)
+    assert not _on_comments([_commit()], _claude(8), objection)
+
+
+@ENDINGS
+def test_family_readers_accept_every_line_ending(ending: str) -> None:
+    body = ending.join(["Reviewed.", "", MYSTERY])
+    assert UNMAPPED_FAMILY in review_families(CLAUDE, body)
+    assert declared_review_families("claude-opus-5-6", body) == frozenset()
+    commit = _commit(MUSE) | {"commit": {"message": ending.join(["fix: x", "", MYSTERY])}}
+    assert "unmapped_author_family" in author_families_or_refusal([commit])[1]
+    lane = _commit(MUSE, CODEX) | {"commit": {"message": ending.join(["fix: x", "", "Agent-Id: desk-001"])}}
+    assert every_commit_family([lane]) == frozenset()
