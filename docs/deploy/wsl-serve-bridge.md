@@ -39,7 +39,9 @@ to the running dashboard. Every request incurs a Windows CLI lookup.
 3. In WSL keep the dashboard bound to loopback. Set `DASHBOARD_TAILSCALE_AUTH=1`,
    `DASHBOARD_TAILSCALE_WSL_WHOIS=1`, the existing `DASHBOARD_TAILSCALE_LOGINS`
    and `DASHBOARD_TAILSCALE_SELF_IPS`, and the absolute `DASHBOARD_WSL_BRIDGE_DIR`.
-   Restart the dashboard. Invalid credentials can prevent startup.
+   Restart the dashboard. Invalid credentials or an occupied WSL port 8323
+   can prevent the entire dashboard from starting. Use the rollback steps
+   below to restore the ordinary listener.
 4. On Windows use Python 3.11+ with the repository's pinned psutil. Run
    `python deploy/windows_serve_bridge.py PATH_TO_PRIVATE_DIRECTORY` under
    the account that can read the service PID and TCP table. Check that a
@@ -49,8 +51,17 @@ to the running dashboard. Every request incurs a Windows CLI lookup.
    at `/api/auth/me` from each authorized device. Confirm denial from a
    disallowed identity. Keep #5530 open until the live checks pass.
 
+## Troubleshooting
+
+The Windows helper warns when it cannot verify a socket. Expect that warning
+during the direct connection check. For an HTTPS Serve request, check the
+service PID and permission to read the TCP table. If certificate verification
+fails, check expiry and compare the WSL public certificate on both sides.
+For other connection errors, check the WSL listener and localhost forwarding.
+
 ## Rollback
 
 Restore the saved Serve route, stop the Windows helper, unset
 `DASHBOARD_WSL_BRIDGE_DIR` and restart the dashboard. Confirm both additional
-listeners have closed. The original NAT sign-in limitation will return.
+listeners have closed. An active stream can add up to two seconds to graceful
+shutdown. The original NAT sign-in limitation will return.

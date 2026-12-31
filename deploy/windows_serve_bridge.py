@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import ssl
 import sys
 from pathlib import Path
 
 import psutil
 
+log = logging.getLogger(__name__)
 _LOOPBACK = "127.0.0.1"
 
 
@@ -50,6 +52,7 @@ async def listen(folder: Path, *, port: int = 8322, backend_port: int = 8323) ->
             if not await asyncio.to_thread(
                 owns_socket, writer.get_extra_info("peername"), writer.get_extra_info("sockname")
             ):
+                log.warning("Serve bridge refused an unverified socket")
                 return
             if reader.at_eof() or writer.is_closing():
                 return
@@ -58,8 +61,10 @@ async def listen(folder: Path, *, port: int = 8322, backend_port: int = 8323) ->
             )
             tasks = [asyncio.create_task(_pipe(reader, upstream)), asyncio.create_task(_pipe(source, writer))]
             await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        except (OSError, TimeoutError):
-            return
+        except ssl.SSLCertVerificationError:
+            log.warning("Serve bridge could not verify the WSL certificate")
+        except OSError as exc:
+            log.warning("Serve bridge could not connect to WSL (%s)", type(exc).__name__)
         finally:
             writer.close()
             if upstream:
