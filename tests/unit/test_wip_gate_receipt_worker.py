@@ -145,8 +145,10 @@ def test_coordinator_passes_scoped_arguments_to_both_workers(
     monkeypatch.setattr(receipt, "_api", api)
 
     def launch(command: list[str], **kwargs: object) -> Mock:
+        pid = 101 if "host-a" in command else 102
+        monkeypatch.setattr(receipt.os, "getpid", lambda: pid)
         assert receipt.main(command[3:]) == 0
-        return Mock(**{"poll.return_value": None, "wait.return_value": _TERMINATED})
+        return Mock(pid=pid, **{"poll.return_value": None, "wait.return_value": _TERMINATED})
 
     monkeypatch.setattr(subprocess, "Popen", launch)
     ref = receipt.slot_ref(_RUN, 0)
@@ -171,14 +173,22 @@ def _race() -> list[receipt.CreateOutcome]:
 def test_winner_exit_must_confirm_termination_before_release(
     monkeypatch: pytest.MonkeyPatch, exit_status: int, killed: bool
 ) -> None:
-    winner = Mock(**{"poll.return_value": None})
-    loser = Mock(**{"poll.return_value": 0, "wait.return_value": 0})
+    winner = Mock(pid=101, **{"poll.return_value": None})
+    loser = Mock(pid=102, **{"poll.return_value": 0, "wait.return_value": 0})
+    monkeypatch.setattr(receipt.socket, "gethostname", lambda: "test-worker")
     released_at_wait: list[bool] = []
 
     def launch(command: list[str], **kwargs: object) -> Mock:
         first = "host-a" in command
         out = Path(command[command.index("--out") + 1])
-        out.write_text('{"rc": 0}' if first else '{"rc": 1}', encoding="utf-8")
+        report = {
+            "worker": "host-a" if first else "host-b",
+            "hostname": "test-worker",
+            "pid": winner.pid if first else loser.pid,
+            "rc": 0 if first else 1,
+            "sha": _SHA if first else "",
+        }
+        out.write_text(json.dumps(report), encoding="utf-8")
         release = Path(command[command.index("--release") + 1])
 
         def wait(timeout: float) -> int:
@@ -263,10 +273,45 @@ def test_worker_samples_only_the_create_call(tmp_path: Path, monkeypatch: pytest
 def test_local_receipt_requires_overlapping_create_calls(
     monkeypatch: pytest.MonkeyPatch, second: dict[str, object], overlaps: bool
 ) -> None:
+    _check_local_race(monkeypatch, second, expected=overlaps)
+
+
+@pytest.mark.parametrize(
+    ("worker", "field", "value"),
+    [
+        ("host-a", "worker", "host-b"),
+        ("host-b", "worker", "host-a"),
+        ("host-a", "hostname", "different-host"),
+        ("host-b", "hostname", None),
+        ("host-a", "pid", 102),
+        ("host-b", "pid", 101),
+        ("host-a", "pid", "101"),
+        ("host-b", "pid", 102.0),
+        ("host-a", "rc", False),
+        ("host-b", "rc", "422"),
+        ("host-b", "sha", _SHA),
+    ],
+)
+def test_local_receipt_rejects_unbound_worker_evidence(
+    monkeypatch: pytest.MonkeyPatch, worker: str, field: str, value: object
+) -> None:
+    _check_local_race(
+        monkeypatch, {"started_ns": 12, "finished_ns": 15}, expected=False, override=(worker, field, value)
+    )
+
+
+def _check_local_race(
+    monkeypatch: pytest.MonkeyPatch,
+    second: dict[str, object],
+    *,
+    expected: bool,
+    override: tuple[str, str, object] | None = None,
+) -> None:
     from tests.unit.test_wip_gate_live_receipt_5113 import _FakeGitHub
 
     server = _FakeGitHub()
     processes: list[Mock] = []
+    monkeypatch.setattr(receipt.socket, "gethostname", lambda: "test-worker")
 
     def launch(command: list[str], **kwargs: object) -> Mock:
         def option(flag: str) -> str:
@@ -278,24 +323,41 @@ def test_local_receipt_requires_overlapping_create_calls(
         )
         winner = result.returncode == 0
         timing = {"started_ns": 10, "finished_ns": 20} if winner else second
-        report = {"rc": result.returncode, "sha": sha if winner else "", **timing}
+        worker = option("--worker")
+        pid = 101 + len(processes)
+        report = {"worker": worker, "hostname": "test-worker", "pid": pid, **timing}
+        report.update(rc=result.returncode, sha=sha if winner else "")
+        if override and override[0] == worker:
+            report[override[1]] = override[2]
         Path(option("--out")).write_text(json.dumps(report), encoding="utf-8")
         proc = Mock(
+            pid=pid,
             **{
-                "poll.side_effect": [None, _TERMINATED] if winner else [0],
+                "poll.return_value": None if winner else 0,
                 "wait.return_value": _TERMINATED if winner else 0,
-            }
+            },
         )
+        proc.wait.side_effect = lambda **_: _finish(proc)
         processes.append(proc)
         return proc
 
+    def _finish(proc: Mock) -> int:
+        proc.poll.side_effect = None
+        proc.poll.return_value = proc.wait.return_value
+        return int(proc.wait.return_value)
+
     monkeypatch.setattr(subprocess, "Popen", launch)
     result = receipt.run_receipt(repo=_REPO, run_id=_RUN, run=server.runner, enable_live=True)
-    assert result.ok is overlaps, result.to_dict()
-    assert result.events[0]["result"] == ("one_winner" if overlaps else "failed")
-    if not overlaps:
+    assert result.ok is expected, result.to_dict()
+    assert result.events[0]["result"] == ("one_winner" if expected else "failed")
+    if not expected:
         assert [event["phase"] for event in result.events] == ["contention", "cleanup"]
         assert server.deletes == [receipt.slot_ref(_RUN, 0)]
+    if override:
+        bad_worker = 0 if override[0] == "host-a" else 1
+        processes[bad_worker].terminate.assert_not_called()
+        detail = result.events[0]["detail"]
+        assert isinstance(detail, dict) and detail["outcomes"][bad_worker]["rc"] == -1
     assert not server.refs
     for proc in processes:
         proc.wait.assert_called_once()

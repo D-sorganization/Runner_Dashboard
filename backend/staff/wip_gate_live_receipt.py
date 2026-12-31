@@ -20,6 +20,10 @@ even with ``force=false`` -- an in-place PATCH is not a compare-and-swap:
    deletion is verified; a ref a newer host owns is retained, never removed, and a ref whose
    state a transport timeout leaves unverifiable is named in the failed receipt, not retried.
 
+The local receipt requires a directly supervised interpreter. If a launcher
+spawns a Python child with a different PID, terminating the launcher cannot
+prove termination of that child. Such a report fails the contention phase.
+
 Fail-closed by design: without ``WIP_GATE_LIVE_RECEIPT=1`` the CLI refuses to run and
 writes nothing; a pre-existing run ref aborts before any write; any unexpected error
 still attempts scoped cleanup and reports ``ok=false``. Enforcement stays advisory:
@@ -308,6 +312,37 @@ def _reap_unfinished(proc: subprocess.Popen[bytes]) -> None:
         proc.wait(timeout=30)
 
 
+def _read_worker_report(path: Path, *, worker: str, pid: int, sha: str) -> CreateOutcome:
+    """Only a report matching the supervised local process can credit its create or termination."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    if (
+        not isinstance(data, dict)
+        or data.get("worker") != worker
+        or not data.get("hostname")
+        or data["hostname"] != socket.gethostname()
+        or type(data.get("pid")) is not int
+        or data["pid"] != pid
+        or pid <= 0
+        or type(data.get("rc")) is not int
+        or data.get("sha") != (sha if data["rc"] == 0 else "")
+        or not isinstance(data.get("detail", ""), str)
+    ):
+        return CreateOutcome(worker, "", 0, -1, "", detail="missing or mismatched local worker report")
+    return CreateOutcome(
+        worker=worker,
+        hostname=data["hostname"],
+        pid=pid,
+        rc=data["rc"],
+        sha=data["sha"],
+        detail=data.get("detail", ""),
+        started_ns=data.get("started_ns"),
+        finished_ns=data.get("finished_ns"),
+    )
+
+
 def _process_contention(
     *, repo: str, run_id: str, ref: str, shas: dict[str, str], run: Runner, env: Mapping[str, str], gh: str = "gh"
 ) -> list[CreateOutcome]:  # noqa: ARG001
@@ -352,22 +387,7 @@ def _process_contention(
         for worker in _WORKERS:
             out_path = root / f"{worker}.json"
             _wait_for(out_path)
-            try:
-                data = json.loads(out_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = {"worker": worker, "hostname": "", "pid": 0, "rc": -1, "sha": ""}
-            outcomes.append(
-                CreateOutcome(
-                    worker=worker,
-                    hostname=str(data.get("hostname", "")),
-                    pid=int(data.get("pid") or 0),
-                    rc=int(data.get("rc", -1)),
-                    sha=str(data.get("sha", "")),
-                    detail=str(data.get("detail", "")),
-                    started_ns=data.get("started_ns"),
-                    finished_ns=data.get("finished_ns"),
-                )
-            )
+            outcomes.append(_read_worker_report(out_path, worker=worker, pid=procs[worker].pid, sha=shas[worker]))
         # A termination request can race a normal exit. Keep the release barrier
         # closed until wait confirms SIGTERM (TerminateProcess exit code 1 on Windows).
         terminated = 1 if sys.platform == "win32" else -signal.SIGTERM
