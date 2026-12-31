@@ -54,6 +54,18 @@ jobs:
           cache-dependency-path: requirements.txt
       - name: Install Python dependencies
         run: pip install -r requirements.txt
+      # #5654: actions/cache versions entries by compression method; runners
+      # without zstd write gzip entries other runners cannot restore. Best
+      # effort parity — shepherd_cache.rotate recovers if this still misses.
+      - name: Ensure zstd for cache compression parity
+        run: |
+          if command -v zstd >/dev/null 2>&1; then zstd --version; exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd || true
+          if command -v zstd >/dev/null 2>&1; then
+            zstd --version
+          else
+            echo "::warning::zstd unavailable; rotation recovers from a version-mismatched restore"
+          fi
       - name: Restore scheduled scan timestamps and holds snapshot
         id: restore
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3

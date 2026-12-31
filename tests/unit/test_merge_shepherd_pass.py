@@ -1284,14 +1284,126 @@ def test_shepherd_cache_rotation_keeps_last_copy_until_next_save(tmp_path: Path)
     assert session.get.call_args.kwargs["params"]["key"] == prefix + "slot-"
 
 
-@pytest.mark.parametrize("problem", ["miss", "stale", "foreign", "duplicate", "truncated", "invalid-id"])
+def test_shepherd_rotation_recovers_when_restore_missed_newest_slot_by_version(
+    tmp_path: Path,
+) -> None:
+    """#5654: a zstd runner cannot see gzip-written slots, so it restores the
+    legacy entry. Rotation must not crash: recycle the older slot and keep
+    the newest slot (the other compression class's copy) untouched.
+    """
+    from scripts.shepherd_cache import rotate
+
+    newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
+    older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
+    slots = [dict(newest), dict(older)]
+    session = _mock_shepherd_session(slots)
+    target = rotate(
+        session,
+        "owner/repo",
+        "merge-shepherd-scan-v1-51965381856-1",
+        state_dir=_write_valid_shepherd_state(tmp_path),
+        sleep=lambda _: None,
+    )
+    assert target == older["key"]
+    session.delete.assert_called_once_with(
+        f"https://api.github.com/repos/owner/repo/actions/caches/{older['id']}", timeout=15
+    )
+    assert [row["key"] for row in slots] == [newest["key"]]
+
+
+def test_shepherd_rotation_recovers_legacy_restore_with_single_slot(tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    newest = _shepherd_slot("slot-b", 7, "2026-12-28T10:05:00Z")
+    slots = [dict(newest)]
+    session = _mock_shepherd_session(slots)
+    target = rotate(
+        session,
+        "owner/repo",
+        "merge-shepherd-scan-v1-51965381856-1",
+        state_dir=_write_valid_shepherd_state(tmp_path),
+        sleep=lambda _: None,
+    )
+    assert target == "merge-shepherd-scan-v1-slot-a"
+    session.delete.assert_not_called()
+
+
+def test_shepherd_rotation_recovers_when_restored_slot_is_not_newest(tmp_path: Path) -> None:
+    """#5654: restored is the older slot (newest invisible by version).
+
+    Recycle the newest slot instead, keeping the restored copy available
+    until the save lands, so a failed save never loses the last generation.
+    """
+    from scripts.shepherd_cache import rotate
+
+    newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
+    older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
+    slots = [dict(newest), dict(older)]
+    session = _mock_shepherd_session(slots)
+    target = rotate(
+        session,
+        "owner/repo",
+        str(older["key"]),
+        state_dir=_write_valid_shepherd_state(tmp_path),
+        sleep=lambda _: None,
+    )
+    assert target == newest["key"]
+    session.delete.assert_called_once_with(
+        f"https://api.github.com/repos/owner/repo/actions/caches/{newest['id']}", timeout=15
+    )
+    assert [row["key"] for row in slots] == [older["key"]]
+
+
+@pytest.mark.parametrize("restored", ["merge-shepherd-scan-v1-garbage", "slot-a", "../slot-a"])
+def test_shepherd_rotation_still_refuses_unrecognized_restored_key(restored: str, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    session.get.return_value.json.return_value = _shepherd_inv(
+        _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z"),
+        _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z"),
+    )
+    with pytest.raises(ValueError, match="not restored"):
+        rotate(session, "owner/repo", restored, state_dir=_write_valid_shepherd_state(tmp_path), sleep=lambda _: None)
+    session.delete.assert_not_called()
+
+
+@pytest.mark.parametrize("bad_restored", [True, 123, None, b"merge-shepherd-scan-v1-slot-a"])
+def test_shepherd_rotation_rejects_non_string_restored_key_before_io(bad_restored: object, tmp_path: Path) -> None:
+    from scripts.shepherd_cache import rotate
+
+    session = MagicMock()
+    with pytest.raises(ValueError, match="restored"):
+        rotate(
+            session,
+            "owner/repo",
+            bad_restored,  # type: ignore[arg-type]
+            state_dir=_write_valid_shepherd_state(tmp_path),
+            sleep=lambda _: None,
+        )
+    session.get.assert_not_called()
+    session.delete.assert_not_called()
+
+
+def test_merge_shepherd_workflow_ensures_zstd_before_cache_restore() -> None:
+    """#5654: cache compression parity across runner classes."""
+    workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["shepherd"]["steps"]
+    restore_idx = next(
+        i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/cache/restore")
+    )
+    zstd_steps = [step for step in steps[:restore_idx] if "zstd" in str(step.get("run", ""))]
+    assert zstd_steps
+
+
+@pytest.mark.parametrize("problem", ["miss", "foreign", "duplicate", "truncated", "invalid-id"])
 def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str, tmp_path: Path) -> None:
     from scripts.shepherd_cache import rotate
 
     session = MagicMock()
     newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
     older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
-    restored = {"miss": "", "stale": str(older["key"])}.get(problem, str(newest["key"]))
+    restored = {"miss": ""}.get(problem, str(newest["key"]))
     if problem == "foreign":
         older["ref"] = "refs/heads/feature"
     if problem == "duplicate":

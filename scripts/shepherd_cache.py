@@ -262,6 +262,23 @@ def _wait_for_deletion(
     )
 
 
+def _recycle_slot(
+    session: requests.Session,
+    url: str,
+    row: dict[str, Any],
+    surviving: tuple[int, str],
+    poll_attempts: int,
+    poll_interval_s: float,
+    sleep_fn: Callable[[float], None],
+) -> None:
+    if row["id"] == surviving[0] or row["key"] == surviving[1]:
+        raise ValueError("Ambiguous Shepherd cache slots")
+    _request_with_retry(lambda: session.delete(f"{url}/{row['id']}", timeout=15), allow_404=True, sleep=sleep_fn)
+    _wait_for_deletion(
+        session, url, int(row["id"]), str(row["key"]), surviving, poll_attempts, poll_interval_s, sleep_fn
+    )
+
+
 def rotate(
     session: requests.Session,
     repository: str,
@@ -298,18 +315,36 @@ def rotate(
         entries.sort(key=lambda item: item[1], reverse=True)
 
     current = entries[0][0]
-    if current["key"] != restored:
-        raise ValueError("Latest Shepherd state was not restored")
-    target = _SLOTS[1] if restored == _SLOTS[0] else _SLOTS[0]
-    if len(entries) == 2:
+    if current["key"] == restored:
+        target = _SLOTS[1] if restored == _SLOTS[0] else _SLOTS[0]
+        if len(entries) == 2:
+            older = entries[1][0]
+            if older["key"] != target or older["id"] == current["id"]:
+                raise ValueError("Ambiguous Shepherd cache slots")
+            _recycle_slot(
+                session, url, older, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn
+            )
+        return target
+
+    # #5654: actions/cache only restores entries whose version (including the
+    # compression method) matches this runner, while the REST inventory above
+    # is not version-filtered. A runner that missed the newest slot therefore
+    # restored either the legacy entry or the older slot. Recover without
+    # deleting the copy this run actually restored, and without ever
+    # publishing the newest slot's key while that entry still exists.
+    if _LEGACY_KEY_RE.fullmatch(restored):
+        if len(entries) == 1:
+            return _SLOTS[1] if current["key"] == _SLOTS[0] else _SLOTS[0]
         older = entries[1][0]
-        if older["key"] != target or older["id"] == current["id"]:
-            raise ValueError("Ambiguous Shepherd cache slots")
-        _request_with_retry(lambda: session.delete(f"{url}/{older['id']}", timeout=15), allow_404=True, sleep=sleep_fn)
-        _wait_for_deletion(
-            session, url, older["id"], target, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn
-        )
-    return target
+        _recycle_slot(session, url, older, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn)
+        return str(older["key"])
+
+    if len(entries) == 2 and restored == entries[1][0]["key"]:
+        older = entries[1][0]
+        _recycle_slot(session, url, current, (older["id"], older["key"]), poll_attempts, poll_interval_s, sleep_fn)
+        return str(current["key"])
+
+    raise ValueError("Latest Shepherd state was not restored")
 
 
 def _require_env(name: str, *, allow_empty: bool = False) -> str:
