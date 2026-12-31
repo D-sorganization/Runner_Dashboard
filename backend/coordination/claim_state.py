@@ -153,7 +153,11 @@ class InvalidLeaseTokenError(ValueError):
     """The supplied epoch cannot represent a durable lease token."""
 
 
-class MissingClaimRowError(InvalidLeaseTokenError):
+class ClaimHistoryConflictError(InvalidLeaseTokenError):
+    """The stored claim does not agree with its latest accepted decision."""
+
+
+class MissingClaimRowError(ClaimHistoryConflictError):
     """An accepted epoch has no durable row to fence its successor."""
 
 
@@ -423,23 +427,48 @@ class ClaimStateStore(JobBoardRows):
         return repo.casefold(), normalize_kind(kind), require_sqlite_int(issue, "issue")
 
     def _claim_row(self, key: tuple[str, str, int]) -> sqlite3.Row | None:
-        """Return None only for a key with neither a row nor an accepted decision.
+        """Read the row and its latest accepted decision in one SQLite snapshot.
 
-        Keep the row and the conditional history probe in one SQLite snapshot.
-        A concurrent first mint must not look like a lost row to a reader.
+        A partial restore must not reopen a closed lease or rewind its token.
+        Rejected attempts are observations only. The full audit remains separate.
         """
         row = self._execute(
-            "SELECT c.*, CASE WHEN c.repo IS NULL THEN EXISTS ("
-            " SELECT 1 FROM claim_decisions AS d"
-            " WHERE d.repo = k.repo AND d.kind = k.kind AND d.issue = k.issue AND d.outcome = 'accepted'"
-            ") END AS lost_epoch"
+            "SELECT c.*, d.event, d.token AS logged_token, d.agent AS logged_agent,"
+            " d.session AS logged_session, d.abandoned_agent, d.abandoned_session"
             " FROM (SELECT ? AS repo, ? AS kind, ? AS issue) AS k"
-            " LEFT JOIN issue_claims AS c USING (repo, kind, issue)",
+            " LEFT JOIN issue_claims AS c USING (repo, kind, issue)"
+            " LEFT JOIN claim_decisions AS d ON d.id = ("
+            " SELECT id FROM claim_decisions WHERE repo = k.repo AND kind = k.kind AND issue = k.issue"
+            " AND outcome = 'accepted' ORDER BY id DESC LIMIT 1)",
             key,
         ).fetchone()
-        if row["lost_epoch"]:
-            raise MissingClaimRowError("missing durable claim row")
-        return None if row["repo"] is None else row
+        event = row["event"]
+        if row["repo"] is None:
+            if event is not None:
+                raise MissingClaimRowError("missing durable claim row")
+            return None
+
+        # Baselines predate state logging. A force close names the hub as actor
+        # and records the retained holder in the displaced identity fields.
+        holder = row["logged_agent"], row["logged_session"]
+        if event == "force_released":
+            holder = row["abandoned_agent"], row["abandoned_session"]
+        if event in _MINT_EVENTS or event == "renewed":
+            state = ClaimState.HELD
+        elif event in {"released", "force_released"}:
+            state = ClaimState.UNHELD
+        elif event == _BASELINE_EVENT:
+            state = None
+        else:
+            raise ClaimHistoryConflictError("missing or unknown accepted claim history")
+        token = row["logged_token"]
+        if (
+            type(token) is not int
+            or _durable_claim_violation(row, token, state)
+            or holder != (row["agent"], row["session"])
+        ):
+            raise ClaimHistoryConflictError("durable claim row contradicts accepted history")
+        return row
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
         key = self._key(repo, issue, kind)

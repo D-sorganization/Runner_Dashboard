@@ -126,3 +126,35 @@ def test_first_mint_during_read_does_not_look_like_lost_history(
             assert reader.read(*KEY) is None
         row = reader.read(*KEY)
         assert row is not None and row.token == 1
+
+
+@pytest.mark.parametrize("action", ["read", "acquire", "fenced", "release", "force"])
+@pytest.mark.parametrize("damage", ["rewind", "reopen", "premature_close", "holder", "lost_log"])
+def test_restored_claim_cannot_override_accepted_history(store: ClaimStateStore, action: str, damage: str) -> None:
+    if damage in {"rewind", "reopen"}:
+        assert store.release(*KEY, agent="codex", session="codex-1", token=1)
+        if damage == "rewind":
+            assert store.try_acquire(*KEY, agent="codex", session="codex-1").token == 2
+        store._execute("UPDATE issue_claims SET state = 'held', token = 1")
+    elif damage == "premature_close":
+        store._execute("UPDATE issue_claims SET state = 'unheld'")
+    elif damage == "holder":
+        store._execute("UPDATE issue_claims SET session = 'other'")
+    else:
+        store._execute("DELETE FROM claim_decisions")
+
+    before = store._execute("SELECT * FROM issue_claims").fetchone()
+    history = store.claim_log(*KEY)
+    with pytest.raises(InvalidLeaseTokenError, match="history"):
+        _attempt(store, ("TOOLS", 77), action)
+    assert not store._db.in_transaction
+    assert store._execute("SELECT * FROM issue_claims").fetchone() == before
+    assert store.claim_log(*KEY) == history
+    assert store.try_acquire(*KEY, kind="pr", agent="cursor", session="s").token == 1
+
+
+def test_force_close_uses_displaced_holder_and_ignores_subsequent_refusals(store: ClaimStateStore) -> None:
+    assert store.force_release(*KEY, actor="operator") == 1
+    assert not store.release(*KEY, agent="other", session="s")
+    assert store.read(*KEY) is None
+    assert store.try_acquire(*KEY, agent="cursor", session="s").token == 2
