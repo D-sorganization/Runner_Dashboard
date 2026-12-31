@@ -98,6 +98,12 @@ def test_script_parses() -> None:
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def _fixture_item(name: str, **fields: object) -> dict[str, object]:
+    kind = "worktree" if "path" in fields else "branch"
+    defaults = {"dirty": False, "pid_alive": False, "merged": False, "age_days": 30}
+    return {"repo": "Tools", "name": name, "kind": kind, **defaults, **fields}
+
+
 @pytest.mark.unit
 def test_fixture_dry_run_keeps_protected_dirty_live_and_excluded_checkout(tmp_path: Path) -> None:
     if _pwsh() is None:
@@ -106,15 +112,15 @@ def test_fixture_dry_run_keeps_protected_dirty_live_and_excluded_checkout(tmp_pa
     fixture.write_text(
         json.dumps(
             [
-                {"repo": "Tools", "name": "main", "kind": "branch", "dirty": False, "pid_alive": False, "merged": True, "age_days": 30},
-                {"repo": "Tools", "name": "release/1", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "lane/pr-10507", "kind": "worktree", "path": "C:/wt/pr-10507", "dirty": False, "pid_alive": False, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "lane/pr-10633", "kind": "worktree", "path": "C:/wt/pr-10633", "dirty": False, "pid_alive": False, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "dirty/old", "kind": "worktree", "path": "C:/wt/dirty", "dirty": True, "pid_alive": False, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "live/old", "kind": "worktree", "path": "C:/wt/live", "dirty": False, "pid_alive": True, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 20},
-                {"repo": "Tools", "name": "young/merged", "kind": "branch", "dirty": False, "pid_alive": False, "merged": True, "age_days": 1},
-                {"repo": "Brick", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 40},  # pragma: allowlist private-topology
+                _fixture_item("main", merged=True),
+                _fixture_item("release/1"),
+                _fixture_item("lane/pr-10507", path="C:/wt/pr-10507"),
+                _fixture_item("lane/pr-10633", path="C:/wt/pr-10633"),
+                _fixture_item("dirty/old", path="C:/wt/dirty", dirty=True),
+                _fixture_item("live/old", path="C:/wt/live", pid_alive=True),
+                _fixture_item("old/stale", age_days=20),
+                _fixture_item("young/merged", merged=True, age_days=1),
+                _fixture_item("old/stale", repo="Brick", age_days=40),  # pragma: allowlist private-topology
             ]
         ),
         encoding="utf-8",
@@ -145,8 +151,8 @@ def test_fixture_apply_records_removals_without_using_apply_on_protected(tmp_pat
     fixture.write_text(
         json.dumps(
             [
-                {"repo": "Tools", "name": "old/stale", "kind": "branch", "dirty": False, "pid_alive": False, "merged": False, "age_days": 20},
-                {"repo": "Tools", "name": "main", "kind": "branch", "dirty": False, "pid_alive": False, "merged": True, "age_days": 20},
+                _fixture_item("old/stale", age_days=20),
+                _fixture_item("main", merged=True, age_days=20),
             ]
         ),
         encoding="utf-8",
@@ -188,10 +194,15 @@ def _make_bare_repo(path: Path, *, gitignore: str = "", commit_date: str | None 
     return path
 
 
-def _detach_upstream(repo: Path, remote: Path, branch: str) -> None:
-    """Push a branch, then delete it from the remote so it shows [gone]."""
+def _publish_main(repo: Path) -> None:
+    remote = _bare_remote(repo.with_suffix(".git"))
     _git(repo, "remote", "add", "origin", remote.as_posix())
     _git(repo, "push", "origin", "main")
+
+
+def _detach_upstream(repo: Path, branch: str) -> None:
+    """Push a branch, then delete it from the remote so it shows [gone]."""
+    _publish_main(repo)
     _git(repo, "push", "-u", "origin", branch)
     _git(repo, "push", "origin", "--delete", branch)
     _git(repo, "fetch", "--prune", "origin")
@@ -332,6 +343,7 @@ def test_apply_survives_broken_worktree_and_finishes_the_sweep(tmp_path: Path) -
     _break_worktree(broken)
 
     healthy_repo = _make_bare_repo(tmp_path / "HealthyRepo")
+    _publish_main(healthy_repo)
     healthy = tmp_path / "healthy-wt"
     _git(healthy_repo, "worktree", "add", str(healthy), "-b", "topic/clean")
 
@@ -357,10 +369,8 @@ def test_unreadable_fixture_item_is_kept(tmp_path: Path) -> None:
     fixture.write_text(
         json.dumps(
             [
-                {"repo": "Tools", "name": "lane/broken", "kind": "worktree", "path": "C:/wt/broken",
-                 "unreadable": True, "dirty": False, "pid_alive": False, "merged": True, "age_days": 30},
-                {"repo": "Tools", "name": "lane/readable", "kind": "worktree", "path": "C:/wt/readable",
-                 "dirty": False, "pid_alive": False, "merged": True, "age_days": 30},
+                _fixture_item("lane/broken", path="C:/wt/broken", unreadable=True, merged=True),
+                _fixture_item("lane/readable", path="C:/wt/readable", merged=True),
             ]
         ),
         encoding="utf-8",
@@ -370,21 +380,20 @@ def test_unreadable_fixture_item_is_kept(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stdout + result.stderr
     rows = _decisions(audit)
     assert rows[("Tools", "lane/broken")] == {
-        "repo": "Tools", "name": "lane/broken", "path": "C:/wt/broken",
-        "kind": "worktree", "action": "keep", "reason": UNREADABLE_REASON,
+        "repo": "Tools",
+        "name": "lane/broken",
+        "path": "C:/wt/broken",
+        "kind": "worktree",
+        "action": "keep",
+        "reason": UNREADABLE_REASON,
     }
     assert rows[("Tools", "lane/readable")]["action"] == "delete"
 
 
 @pytest.mark.unit
-def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
-    """Bug 4995-1: squash-merged branches must be deleted on -Apply.
-
-    git merge --squash does not create a merge-base ancestry, so
-    git branch -d refuses to delete the branch. The script must detect
-    squash-merged (or gone-upstream, no unpushed commits) branches and
-    force-delete them with git branch -D.
-    """
+@pytest.mark.parametrize("backed_up", [False, True])
+def test_squash_merged_branch_requires_remote_containment(tmp_path: Path, backed_up: bool) -> None:
+    """A squash can preserve the patch while losing the original commit."""
     if _pwsh() is None:
         pytest.skip("PowerShell is not installed")
     if shutil.which("git") is None:
@@ -401,7 +410,10 @@ def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
     _git(repo, "add", "feature.txt")
     subprocess.run(
         ["git", "commit", "-m", "feature work"],
-        cwd=repo, check=True, capture_output=True, env=env_old,
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        env=env_old,
     )
 
     # Squash-merge into main — creates no ancestry so git branch -d refuses
@@ -409,23 +421,11 @@ def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
     _git(repo, "merge", "--squash", "feature/squash-me")
     _git(repo, "commit", "-m", "squash feature/squash-me")
 
-    # Set up a separate bare remote so deleting there does not remove the local branch.
-    # Using the working repo as its own origin would cause `push --delete` to also
-    # remove the local ref (since origin IS refs/heads), leaving for-each-ref blind.
-    remote = tmp_path / "SquashRepo.git"
-    remote.mkdir()
-    subprocess.run(
-        ["git", "init", "--bare", "-b", "main", str(remote)],
-        check=True, capture_output=True,
-    )
-    _git(repo, "remote", "add", "origin", remote.as_posix())
-    _git(repo, "push", "origin", "main")
-    # -u sets the upstream tracking ref on feature/squash-me → origin/feature/squash-me
-    _git(repo, "push", "-u", "origin", "feature/squash-me")
-    # Delete from the bare remote only — local branch survives with [gone] upstream
-    _git(repo, "push", "origin", "--delete", "feature/squash-me")
-    # Prune stale remote-tracking refs so git branch -vv shows [gone]
-    _git(repo, "fetch", "--prune", "origin")
+    _detach_upstream(repo, "feature/squash-me")
+    if backed_up:
+        _git(repo, "checkout", "-b", "archive", "feature/squash-me")
+        _git(repo, "commit", "--allow-empty", "-m", "archive descendant")
+        _git(repo, "push", "origin", "archive")
 
     audit = tmp_path / "audit.json"
     result = _run_repo_roots([repo], audit, apply=True)
@@ -435,14 +435,44 @@ def test_squash_merged_branch_deleted_on_apply(tmp_path: Path) -> None:
     rows = _decisions(audit)
     assert ("SquashRepo", "feature/squash-me") in rows, f"branch not in audit: {list(rows.keys())}"
     row = rows[("SquashRepo", "feature/squash-me")]
-    assert row["action"] == "pruned", f"squash-merged branch was not deleted: {row}"
-
-    # Branch must actually be gone from the repo
+    assert row["action"] == ("pruned" if backed_up else "keep")
     remaining = subprocess.run(
         ["git", "branch", "--list", "feature/squash-me"],
-        cwd=repo, capture_output=True, text=True,
+        cwd=repo,
+        capture_output=True,
+        text=True,
     )
-    assert remaining.stdout.strip() == "", "branch still exists after apply"
+    assert bool(remaining.stdout.strip()) is not backed_up
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("with_origin", [False, True])
+def test_stale_local_history_survives_repo_root_apply(
+    tmp_path: Path, with_origin: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if _pwsh() is None:
+        pytest.skip("PowerShell is not installed")
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2020-01-01T00:00:00+00:00")
+    repo = _make_bare_repo(tmp_path / "StaleRepo")
+    if with_origin:
+        _publish_main(repo)
+        _git(repo, "push", "origin", "main:refs/heads/trunk")
+        _git(repo.with_suffix(".git"), "symbolic-ref", "HEAD", "refs/heads/trunk")
+    _git(repo, "branch", "trunk")
+    _git(repo, "checkout", "-b", "topic")
+    _git(repo, "commit", "--allow-empty", "-m", "unpublished")
+    _git(repo, "update-ref", "refs/remotes/origin/stale", "HEAD")
+    linked = tmp_path / "linked"
+    _git(repo, "worktree", "add", "-b", "local-linked", str(linked))
+    _git(repo, "checkout", "-b", "primary", "main")
+    audit = tmp_path / "audit.json"
+    result = _run_repo_roots([repo], audit, apply=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = _decisions(audit)
+    for name in ("topic", "local-linked", "trunk", "primary"):
+        assert rows[("StaleRepo", name)]["action"] == "keep"
+        _git(repo, "show-ref", "--verify", f"refs/heads/{name}")
+    assert linked.is_dir()
 
 
 @pytest.mark.unit
@@ -461,6 +491,7 @@ def test_stale_worktree_force_removed_on_apply(tmp_path: Path) -> None:
 
     repo = _make_bare_repo(tmp_path / "StaleWtRepo")
 
+    _publish_main(repo)
     stale_wt = tmp_path / "stale-wt"
     _git(repo, "worktree", "add", str(stale_wt), "-b", "topic/stale")
 
@@ -501,7 +532,7 @@ def test_gone_branch_with_unpushed_commit_survives_apply(tmp_path: Path) -> None
         capture_output=True,
         env={**os.environ, "GIT_AUTHOR_DATE": old_date, "GIT_COMMITTER_DATE": old_date},
     )
-    _detach_upstream(repo, _bare_remote(tmp_path / "GoneRepo.git"), "feature/unique")
+    _detach_upstream(repo, "feature/unique")
     # The branch is only interesting once it is not the primary checkout.
     _git(repo, "checkout", "main")
 
@@ -575,6 +606,7 @@ def test_regenerable_ignored_debris_does_not_block_removal(tmp_path: Path) -> No
         gitignore="node_modules/\n",
         commit_date="2026-11-01T00:00:00+00:00",
     )
+    _publish_main(repo)
     worktree = tmp_path / "debris-wt"
     _git(repo, "worktree", "add", str(worktree), "-b", "topic/debris")
     (worktree / "node_modules").mkdir()
@@ -600,12 +632,8 @@ def test_fixture_ignored_and_unpushed_items_are_kept(tmp_path: Path) -> None:
     fixture.write_text(
         json.dumps(
             [
-                {"repo": "Tools", "name": "lane/ignored", "kind": "worktree",
-                 "path": "C:/wt/ignored", "dirty": False, "ignored": True,
-                 "pid_alive": False, "merged": False, "age_days": 30},
-                {"repo": "Tools", "name": "gone/unique", "kind": "branch",
-                 "dirty": False, "pid_alive": False, "merged": False,
-                 "unpushed": True, "age_days": 30},
+                _fixture_item("lane/ignored", path="C:/wt/ignored", ignored=True),
+                _fixture_item("gone/unique", unpushed=True),
             ]
         ),
         encoding="utf-8",
@@ -618,4 +646,3 @@ def test_fixture_ignored_and_unpushed_items_are_kept(tmp_path: Path) -> None:
     assert rows[("Tools", "lane/ignored")]["reason"] == "ignored_files"
     assert rows[("Tools", "gone/unique")]["action"] == "keep"
     assert rows[("Tools", "gone/unique")]["reason"] == "unpushed_commits"
-

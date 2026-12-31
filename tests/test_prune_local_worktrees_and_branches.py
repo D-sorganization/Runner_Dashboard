@@ -70,6 +70,10 @@ def _init_repo(path: Path, default_branch: str = "main") -> Path:
     (path / "README.md").write_text("base\n", encoding="utf-8")
     _git(path, "add", "README.md")
     _git(path, "commit", "-m", "init")
+    remote = path.with_suffix(".git")
+    _git(path, "init", "--bare", "-b", default_branch, str(remote))
+    _git(path, "remote", "add", "origin", str(remote))
+    _git(path, "push", "origin", default_branch)
     return path
 
 
@@ -140,12 +144,14 @@ def _audit(
 
 
 def _worktree(audit: dict[str, object], path: Path) -> dict[str, object]:
+    assert isinstance(audit["entries"], list)
     hits = [entry for entry in audit["entries"] if entry["kind"] == "worktree" and _same_path(entry["path"], path)]
     assert len(hits) == 1, (path, hits)
     return hits[0]
 
 
 def _branch(audit: dict[str, object], repo: str, name: str) -> dict[str, object]:
+    assert isinstance(audit["entries"], list)
     hits = [
         entry
         for entry in audit["entries"]
@@ -348,6 +354,70 @@ def test_refuses_home_and_drive_root_without_scanning(tmp_path: Path) -> None:
 
 
 @needs_shell
+@pytest.mark.parametrize("apply", [False, True])
+def test_feature_checkout_cannot_authorize_pruning_local_history(tmp_path: Path, apply: bool) -> None:
+    repo = _init_repo(tmp_path / "demo", "trunk")
+    _git(repo, "branch", "landed")
+    _git(repo, "checkout", "-b", "primary-feature")
+    _git(repo, "commit", "--allow-empty", "-m", "only here")
+    _git(repo, "branch", "local-only")
+    linked, detached = tmp_path / "linked", tmp_path / "detached"
+    _add_worktree(repo, linked, "unpublished")
+    _git(repo, "worktree", "add", "--detach", str(detached))
+    # Stale tracking refs cannot vouch for a commit the remote no longer has.
+    _git(repo, "update-ref", "refs/remotes/origin/stale", "HEAD")
+    _git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/stale")
+    _git(repo, "commit", "--allow-empty", "-m", "primary is ahead")
+
+    audit = _audit(repo, _snapshot(tmp_path / "procs.json", []), tmp_path / "audit.json", apply=apply)
+
+    assert _branch(audit, "demo", "local-only")["action"] == "skip"
+    assert _branch(audit, "demo", "trunk")["reason"] == "protected_branch"
+    assert _branch(audit, "demo", "landed")["action"] == ("pruned" if apply else "would_prune")
+    assert {"local-only", "unpublished", "trunk", "primary-feature"} <= _branches(repo)
+    for path in (linked, detached):
+        assert _worktree(audit, path)["action"] == "skip"
+        assert path.is_dir()
+
+
+@needs_shell
+def test_local_replacement_history_cannot_prove_remote_ancestry(tmp_path: Path) -> None:
+    repo = _init_repo(tmp_path / "demo")
+    _git(repo, "checkout", "--orphan", "local-only")
+    _git(repo, "commit", "-m", "independent history")
+    _git(repo, "checkout", "main")
+    _git(repo, "replace", "--graft", "main", "local-only")
+    audit = _audit(repo, _snapshot(tmp_path / "procs.json", []), tmp_path / "audit.json", apply=True)
+    assert _branch(audit, "demo", "local-only")["action"] == "skip"
+    assert "local-only" in _branches(repo)
+
+
+@needs_shell
+@pytest.mark.parametrize("failure", ["no-origin", "unknown-head", "unfetched-head"])
+def test_unknown_remote_or_ancestry_keeps_branches_and_worktrees(tmp_path: Path, failure: str) -> None:
+    repo = _init_repo(tmp_path / "demo")
+    _git(repo, "branch", "topic")
+    linked = tmp_path / "linked"
+    _add_worktree(repo, linked, "linked-topic")
+    remote = repo.with_suffix(".git")
+    if failure == "no-origin":
+        _git(repo, "remote", "remove", "origin")
+    elif failure == "unknown-head":
+        _git(remote, "symbolic-ref", "HEAD", "refs/heads/missing")
+    else:
+        peer = tmp_path / "peer"
+        _git(tmp_path, "clone", str(remote), str(peer))
+        _git(peer, "commit", "--allow-empty", "-m", "unfetched")
+        _git(peer, "push", "origin", "main")
+
+    audit = _audit(repo, _snapshot(tmp_path / "procs.json", []), tmp_path / "audit.json", apply=True)
+    assert _branch(audit, "demo", "topic")["action"] == "skip"
+    assert _worktree(audit, linked)["action"] == "skip"
+    assert linked.is_dir()
+    assert {"topic", "linked-topic"} <= _branches(repo)
+
+
+@needs_shell
 def test_gone_branch_with_unique_commit_survives_apply(tmp_path: Path) -> None:
     """Issue 4999: [gone] upstream alone must not justify branch -D.
 
@@ -358,14 +428,6 @@ def test_gone_branch_with_unique_commit_survives_apply(tmp_path: Path) -> None:
     root = tmp_path / "root"
     root.mkdir()
     repo = _init_repo(root / "demo")
-    remote = tmp_path / "origin.git"
-    subprocess.run(
-        ["git", "init", "--bare", "-b", "main", str(remote)],
-        check=True,
-        capture_output=True,
-    )
-    _git(repo, "remote", "add", "origin", remote.as_posix())
-    _git(repo, "push", "origin", "main")
     _git(repo, "checkout", "-b", "topic/unique")
     (repo / "unique.txt").write_text("only copy\n", encoding="utf-8")
     _git(repo, "add", "unique.txt")
