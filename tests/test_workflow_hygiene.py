@@ -17,6 +17,7 @@ Tracking: issue #429.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -305,6 +306,21 @@ def test_pr_concurrency_groups_do_not_collapse_all_prs(workflow_path: Path) -> N
     )
 
 
+_EVENT_TIMEOUT = re.compile(r"\$\{\{ github\.event_name == 'merge_group' && (\d+) \|\| (\d+) \}\}")
+
+
+def _timeout_minutes_values(timeout: object) -> tuple[int, ...]:
+    """Every value a job's ``timeout-minutes`` can take; empty when unrecognised.
+
+    Accepts a plain integer, or the one event-dependent form used here:
+    ``(merge_group cap, cap for every other event)``.
+    """
+    if isinstance(timeout, int):
+        return (timeout,)
+    match = _EVENT_TIMEOUT.fullmatch(timeout) if isinstance(timeout, str) else None
+    return tuple(int(value) for value in match.groups()) if match else ()
+
+
 @pytest.mark.parametrize(
     "workflow_path",
     _workflow_files(),
@@ -330,9 +346,11 @@ def test_workflow_jobs_have_timeout_minutes(workflow_path: Path) -> None:
         if timeout is None:
             missing.append(job_name)
             continue
-        assert isinstance(timeout, int) and timeout > 0, (
+        minutes = _timeout_minutes_values(timeout)
+        assert minutes and all(value > 0 for value in minutes), (
             f"{workflow_path.name}: job `{job_name}` has invalid "
-            f"`timeout-minutes: {timeout!r}` — must be a positive integer."
+            f"`timeout-minutes: {timeout!r}` — must be a positive integer "
+            "or the merge_group/other-events integer pair."
         )
 
     assert not missing, (
@@ -1024,12 +1042,19 @@ def test_tests_job_timeout_minutes_allows_artifact_upload() -> None:
     timeout-minutes was exactly 20, leaving no headroom for coverage upload.
     """
     timeout = _ci_jobs()["tests"]["timeout-minutes"]
-    assert isinstance(timeout, int), "tests job timeout-minutes must be an integer"
-    assert timeout >= 25, (
+    minutes = _timeout_minutes_values(timeout)
+    assert minutes, f"tests job timeout-minutes={timeout!r} is not a recognised cap"
+    assert min(minutes) >= 25, (
         f"tests job timeout-minutes={timeout} is too low; "
         "set it to at least 25 (recommend 30) so artifact upload is not killed "
         "after a full-suite run (#4910)"
     )
+
+
+def test_tests_job_gets_longer_cap_only_on_merge_group() -> None:
+    """The full suite on merge_group gets 45 min; every other event keeps 30 (#4910)."""
+    timeout = _ci_jobs()["tests"]["timeout-minutes"]
+    assert _timeout_minutes_values(timeout) == (45, 30)
 
 
 @pytest.mark.parametrize("job_id", ["quality-gate", "tests-required"])
