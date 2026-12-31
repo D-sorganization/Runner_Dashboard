@@ -18,7 +18,7 @@ def admission(resource: Path, *, exclusive: bool = False, active: bool = True) -
 
     # Never open and close the SQLite inode here: that could release SQLite's POSIX locks.
     with Path(f"{resource.resolve()}.admission").open("a") as guard:
-        fcntl.flock(guard, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        fcntl.flock(guard, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)  # type: ignore[attr-defined]
         yield
 
 

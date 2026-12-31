@@ -36,6 +36,10 @@ VETO_ONLY_PUBLISHER_LOGINS = frozenset({"d-sorggeneralagent[bot]"})
 _AUTHOR_PROVIDER_TOKENS: dict[str, str] = {
     "claude": "anthropic",
     "anthropic": "anthropic",
+    # Bare Claude tier aliases configured in staff_model_tiers.json (#5644 item 3).
+    "opus": "anthropic",
+    "sonnet": "anthropic",
+    "haiku": "anthropic",
     "codex": "openai",
     "gpt": "openai",
     "openai": "openai",
@@ -44,11 +48,17 @@ _AUTHOR_PROVIDER_TOKENS: dict[str, str] = {
     "antigravity": "google",
     "google": "google",
     "cursor": "cursor",
+    # cursor-agent's configured composer tier model (#5644 item 3).
+    "composer": "cursor",
     "qwen": "alibaba",
     "alibaba": "alibaba",
     "grok": "xai",
     "xai": "xai",
     "deepseek": "deepseek",
+    # glm-5.3-flash:cloud is a configured tier model (claude-ollama/ollama rows);
+    # without these tokens it named no family and could never satisfy one (#5644 item 3).
+    "glm": "zhipu",
+    "zhipu": "zhipu",
 }
 
 #: The only verdict that clears a review gate.
@@ -1056,8 +1066,30 @@ def latest_independent_verdict_record_at_head(
     veto = unresolved_veto_at_head(reviews, head_sha=head_sha, author_model=author_model)
     if veto is not None:
         return veto, veto.html_url
+    eligible = _eligible_pass_rows(
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
+    )
+    if not eligible:
+        return None, "no_independent_verdict_at_head"
+    latest = max(eligible, key=lambda row: row.created_at or "")
+    return latest, latest.html_url
+
+
+def _eligible_pass_rows(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
+) -> list[IndependentHeadReview]:
+    """PASS rows at ``head_sha`` that count as independent verdicts (latest-winner rules aside)."""
     if author_model:
-        eligible = [
+        return [
             row
             for row in reviews
             if row.verdict == ACCEPT_VERDICT
@@ -1065,17 +1097,68 @@ def latest_independent_verdict_record_at_head(
             and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
             and head_sha_matches(row.head_sha, head_sha)
         ]
-    else:
-        eligible = [
-            row
-            for row in reviews
-            if head_sha_matches(row.head_sha, head_sha)
-            and non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
-        ]
-    if not eligible:
-        return None, "no_independent_verdict_at_head"
-    latest = max(eligible, key=lambda row: row.created_at or "")
-    return latest, latest.html_url
+    return [
+        row
+        for row in reviews
+        if head_sha_matches(row.head_sha, head_sha)
+        and non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
+    ]
+
+
+def independent_passes_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
+) -> tuple[tuple[str, str], ...]:
+    """(login, created_at) of every eligible independent PASS at ``head_sha``, newest first.
+
+    The stamp matters as well as the login (#5653 review): a PASS filed before a
+    manual dequeue was withdrawn by that dequeue and cannot answer it, so the
+    re-queue gate needs each PASS's time, not only its author's login.
+    """
+    rows = _eligible_pass_rows(
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
+    )
+    passes: list[tuple[str, str]] = []
+    for row in sorted(rows, key=lambda r: r.created_at or "", reverse=True):
+        login = (row.reviewer_login or "").strip()
+        if login:
+            passes.append((login, row.created_at or ""))
+    return tuple(passes)
+
+
+def independent_pass_logins_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
+) -> tuple[str, ...]:
+    """Logins of every eligible independent PASS at ``head_sha``, newest first (#5644 item 4).
+
+    The latest PASS alone cannot answer a named manual dequeue when the dequeuer's
+    own reapproval was followed by another App's PASS: every eligible PASS login
+    must reach the re-queue gate so the dequeuer's own approval is not displaced.
+    """
+    logins: list[str] = []
+    for login, _stamp in independent_passes_at_head(
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
+    ):
+        if login not in logins:
+            logins.append(login)
+    return tuple(logins)
 
 
 def latest_independent_verdict_at_head(
@@ -1267,4 +1350,14 @@ def independent_review_hold_reason(
         return [_format_veto_reason(head_sha, row)] + unbound
     if row is not None and row.verdict == ACCEPT_VERDICT:
         return unbound
-    return unbound or [f"no independent exact-head verdict at current head ({detail})"]
+    if unbound:
+        return unbound
+    # #5644 item 5: a PASS pinned at this head that does not count (not
+    # independent or untrusted) is a different refusal from no PASS at all.
+    # Both still hold the head (fail-closed); only the wording says which.
+    if any(r.verdict == ACCEPT_VERDICT and head_sha_matches(r.head_sha, head_sha) for r in reviews):
+        return [
+            "a PASS at current head was not counted (not independent or untrusted); "
+            f"no independent exact-head verdict at current head ({detail})"
+        ]
+    return [f"no independent exact-head verdict at current head ({detail})"]
