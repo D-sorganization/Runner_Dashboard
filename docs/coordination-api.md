@@ -669,8 +669,10 @@ its current job or normal vacancy type. An e2e worker returns to general work
 on exit. The first compatible opening takes eligible e2e work when no e2e
 worker is running or starting. No slot stays reserved.
 
-The sweep response and signed wake data include `inventory` only while the
-census is fresh (90 seconds). Pair `launch_slots` with `refill.launch_kinds`
+Each sweep or signed wake reads the census and matching exits from one database
+snapshot. A late exit recorded after a replacement cannot free the slot in an
+earlier census. The response includes `inventory` only while the census is
+fresh (90 seconds). Pair `launch_slots` with `refill.launch_kinds`
 in order. Treat this as a plan, never a claim. Check the live slot and acquire
 the issue lease before starting work. If the plan is absent, refresh the census.
 Stale, future or incomplete input returns 422. Older or conflicting replacements

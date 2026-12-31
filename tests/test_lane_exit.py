@@ -12,12 +12,15 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TypedDict
 
 import lane_exit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 from lane_exit import LaneExitConfig, LaneExitService, get_service
 
 TOKEN = "test-bearer-token"  # pragma: allowlist secret
@@ -48,8 +51,11 @@ def _config(**overrides: object) -> LaneExitConfig:
     return LaneExitConfig(**raw)  # type: ignore[arg-type]
 
 
-def _world(tmp_path: Path, **cfg: object):
-    sent: list[tuple[str, dict[str, str], bytes]] = []
+_Deliveries = list[tuple[str, dict[str, str], bytes]]
+
+
+def _world(tmp_path: Path, **cfg: object) -> tuple[TestClient, LaneExitService, Clock, _Deliveries]:
+    sent: _Deliveries = []
 
     def sender(url: str, headers: dict[str, str], body: bytes) -> int:
         sent.append((url, headers, body))
@@ -76,7 +82,7 @@ def _exit(run_id: str = "run-1", **overrides: object) -> dict[str, object]:
     return body
 
 
-def _post(client: TestClient, body: dict[str, object], token: str = TOKEN):
+def _post(client: TestClient, body: dict[str, object], token: str = TOKEN) -> Response:
     return client.post("/api/coordination/lane-exit", json=body, headers={"Authorization": f"Bearer {token}"})
 
 
@@ -446,7 +452,14 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
     assert sorted(results) == [200, 409]
 
 
-def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
+class _CensusPayload(TypedDict):
+    observed_at: float
+    complete: bool
+    e2e_eligible: bool
+    slots: list[dict[str, object]]
+
+
+def _snapshot(clock: Clock, *slots: Mapping[str, object], eligible: bool = True) -> _CensusPayload:
     from coordination.lane_target import REFILL_HOST
 
     return {
@@ -459,7 +472,7 @@ def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
     }
 
 
-def _sweep(client: TestClient, snapshot=None):
+def _sweep(client: TestClient, snapshot: Mapping[str, object] | None = None) -> Response:
     return client.post("/api/coordination/lane-exit/sweep", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"})
 
 
