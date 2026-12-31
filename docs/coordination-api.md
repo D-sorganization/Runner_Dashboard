@@ -276,6 +276,7 @@ A released or replaced token returns **409** `{error, reason: "stale lease token
 detects the conflict before dispatch, it writes nothing to GitHub. If another process closes or replaces the
 lease while the mirror request is in flight, that request may still complete. The local store logs the
 rejected close and preserves any successor. The hub reports no release activity and does not retry the mirror.
+Once RM confirms the release, the hub discards the cached mirror status even if the local close fails.
 
 Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
 closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as

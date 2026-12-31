@@ -628,6 +628,10 @@ def release(
                     f"now held by {current.agent}/{current.session} (#5278)"
                 )
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
+        # This cache reflects the mirror, even if the local close below fails.
+        from coordination import claims_check_cache
+
+        claims_check_cache.invalidate(repo, issue)
         if lease_token is None:
             claim_state_mod.get_store().force_release(
                 repo,
@@ -642,10 +646,6 @@ def release(
                 repo, issue, agent=agent, session=session, kind=kind, token=lease_token
             )
             if not token_closed:
-                # The mirror already answered. A conflict skips the caller's success-path invalidation.
-                from coordination import claims_check_cache
-
-                claims_check_cache.invalidate(repo, issue)
                 raise StaleLeaseTokenError(f"lease changed during mirror release for {repo}#{kind}#{issue}")
         receipt = str(done["result"].get("receipt") or "")
         activity_kind: str = "expiry" if "expired" in reason.lower() else "release"
