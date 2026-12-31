@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from coordination.claim_state import ClaimStateStore
+from coordination.claim_state import ClaimStateStore, InvalidLeaseTokenError
 from coordination.job_board_rows import JobLeaseRow, StaleFenceError
 
 REPO, ISSUE, AGENT, SESSION = "Tools", 5502, "codex", "claim-5502"
@@ -59,3 +60,25 @@ def test_live_reservation_can_publish_a_longer_job(store: ClaimStateStore) -> No
     assert store.get_job_lease(REPO, ISSUE) == row
     claim = store.read(REPO, ISSUE)
     assert claim is not None and claim.token == token and claim.expires_at == row.expires_at
+
+
+@pytest.mark.parametrize("stage", ["fence", "publish", "renew"])
+def test_restored_issue_row_cannot_authorize_job_writes(store: ClaimStateStore, stage: str) -> None:
+    token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
+    fence = 0 if stage == "fence" else store.mint_fence(REPO, ISSUE, lease_token=token)
+    row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, time.time() + 120, 1, lease_token=token)
+    if stage == "renew":
+        store.put_job_lease(row)
+    assert store.force_release(REPO, ISSUE, actor="hub") == token
+    store._execute("UPDATE issue_claims SET state = 'held'")
+    original = store._execute("SELECT * FROM issue_claims").fetchone()
+    with pytest.raises(InvalidLeaseTokenError, match="history"):
+        if stage == "fence":
+            store.mint_fence(REPO, ISSUE, lease_token=token)
+        elif stage == "publish":
+            store.put_job_lease(row)
+        else:
+            store.renew_job_lease(row, replace(row, expires_at=row.expires_at + 60), clock=time.time)
+    assert store.current_fence(REPO, ISSUE) == fence
+    assert store.get_job_lease(REPO, ISSUE) == (row if stage == "renew" else None)
+    assert store._execute("SELECT * FROM issue_claims").fetchone() == original
