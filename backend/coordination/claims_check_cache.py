@@ -212,8 +212,11 @@ def _shared_load(repo: str, issue: int, request_id: str) -> Future[_CacheEntry]:
         generation = _generations.get(key, 0)
         future = _pool.submit(_compute_and_store, repo, issue, generation, key, request_id)
         _inflight[key] = future
-        future.add_done_callback(lambda completed: _drop_inflight(key, completed))
-        return future
+    # A loader can fail before registration. In that case Future runs cleanup
+    # inline, and _drop_inflight must be free to take the lock. Its identity
+    # check protects a replacement installed after an intervening invalidation.
+    future.add_done_callback(lambda completed: _drop_inflight(key, completed))
+    return future
 
 
 def _fresh_hit(repo: str, issue: int) -> _CacheEntry | None:

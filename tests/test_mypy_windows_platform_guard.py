@@ -24,6 +24,7 @@ _LOCK_MODULES = (
     _REPO / "backend" / "fcntl_compat.py",
     _REPO / "backend" / "private_role_lease.py",
     _REPO / "backend" / "report_run.py",
+    _REPO / "backend" / "staff" / "run_admission.py",
 )
 
 
