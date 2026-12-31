@@ -245,6 +245,12 @@ issue, including the same session's after expiry, raises it. RM reports `errors:
 was posted but e.g. the `claim:*` label failed, the response is 200 with those errors in `warnings`; when no
 comment was posted it is a 502 with the errors joined. A check that cannot answer (including fail-open) is a 502.
 
+After the mirror confirms a write, the hub invalidates the live-read cache and checks
+the shared lease again before reporting success. A closed or replaced epoch, an expired
+lease or an unreadable deadline returns **409** with reason `stale lease token`.
+The mirror comment may already exist. The hub leaves the current holder untouched
+and emits no successful claim activity for the stale request.
+
 If an accepted decision survives but the corresponding claim row is missing, claims and
 releases return **409** with reason `missing durable claim row`. Reconcile the row with its
 decision log before retrying. This includes released claims and migration baselines. Rejected

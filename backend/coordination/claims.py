@@ -22,6 +22,7 @@ import json
 import logging
 import re
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
@@ -34,6 +35,7 @@ from coordination.board import BOARD_COMMENT_LIMIT, RMScriptError
 from coordination.board_pagination import BoardConfigUnavailable, board_config
 from coordination.gh_cli import gh_api_json
 from coordination.issue_bounds import MAX_SQLITE_INTEGER
+from coordination.lease_expiry import is_expired
 from coordination.pr_age_rule import claim_blocked_by_aging_prs
 from coordination.rm_scripts import ScriptResult, run_module
 from staff.claim_guard import closing_pr_for, full_repo
@@ -133,13 +135,13 @@ class ClaimHeldError(RuntimeError):
 
 
 class StaleLeaseTokenError(RuntimeError):
-    """The release names a lease that is no longer current; the API maps this to 409 (#5301)."""
+    """The lease is no longer current. The API maps this to 409."""
 
     def to_detail(self) -> dict[str, Any]:
         return {
             "error": str(self),
             "reason": "stale lease token",
-            "guidance": "The lease was released or replaced; do not retry. Claim the issue again for a new token.",
+            "guidance": "Do not use this token. Check the current holder and deadline before claiming again.",
         }
 
 
@@ -491,6 +493,8 @@ def claim(
     given, overlaps them (#3892).
 
     Set ``allow_renewal=False`` for a new dispatch that must mint a distinct epoch.
+    After a confirmed mirror write, raise ``StaleLeaseTokenError`` if the
+    shared row no longer proves the caller holds a live epoch.
     Raises ``ClaimHeldError`` on a competing lease or a forbidden renewal, ``AgingPrBlockedError``,
     or ``RMScriptError``. A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
@@ -541,6 +545,14 @@ def claim(
         except Exception as exc:
             claim_state_mod.keep_authoritative_claim(repo, issue, agent=agent, session=session, exc=exc)
             raise
+        # The mirror may have changed even if another process closed or
+        # reclaimed our epoch while the request was in flight.
+        from coordination import claims_check_cache
+
+        claims_check_cache.invalidate(repo, issue)
+        row = require_lease_token(repo, issue, agent=agent, session=session, token=cas.token, kind=kind)
+        if row.expires_at is None or is_expired(row.expires_at, now=time.time()):
+            raise StaleLeaseTokenError(f"no live deadline for lease {cas.token} on {repo}#{kind}#{issue}")
         receipt = str(posted["result"].get("receipt") or "")
         record_job_claim_activity(
             kind="claim",

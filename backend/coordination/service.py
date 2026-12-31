@@ -339,7 +339,7 @@ def check_claim_live(repo: str, issue: int) -> dict[str, Any]:
 def claim_issue(body: ClaimBody, caller: Caller) -> dict[str, Any]:
     agent = _bind(caller, body.session, body.agent, needs_agent=True)
     assert agent is not None
-    result = _stamp(
+    return _stamp(
         claims.claim(
             body.repo,
             body.issue,
@@ -351,8 +351,6 @@ def claim_issue(body: ClaimBody, caller: Caller) -> dict[str, Any]:
             kind=body.kind,
         )
     )
-    claims_check_cache.invalidate(body.repo, body.issue)
-    return result
 
 
 def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
