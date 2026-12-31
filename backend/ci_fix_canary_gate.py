@@ -440,7 +440,11 @@ def resolve_canary_route(
             raise CanaryConfigError("INVALID_KILL_SWITCH_TYPE")
         if not cfg.enabled:
             decision = CanaryRouteDecision(
-                route="legacy_fallback", kill_switch_on=False, reason_code="KILL_SWITCH_OFF", **base
+                route="legacy_fallback",
+                kill_switch_on=False,
+                reason_code="KILL_SWITCH_OFF",
+                bucket=bucketed.bucket,
+                fingerprint=bucketed.fingerprint,
             )
             _emit_audit(
                 audit_path,
@@ -462,7 +466,8 @@ def resolve_canary_route(
                 clean_samples=gate.clean_samples,
                 reason_code="PROMOTION_GATE_PASSED",
                 blocking_reasons=gate.blocking_reasons,
-                **base,
+                bucket=bucketed.bucket,
+                fingerprint=bucketed.fingerprint,
             )
             event = "canary_enabled"
         else:
@@ -473,7 +478,8 @@ def resolve_canary_route(
                 clean_samples=gate.clean_samples,
                 reason_code=gate.blocking_reasons[0] if gate.blocking_reasons else "PROMOTION_GATE_BLOCKED",
                 blocking_reasons=gate.blocking_reasons,
-                **base,
+                bucket=bucketed.bucket,
+                fingerprint=bucketed.fingerprint,
             )
             event = "promotion_gate_blocked"
         _emit_audit(
@@ -493,7 +499,8 @@ def resolve_canary_route(
             kill_switch_on=False,
             gate_eligible=False,
             reason_code=exc.code,
-            **base,
+            bucket=bucketed.bucket,
+            fingerprint=bucketed.fingerprint,
         )
         _emit_audit(
             audit_path,
