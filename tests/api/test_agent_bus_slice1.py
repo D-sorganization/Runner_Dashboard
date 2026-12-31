@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 from identity import Principal, TokenRecord, identity_manager, principal_has_scope
+
 from staff import store as store_mod
 
 _XHR = {"X-Requested-With": "XMLHttpRequest"}
@@ -196,7 +197,8 @@ def test_local_cursor_on_node_c_registers_with_fleet_peer(client: TestClient, bu
     assert reg.status_code == 200, reg.text
     body = reg.json()
     assert body["session"] == sess and body.get("token")
-    assert principal_has_scope(identity_manager.verify_token(body["token"]), "coordination.write")
+    principal = identity_manager.verify_token(body["token"])
+    assert principal is not None and principal_has_scope(principal, "coordination.write")
 
     session_token = body["token"]
     hb = client.post(
@@ -205,6 +207,11 @@ def test_local_cursor_on_node_c_registers_with_fleet_peer(client: TestClient, bu
         json={"session": sess, "lease_seconds": 120},
     )
     assert hb.status_code == 200 and hb.json()["session"] == sess
+    from agent_bus.store import get_store
+
+    renewed = get_store().require_live(sess)
+    assert renewed.principal_id == principal.id
+    assert renewed.lease_expires_at == hb.json()["lease_expires_at"]
 
     bad = client.post(
         "/api/v1/agent/messages",

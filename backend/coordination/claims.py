@@ -571,6 +571,7 @@ def release(
     lease_token: int | None = None,
     kind: str = "issue",
     force: bool = False,
+    before_release: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Release the GitHub mirror, then the SQLite row in the ``kind`` key space (#5301).
 
@@ -625,6 +626,10 @@ def release(
                     f"force release for {agent}/{session} cannot close {repo}#{kind}#{issue} "
                     f"now held by {current.agent}/{current.session} (#5278)"
                 )
+        if before_release is not None:
+            # Evidence classification can block on GitHub. Recheck the caller's
+            # authority after those reads and immediately before dispatch.
+            before_release()
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         if lease_token is None:
             claim_state_mod.get_store().force_release(

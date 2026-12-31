@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import uuid
+from contextlib import closing
 from datetime import UTC, datetime
 from typing import Any
 
@@ -180,13 +181,14 @@ class AgentBusStore:
             raise KeyError(session_id)
         lease_expires = iso_after(lease_seconds)
         now = utc_now_iso()
-        with self._lock:
-            conn = self._conn()
-            conn.execute(
-                "UPDATE agent_bus_principals SET lease_expires_at = ?, last_heartbeat_at = ? WHERE session_id = ?",
-                (lease_expires, now, session_id),
+        with self._lock, closing(self._conn()) as conn:
+            updated = conn.execute(
+                "UPDATE agent_bus_principals SET lease_expires_at = ?, last_heartbeat_at = ? "
+                "WHERE session_id = ? AND principal_id = ?",
+                (lease_expires, now, session_id, row.principal_id),
             )
-            conn.close()
+            if updated.rowcount != 1:
+                raise KeyError(session_id)
         return {"session": session_id, "lease_expires_at": lease_expires, "generated_at": utc_now_iso()}
 
     def require_live(self, session_id: str) -> PrincipalRow:
@@ -415,14 +417,16 @@ class AgentBusStore:
     def list_stale_principals(self) -> list[PrincipalRow]:
         return store_ops.list_stale_principals(self)
 
-    def drop_principal(self, session_id: str) -> None:
-        store_ops.drop_principal(self, session_id)
+    def drop_principal(self, stale: PrincipalRow) -> None:
+        store_ops.drop_principal(self, stale)
 
     def track_claim(self, session_id: str, role: str, repo: str, issue: int) -> dict[str, Any]:
         return store_ops.track_claim(self, session_id, role, repo, issue)
 
-    def release_tracked_claims(self, session_id: str, role: str, *, reason: str) -> int:
-        return store_ops.release_tracked_claims(self, session_id, role, reason=reason)
+    def release_tracked_claims(
+        self, session_id: str, role: str, *, reason: str, expected: PrincipalRow | None = None
+    ) -> int:
+        return store_ops.release_tracked_claims(self, session_id, role, reason=reason, expected=expected)
 
     def list_inbox_for_address(self, to_address: str, since_cursor: int, limit: int) -> dict[str, Any]:
         return store_ops.list_inbox_for_address(self, to_address, since_cursor, limit)
