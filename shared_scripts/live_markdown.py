@@ -36,6 +36,8 @@ _RAW_HTML = re.compile(r"^[ \t]*(?:(?:[-+*>]|\d{1,9}[.)])[ \t]*)*<")
 _ANY_TAG = re.compile(r"<[a-z/!?](?:\"[^\"]*\"|'[^']*'|[^<>\"'])*>", re.IGNORECASE | re.ASCII)
 _TAG_START = re.compile(r"<[a-z/!?]", re.IGNORECASE | re.ASCII)
 _COMMENT_BLOCK = re.compile(r"^ {0,3}<!--")
+#: ``<?``, ``<!X`` and ``<![CDATA[`` blocks end at different places in Markdown and HTML.
+_DECLARATION = re.compile(r"<[?!]")
 _ESCAPED_TAG = re.compile(r"\\<")
 #: Markdown ends a line only at CRLF, CR or LF. ``str.splitlines`` also splits at the
 #: characters below, so half of a line such as ``NOT\fPASS`` would read as a whole one.
@@ -68,7 +70,7 @@ class _Blocks:
 
     def __init__(self) -> None:
         self._fence: re.Pattern[str] | None = None
-        self._fence_nested = False
+        self._fence_column = 0
         self._comment = False
         self._open: list[str] = []
         self._ambiguous = False
@@ -119,14 +121,16 @@ class _Blocks:
         # Outside a list item a closer has at most three spaces.
         limit = 3 if column < 4 and not fence["prefix"].strip() else column + 3
         self._fence = re.compile(rf"^ {{{column},{limit}}}{marks[0]}{{{len(marks)},}}[ \t]*$")
-        self._fence_nested = column > 0
+        self._fence_column = column
 
     def _read_fenced(self, line: str, fence: re.Pattern[str]) -> None:
         if fence.search(line):
             self._fence = None
-        elif self._fence_nested and (_TAG_START.search(line) or _FENCE.match(line)):
-            # An indented fence may be an indented code block, or its list item may have ended.
-            self._ambiguous = True
+        elif self._fence_column and not is_blank(line):
+            # An indented fence may be an indented code block, and a line left of it ends its list item.
+            indent = len(line.expandtabs(4)) - len(line.expandtabs(4).lstrip(" "))
+            if indent < self._fence_column or _TAG_START.search(line) or _FENCE.match(line):
+                self._ambiguous = True
 
     def _read_html(self, rest: str) -> None:
         while rest and not self._ambiguous:
@@ -159,7 +163,11 @@ class _Blocks:
             else:
                 self._ambiguous = True
         self._read_between(markup[end:])
-        if _TAG_START.search(_ANY_TAG.sub("", markup)) or (_ESCAPED_TAG.search(markup) and _HTML_TAG.search(markup)):
+        if (
+            _DECLARATION.search(markup)
+            or _TAG_START.search(_ANY_TAG.sub("", markup))
+            or (_ESCAPED_TAG.search(markup) and _HTML_TAG.search(markup))
+        ):
             self._ambiguous = True
 
     def _read_between(self, text: str) -> None:
