@@ -43,14 +43,20 @@ _MAX_DEPTH = 16
 _FUTURE_SKEW_SECONDS = 5.0
 _ENV_TOKENS_ON = frozenset({"1", "true", "on", "yes"})
 _ENV_TOKENS_OFF = frozenset({"0", "false", "off", "no"})
-# Live classifier names (ci_fix_dispatch.classify_failure_type) -> shadow buckets.
-_LIVE_TO_BUCKET = {
-    "test": "test_failure",
-    "lint": "lint_format",
-    "conflict": "merge_conflict",
-    "infra": "runner_infra",
-    "timeout": "timeout",
-    "type_check": "type_check",
+# Live classifier vocabulary (ci_fix_dispatch.classify_failure_type returns only
+# infra/lint/conflict/security/spec/test) -> shadow buckets that agreeing evidence
+# may carry. ``test`` is the classifier catch-all, so the detailed buckets it cannot
+# distinguish (test_failure, type_check, dependency_install, timeout) all agree with
+# it. ``security``/``spec`` have no bucketer bucket, so no classified bucket can
+# prove agreement for them (empty set: fail closed). Any live value outside this
+# mapping (unknown, logic, bucket names, ...) is likewise a disagreement.
+_LIVE_COMPATIBLE_BUCKETS: dict[str, frozenset[str]] = {
+    "infra": frozenset({"runner_infra"}),
+    "lint": frozenset({"lint_format"}),
+    "conflict": frozenset({"merge_conflict"}),
+    "security": frozenset(),
+    "spec": frozenset(),
+    "test": frozenset({"test_failure", "type_check", "dependency_install", "timeout"}),
 }
 
 
@@ -191,9 +197,14 @@ def load_canary_config(config_path: Path | str | None = None, *, env: Mapping[st
     """
     env_on = _env_enabled(env)
     file_cfg: CanaryConfig | None = None
+    file_enabled_explicit = False
     if config_path is not None:
         path = Path(config_path)
-        if path.is_file():
+        try:
+            is_file = path.is_file()
+        except OSError:
+            raise CanaryConfigError("CORRUPT_CONFIG_JSON") from None
+        if is_file:
             try:
                 size = path.stat().st_size
             except OSError:
@@ -214,10 +225,12 @@ def load_canary_config(config_path: Path | str | None = None, *, env: Mapping[st
                 raise CanaryConfigError("CORRUPT_CONFIG_JSON")
             if _depth_exceeded(payload):
                 raise CanaryConfigError("CONFIG_NESTING_EXCEEDED")
+            file_enabled_explicit = "enabled" in payload
             file_cfg = _config_from_payload(payload)
-    if env_on is False or (file_cfg is not None and file_cfg.enabled is False):
+    # Only an explicit OFF vetoes; a config file without an "enabled" key is silent.
+    if env_on is False or (file_enabled_explicit and file_cfg is not None and file_cfg.enabled is False):
         enabled = False
-    elif env_on is True or (file_cfg is not None and file_cfg.enabled is True):
+    elif env_on is True or (file_enabled_explicit and file_cfg is not None and file_cfg.enabled is True):
         enabled = True
     else:
         enabled = False
@@ -293,7 +306,11 @@ def _parse_recorded_at(value: Any) -> float:
         raise ShadowSampleIntegrityError("MALFORMED_SHADOW_SAMPLE") from None
     if parsed.tzinfo is None:
         raise ShadowSampleIntegrityError("MALFORMED_SHADOW_SAMPLE")
-    return parsed.astimezone(UTC).timestamp()
+    try:
+        return parsed.astimezone(UTC).timestamp()
+    except (OverflowError, OSError, ValueError):
+        # e.g. year 0001 with a positive offset underflows UTC conversion.
+        raise ShadowSampleIntegrityError("MALFORMED_SHADOW_SAMPLE") from None
 
 
 def _has_unique_constraint(conn: sqlite3.Connection) -> bool:
@@ -334,7 +351,11 @@ def evaluate_promotion_gate(
     now = _valid_time(now_ts if now_ts is not None else datetime.now(UTC).timestamp())
 
     path = Path(db_path) if db_path is not None else shadow_db_path()
-    if path.is_symlink() or not path.is_file():
+    try:
+        is_unusable = path.is_symlink() or not path.is_file()
+    except OSError:
+        raise ShadowSampleIntegrityError("CORRUPT_SHADOW_DB") from None
+    if is_unusable:
         raise ShadowSampleIntegrityError("CORRUPT_SHADOW_DB")
     try:
         conn = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
@@ -385,8 +406,8 @@ def evaluate_promotion_gate(
         if bucket not in BUCKETS or bucket == UNCLASSIFIED or not fingerprint.strip():
             unclassified += 1
             continue
-        mapped = _LIVE_TO_BUCKET.get(live_type.strip().lower(), live_type.strip().lower())
-        if mapped in BUCKETS and mapped != bucket:
+        compatible = _LIVE_COMPATIBLE_BUCKETS.get(live_type.strip().lower())
+        if compatible is None or bucket not in compatible:
             disagreements += 1
             continue
         clean += 1
@@ -434,10 +455,13 @@ def resolve_canary_route(
         "bucket": bucketed.bucket,
         "fingerprint": bucketed.fingerprint,
     }
+    kill_switch_on = False
+    code = ""
     try:
         cfg = config or load_canary_config(config_path, env=env)
         if type(cfg.enabled) is not bool:
             raise CanaryConfigError("INVALID_KILL_SWITCH_TYPE")
+        kill_switch_on = cfg.enabled
         if not cfg.enabled:
             decision = CanaryRouteDecision(
                 route="legacy_fallback",
@@ -494,22 +518,25 @@ def resolve_canary_route(
         )
         return decision
     except CanaryGateError as exc:
-        decision = CanaryRouteDecision(
-            route="legacy_fallback",
-            kill_switch_on=False,
-            gate_eligible=False,
-            reason_code=exc.code,
-            bucket=bucketed.bucket,
-            fingerprint=bucketed.fingerprint,
-        )
-        _emit_audit(
-            audit_path,
-            event="canary_error_fallback",
-            route=decision.route,
-            kill_switch_on=False,
-            gate_eligible=False,
-            clean_samples=0,
-            reason_code=exc.code,
-            **base,
-        )
-        return decision
+        code = exc.code
+    except OSError:
+        code = "CANARY_IO_FAILURE"
+    decision = CanaryRouteDecision(
+        route="legacy_fallback",
+        kill_switch_on=kill_switch_on,
+        gate_eligible=False,
+        reason_code=code,
+        bucket=bucketed.bucket,
+        fingerprint=bucketed.fingerprint,
+    )
+    _emit_audit(
+        audit_path,
+        event="canary_error_fallback",
+        route=decision.route,
+        kill_switch_on=kill_switch_on,
+        gate_eligible=False,
+        clean_samples=0,
+        reason_code=code,
+        **base,
+    )
+    return decision

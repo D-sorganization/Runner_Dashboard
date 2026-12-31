@@ -278,6 +278,9 @@ def _maybe_route_ci_fix_canary(
     except CanaryGateError as exc:
         logger.warning("ci-fix canary gate failed (%s); legacy fallback", exc.code)
         return CanaryRouteDecision(route="legacy_fallback", reason_code=exc.code)
+    except Exception as exc:  # noqa: BLE001 - the canary must never break a live dispatch
+        logger.warning("ci-fix canary gate failed (%s); legacy fallback", type(exc).__name__)
+        return CanaryRouteDecision(route="legacy_fallback", reason_code="CANARY_GATE_ERROR")
 
 
 def build_ci_fix_prompt(

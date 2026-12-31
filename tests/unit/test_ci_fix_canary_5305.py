@@ -37,7 +37,7 @@ def _seed_db(
     *,
     age_s: float = 60.0,
     bucket: str = "test_failure",
-    live_type: str = "test_failure",
+    live_type: str = "test",
     with_unique: bool = True,
 ) -> None:
     sql = SCHEMA_SQL
@@ -161,7 +161,7 @@ def test_gate_recomputes_verdict_from_forged_records(tmp_path: Path) -> None:
     with sqlite3.connect(db) as conn:
         conn.execute(
             "UPDATE ci_fix_shadow_buckets SET bucket = ?, live_failure_type = ? WHERE run_id = 1000",
-            (UNCLASSIFIED, "test_failure"),
+            (UNCLASSIFIED, "test"),
         )
     forged = evaluate_promotion_gate(db, now_ts=BASE_TS.timestamp())
     assert forged.eligible is False and forged.unclassified_samples == 1
