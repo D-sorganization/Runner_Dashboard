@@ -93,7 +93,9 @@ async def _request(port: int, headers: str = HEADERS, context: ssl.SSLContext | 
             writer.close()
 
 
-async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_nat_handoff_and_denials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
     from wsl_serve_bridge import start_bridge
 
     from deploy import windows_serve_bridge as windows
@@ -164,10 +166,24 @@ async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.Monke
                 assert b"401 Unauthorized" in await _request(port)
             owner.return_value = False
             cli.reset_mock()
+            caplog.clear()
             try:
                 assert not await _request(port)
             except ConnectionError:
                 pass
             cli.assert_not_called()
+        # Trust the wrong peer certificate to force a real handshake failure.
+        owner.return_value = True
+        (tmp_path / "wsl.crt").write_bytes((tmp_path / "windows.crt").read_bytes())
+        async with await windows.listen(tmp_path, port=0, backend_port=backend[1]) as bridge:
+            try:
+                assert not await _request(bridge.sockets[0].getsockname()[1])
+            except ConnectionError:
+                pass
+        cli.assert_not_called()
+        assert [record.getMessage() for record in caplog.records if record.name == windows.__name__] == [
+            "Serve bridge refused an unverified socket",
+            "Serve bridge could not verify the WSL certificate",
+        ]
     finally:
         await server.shutdown()
