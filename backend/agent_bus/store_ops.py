@@ -122,9 +122,20 @@ def _release_if_still_held(
             raise RMScriptError(f"lease on {repo}#{issue} names no agent")
         # The reaper holds no lease token: it closes the live epoch as the hub,
         # which records one force_released decision (#5278).
-        coord_claims.release(
-            repo, issue, agent=agent, session=session_id, reason=reason, force=True, before_release=require_unchanged
-        )
+        try:
+            coord_claims.release(
+                repo,
+                issue,
+                agent=agent,
+                session=session_id,
+                reason=reason,
+                force=True,
+                before_release=require_unchanged,
+            )
+        except (RMScriptError, coord_claims.StaleLeaseTokenError):
+            # A timed-out mirror or refused close must not spend a newer lease's retry budget.
+            require_unchanged()
+            raise
         return 1
 
 
