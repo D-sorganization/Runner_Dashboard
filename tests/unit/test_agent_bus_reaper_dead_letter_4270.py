@@ -8,7 +8,9 @@ dead session's claim was retried every tick forever and never recovered.
 from __future__ import annotations
 
 import logging
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -341,10 +343,8 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
     """A second hub may acquire or renew under the same identity while RM is busy."""
-    from contextlib import closing
-
     # Even the exact same renewal deadline can be emitted on a coarse clock.
-    monkeypatch.setattr(claim_state.time, "time", lambda: 1_800_000_000.0)
+    monkeypatch.setattr(claim_state, "time", SimpleNamespace(time=lambda: 1_800_000_000.0))
     _dead_session_with_claims(bus, 25)
     peer = AgentBusStore(db_path)
     path = db_path.with_name("claims.db")

@@ -607,12 +607,12 @@ def release(
     with _issue_lock(repo, issue, kind):
         if lease_token is not None:
             require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
-        elif force:
+        else:
             # A hub force close may only retire the named holder's epoch: if a
             # successor now holds the lease, log the refusal and stop before
             # any GitHub write (#5278 reviewer finding).
             store = claim_state_mod.get_store()
-            current = store.read(repo, issue, kind=kind)
+            current, revision = store.read_with_revision(repo, issue, kind=kind)
             if current is not None and (current.agent, current.session) != (agent, session):
                 store.force_release(
                     repo,
@@ -621,6 +621,7 @@ def release(
                     kind=kind,
                     expected_agent=agent,
                     expected_session=session,
+                    expected_revision=revision,
                 )
                 raise StaleLeaseTokenError(
                     f"force release for {agent}/{session} cannot close {repo}#{kind}#{issue} "
@@ -632,14 +633,19 @@ def release(
             before_release()
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         if lease_token is None:
-            claim_state_mod.get_store().force_release(
+            # A renewal may keep both token and deadline. Its accepted decision
+            # still changes, even when a second hub uses the same session ID.
+            closed = store.force_release(
                 repo,
                 issue,
                 actor=holder_principal or "hub",
                 kind=kind,
                 expected_agent=agent,
                 expected_session=session,
+                expected_revision=revision,
             )
+            if closed is None and (current is not None or store.read(repo, issue, kind=kind) is not None):
+                raise StaleLeaseTokenError(f"claim changed during force release of {repo}#{kind}#{issue}")
         else:
             claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
