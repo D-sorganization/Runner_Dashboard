@@ -110,6 +110,8 @@ def _release_if_still_held(
             require_stale()
             if claims.read_with_revision(repo, issue)[1] != revision:
                 raise _SweepSuperseded
+            # A heartbeat can complete while the separate claim store is busy.
+            require_stale()
 
         try:
             status = coord_claims.check(repo, issue)
