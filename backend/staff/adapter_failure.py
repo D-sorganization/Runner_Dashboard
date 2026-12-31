@@ -101,6 +101,20 @@ def _classify_claude(lower: str, text: str) -> AdapterFailureHint | None:
 
 
 def _classify_antigravity(lower: str, text: str) -> AdapterFailureHint | None:
+    if any(
+        pat in lower
+        for pat in (
+            "unknown model",
+            "model not found",
+            "invalid model",
+            "unsupported model",
+            "no such model",
+        )
+    ):
+        # agy exits within ~1s on a model it does not offer (e.g. after a
+        # model rename the node has not picked up). Fail over to the next
+        # chain provider instead of dying as an unclassified failure.
+        return AdapterFailureHint("upstream_unavailable", text.strip()[:300])
     if "resource_exhausted" in lower and "quota" in lower:
         return AdapterFailureHint("quota_exhausted", text.strip()[:300])
     if "resource_exhausted" in lower:

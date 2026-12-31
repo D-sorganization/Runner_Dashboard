@@ -127,6 +127,11 @@ _ADAPTER_STATUS_MARKERS = (
     "usage limit",
     "quota",
     "resource_exhausted",
+    "unknown model",
+    "model not found",
+    "invalid model",
+    "unsupported model",
+    "no such model",
 )
 
 
