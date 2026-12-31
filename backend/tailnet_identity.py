@@ -47,13 +47,20 @@ import logging
 import os
 import socket
 import subprocess  # noqa: F401  # kept for existing monkeypatch seam in tests
+import time
 from dataclasses import dataclass
 from typing import Any, cast
 
 from identity import Principal
 from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
-from tailnet_wsl_proxy import is_valid_port, run_windows_cli, verify_wsl_serve_peer_port
+from tailnet_wsl_proxy import (
+    is_valid_port,
+    run_windows_cli,
+    valid_proxy_secret_from_env,
+    verify_wsl_proxy_assertion,
+    verify_wsl_serve_peer_port,
+)
 
 log = logging.getLogger("dashboard")
 
@@ -357,6 +364,41 @@ def tailnet_principal(request: HTTPConnection) -> Principal | None:
     # proof of identity — any local process can forge it over its own
     # loopback connection. Require tailscaled's own WhoIs record for this
     # exact peer/port to confirm the same login before admitting.
+    # #5530 Option A: when a valid proxy secret is configured, a loopback
+    # request must carry a fresh HMAC assertion from the Windows relay;
+    # failure is a hard deny (never fall through to loopback/whois trust).
+    proxy_secret = valid_proxy_secret_from_env()
+    if proxy_secret is not None and is_loopback_peer and login_header:
+        xff = request.headers.get("X-Forwarded-For")
+        if xff is not None:
+            xff_clean = xff.strip()
+            xff_bad = (
+                "," in xff
+                or "%" in xff
+                or xff != xff_clean
+                or not _is_tailnet_addr(xff_clean)
+                or str(ipaddress.ip_address(xff_clean)) != str(ipaddress.ip_address(str(resolved_host)))
+            )
+            if xff_bad:
+                return None
+        asserted = verify_wsl_proxy_assertion(
+            login=login,
+            resolved_host=str(resolved_host),
+            ts_header=request.headers.get("X-RD-Proxy-Ts"),
+            sig_header=request.headers.get("X-RD-Proxy-Auth"),
+            secret=proxy_secret,
+            now_epoch=int(time.time()),
+        )
+        if asserted is None:
+            return None
+        name_header = request.headers.get("Tailscale-User-Name")
+        name = name_header.strip() if name_header and name_header.strip() else asserted
+        log.debug("tailnet auth admitted login=%s", asserted)
+        roles = ["loopback"]
+        if _from_other_tailnet_device(str(resolved_host)):
+            roles.append(TAILNET_APPROVER_ROLE)
+        return Principal(id=f"tailscale:{asserted}", type="human", name=name, roles=roles)
+
     # Only the separate mutual-TLS listener can set this request-local WhoIs result.
     bridge_whois = scope.get("rd.serve_whois") if isinstance(scope, dict) else None
     if isinstance(bridge_whois, WhoIsIdentity) and is_loopback_peer and login_header:
