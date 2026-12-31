@@ -275,7 +275,12 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
     }
   }, [inventoryOnly]);
 
-  const refresh = useCallback((signal?: AbortSignal) => {
+  const [refreshId, refresh] = React.useReducer((id) => id + 1, 0);
+  useEffect(() => {
+    // Each refresh owns its requests. Cleanup retires the previous batch before
+    // the next one starts, even if a source settles after cancellation.
+    const controller = new AbortController();
+    const { signal } = controller;
     setError(null);
     setFailedSources([]);
     setMachinesError(null);
@@ -291,7 +296,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
     OVERVIEW_ENDPOINTS.forEach((ep) => {
       getJson(ep.url, signal)
         .then((data) => {
-          if (signal?.aborted) return;
+          if (signal.aborted) return;
           if (ep.key === "github") {
             setGithubStatus(normalizeObjectPayload(data));
           } else {
@@ -314,7 +319,7 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
           }
         })
         .catch((err: unknown) => {
-          if (signal?.aborted) return;
+          if (signal.aborted) return;
           if (err instanceof DOMException && err.name === "AbortError") return;
           const errMsg = err instanceof Error ? err.message : String(err);
           const formatted = errMsg.includes(ep.url) ? errMsg : `${ep.url}: ${errMsg}`;
@@ -335,17 +340,12 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
           if (ep.key === "providerUsage") setProviderUsageError(formatted);
         })
         .finally(() => {
-          if (signal?.aborted) return;
+          if (signal.aborted) return;
           setPendingSources((prev) => prev.filter((key) => key !== ep.key));
         });
     });
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    refresh(controller.signal);
     return () => controller.abort();
-  }, [refresh]);
+  }, [refreshId]);
 
   const onFleet = useCallback(
     (action: string) => {
