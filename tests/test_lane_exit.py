@@ -490,6 +490,76 @@ def test_failed_start_releases_only_its_own_run_without_waking(tmp_path: Path) -
     assert not sent
 
 
+@pytest.mark.parametrize("delivery", ["sweep", "wake"])
+def test_late_exit_during_refill_cannot_vacate_a_replacement(tmp_path: Path, delivery: str) -> None:
+    from coordination.lane_target import REFILL_HOST
+    from coordination.refill_observations import RefillCensus
+
+    client, reader, clock, sent = _world(tmp_path)
+    _, writer, other_clock, _ = _world(tmp_path)
+    slot = {"accepts_e2e": True}
+    first = _sweep(client, _snapshot(clock, {**slot, "run_id": "first"})).json()["inventory"]
+    assert first["observed"]["active_lanes"] == 1
+    assert first["launch_slots"] == []
+    clock.t += 1
+    other_clock.t = clock.t
+    replacement = RefillCensus.model_validate(_snapshot(clock, {**slot, "run_id": "replacement"}))
+    completed: list[object] = []
+
+    def replace_before_exit_lookup(sql: str) -> None:
+        if "FROM lane_exits WHERE run_id IN" in sql:
+            writer.sweep(replacement)
+            result = writer.record_exit(_exit("first", host=REFILL_HOST, lane_id="slot-0", exit_code=1))
+            completed.append(result["accepted"])
+
+    reader._db.set_trace_callback(replace_before_exit_lookup)
+    try:
+        if delivery == "sweep":
+            plan = _sweep(client).json()["inventory"]
+        else:
+            _post(client, _exit("unrelated"))
+            plan = json.loads(sent[0][2])["data"]["inventory"]
+    finally:
+        reader._db.set_trace_callback(None)
+
+    # Both committed observations have an occupant. Only a mixed read invents an opening.
+    assert completed == [True]
+    assert not reader._db.in_transaction
+    assert plan == first
+    assert _sweep(client).json()["inventory"] == {**first, "observed_at": clock.t}
+    writer.record_exit(_exit("replacement", host=REFILL_HOST, lane_id="slot-0", exit_code=1))
+    available = _sweep(client).json()["inventory"]
+    assert available["refill"]["launch_kinds"] == ["e2e"]
+    assert available["launch_slots"] == ["slot-0"]
+
+
+def test_inventory_read_leaves_the_callers_transaction_open(tmp_path: Path) -> None:
+    from coordination.refill_observations import current_inventory
+
+    client, service, clock, _ = _world(tmp_path)
+    first = _sweep(client, _snapshot(clock, {"run_id": "live"})).json()["inventory"]
+    db = service._db
+    db.execute("BEGIN")
+    try:
+        db.execute("DELETE FROM refill_census")
+        assert current_inventory(db, clock.t) == {}
+        assert db.in_transaction
+    finally:
+        db.rollback()
+    assert _sweep(client).json()["inventory"] == first
+
+
+def test_invalid_stored_census_releases_the_read_snapshot(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    client, service, clock, _ = _world(tmp_path)
+    _sweep(client, _snapshot(clock, {"run_id": "live"}))
+    service._db.execute("UPDATE refill_census SET payload='{}'")
+    with pytest.raises(ValidationError):
+        service.sweep()
+    assert not service._db.in_transaction
+
+
 def test_startup_grace_expires_and_stale_inventory_is_not_reused(tmp_path: Path) -> None:
     client, _, clock, _ = _world(tmp_path)
     slot = {"run_id": "pending", "starting_at": clock.t - 299, "accepts_e2e": True}
