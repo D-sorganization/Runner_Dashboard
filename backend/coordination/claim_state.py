@@ -527,6 +527,7 @@ class ClaimStateStore(JobBoardRows):
         kind: str = "issue",
         reserve_ttl_s: float | None = None,
         expected_token: int | None = None,
+        allow_renewal: bool = True,
     ) -> AcquireResult:
         """Atomically mint or renew the lease on ``(repo, kind, issue)`` for one agent+session.
 
@@ -535,6 +536,7 @@ class ClaimStateStore(JobBoardRows):
         minting ``token + 1``; a live lease of anyone else is refused unchanged.
         With expected_token, only the named holder's still-open epoch can be
         renewed or reclaimed after expiry. Check under the same writer lock.
+        With allow_renewal=False, a live lease blocks even its own holder.
         Every outcome appends one claim-log entry (#5278). Raises ``ValueError``
         before any write unless *issue* is a positive ``int``, *kind* is valid and
         an explicit TTL produces a future deadline representable in UTC.
@@ -599,7 +601,7 @@ class ClaimStateStore(JobBoardRows):
                         return AcquireResult(acquired=True, token=token + 1)
                     holder_expires = self._row_expires_at(row)
                     same_holder = holder_agent == agent and holder_session == session
-                    if same_holder and not is_expired(holder_expires, now=now):
+                    if allow_renewal and same_holder and not is_expired(holder_expires, now=now):
                         if not is_legal_transition(ClaimState.HELD, ClaimState.HELD, same_holder=True):
                             raise AssertionError("renewal must be legal")
                         self._db.execute(
@@ -892,8 +894,10 @@ def reset_claim_state_store() -> None:
         _store = None
 
 
-def acquire_compare_and_set(repo: str, issue: int, *, agent: str, session: str, kind: str = "issue") -> AcquireResult:
-    return get_store().try_acquire(repo, issue, agent=agent, session=session, kind=kind)
+def acquire_compare_and_set(
+    repo: str, issue: int, *, agent: str, session: str, kind: str = "issue", allow_renewal: bool = True
+) -> AcquireResult:
+    return get_store().try_acquire(repo, issue, agent=agent, session=session, kind=kind, allow_renewal=allow_renewal)
 
 
 def keep_authoritative_claim(repo: str, issue: int, *, agent: str, session: str, exc: BaseException) -> None:
