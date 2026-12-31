@@ -77,7 +77,7 @@ _WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
-_WorkLeaseDecision = tuple[str, int, float, list[object]]
+_WorkLeaseDecision = tuple[str, int, float, float | None, list[object]]
 _WL_ACCEPTED_EVENTS = frozenset({"baseline", "minted", "renewed", "released", "abandoned"})
 _WL_REJECTED_EVENTS = frozenset(
     {
@@ -628,7 +628,9 @@ class LaneExitService:
                     f"UPDATE work_leases SET ttl_sec=?, expires_at=?, claimed_at=? WHERE {_WL_W}",
                     (ttl_sec, new_exp, now, *k),
                 )
-                self._wl_log((*k, "renewed", "accepted", ep, None, *actor, row[13], "renew", now))
+                self._wl_log(
+                    (*k, "renewed", "accepted", ep, None, *actor, row[13], "renew", now), grant_expires_at=new_exp
+                )
                 return "", self._wl_view(
                     (*k, *actor, ttl_sec, new_exp, now, row[9], ep, "active", row[12], row[13]), tok=True
                 )
@@ -653,7 +655,7 @@ class LaneExitService:
                 "lease_token=excluded.lease_token, head_sha=excluded.head_sha, closed_at=NULL, close_reason=NULL",
                 (*k, *actor, ttl_sec, new_exp, now, now, new_ep, new_tok, sha),
             )
-            self._wl_log((*k, "minted", "accepted", new_ep, ep, *actor, sha, why, now))
+            self._wl_log((*k, "minted", "accepted", new_ep, ep, *actor, sha, why, now), grant_expires_at=new_exp)
             return "", self._wl_view((*k, *actor, ttl_sec, new_exp, now, now, new_ep, "active", new_tok, sha), tok=True)
 
         with self._mu:
@@ -743,7 +745,8 @@ class LaneExitService:
     def _work_lease_decisions(self, key: tuple[str, str, int], *, by_spelling: bool = False) -> sqlite3.Cursor:
         order = "repo COLLATE BINARY, id" if by_spelling else "id"
         return self._db.execute(
-            f"SELECT repo, event, outcome, epoch, prev_epoch, reason, at, {_WL_IDENTITY} FROM work_lease_log "
+            f"SELECT repo, event, outcome, epoch, prev_epoch, reason, at, grant_expires_at, {_WL_IDENTITY} "
+            "FROM work_lease_log "
             f"WHERE {_WL_W} ORDER BY {order}",
             key,
         )
@@ -760,7 +763,7 @@ class LaneExitService:
         cur_epoch, closed = 0, False
         cur_identity: list[object] | None = None
         for decision, row in enumerate(rows, start=1):
-            _, event, outcome, epoch, prev_epoch, reason, at, *identity = row
+            _, event, outcome, epoch, prev_epoch, reason, at, deadline, *identity = row
             decided_at = _work_lease_time(at, "history at")
             if outcome == "rejected":
                 if event not in _WL_REJECTED_EVENTS or not _valid_rejected_epochs(
@@ -786,7 +789,8 @@ class LaneExitService:
             elif event in ("released", "abandoned"):
                 closed = True
             cur_epoch = ep
-            latest = (event, ep, decided_at, identity)
+            expires_at = None if deadline is None else _work_lease_time(deadline, "history deadline")
+            latest = (event, ep, decided_at, expires_at, identity)
         return latest
 
     @staticmethod
@@ -802,7 +806,7 @@ class LaneExitService:
             raise LeaseConflictError("missing accepted history for work lease")
         # Abandonment and its successor mint always commit together.
         events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
-        event, logged_epoch, decided_at, identity = latest
+        event, logged_epoch, decided_at, expires_at, identity = latest
         # Mint and renewal write the same clock sample to claimed_at and the log.
         # A migration baseline records import time instead of the original claim time.
         if (
@@ -810,6 +814,7 @@ class LaneExitService:
             or logged_epoch != epoch
             or identity != [*row[3:6], row[13]]
             or (event in ("minted", "renewed") and decided_at != row[8])
+            or (expires_at is not None and expires_at != row[7])
         ):
             raise LeaseConflictError("work lease conflicts with accepted history")
 
@@ -848,6 +853,10 @@ class LaneExitService:
                 "epoch INTEGER NOT NULL, prev_epoch INTEGER, holder TEXT, lane_id TEXT, run_id TEXT, head_sha TEXT, "
                 "reason TEXT, at REAL NOT NULL)"
             )
+            # A restore can roll back a renewal without changing the clock reading.
+            # Never infer a historical deadline from the row we need to verify.
+            if not any(r[1] == "grant_expires_at" for r in self._db.execute("PRAGMA table_info(work_lease_log)")):
+                self._db.execute("ALTER TABLE work_lease_log ADD COLUMN grant_expires_at REAL")
             self._db.execute(
                 "CREATE INDEX IF NOT EXISTS idx_wl_repo ON work_leases (repo COLLATE NOCASE, item_type, item_number)"
             )
@@ -872,11 +881,12 @@ class LaneExitService:
 
         self._wl_tx(_init)
 
-    def _wl_log(self, values: tuple[Any, ...]) -> None:
+    def _wl_log(self, values: tuple[Any, ...], *, grant_expires_at: float | None = None) -> None:
         self._db.execute(
             "INSERT INTO work_lease_log (repo, item_type, item_number, event, outcome, epoch, prev_epoch, "
-            "holder, lane_id, run_id, head_sha, reason, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            values,
+            "holder, lane_id, run_id, head_sha, reason, at, grant_expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (*values, grant_expires_at),
         )
 
     @staticmethod
