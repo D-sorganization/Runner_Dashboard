@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import re
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 from code_requests.executor_models import ChildExecutionRecord
@@ -138,7 +139,9 @@ def post_child_lease(
         try:
             from coordination.claims import claim as default_claim  # noqa: PLC0415
 
-            lease_poster_fn = default_claim
+            # Restored copies share the session ID, but a queued child has no
+            # authority to adopt a live dispatch's token.
+            lease_poster_fn = partial(default_claim, allow_renewal=False)
         except ImportError:
             return False, "lease_error: coordination unavailable", None
 

@@ -480,6 +480,7 @@ def claim(
     fencing_token: str | None = None,
     paths: Sequence[str] = (),
     kind: str = "issue",
+    allow_renewal: bool = True,
 ) -> dict[str, Any]:
     """Check, then lease, serialized per ``repo#kind#issue`` in this process.
 
@@ -489,7 +490,8 @@ def claim(
     touch; an aging PR blocks only when it is in ``repo`` and, if ``paths`` are
     given, overlaps them (#3892).
 
-    Raises ``ClaimHeldError`` (held by anyone but this agent+session), ``AgingPrBlockedError``,
+    Set ``allow_renewal=False`` for a new dispatch that must mint a distinct epoch.
+    Raises ``ClaimHeldError`` on a competing lease or a forbidden renewal, ``AgingPrBlockedError``,
     or ``RMScriptError``. A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
@@ -518,7 +520,9 @@ def claim(
             aging_block = claim_blocked_by_aging_prs(agent, claim_repo=repo, claim_paths=paths, fetch=evidence_fetch)
             if aging_block is not None:
                 raise AgingPrBlockedError(aging_block)
-        cas = claim_state_mod.acquire_compare_and_set(repo, issue, agent=agent, session=session, kind=kind)
+        cas = claim_state_mod.acquire_compare_and_set(
+            repo, issue, agent=agent, session=session, kind=kind, allow_renewal=allow_renewal
+        )
         if not cas.acquired:
             held_status = claim_state_mod.holder_status_from_row(repo, issue, cas)
             record_job_claim_activity(
