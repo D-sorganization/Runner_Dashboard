@@ -82,3 +82,39 @@ def test_restored_issue_row_cannot_authorize_job_writes(store: ClaimStateStore, 
     assert store.current_fence(REPO, ISSUE) == fence
     assert store.get_job_lease(REPO, ISSUE) == (row if stage == "renew" else None)
     assert store._execute("SELECT * FROM issue_claims").fetchone() == original
+
+
+@pytest.mark.parametrize("deadline", ["broken", b"broken", float("inf"), 32_535_216_000])
+@pytest.mark.parametrize("stage", ["fence", "publish"])
+def test_corrupt_reservation_cannot_authorize_a_job(store: ClaimStateStore, deadline: object, stage: str) -> None:
+    token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
+    fence = 0 if stage == "fence" else store.mint_fence(REPO, ISSUE, lease_token=token)
+    store._execute("UPDATE issue_claims SET expires_at = ?", (deadline,))
+    original = store._execute("SELECT * FROM issue_claims").fetchone()
+    with pytest.raises(StaleFenceError):
+        if stage == "fence":
+            store.mint_fence(REPO, ISSUE, lease_token=token)
+        else:
+            store.put_job_lease(JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, time.time() + 60, 1, lease_token=token))
+    assert store._execute("SELECT * FROM issue_claims").fetchone() == original
+    assert store.current_fence(REPO, ISSUE) == fence
+    assert store.get_job_lease(REPO, ISSUE) is None
+    assert not store._db.in_transaction
+
+
+@pytest.mark.parametrize("renew", [False, True])
+def test_tokened_job_cannot_write_an_unreadable_claim_deadline(store: ClaimStateStore, renew: bool) -> None:
+    token = store.try_acquire(REPO, ISSUE, agent=AGENT, session=SESSION).token
+    fence = store.mint_fence(REPO, ISSUE, lease_token=token)
+    row = JobLeaseRow(REPO, ISSUE, AGENT, SESSION, fence, time.time() + 60, 1, lease_token=token)
+    if renew:
+        store.put_job_lease(row)
+    original = store.read(REPO, ISSUE)
+    invalid = replace(row, expires_at=32_535_216_000.0)
+    with pytest.raises(ValueError, match="expires_at"):
+        if renew:
+            store.renew_job_lease(row, invalid, clock=time.time)
+        else:
+            store.put_job_lease(invalid)
+    assert store.read(REPO, ISSUE) == original
+    assert store.get_job_lease(REPO, ISSUE) == (row if renew else None)
