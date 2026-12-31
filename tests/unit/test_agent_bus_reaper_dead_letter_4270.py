@@ -15,9 +15,12 @@ import pytest
 from agent_bus import reaper, store_ops
 from agent_bus.reaper_stats import reset_reaper_stats_for_tests, snapshot
 from agent_bus.store import AgentBusStore
+from coordination import claim_state
 from coordination import claims as claims_mod
 from coordination.board import RMScriptError
+from coordination.rm_scripts import ScriptResult
 from identity import Principal
+
 from staff import store as staff_store_mod
 
 SESSION = "claude-node-b-20261112-b10"
@@ -200,3 +203,113 @@ def test_existing_bus_database_gains_the_failure_counter(db_path: Path) -> None:
 
     row = upgraded._conn().execute("SELECT release_failures FROM agent_bus_claims WHERE issue = 16").fetchone()
     assert row["release_failures"] == 0
+
+
+def _tracked(bus: AgentBusStore) -> dict[int, int]:
+    conn = bus._conn()
+    try:
+        return dict(
+            conn.execute("SELECT issue, release_failures FROM agent_bus_claims WHERE session_id = ?", (SESSION,))
+        )
+    finally:
+        conn.close()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("during", ["readiness", "lookup", "classification"])
+def test_renewal_before_release_preserves_claims(
+    bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, during: str
+) -> None:
+    peer = AgentBusStore(db_path)
+    _dead_session_with_claims(bus, 21)
+    leases = FakeLeases()
+    leases.holders[(REPO, 21)] = (LEASE_AGENT, SESSION)
+    sweeps: list[bool] = []
+
+    def renew(stage: str) -> None:
+        if during == stage:
+            peer.heartbeat(SESSION, 600)
+
+    def ready(node: str) -> bool:
+        renew("readiness")
+        return True
+
+    def lookup(repo: str, issue: int) -> dict[str, Any]:
+        renew("lookup")
+        return leases.check(repo, issue)
+
+    def sweep() -> dict[str, int]:
+        sweeps.append(True)
+        return {"released": 0}
+
+    monkeypatch.setattr(reaper.coordination_jobs, "sweep_expired_job_claims", sweep)
+    monkeypatch.setattr(claims_mod, "check", lookup)
+
+    def classify(*args: Any, **kwargs: Any) -> str:
+        renew("classification")
+        return "expired"
+
+    def mirror(*args: str) -> ScriptResult:
+        leases.release_calls.append({"module": args[0]})
+        return ScriptResult(0, '{"ok":true}', "")
+
+    store = claim_state.ClaimStateStore(db_path.with_name("claims.db"))
+    monkeypatch.setattr(claim_state, "get_store", lambda: store)
+    monkeypatch.setattr(claims_mod, "classify_release_reason", classify)
+    monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **kw: None)
+    monkeypatch.setattr(claims_mod, "run_module", mirror)
+    try:
+        result = reaper.reap_once(allows_reap=ready)
+    finally:
+        store.close()
+    assert leases.release_calls == []
+    assert result["released_claims"] == 0
+    assert sweeps == [True]
+    assert bus.require_live(SESSION).role == ROLE
+    assert _tracked(bus) == {21: 0}
+    assert snapshot()["errors"] == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("failure", [False, True])
+def test_renewal_during_release_stops_sweep_and_preserves_tracking(
+    bus: AgentBusStore, db_path: Path, leases: FakeLeases, monkeypatch: pytest.MonkeyPatch, failure: bool
+) -> None:
+    peer = AgentBusStore(db_path)
+    _dead_session_with_claims(bus, 22, 23)
+    leases.holders = {(REPO, i): (LEASE_AGENT, SESSION) for i in (22, 23)}
+
+    def in_flight(repo: str, issue: int, **kwargs: Any) -> dict[str, Any]:
+        leases.release_calls.append({"issue": issue})
+        peer.heartbeat(SESSION, 600)
+        peer.track_claim(SESSION, ROLE, REPO, issue)
+        if failure:
+            raise RMScriptError("timeout")
+        return {"released": True}
+
+    monkeypatch.setattr(claims_mod, "release", in_flight)
+    result = _reap()
+    assert len(leases.release_calls) == 1
+    assert result["released_claims"] == int(not failure)
+    assert bus.require_live(SESSION).role == ROLE
+    assert _tracked(bus) == {22: 0, 23: 0}
+    assert snapshot()["errors"] == 0
+
+
+@pytest.mark.unit
+def test_renewal_before_final_delete_keeps_new_tracking(
+    bus: AgentBusStore, db_path: Path, leases: FakeLeases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _dead_session_with_claims(bus)
+    peer = AgentBusStore(db_path)
+    drop = bus.drop_principal
+
+    def renew_then_drop(*args: Any, **kwargs: Any) -> None:
+        peer.heartbeat(SESSION, 600)
+        peer.track_claim(SESSION, ROLE, REPO, 24)
+        drop(*args, **kwargs)
+
+    monkeypatch.setattr(bus, "drop_principal", renew_then_drop)
+    _reap()
+    assert bus.require_live(SESSION).role == ROLE
+    assert _tracked(bus) == {24: 0}
