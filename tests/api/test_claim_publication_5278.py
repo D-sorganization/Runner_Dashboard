@@ -40,11 +40,11 @@ def test_claim_rechecks_pr_epoch_after_mirror(
         rm.respond("check_agent_claim", claim_status(True, "codex"))
         with closing(claim_state.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as peer:
             # A new epoch can have the very same agent and session.
-            key = dict(agent="codex", session="codex-12", kind="pr")
             if change in {"released", "reclaimed"}:
-                assert peer.release("Tools", 12, token=1, **key)
+                assert peer.release("Tools", 12, agent="codex", session="codex-12", kind="pr", token=1)
             if change in {"reclaimed", "renewed"}:
-                assert peer.try_acquire("Tools", 12, **key).token == (2 if change == "reclaimed" else 1)
+                epoch = peer.try_acquire("Tools", 12, agent="codex", session="codex-12", kind="pr")
+                assert epoch.token == (2 if change == "reclaimed" else 1)
             if change in {"expired", "unreadable"}:
                 deadline = 0 if change == "expired" else "broken"
                 peer._execute("UPDATE issue_claims SET expires_at = ? WHERE kind = 'pr'", (deadline,))

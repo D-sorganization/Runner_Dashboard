@@ -9,7 +9,7 @@ from pathlib import Path
 @contextmanager
 def admission(resource: Path, *, exclusive: bool = False, active: bool = True) -> Iterator[None]:
     """Lock a stable sidecar even when the protected file is replaced."""
-    if not active or sys.platform != "linux":
+    if sys.platform != "linux" or not active:
         if exclusive:
             raise OSError("restart fencing requires Linux")
         yield

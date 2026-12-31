@@ -18,15 +18,15 @@ import pytest
 from ci_fix_locks import CIFixLockManager
 from fastapi import HTTPException
 from identity import Principal
-from staff import dispatch_service
-from staff import fleet as fleet_mod
-from staff import runner as runner_mod
 from staff.action_executors import execute_staff_dispatch
 from staff.actions import ActionContext, ActionResult
 from staff.adapters import ProviderAdapter
 from staff.audit import get_audit_store, reset_audit_store
 from staff.rate_limit import reset_rate_limiter
 
+from staff import dispatch_service
+from staff import fleet as fleet_mod
+from staff import runner as runner_mod
 from tests.api.test_staff_fleet import peers, staff  # noqa: F401,F811  (shared /run fixtures)
 
 APPROVER = Principal(
@@ -159,9 +159,7 @@ async def test_auto_dispatch_keeps_local_target_after_provider_fallback(
 
     # cursor-agent is only a legal fallback when the run carries an issue/PR lease
     # scope (#5101), so this scenario targets an issue.
-    result = await _execute(
-        {"role": "ad-hoc", "provider": "codex", "prompt": "hi", "machine": "auto", "issue": 5101}
-    )
+    result = await _execute({"role": "ad-hoc", "provider": "codex", "prompt": "hi", "machine": "auto", "issue": 5101})
 
     assert result.success, result.error
     assert selected == ["codex"]
@@ -215,8 +213,9 @@ async def test_ci_fix_uses_generic_chain_when_routed_primary_is_not_installed(
 ) -> None:
     """#4273: CI-fix fails closed when the routed provider is not installed on this node."""
     from ci_fix_service import CIFixDispatchRequest
-    from staff import failover_dispatch
     from staff.provider_failover_config import resolve_failover_chain
+
+    from staff import failover_dispatch
 
     fake_codex = ProviderAdapter(
         provider_id="codex",
@@ -423,13 +422,19 @@ def test_verifier_reports_the_runs_output_verification(
 
 
 @pytest.mark.asyncio
-async def test_dispatch_staff_run_skips_when_premise_rejected():
+async def test_dispatch_staff_run_skips_when_premise_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     """RD-2 / #1847: dispatch_staff_run refuses dispatch when premise is rejected."""
     from unittest.mock import patch
 
     from fastapi import HTTPException
     from staff.dispatch_service import DispatchCommand, dispatch_staff_run
 
+    async def github_read(endpoint: str) -> Any:
+        # Admission checks precede the premise. Keep the fixture independent
+        # of the real issue's state, labels, branches and linked PRs.
+        return {"state": "open", "labels": []} if endpoint.endswith("/issues/42") else []
+
+    monkeypatch.setattr("gh_utils.gh_api", github_read)
     cmd = DispatchCommand(
         role="code-reviewer",
         requested_by="operator",
