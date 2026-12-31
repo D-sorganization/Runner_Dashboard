@@ -49,7 +49,7 @@ RESEARCH_SCOUT_SCHEDULE_ENTRIES: Mapping[str, str] = {
 RESEARCH_SCOUT_FAILOVER_CHAIN: tuple[FailoverStep, ...] = (
     FailoverStep("codex", "gpt-6.1-sol"),
     FailoverStep("claude", "claude-opus-5-5"),
-    FailoverStep("antigravity", "gemini-3.8-flash-high"),
+    FailoverStep("antigravity", "gemini-helium-high"),
 )
 
 

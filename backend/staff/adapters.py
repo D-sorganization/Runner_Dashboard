@@ -488,7 +488,7 @@ ADAPTERS: dict[ProviderId, ProviderAdapter] = {
             "--model",
             "{model}",
         ),
-        default_model="gemini-3.8-flash-high",
+        default_model="gemini-helium-high",
         models=_ANTIGRAVITY_MODELS,
         json_lines=True,
         unattended=True,

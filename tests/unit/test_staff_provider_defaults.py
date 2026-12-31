@@ -12,7 +12,7 @@ def test_codex_default_model_from_repo_config() -> None:
 
 
 def test_antigravity_default_model_from_repo_config() -> None:
-    assert default_model_for_provider("antigravity") == "gemini-3.8-flash-high"
+    assert default_model_for_provider("antigravity") == "gemini-helium-high"
 
 
 def test_cursor_agent_default_model_from_repo_config() -> None:

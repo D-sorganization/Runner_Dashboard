@@ -58,7 +58,7 @@ def test_pm_affinedrift_resolved_chain_puts_opus_5_5_first_and_override_emits_on
 
 def test_pm_affinedrift_antigravity_is_ordered_last_resort_fallback(tmp_path: Path) -> None:
     """#5066: quota exhaustion of claude/codex/cursor-agent must still leave antigravity."""
-    antigravity = FailoverStep("antigravity", "gemini-3.8-flash-high")
+    antigravity = FailoverStep("antigravity", "gemini-helium-high")
     assert [s.provider for s in pg.PM_AFFINEDRIFT_FAILOVER_CHAIN] == [
         "claude",
         "codex",

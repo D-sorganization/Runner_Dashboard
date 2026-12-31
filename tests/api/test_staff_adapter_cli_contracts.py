@@ -46,10 +46,10 @@ def test_agy_result_response_carries_staff_result_and_usage() -> None:
 def test_agy_unattended_argv_includes_auto_mode_and_model() -> None:
     agy = adapters_mod.ADAPTERS["antigravity"]
     assert agy.unattended is True
-    argv = agy.build_command("do it", "/tmp/wt", model="gemini-3.8-flash-high")
+    argv = agy.build_command("do it", "/tmp/wt", model="gemini-helium-high")
     assert argv[0] == "agy"
     assert "--mode" in argv and argv[argv.index("--mode") + 1] == "auto"
-    assert "--model" in argv and argv[argv.index("--model") + 1] == "gemini-3.8-flash-high"
+    assert "--model" in argv and argv[argv.index("--model") + 1] == "gemini-helium-high"
     assert "--dangerously-skip-permissions" not in argv
 
 
@@ -138,7 +138,7 @@ def test_antigravity_build_command_ignores_output_schema() -> None:
     # Only claude- and codex-style adapters know a native schema flag; others no-op (#3619).
     schema = {"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}
     argv = adapters_mod.ADAPTERS["antigravity"].build_command(
-        "do it", "/tmp/wt", model="gemini-3.8-flash-high", output_schema=schema
+        "do it", "/tmp/wt", model="gemini-helium-high", output_schema=schema
     )
     assert "--json-schema" not in argv
     assert "--output-schema" not in argv

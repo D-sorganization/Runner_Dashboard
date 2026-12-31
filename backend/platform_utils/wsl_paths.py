@@ -112,6 +112,19 @@ def _candidate_wslconfig_paths() -> list[Path]:
 _SYSTEM_PROFILES = {"all users", "default", "default user", "public"}
 
 
+def is_reachable_dir(path: Path) -> bool:
+    """``path.is_dir()`` that treats an unreadable path as absent.
+
+    A dead ``/mnt/c`` mount answers ``stat`` with EIO, which ``Path.is_dir`` raises (#5608).
+    Post-condition: never raises ``OSError``; an unreadable path is logged and returns False.
+    """
+    try:
+        return path.is_dir()
+    except OSError as exc:
+        log.warning("skipping unreadable directory %s: %s", path, exc)
+        return False
+
+
 def windows_repositories_root(users_root: Path = Path("/mnt/c/Users")) -> Path:
     """Return the Windows ``Repositories`` folder as seen from WSL.
 
@@ -124,14 +137,16 @@ def windows_repositories_root(users_root: Path = Path("/mnt/c/Users")) -> Path:
     names = [n for n in (os.environ.get("USER"), os.environ.get("USERNAME")) if n]
     for name in names:
         candidate = users_root / name / "Repositories"
-        if candidate.is_dir():
+        if is_reachable_dir(candidate):
             return candidate
     try:
-        profiles = sorted(p for p in users_root.iterdir() if p.is_dir() and p.name.lower() not in _SYSTEM_PROFILES)
+        profiles = sorted(
+            p for p in users_root.iterdir() if is_reachable_dir(p) and p.name.lower() not in _SYSTEM_PROFILES
+        )
     except OSError:
         profiles = []
     for profile in profiles:
-        if (profile / "Repositories").is_dir():
+        if is_reachable_dir(profile / "Repositories"):
             return profile / "Repositories"
     return users_root / (names[0] if names else "diete") / "Repositories"
 

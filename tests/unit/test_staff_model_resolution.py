@@ -24,7 +24,7 @@ def test_antigravity_uses_standard_tier_by_default() -> None:
             adapter=agy,
             role_tier="standard",
         )
-        == "gemini-3.8-flash-high"
+        == "gemini-helium-high"
     )
 
 

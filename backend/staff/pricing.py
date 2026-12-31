@@ -110,7 +110,7 @@ DEFAULT_MODEL: dict[str, str] = {
     "claude": "opus-5",
     "codex": "gpt-5",
     "gemini": "gemini-2.5-pro",
-    "antigravity": "gemini-3.8-flash-high",
+    "antigravity": "gemini-helium-high",
     "anthropic-api": "opus-5",
     "cursor-agent": "composer-2.5",
     "grok": "grok-4.7-high",

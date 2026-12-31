@@ -20,9 +20,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -75,6 +77,20 @@ _WL_LOG_PREFIX_COLS = ("event", "outcome", "epoch", "prev_epoch", "reason")
 _WL_RUN_ID_INDEX = len(_WL_LOG_PREFIX_COLS) + _WL_IDENTITY_COLS.index("run_id")
 _WL_LOG_ROW_LEN = len(_WL_LOG_PREFIX_COLS) + len(_WL_IDENTITY_COLS)
 _WL_LCOLS = f"id, event, outcome, epoch, prev_epoch, {_WL_IDENTITY}, reason, at"
+_WorkLeaseDecision = tuple[str, int, float, list[object]]
+_WL_ACCEPTED_EVENTS = frozenset({"baseline", "minted", "renewed", "released", "abandoned"})
+_WL_REJECTED_EVENTS = frozenset(
+    {
+        "ambiguous_repo",
+        "head_mismatch",
+        "held",
+        "lease_expired",
+        "release",
+        "stale_read",
+        "stale_token",
+        "token_required",
+    }
+)
 _WL_VKEYS, _WL_LKEYS = tuple(_WL_COLS.split(", ")[:12]), tuple(_WL_LCOLS.split(", "))
 _WL_MIGS = (
     "started_at REAL NOT NULL DEFAULT 0|epoch INTEGER NOT NULL DEFAULT 1|"
@@ -110,8 +126,9 @@ def _work_lease_time(value: object, field: str) -> float:
 
 
 def _validate_work_lease_row(row: tuple[Any, ...]) -> None:
-    """Only a known state and a valid deadline can establish occupancy or vacancy."""
+    """Validate the stored generation even for a legacy alias without a decision log."""
     _validate_work_lease_state(row[11])
+    _work_lease_epoch(row[10])
     _work_lease_time(row[7], "expires_at")
     _work_lease_time(row[8], "claimed_at")
     _work_lease_time(row[9], "started_at")
@@ -569,11 +586,22 @@ class LaneExitService:
         actor, lbl = (holder, lane_id, run_id), f"{repo} {item_type}#{item_number}"
 
         def _body() -> tuple[str, dict[str, object] | None]:
+            k, row, ambiguous = self._wl_resolve(key)
+            # A missing row has no accepted history. Only a new mint can reuse a run.
+            used = False
+            if row is not None and tok_in is None:
+                used = (
+                    str(row[5]) == run_id
+                    or self._db.execute(
+                        f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' AND run_id=? LIMIT 1",
+                        (*k, run_id),
+                    ).fetchone()
+                    is not None
+                )
             now = _work_lease_time(self._clock(), "clock")
             new_exp = now + ttl_sec
             if portable_lease_seconds(new_exp) is None or new_exp <= now:
                 raise LeaseConflictError("work lease deadline must be finite and later than the clock")
-            k, row, ambiguous = self._wl_resolve(key)
             ep, st = (_work_lease_epoch(row[10]), str(row[11])) if row else (0, "free")
             h, exp = (str(row[3]), row[7]) if row else ("", 0.0)
             ctx = f"holder={h} epoch={ep} expires_at={exp}"
@@ -607,9 +635,6 @@ class LaneExitService:
             if tok_in is not None:
                 is_exp = row is not None and st == "active" and tok_in == str(row[12])
                 return _rej("lease_expired" if is_exp else "stale_token", "non_live_token")
-            used = (row is not None and str(row[5]) == run_id) or self._db.execute(
-                f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' AND run_id=? LIMIT 1", (*k, run_id)
-            ).fetchone() is not None
             if used:
                 return _rej("lease_expired", "run_id_reused")
             if ep == _MAX_SQLITE_INTEGER:
@@ -647,8 +672,8 @@ class LaneExitService:
         lbl = f"{repo} {item_type}#{item_number}"
 
         def _body() -> str:
-            now = _work_lease_time(self._clock(), "clock")
             k, row, ambiguous = self._wl_resolve(key)
+            now = _work_lease_time(self._clock(), "clock")
             if ambiguous:
                 self._wl_log((*k, "release", "rejected", 0, None, holder, None, None, None, "ambiguous_repo", now))
                 return f"ambiguous_repo: {lbl} has multiple stored spellings"
@@ -693,21 +718,100 @@ class LaneExitService:
         whole epoch history, and never choose between two pre-upgrade rows.
         """
         sql = f"SELECT {_WL_COLS} FROM work_leases WHERE {_WL_W}"
-        row = None
-        ambiguous = False
+        aliases: dict[str, tuple[Any, ...]] = {}
         for match in self._db.execute(sql, key):
             # A corrupt alias must abort the transaction before we log a rejection.
             _validate_work_lease_row(match)
-            ambiguous = row is not None
-            row = match
+            aliases[match[0]] = match
+        if len(aliases) > 1:
+            # Older case-sensitive writers could mint epoch 1 once per spelling.
+            # Check every stream before logging a rejection, never pick a winner.
+            rows = self._work_lease_decisions(key, by_spelling=True)
+            for spelling, history in groupby(rows, key=itemgetter(0)):
+                latest = self._validate_work_lease_history(history)
+                # A legacy alias can predate logging. Every recorded grant still needs its own row.
+                if latest is not None:
+                    self._check_work_lease_history(aliases.get(spelling), latest)
+            return key, None, True
+        row = next(iter(aliases.values()), None)
+        latest = self._validate_work_lease_history(self._work_lease_decisions(key))
+        self._check_work_lease_history(row, latest)
         if row is None:
-            # Rejections can precede the first mint. Any accepted decision requires a durable row.
-            sql = f"SELECT 1 FROM work_lease_log WHERE {_WL_W} AND outcome='accepted' LIMIT 1"
-            if self._db.execute(sql, key).fetchone() is not None:
-                raise LeaseConflictError("missing work lease for accepted history")
-        if ambiguous or row is None:
-            return key, None, ambiguous
+            return key, None, False
         return (row[0], key[1], key[2]), row, False
+
+    def _work_lease_decisions(self, key: tuple[str, str, int], *, by_spelling: bool = False) -> sqlite3.Cursor:
+        order = "repo COLLATE BINARY, id" if by_spelling else "id"
+        return self._db.execute(
+            f"SELECT repo, event, outcome, epoch, prev_epoch, reason, at, {_WL_IDENTITY} FROM work_lease_log "
+            f"WHERE {_WL_W} ORDER BY {order}",
+            key,
+        )
+
+    @staticmethod
+    def _validate_work_lease_history(rows: Iterable[tuple[Any, ...]]) -> _WorkLeaseDecision | None:
+        """Stream decisions in order, retaining only the last valid grant or closure.
+
+        A valid rejection never changes ownership. Check event and outcome together
+        so a mislabeled release cannot disappear from the writer's snapshot.
+        The separate lineage audit has a reporting limit, not a lease lifetime.
+        """
+        latest = None
+        cur_epoch, closed = 0, False
+        cur_identity: list[object] | None = None
+        for decision, row in enumerate(rows, start=1):
+            _, event, outcome, epoch, prev_epoch, reason, at, *identity = row
+            decided_at = _work_lease_time(at, "history at")
+            if outcome == "rejected":
+                if event not in _WL_REJECTED_EVENTS or not _valid_rejected_epochs(
+                    event, reason, epoch, prev_epoch, cur_epoch
+                ):
+                    raise LeaseConflictError("work lease history rejection is corrupt")
+                continue
+            if outcome != "accepted" or event not in _WL_ACCEPTED_EVENTS:
+                raise LeaseConflictError("work lease history decision is corrupt")
+            ep = _work_lease_epoch(epoch)
+            if event in ("baseline", "minted"):
+                if type(prev_epoch) is not int or prev_epoch != ep - 1:
+                    raise LeaseConflictError("work lease history mint epoch is corrupt")
+                if not all(isinstance(part, str) and part.strip() for part in identity[:3]):
+                    raise LeaseConflictError("work lease history mint actor is corrupt")
+                if event == "baseline" and decision != 1:
+                    raise LeaseConflictError("work lease history baseline is corrupt")
+                if event == "minted" and (ep != cur_epoch + 1 or (latest is not None and not closed)):
+                    raise LeaseConflictError("work lease history mint is corrupt")
+                cur_identity, closed = identity, False
+            elif prev_epoch is not None or ep != cur_epoch or identity != cur_identity or closed:
+                raise LeaseConflictError("work lease history decision is corrupt")
+            elif event in ("released", "abandoned"):
+                closed = True
+            cur_epoch = ep
+            latest = (event, ep, decided_at, identity)
+        return latest
+
+    @staticmethod
+    def _check_work_lease_history(row: tuple[Any, ...] | None, latest: _WorkLeaseDecision | None) -> None:
+        """Fence writes against partial restores using accepted history in this transaction."""
+        if row is None:
+            # Rejections can precede the first mint.
+            if latest is not None:
+                raise LeaseConflictError("missing work lease for accepted history")
+            return
+        epoch = _work_lease_epoch(row[10])
+        if latest is None:
+            raise LeaseConflictError("missing accepted history for work lease")
+        # Abandonment and its successor mint always commit together.
+        events = ("released",) if row[11] == "released" else ("baseline", "minted", "renewed")
+        event, logged_epoch, decided_at, identity = latest
+        # Mint and renewal write the same clock sample to claimed_at and the log.
+        # A migration baseline records import time instead of the original claim time.
+        if (
+            event not in events
+            or logged_epoch != epoch
+            or identity != [*row[3:6], row[13]]
+            or (event in ("minted", "renewed") and decided_at != row[8])
+        ):
+            raise LeaseConflictError("work lease conflicts with accepted history")
 
     def _wl_tx(self, body: Callable[[], _T]) -> _T:
         for i in range(8):

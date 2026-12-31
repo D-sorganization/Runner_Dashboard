@@ -153,7 +153,7 @@ def test_gemini_policy_allows_the_shared_list_and_denies_above_it() -> None:
 def test_antigravity_unattended_uses_auto_and_read_only_uses_plan_mode() -> None:
     agy = ADAPTERS["antigravity"]
     assert agy.unattended is True
-    argv = agy.build_command("do it", "/tmp/wt", model="gemini-3.8-flash-high", gitdir="/repo/.git")
+    argv = agy.build_command("do it", "/tmp/wt", model="gemini-helium-high", gitdir="/repo/.git")
     assert argv[argv.index("--mode") + 1] == "auto"
     add_dirs = [argv[i + 1] for i, item in enumerate(argv[:-1]) if item == "--add-dir"]
     assert add_dirs == ["/tmp/wt", "/repo/.git"]

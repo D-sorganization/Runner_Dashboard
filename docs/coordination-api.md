@@ -368,7 +368,11 @@ Repository names match without regard to ASCII case, including in the lease list
 keeps its original spelling across renewals and later epochs. Owner prefixes remain significant,
 and issues and PRs have separate keys. If older data contains multiple spellings for the same key,
 claim, renewal and release return **409** `ambiguous_repo`. Stop work on that key until an operator
-reconciles the conflicting histories. Neither row is deleted automatically.
+reconciles the conflicting histories. Neither row is deleted automatically. Before logging
+the rejection, the writer checks each spelling’s decisions independently in insertion order.
+Two older writers can each have a valid first epoch. A legacy spelling may predate logging.
+For each spelling with accepted decisions, the latest one must match its own stored row.
+A conflicting row or malformed decision in either history leaves the log unchanged.
 
 Send JSON integers for `item_number` (1 through 2⁶³ − 1), `ttl_sec` (1 through 86400) and any
 `expect_epoch` (0 through 2⁶³ − 1). The same item number rules apply to release. Booleans,
@@ -397,10 +401,20 @@ A missing or ambiguous key can record zero. On a stale read, `prev_epoch` record
 caller's expected epoch, which must be a different nonnegative SQLite integer.
 Rejections never advance the stored generation.
 
-If the decision log contains an accepted event for a key but its lease row is missing,
-claim, renewal and release return **409** without changing the log or recreating the row.
-Reconcile the row with its history before retrying. A key with only rejected attempts
-can still receive its first lease at epoch 1.
+Claim, renewal and release compare the stored row with the latest accepted decision for that
+key in the same write transaction. The epoch, state, holder, lane, run and bound head must agree.
+For a mint or renewal, `claimed_at` must match the decision time. This catches a restored
+deadline from before a renewal even when the epoch and token stayed the same. The log does
+not store the TTL, so it cannot distinguish renewals with identical timestamps.
+If any check fails, or if only one of the row and its accepted history exists, the request returns
+**409** without changing the lease or log. Reconcile the row with its history before retrying.
+Valid rejections do not override an accepted decision or prevent a first lease at epoch 1.
+A migration baseline must be the first decision, even if the earlier entries were all rejections.
+The writer reads the key’s decisions in order and retains only the latest accepted decision.
+A release or renewal marked as rejected is inconsistent and blocks writes. The lineage
+audit reports at most 100,000 decisions. That limit does not prevent a valid release.
+The writer reads the hub clock after checking history. If the lease expires during the lookup,
+the old token cannot renew and a new run can claim the next epoch.
 
 To renew, repeat the same key, actor and any bound `head_sha`, and include that token. A successful
 renewal keeps the epoch, token and original start time.
