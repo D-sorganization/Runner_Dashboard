@@ -96,6 +96,36 @@ def test_metrics_ignore_non_mapping_rows() -> None:
     assert compute_observed_group_metrics(runs)["observed_group_count"] == 0
 
 
+@pytest.mark.parametrize(
+    ("field", "bad_time"),
+    [
+        ("run_started_at", "2026-11-16"),
+        ("run_started_at", "2026-11-16Z"),
+        ("run_started_at", "20261116"),
+        ("run_started_at", "0001-01-01T00:15:00+01:00"),
+        ("updated_at", "2026-11-17"),
+        ("updated_at", "2026-11-17+00:00"),
+        ("updated_at", "9999-12-31T23:45:00-01:00"),
+    ],
+)
+def test_unusable_timestamp_cannot_distort_a_valid_group(field: str, bad_time: str) -> None:
+    good = {
+        "head_sha": "a" * 40,
+        "run_started_at": "2026-11-16T10:00:00Z",
+        "updated_at": "2026-11-16T10:02:00Z",
+    }
+    damaged = {**good, "created_at": "2026-11-16T08:00:00Z", field: bad_time}
+    metrics = compute_observed_group_metrics([damaged, good])
+    assert metrics["observed_group_count"] == 1
+    assert metrics["observed_group_seconds"] == 120.0
+    assert compute_observed_group_metrics([damaged])["observed_group_count"] == 0
+
+
+def test_explicit_midnight_and_offset_finish_keep_fractional_duration() -> None:
+    run = {"run_started_at": "2026-11-16 00:00:00", "updated_at": "2026-11-16T01:00:00.500+01:00"}
+    assert compute_observed_group_metrics([run])["observed_group_seconds"] == 0.5
+
+
 @pytest.mark.parametrize("missing_id", [{}, {"id": None}])
 def test_missing_id_cannot_collide_with_explicit_id_and_normalizes_timezones(missing_id: dict[str, Any]) -> None:
     # #5303 started-at semantics: rows carry run_started_at; created_at no longer times a group.
