@@ -1105,6 +1105,35 @@ def _eligible_pass_rows(
     ]
 
 
+def independent_passes_at_head(
+    reviews: Sequence[IndependentHeadReview],
+    *,
+    head_sha: str,
+    author_model: str,
+    author_login: str = "",
+    contributors: Sequence[PullContributor] = (),
+) -> tuple[tuple[str, str], ...]:
+    """(login, created_at) of every eligible independent PASS at ``head_sha``, newest first.
+
+    The stamp matters as well as the login (#5653 review): a PASS filed before a
+    manual dequeue was withdrawn by that dequeue and cannot answer it, so the
+    re-queue gate needs each PASS's time, not only its author's login.
+    """
+    rows = _eligible_pass_rows(
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        contributors=contributors,
+    )
+    passes: list[tuple[str, str]] = []
+    for row in sorted(rows, key=lambda r: r.created_at or "", reverse=True):
+        login = (row.reviewer_login or "").strip()
+        if login:
+            passes.append((login, row.created_at or ""))
+    return tuple(passes)
+
+
 def independent_pass_logins_at_head(
     reviews: Sequence[IndependentHeadReview],
     *,
@@ -1119,17 +1148,15 @@ def independent_pass_logins_at_head(
     own reapproval was followed by another App's PASS: every eligible PASS login
     must reach the re-queue gate so the dequeuer's own approval is not displaced.
     """
-    rows = _eligible_pass_rows(
+    logins: list[str] = []
+    for login, _stamp in independent_passes_at_head(
         reviews,
         head_sha=head_sha,
         author_model=author_model,
         author_login=author_login,
         contributors=contributors,
-    )
-    logins: list[str] = []
-    for row in sorted(rows, key=lambda r: r.created_at or "", reverse=True):
-        login = (row.reviewer_login or "").strip()
-        if login and login not in logins:
+    ):
+        if login not in logins:
             logins.append(login)
     return tuple(logins)
 

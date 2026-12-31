@@ -5,11 +5,16 @@ Covers the fail-closed pieces that apply to the guard copy on main:
 3. ``glm-5.3-flash:cloud`` is configured in ``staff_model_tiers.json`` but named no
    known family in the guard's author-family vocabulary, so it could never satisfy
    a family rule. The other configured tier ids (``opus``/``sonnet``/``haiku``/
-   ``composer-2.5``) get their families too — recognition only ever refuses more.
+   ``composer-2.5``) get their families too. Recognition cuts both ways (pinned
+   by ``test_newly_familied_author_accepts_cross_family_model_less_pass``): a
+   proven cross-family PASS now counts for a newly familied author, while a
+   same-family PASS that previously slipped the fallback now refuses.
 4. A later PASS from another provider App displaced the dequeuer's own
    reapproval: Claude dequeues, Claude reapproves, then a Gemini PASS makes the
    arm refuse the head anyway. The dequeuer's own PASS must still release it,
-   while a head nobody-but-the-dequeuer approved stays refused.
+   while a head nobody-but-the-dequeuer approved stays refused — and a PASS the
+   dequeuer filed *before* dequeuing was withdrawn by that dequeue and answers
+   nothing (#5653 review).
 5. The refusal wording separates "a PASS at this head does not count" from
    "no PASS at this head", instead of reporting both as one opaque verdict.
 2. ``REVIEW.md`` asks reviewers for the strict form (one ``Reviewer model:`` line).
@@ -27,6 +32,7 @@ from scripts import automerge_guard
 from shared_scripts.independent_exact_head_review import (
     author_provider_family,
     independent_review_hold_reason,
+    parse_github_reviews,
     parse_issue_comments,
 )
 from tests.test_automerge_guard import HEAD_SHA
@@ -105,6 +111,19 @@ def test_arm_releases_when_dequeuer_reapproved_before_another_apps_later_pass() 
     assert "manual_dequeue_without_authorization" not in result.detail
 
 
+def test_arm_refused_when_dequeuers_only_pass_predates_the_dequeue() -> None:
+    """A PASS filed before the dequeue was withdrawn by that same dequeue (#5653 review).
+
+    Claude PASSed 4h ago, Claude dequeued the unchanged head 3h ago, Gemini
+    PASSed 1h ago. Claude never reapproved after withdrawing, so the head
+    stays refused even though a Claude PASS exists at the head.
+    """
+    fake = _fake(pass_logins=[(CLAUDE_BOT, _ago(4)), (GEMINI_BOT, _ago(1))])
+    result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
+    assert result.armed is False, result.detail
+    assert "manual_dequeue_without_authorization" in result.detail
+
+
 def test_arm_still_refused_when_dequeuer_never_reapproved() -> None:
     """Fail-closed guard: two other Apps' PASSes still do not answer Claude's dequeue."""
     fake = _fake(pass_logins=[(GEMINI_BOT, _ago(2)), (CODEX_BOT, _ago(1))])
@@ -148,6 +167,38 @@ def test_refusal_keeps_existing_wording_when_no_pass_at_head() -> None:
     reviews = parse_issue_comments([_comment("PASS", "b" * 40, reviewer="gemini-4-neon")])
     reasons = independent_review_hold_reason(reviews, head_sha=head, author_model="gpt-5-codex")
     assert reasons == ["no independent exact-head verdict at current head (no_independent_verdict_at_head)"]
+
+
+def _model_less_claude_pass(head: str) -> Any:
+    """A Claude App PASS naming no model: independence falls back to login family."""
+    return parse_github_reviews(
+        [
+            {
+                "state": "APPROVED",
+                "submitted_at": "2026-11-10T07:31:36Z",
+                "user": {"login": CLAUDE_BOT},
+                "commit_id": head,
+                "body": f"## Independent Exact-Head Acceptance Review\n\nPASS @{head}\n",
+                "html_url": "https://github.com/o/r/pull/1#pullrequestreview-1",
+            }
+        ]
+    )
+
+
+@pytest.mark.parametrize("author_model", ["glm-5.3-flash:cloud", "composer-2.5"])
+def test_newly_familied_author_accepts_cross_family_model_less_pass(author_model: str) -> None:
+    """Pin #5653 review item 2: naming the author family lets a proven cross-family PASS count.
+
+    Before the family tokens landed, an unrecognised author family could never
+    satisfy the fallback, so the head held. Now a Claude (anthropic) PASS for a
+    zhipu/cursor author is independent, while the same PASS for an anthropic
+    author still holds — recognition cuts both ways, it does not only refuse more.
+    """
+    head = "c" * 40
+    reviews = _model_less_claude_pass(head)
+    assert independent_review_hold_reason(reviews, head_sha=head, author_model=author_model) == []
+    held = independent_review_hold_reason(reviews, head_sha=head, author_model="claude-sonnet-5")
+    assert held, "a same-family (anthropic) author must still refuse the Claude PASS"
 
 
 # --- 2. REVIEW.md asks for the strict form --------------------------------------
