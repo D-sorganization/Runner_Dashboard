@@ -14,7 +14,9 @@ rule can be toggled off with ``--disable``.
 from __future__ import annotations
 
 import argparse
+import codecs
 import io
+import os
 import re
 import sys
 import tokenize
@@ -42,7 +44,10 @@ class Finding:
     comment: str
 
     def annotation(self) -> str:
-        return f"::warning file={self.path},line={self.line}::unlinked {self.rule} comment: {self.comment.strip()}"
+        # A decoded Git filename may contain newlines and property delimiters.
+        path = self.path.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+        path = path.replace(":", "%3A").replace(",", "%2C")
+        return f"::warning file={path},line={self.line}::unlinked {self.rule} comment: {self.comment.strip()}"
 
 
 def marker_pattern(rule: str) -> re.Pattern[str]:
@@ -72,29 +77,44 @@ def comment_tokens(source: str) -> Iterator[tuple[int, str]]:
 _HUNK_HEADER = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
 
 
+def _new_path(header: str) -> str | None:
+    """Decode Git's C-quoted filename bytes and keep only checkout-relative paths."""
+    target = header[4:].partition("\t")[0]
+    if target.startswith('"'):
+        if not target.endswith('"'):
+            return None
+        try:
+            target = os.fsdecode(codecs.escape_decode(os.fsencode(target[1:-1]))[0])
+        except ValueError:
+            return None
+    path = target.removeprefix("b/")
+    if not path or "\0" in path or Path(path).anchor or ".." in Path(path).parts:
+        return None
+    return path
+
+
 def added_lines(diff_text: str) -> dict[str, set[int]]:
-    """Map each changed path to the line numbers the diff adds on the new side."""
+    """Count only new-side lines in a hunk. A header-like addition is still source."""
     result: dict[str, set[int]] = {}
     path: str | None = None
-    new_line = 0
-    for raw in diff_text.splitlines():
-        if raw.startswith("+++ "):
-            target = raw[4:].strip()
-            path = None if target == "/dev/null" else target.removeprefix("b/")
+    new_line = remaining = 0
+    for raw in diff_text.split("\n"):
+        raw = raw.removesuffix("\r")
+        if raw.startswith("diff --git "):
+            path = None
+            remaining = 0
+        elif not remaining and raw.startswith("+++ "):
+            path = _new_path(raw)
             if path is not None:
                 result.setdefault(path, set())
-            continue
-        header = _HUNK_HEADER.match(raw)
-        if header:
+        elif header := _HUNK_HEADER.match(raw):
             new_line = int(header.group(1))
-            continue
-        if path is None:
-            continue
-        if raw.startswith("+"):
-            result[path].add(new_line)
+            remaining = int(header.group(2) or "1")
+        elif remaining and raw.startswith(("+", " ")):
+            if path is not None and raw.startswith("+"):
+                result[path].add(new_line)
             new_line += 1
-        elif raw.startswith(" "):
-            new_line += 1
+            remaining -= 1
         # '-' lines and "\ No newline at end of file" leave the new side alone.
     return result
 

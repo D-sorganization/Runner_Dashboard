@@ -32,7 +32,7 @@ def _added_diff(path: str, new_start: int, lines: list[str]) -> str:
     )
 
 
-def _scan(tmp_path: Path, source: str, diff: str, enabled=MARKER_RULES) -> list[Finding]:
+def _scan(tmp_path: Path, source: str, diff: str, enabled: tuple[str, ...] = MARKER_RULES) -> list[Finding]:
     (tmp_path / "sample.py").write_text(source, encoding="utf-8")
     return scan_diff(diff, tmp_path, enabled)
 
@@ -116,6 +116,41 @@ def test_added_lines_maps_new_side_numbers() -> None:
 
     diff_with_header = "+++ b/pkg/mod.py\n@@ -10,2 +10,3 @@\n context\n-removed\n+added\n+second\n"
     assert added_lines(diff_with_header) == {"pkg/mod.py": {11, 12}}
+
+
+def test_triple_plus_inside_hunk_does_not_redirect_findings(tmp_path: Path) -> None:
+    lines = ['text = """', "++ example", '"""', "# HACK: temporary"]
+    diff = _added_diff("sample.py", 1, lines) + _added_diff("second.pyi", 1, ["# KLUDGE(#42): linked"])
+    (tmp_path / "second.pyi").write_text("# KLUDGE(#42): linked\n", encoding="utf-8")
+    assert _scan(tmp_path, "\n".join(lines), diff) == [Finding("HACK", "sample.py", 4, lines[-1])]
+    assert added_lines(diff) == {"sample.py": {1, 2, 3, 4}, "second.pyi": {1}}
+
+
+@pytest.mark.parametrize("suffix", [".py", ".pyi"])
+def test_git_quoted_utf8_path_is_scanned(tmp_path: Path, suffix: str) -> None:
+    path = "café notes" + suffix
+    line = "# WORKAROUND: temporary"
+    (tmp_path / path).write_text(line + "\n", encoding="utf-8")
+    diff = '+++ "b/caf\\303\\251 notes' + suffix + '"\t\n@@ -0,0 +1 @@\n+' + line + "\n"
+    assert scan_diff(diff, tmp_path) == [Finding("WORKAROUND", path, 1, line)]
+
+
+def test_unicode_separator_does_not_make_an_old_comment_look_added(tmp_path: Path) -> None:
+    line = 'message = "one\u2028+two"'
+    assert _scan(tmp_path, line + "\n# KLUDGE: pre-existing\n", _added_diff("sample.py", 1, [line])) == []
+
+
+def test_quoted_control_characters_stay_inside_one_annotation() -> None:
+    diff = '+++ "b/a\\nb%,c.py"\n@@ -0,0 +1 @@\n+# HACK\n'
+    assert added_lines(diff) == {"a\nb%,c.py": {1}}
+    warning = Finding("HACK", "a\nb%,c.py", 1, "# HACK").annotation()
+    assert warning.startswith("::warning file=a%0Ab%25%2Cc.py,line=1::")
+
+
+def test_unusable_quoted_header_does_not_hide_the_next_file(tmp_path: Path) -> None:
+    diff = '+++ "b/bad\\000.py"\n@@ -0,0 +1 @@\n+# HACK\n'
+    diff += _added_diff("sample.py", 1, ["# HACK"])
+    assert _scan(tmp_path, "# HACK\n", diff) == [Finding("HACK", "sample.py", 1, "# HACK")]
 
 
 def test_non_python_path_is_skipped(tmp_path: Path) -> None:
