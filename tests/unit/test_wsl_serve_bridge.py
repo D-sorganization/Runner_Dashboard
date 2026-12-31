@@ -30,6 +30,9 @@ def test_windows_service_must_own_exact_reverse_socket(monkeypatch: pytest.Monke
     monkeypatch.setattr(psutil, "net_connections", table)
     assert owns_socket(client, listener)
     lookup.assert_called_with("Tailscale")
+    service.pid.side_effect = [123, 456]
+    assert not owns_socket(client, listener)
+    service.pid.side_effect = None
     assert not owns_socket(listener, client)
     assert not owns_socket(("127.0.0.1", 50002), listener)
     assert not owns_socket(client, ("127.0.0.2", 8322))
@@ -47,6 +50,10 @@ async def test_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("DASHBOARD_WSL_BRIDGE_DIR", raising=False)
     assert await start_bridge(FastAPI()) is None
+    monkeypatch.setenv("DASHBOARD_WSL_BRIDGE_DIR", "relative-dir")
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_WSL_WHOIS", "0")
+    with pytest.raises(RuntimeError, match="requires WSL"):
+        await start_bridge(FastAPI(), port=0)
 
 
 def _certificates(folder: Path) -> None:
@@ -65,6 +72,8 @@ def _certificates(folder: Path) -> None:
                 f"/CN={side}",
                 "-addext",
                 "subjectAltName=IP:127.0.0.1",
+                "-addext",
+                "basicConstraints=critical,CA:FALSE",
                 "-keyout",
                 str(folder / f"{side}.key"),
                 "-out",
@@ -87,8 +96,9 @@ async def _request(port: int, headers: str = HEADERS, context: ssl.SSLContext | 
 
 
 async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from deploy import windows_serve_bridge as windows
     from wsl_serve_bridge import start_bridge
+
+    from deploy import windows_serve_bridge as windows
 
     _certificates(tmp_path)
     for key, value in {
@@ -118,10 +128,13 @@ async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.Monke
     try:
         assert backend[0] == "127.0.0.1"
         untrusted = ssl.create_default_context(cafile=str(tmp_path / "wsl.crt"))
-        try:
-            assert not await _request(backend[1], context=untrusted)
-        except (ConnectionError, ssl.SSLError):
-            pass
+        for wrong_certificate in (False, True):
+            if wrong_certificate:
+                untrusted.load_cert_chain(tmp_path / "wsl.crt", tmp_path / "wsl.key")
+            try:
+                assert not await _request(backend[1], context=untrusted)
+            except (ConnectionError, ssl.SSLError):
+                pass
         cli.assert_not_called()
         async with await windows.listen(tmp_path, port=0, backend_port=backend[1]) as bridge:
             host, port = bridge.sockets[0].getsockname()
@@ -131,7 +144,8 @@ async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.Monke
             assert cli.call_count == 1 and cli.call_args.args[0][-1] == IP
             for headers in (
                 "",
-                HEADERS * 2,
+                HEADERS + f"X-Forwarded-For: {IP}\r\n",
+                HEADERS + f"Tailscale-User-Login: {LOGIN}\r\n",
                 HEADERS.replace(IP, "127.0.0.1"),
                 HEADERS.replace(IP, f"{IP}, {IP}"),
                 HEADERS.replace(LOGIN, "unknown@example.com"),

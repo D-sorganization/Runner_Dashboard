@@ -24,6 +24,10 @@ the local loopback principal, when ALL of the following hold:
      such a record; an unrelated local process that merely connects to this
      port on loopback and forges the headers above has none, and is refused.
 
+On WSL NAT the optional mTLS listener instead verifies the service socket
+before translation and checks the forwarded IP with Windows WhoIs (#5620).
+The ordinary listener never trusts a forwarded IP as proof of ownership.
+
 Condition 2 alone is not proof against a local attacker: any process on this
 host, not only ``tailscaled``, can open a loopback connection and send the
 same forged headers. Condition 5 closes that gap by asking the one party who
@@ -46,8 +50,8 @@ import subprocess  # noqa: F401  # kept for existing monkeypatch seam in tests
 from dataclasses import dataclass
 from typing import Any, cast
 
-from fastapi import Request
 from identity import Principal
+from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 from tailnet_wsl_proxy import is_valid_port, run_windows_cli, verify_wsl_serve_peer_port
 
@@ -149,12 +153,12 @@ def _tailscaled_whois_localapi(host: str, port: int) -> WhoIsIdentity | None:
     return _whois_identity_from_payload(data)
 
 
-def _tailscaled_whois_windows_cli(host: str, port: int) -> WhoIsIdentity | None:
+def _tailscaled_whois_windows_cli(host: str, port: int | None) -> WhoIsIdentity | None:
     """Opt-in whois via the Windows ``tailscale.exe`` when RD runs in WSL2 (#4577)."""
     if not (_wsl_windows_whois_enabled() and _running_in_wsl()):
         return None
     output = run_windows_cli(
-        [_tailscale_whois_cli_path(), "whois", "--json", _format_host_port(host, port)],
+        [_tailscale_whois_cli_path(), "whois", "--json", host if port is None else _format_host_port(host, port)],
         timeout=_WHOIS_TIMEOUT_SECONDS,
     )
     if output is None:
@@ -296,7 +300,7 @@ def _from_other_tailnet_device(resolved_host: str) -> bool:
     return str(ipaddress.ip_address(resolved_host)) not in self_ips
 
 
-def tailnet_principal(request: Request) -> Principal | None:
+def tailnet_principal(request: HTTPConnection) -> Principal | None:
     """Resolve a Tailscale-identity principal, or ``None`` when any admission
     condition fails.
 
@@ -341,7 +345,11 @@ def tailnet_principal(request: Request) -> Principal | None:
     # proof of identity — any local process can forge it over its own
     # loopback connection. Require tailscaled's own WhoIs record for this
     # exact peer/port to confirm the same login before admitting.
-    if _wsl_windows_whois_enabled() and _running_in_wsl() and is_loopback_peer and login_header:
+    # Only the separate mutual-TLS listener can set this request-local WhoIs result.
+    bridge_whois = scope.get("rd.serve_whois") if isinstance(scope, dict) else None
+    if isinstance(bridge_whois, WhoIsIdentity) and is_loopback_peer and login_header:
+        verified: WhoIsIdentity | None = bridge_whois
+    elif _wsl_windows_whois_enabled() and _running_in_wsl() and is_loopback_peer and login_header:
         verified = (
             _tailscaled_whois_localapi(str(transport_peer), transport_port)
             if transport_peer and is_valid_port(transport_port)
