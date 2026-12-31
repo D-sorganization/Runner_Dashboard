@@ -56,8 +56,8 @@ from starlette.requests import HTTPConnection
 from starlette.types import ASGIApp, Receive, Scope, Send
 from tailnet_wsl_proxy import (
     is_valid_port,
+    normalize_ip,
     run_windows_cli,
-    valid_proxy_secret_from_env,
     verify_wsl_proxy_assertion,
     verify_wsl_serve_peer_port,
 )
@@ -76,6 +76,7 @@ TAILNET_APPROVER_ROLE = "tailnet-approver"
 _DEFAULT_TAILSCALED_SOCKET = "/var/run/tailscale/tailscaled.sock"
 _DEFAULT_WINDOWS_TAILSCALE_CLI = "/mnt/c/Program Files/Tailscale/tailscale.exe"
 _WHOIS_TIMEOUT_SECONDS = 2.0
+_MAX_WHOIS_BYTES = 65536
 
 
 @dataclass(frozen=True)
@@ -168,13 +169,28 @@ def _tailscaled_whois_windows_cli(host: str, port: int | None) -> WhoIsIdentity 
         [_tailscale_whois_cli_path(), "whois", "--json", host if port is None else _format_host_port(host, port)],
         timeout=_WHOIS_TIMEOUT_SECONDS,
     )
-    if output is None:
+    if output is None or len(output.encode("utf-8", "replace")) > _MAX_WHOIS_BYTES:
         return None
     try:
         data = json.loads(output)
     except json.JSONDecodeError:
         return None
     return _whois_identity_from_payload(data)
+
+
+def _relay_assertion_whois(request: HTTPConnection, login: str, resolved_host: str) -> WhoIsIdentity | None:
+    """#5530 Option A: relay HMAC assertion plus Windows WhoIs; ``None`` is a hard deny."""
+    if request.headers.getlist("X-Forwarded-For") not in ([], [resolved_host]):
+        return None
+    asserted = verify_wsl_proxy_assertion(
+        login=login,
+        resolved_host=resolved_host,
+        ts_header=request.headers.get("X-RD-Proxy-Ts"),
+        sig_header=request.headers.get("X-RD-Proxy-Auth"),
+        secret=os.environ.get("DASHBOARD_TAILSCALE_PROXY_SECRET"),
+        now_epoch=int(time.time()),
+    )
+    return _tailscaled_whois_windows_cli(str(normalize_ip(resolved_host)), None) if asserted else None
 
 
 def _transport_server_port(scope: object) -> int | None:
@@ -364,45 +380,13 @@ def tailnet_principal(request: HTTPConnection) -> Principal | None:
     # proof of identity — any local process can forge it over its own
     # loopback connection. Require tailscaled's own WhoIs record for this
     # exact peer/port to confirm the same login before admitting.
-    # #5530 Option A: when a valid proxy secret is configured, a loopback
-    # request must carry a fresh HMAC assertion from the Windows relay;
-    # failure is a hard deny (never fall through to loopback/whois trust).
-    proxy_secret = valid_proxy_secret_from_env()
-    if proxy_secret is not None and is_loopback_peer and login_header:
-        xff = request.headers.get("X-Forwarded-For")
-        if xff is not None:
-            xff_clean = xff.strip()
-            xff_bad = (
-                "," in xff
-                or "%" in xff
-                or xff != xff_clean
-                or not _is_tailnet_addr(xff_clean)
-                or str(ipaddress.ip_address(xff_clean)) != str(ipaddress.ip_address(str(resolved_host)))
-            )
-            if xff_bad:
-                return None
-        asserted = verify_wsl_proxy_assertion(
-            login=login,
-            resolved_host=str(resolved_host),
-            ts_header=request.headers.get("X-RD-Proxy-Ts"),
-            sig_header=request.headers.get("X-RD-Proxy-Auth"),
-            secret=proxy_secret,
-            now_epoch=int(time.time()),
-        )
-        if asserted is None:
-            return None
-        name_header = request.headers.get("Tailscale-User-Name")
-        name = name_header.strip() if name_header and name_header.strip() else asserted
-        log.debug("tailnet auth admitted login=%s", asserted)
-        roles = ["loopback"]
-        if _from_other_tailnet_device(str(resolved_host)):
-            roles.append(TAILNET_APPROVER_ROLE)
-        return Principal(id=f"tailscale:{asserted}", type="human", name=name, roles=roles)
-
     # Only the separate mutual-TLS listener can set this request-local WhoIs result.
     bridge_whois = scope.get("rd.serve_whois") if isinstance(scope, dict) else None
     if isinstance(bridge_whois, WhoIsIdentity) and is_loopback_peer and login_header:
         verified: WhoIsIdentity | None = bridge_whois
+    elif os.environ.get("DASHBOARD_TAILSCALE_PROXY_SECRET") and is_loopback_peer and login_header:
+        # #5530: a configured secret (even an invalid one) requires the relay assertion.
+        verified = _relay_assertion_whois(request, login, str(resolved_host))
     elif _wsl_windows_whois_enabled() and _running_in_wsl() and is_loopback_peer and login_header:
         verified = (
             _tailscaled_whois_localapi(str(transport_peer), transport_port)

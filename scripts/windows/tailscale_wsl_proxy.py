@@ -1,18 +1,31 @@
 """Windows relay: tailscale serve -> WSL2 dashboard (#5530 Option A).
 
-Verifies the peer socket is owned by tailscaled.exe (Session 0), strips client
-proxy headers, stamps an HMAC assertion, forwards to 127.0.0.1:8321. Fails closed.
+Verifies the peer socket is owned by tailscaled.exe (Session 0), replaces client
+X-RD-Proxy-* headers with an HMAC assertion, forwards one request per connection
+to 127.0.0.1:8321. Fails closed. The backend also needs the same secret and
+DASHBOARD_TAILSCALE_WSL_WHOIS=1. WebSocket upgrades are not relayed. The mTLS
+Serve bridge (#5621) is a separate listener and does not use this assertion.
 """
 
 from __future__ import annotations
 
-import hashlib
-import hmac
+import contextlib
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+from tailnet_wsl_proxy import (  # noqa: E402
+    is_tailnet_ip,
+    is_valid_proxy_secret,
+    normalize_ip,
+    parse_tailscaled_service_pids,
+    sign_proxy_assertion,
+)
 
 BACKEND, LISTEN = ("127.0.0.1", 8321), ("127.0.0.1", 8322)
 
@@ -25,21 +38,14 @@ def _run(argv: list[str]) -> str:
     return proc.stdout if proc.returncode == 0 else ""
 
 
-def _tailscaled_pids() -> set[int]:
-    pids = set()
-    for line in _run(["tasklist.exe", "/FI", "IMAGENAME eq tailscaled.exe", "/FO", "CSV", "/NH"]).splitlines():
-        p = [x.strip().strip('"') for x in line.split(",")]
-        if len(p) >= 4 and p[0].lower() == "tailscaled.exe" and p[2] == "0" and p[1].isdigit():
-            pids.add(int(p[1]))
-    return pids
-
-
 def _peer_owned(peer_port: int) -> bool:
-    pids = _tailscaled_pids()
+    tasks = _run(["tasklist.exe", "/FI", "IMAGENAME eq tailscaled.exe", "/FO", "CSV", "/NH"])
+    pids = parse_tailscaled_service_pids(tasks)
     return bool(pids) and any(
         len(p) >= 5
         and p[0].upper() == "TCP"
         and p[1] == f"127.0.0.1:{peer_port}"
+        and p[2] == f"127.0.0.1:{LISTEN[1]}"
         and p[3].upper() == "ESTABLISHED"
         and p[4].isdigit()
         and int(p[4]) in pids
@@ -47,23 +53,49 @@ def _peer_owned(peer_port: int) -> bool:
     )
 
 
-def _forward(raw: bytes, secret: str) -> bytes:
-    head, _, body = raw.partition(b"\r\n\r\n")
-    lines = head.decode("iso-8859-1").split("\r\n")
-    all_h = dict(ln.split(":", 1) for ln in lines[1:] if ":" in ln)
-    login, remote = (
-        all_h.get("Tailscale-User-Login", "").strip(),
-        all_h.get("X-Forwarded-For", "").strip().split(",")[0].strip(),
-    )
-    kept = [ln for ln in lines[1:] if not ln.lower().startswith(("x-rd-proxy-", "x-forwarded-for"))]
-    ts = int(time.time())
-    sig = hmac.new(secret.encode("ascii"), f"{ts}|{login}|{remote}".encode("ascii"), hashlib.sha256).hexdigest()
-    request = (
-        "\r\n".join([lines[0], *kept, f"X-RD-Proxy-Ts: {ts}", f"X-RD-Proxy-Auth: {sig}"]) + "\r\n\r\n"
-    ).encode() + body
-    with socket.create_connection(BACKEND, timeout=10) as up:
-        up.sendall(request)
-        return b"".join(iter(lambda: up.recv(65536), b""))
+def build_upstream_request(raw: bytes, secret: str, now: int) -> bytes:
+    """Rewrite one request; ``ValueError`` if unsafe (no tailnet XFF would read as local loopback)."""
+    head, separator, body = raw.partition(b"\r\n\r\n")
+    first, *lines = head.decode("iso-8859-1").split("\r\n")
+    headers: dict[str, list[str]] = {}
+    kept = [first]
+    for line in lines:
+        name, colon, value = line.partition(":")
+        if not colon or not name or name != name.strip() or "\r" in line or "\n" in line:
+            raise ValueError("malformed header")
+        key = name.lower()
+        headers.setdefault(key, []).append(value.strip())
+        if not key.startswith("x-rd-proxy-") and key not in ("connection", "keep-alive"):
+            kept.append(line)
+    remote, logins = headers.get("x-forwarded-for", []), headers.get("tailscale-user-login", [])
+    addr = normalize_ip(remote[0]) if len(remote) == 1 else None
+    if addr is None or not is_tailnet_ip(addr) or remote[0] != str(addr) or len(logins) > 1:
+        raise ValueError("untrusted client identity headers")
+    lengths = headers.get("content-length", ["0"])
+    if not separator or "transfer-encoding" in headers or len(lengths) != 1 or not lengths[0].isdigit():
+        raise ValueError("unsupported request framing")
+    length = int(lengths[0])
+    if len(body) < length:
+        raise ValueError("incomplete or oversized body")
+    if logins:
+        signature = sign_proxy_assertion(now, logins[0], str(addr), secret)
+        kept += [f"X-RD-Proxy-Ts: {now}", f"X-RD-Proxy-Auth: {signature}"]
+    return "\r\n".join([*kept, "Connection: close", "", ""]).encode("iso-8859-1") + body[:length]
+
+
+def _forward(request: bytes, client: socket.socket) -> None:
+    """Stream the backend response as it arrives (SSE must not be buffered)."""
+    sent = False
+    try:
+        with socket.create_connection(BACKEND, timeout=10) as up:
+            up.settimeout(300)
+            up.sendall(request)
+            while chunk := up.recv(65536):
+                sent = True
+                client.sendall(chunk)
+    except OSError:
+        if not sent:
+            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 
 
 def _read_request(client: socket.socket) -> bytes:
@@ -87,19 +119,22 @@ def _read_request(client: socket.socket) -> bytes:
 
 
 def handle(client: socket.socket, secret: str) -> None:
-    with client:
+    with client, contextlib.suppress(OSError):
+        client.settimeout(30)
         if not _peer_owned(client.getpeername()[1]):
             client.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
             return
         try:
-            client.sendall(_forward(_read_request(client), secret))
-        except (OSError, ValueError, UnicodeEncodeError):
-            client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+            request = build_upstream_request(_read_request(client), secret, int(time.time()))
+        except ValueError:
+            client.sendall(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+            return
+        _forward(request, client)
 
 
 def main() -> int:
     secret = os.environ.get("DASHBOARD_TAILSCALE_PROXY_SECRET", "")
-    if not (32 <= len(secret) <= 256 and all(0x21 <= ord(c) <= 0x7E for c in secret)):
+    if not is_valid_proxy_secret(secret):
         print("refusing to start: invalid DASHBOARD_TAILSCALE_PROXY_SECRET", file=sys.stderr)
         return 2
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
@@ -108,7 +143,7 @@ def main() -> int:
         server.listen(16)
         while True:
             client, _ = server.accept()
-            handle(client, secret)
+            threading.Thread(target=handle, args=(client, secret), daemon=True).start()
 
 
 if __name__ == "__main__":
