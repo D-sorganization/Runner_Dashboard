@@ -47,6 +47,18 @@ def test_only_remount_dead_root_then_verify_new_namespace(recovery, tmp_path, ro
     assert recovery.activity.fetch_staff_activity.call_args.kwargs["require_fence"]
 
 
+@pytest.mark.parametrize("root", [0, errno.EIO])
+def test_stopped_service_allows_normal_startup_only_after_root_is_healthy(recovery, tmp_path, monkeypatch, root):
+    import drvfs_helper as helper
+
+    monkeypatch.setattr(helper.subprocess, "check_output", Mock(return_value=b"0"))
+    monkeypatch.setattr(helper, "probe", Mock(side_effect=[root, 0] if root else [0]))
+    recovery.inspect_mounts.side_effect = helper.inspect_mounts
+    assert recovery.heal(tmp_path) == "healthy"
+    assert [c.args[-1] for c in recovery.command.call_args_list] == (["repair"] if root else [])
+    assert all(c.args == ("/mnt/c/Users",) for c in helper.probe.call_args_list)
+
+
 @pytest.mark.parametrize("current", [(34, 0, errno.EIO), (12, 0, 0), DEAD, (12, 0, errno.ENOENT)])
 def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, current):
     recovery.inspect_mounts.side_effect = [STALE, current]
@@ -71,9 +83,10 @@ def test_non_io_errors_are_not_permission_to_repair(recovery, tmp_path, code):
     recovery.command.assert_not_called()
 
 
-def test_stale_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path):
+@pytest.mark.parametrize("pid", [0, 12])
+def test_missing_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path, pid):
     for _ in range(3):
-        recovery.inspect_mounts.side_effect = [STALE, STALE, (12, 0, 0)]
+        recovery.inspect_mounts.side_effect = [STALE, STALE, (pid, 0, 0)]
         assert recovery.heal(tmp_path) == "failed"
     recovery.inspect_mounts.side_effect = None
     assert recovery.heal(tmp_path) == "alert"
