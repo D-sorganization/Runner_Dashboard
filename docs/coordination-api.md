@@ -267,12 +267,16 @@ Unix seconds from 1970-01-01 UTC up to, but excluding, 3001-01-01 UTC on all pla
 
 Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
 taken in; default `issue`) → RM `release_agent_lease` →
-`{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
-→ 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
-→ 502 with RM's errors. The `lease_token` from the claim is required for a lane release (#5278): if that lease
-was released or replaced in its key space, the answer is **409** `{error, reason: "stale lease token",
-guidance}` and nothing is written to GitHub; a bot-principal release that omits it is **422**
-`{error, reason: "lease token required", guidance}` with nothing written — there is no agent+session fallback.
+`{released: true, result, warnings, generated_at}`. A posted release comment with a failed label update returns
+200 with `warnings` if the local close succeeds. If RM posts nothing, the response is 502 with RM's errors.
+A lane must supply its `lease_token` (#5278). Omitting it returns **422** with reason `lease token required`
+before any GitHub write. There is no agent+session fallback.
+
+A released or replaced token returns **409** `{error, reason: "stale lease token", guidance}`. If the hub
+detects the conflict before dispatch, it writes nothing to GitHub. If another process closes or replaces the
+lease while the mirror request is in flight, that request may still complete. The local store logs the
+rejected close and preserves any successor. The hub reports no release activity and does not retry the mirror.
+
 Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
 closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as
 one `force_released` decision naming the acting principal and the abandoned holder. Naming a holder who no longer

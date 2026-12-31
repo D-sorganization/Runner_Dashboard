@@ -9,6 +9,7 @@ request field — it comes from the caller's identity, so a lane cannot smuggle 
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
@@ -29,7 +30,7 @@ _RELEASE = "/api/coordination/claims/release"
 
 
 @pytest.fixture()
-def rm(tmp_path, monkeypatch) -> FakeRM:
+def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
     principals = {
         "bot-token": bot("agent-codex"),
         "op-token": identity.Principal(id="user", type="human", name="Operator", roles=["operator"]),

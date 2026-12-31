@@ -575,8 +575,10 @@ def release(
     """Release the GitHub mirror, then the SQLite row in the ``kind`` key space (#5301).
 
     ``lease_token`` (returned by :func:`claim`) is required: a token that is not
-    current in that key space raises ``StaleLeaseTokenError`` before any GitHub
-    write, and omitting it raises ``MissingLeaseTokenError`` — there is no
+    current at preflight raises ``StaleLeaseTokenError`` before any GitHub
+    write. If the epoch changes during the mirror request, the final SQLite
+    close raises the same conflict even though the mirror may have changed.
+    Omitting the token raises ``MissingLeaseTokenError`` — there is no
     agent+session fallback (#5278). The only token-less close is the hub-side
     ``force=True`` path: it mirrors the release for ``agent``/``session`` and
     closes that holder's current epoch as one logged ``force_released``
@@ -636,7 +638,15 @@ def release(
                 expected_session=session,
             )
         else:
-            claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
+            token_closed = claim_state_mod.get_store().release(
+                repo, issue, agent=agent, session=session, kind=kind, token=lease_token
+            )
+            if not token_closed:
+                # The mirror already answered. A conflict skips the caller's success-path invalidation.
+                from coordination import claims_check_cache
+
+                claims_check_cache.invalidate(repo, issue)
+                raise StaleLeaseTokenError(f"lease changed during mirror release for {repo}#{kind}#{issue}")
         receipt = str(done["result"].get("receipt") or "")
         activity_kind: str = "expiry" if "expired" in reason.lower() else "release"
         record_job_claim_activity(
