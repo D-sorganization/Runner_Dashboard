@@ -122,3 +122,46 @@ def test_lease_errors_keep_epoch_private_after_restart(failure: str, caplog: pyt
     assert str(epoch) not in rollup
     assert str(epoch) not in reason
     assert str(epoch) not in caplog.text
+
+
+@pytest.mark.parametrize("outcome", ["recovered", "unavailable", "closed", "replaced"])
+def test_retry_after_interrupted_release_cannot_reuse_a_snapshot_epoch(mirror: Mock, outcome: str) -> None:
+    pipeline = _pipeline()
+    assert pipeline.dispatch_child("a")[0]
+    stale = _restore(pipeline)
+    store = claim_state.get_store()
+    original = store.read(REPO, ISSUE)
+    assert original is not None
+    mirror.return_value = ScriptResult(130, "", "timed out")
+    pipeline.report_failed("a", "retry")
+    assert pipeline.snapshot().lease_tokens == {"a": original.token}
+    if outcome in ("closed", "replaced"):
+        stale_copy = _restore(stale)
+        mirror.return_value = ScriptResult(0, '{"ok":true}', "")
+        stale_copy.report_merged("a")
+        assert store.read(REPO, ISSUE) is None
+        if outcome == "replaced":
+            assert store.try_acquire(REPO, ISSUE, agent=original.agent, session=original.session).acquired
+
+    if outcome != "unavailable":
+        mirror.return_value = ScriptResult(0, '{"ok":true}', "")
+    mirror.reset_mock()
+    retry = ExecutorPipeline.from_snapshot(
+        PipelineSnapshot.model_validate_json(pipeline.snapshot().model_dump_json()), label_fetch_fn=lambda *_: []
+    )
+    ok, _ = retry.dispatch_child("a")
+    if outcome in ("unavailable", "replaced"):
+        assert not ok
+        assert retry.children["a"].state == ChildExecutionState.QUEUED
+        assert retry.snapshot().lease_tokens == {"a": original.token}
+        assert not any(call.args[0] == "post_agent_lease" for call in mirror.call_args_list)
+        return
+    assert ok
+    successor = store.read(REPO, ISSUE)
+    mirror.reset_mock()
+    stale.report_merged("a")
+    assert successor is not None and store.read(REPO, ISSUE) == successor
+    assert successor.token == original.token + 1
+    mirror.assert_not_called()
+    retry.report_merged("a")
+    assert store.read(REPO, ISSUE) is None
