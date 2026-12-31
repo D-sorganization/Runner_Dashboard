@@ -60,8 +60,8 @@ def list_stale_principals(store: AgentBusStore) -> list[PrincipalRow]:
     return [store._row_principal(r) for r in rows if not store._row_principal(r).live(now)]
 
 
-class _RegistrationChanged(Exception):
-    """A heartbeat, replacement or another reaper superseded this sweep."""
+class _SweepSuperseded(Exception):
+    """The registration or tracked issue changed while this sweep was in progress."""
 
 
 def drop_principal(store: AgentBusStore, stale: PrincipalRow) -> None:
@@ -95,13 +95,24 @@ def _release_if_still_held(
     repo: str, issue: int, session_id: str, *, reason: str, require_stale: Callable[[], None]
 ) -> int:
     """Release ``repo#issue`` as its current lease holder; 0 when ``session_id`` no longer holds it."""
+    from coordination import claim_state  # noqa: PLC0415
     from coordination import claims as coord_claims  # noqa: PLC0415
     from coordination.board import RMScriptError  # noqa: PLC0415
 
     with coord_claims.hold_issue(repo, issue):
         require_stale()
+        # The issue and bus renew independently. Pin the decision before the
+        # holder lookup, then recheck it after each blocking evidence read.
+        claims = claim_state.get_store()
+        _, revision = claims.read_with_revision(repo, issue)
+
+        def require_unchanged() -> None:
+            require_stale()
+            if claims.read_with_revision(repo, issue)[1] != revision:
+                raise _SweepSuperseded
+
         status = coord_claims.check(repo, issue)
-        require_stale()
+        require_unchanged()
         if not status["available"]:
             raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
         if not status.get("held") or status.get("session") != session_id:
@@ -112,7 +123,7 @@ def _release_if_still_held(
         # The reaper holds no lease token: it closes the live epoch as the hub,
         # which records one force_released decision (#5278).
         coord_claims.release(
-            repo, issue, agent=agent, session=session_id, reason=reason, force=True, before_release=require_stale
+            repo, issue, agent=agent, session=session_id, reason=reason, force=True, before_release=require_unchanged
         )
         return 1
 
@@ -156,7 +167,7 @@ def release_tracked_claims(
 
     def require_stale() -> None:
         if store.get_principal(session_id) != stale:
-            raise _RegistrationChanged
+            raise _SweepSuperseded
 
     with store._lock, closing(store._conn()) as conn:
         rows = conn.execute(
@@ -168,7 +179,7 @@ def release_tracked_claims(
         repo, issue = str(row["repo"]), int(row["issue"])
         try:
             released += _release_if_still_held(repo, issue, session_id, reason=reason, require_stale=require_stale)
-        except _RegistrationChanged:
+        except _SweepSuperseded:
             return released
         except Exception as exc:  # noqa: BLE001 — one bad claim must not strand the others
             failures = int(row["release_failures"]) + 1
