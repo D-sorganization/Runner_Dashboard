@@ -385,7 +385,7 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("during", ["lookup", "classification"])
+@pytest.mark.parametrize("during", ["lookup", "classification", "mirror", "timeout"])
 def test_reaper_defers_when_issue_renews_before_bus_heartbeat(
     bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, during: str
 ) -> None:
@@ -401,7 +401,7 @@ def test_reaper_defers_when_issue_renews_before_bus_heartbeat(
         assert store.try_acquire(REPO, 26, agent=LEASE_AGENT, session=SESSION).acquired
 
         def lookup(repo: str, issue: int) -> dict[str, Any]:
-            if during == "lookup":
+            if leases.available and during == "lookup":
                 assert peer.try_acquire(repo, issue, agent=LEASE_AGENT, session=SESSION).renewed
             return leases.check(repo, issue)
 
@@ -412,14 +412,27 @@ def test_reaper_defers_when_issue_renews_before_bus_heartbeat(
 
         def mirror(*args: str) -> ScriptResult:
             leases.release_calls.append({"module": args[0]})
+            if during in ("mirror", "timeout"):
+                assert peer.try_acquire(REPO, 26, agent=LEASE_AGENT, session=SESSION).renewed
+                if during == "timeout":
+                    return ScriptResult(130, "", "timed out")
             return ScriptResult(0, '{"ok":true}', "")
 
         monkeypatch.setattr(claims_mod, "check", lookup)
         monkeypatch.setattr(claims_mod, "classify_release_reason", classify)
         monkeypatch.setattr(claims_mod, "run_module", mirror)
+        # A stale failure on the last retry would delete both the tracking and registration.
+        prior = store_ops.MAX_CLAIM_RELEASE_ATTEMPTS - 1
+        leases.available = False
+        for _ in range(prior):
+            _reap()
+        assert _tracked(bus) == {26: prior}
+        leases.available = True
         assert _reap()["released_claims"] == 0
-        assert leases.release_calls == []
-        assert store.claim_log(REPO, 26)[-1]["event"] == "renewed"
+        assert len(leases.release_calls) == int(during in ("mirror", "timeout"))
+        accepted = [d["event"] for d in store.claim_log(REPO, 26) if d["outcome"] == "accepted"]
+        assert accepted == ["minted", "renewed"]
         assert store.read(REPO, 26) is not None
-    assert _tracked(bus) == {26: 0}
+    assert _tracked(bus) == {26: prior}
+    assert bus.get_principal(SESSION) is not None
     assert snapshot()["errors"] == 0
