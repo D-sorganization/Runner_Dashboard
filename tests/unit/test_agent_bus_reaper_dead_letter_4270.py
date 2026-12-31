@@ -354,7 +354,7 @@ def test_heartbeat_cannot_report_success_if_reaper_won(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["mint", "renew", "reacquire"])
+@pytest.mark.parametrize("change", ["mint", "renew", "reacquire", "heartbeat"])
 def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -379,6 +379,8 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
         def mirror(*args: str) -> ScriptResult:
             leases.release_calls.append({"module": args[0]})
             peer.heartbeat(SESSION, 600)
+            if change == "heartbeat":
+                return ScriptResult(0, '{"ok":true}', "")
             if change == "reacquire":
                 assert other.release(REPO, 25, agent=LEASE_AGENT, session=SESSION, token=1)
             acquired = other.try_acquire(REPO, 25, agent=LEASE_AGENT, session=SESSION, reserve_ttl_s=600)
@@ -392,7 +394,8 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
         row = store.read(REPO, 25)
         assert row is not None and row.token == (2 if change == "reacquire" else 1)
         decision = store.claim_log(REPO, 25)[-1]
-        assert (decision["event"], decision["outcome"]) == ("force_released", "rejected")
+        if change != "heartbeat":
+            assert (decision["event"], decision["outcome"]) == ("force_released", "rejected")
         assert store.verify_claim_lineage(REPO, 25).consistent
     assert result["released_claims"] == 0 and not activity
     assert bus.require_live(SESSION).role == ROLE
