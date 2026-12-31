@@ -165,3 +165,29 @@ def test_retry_after_interrupted_release_cannot_reuse_a_snapshot_epoch(mirror: M
     mirror.assert_not_called()
     retry.report_merged("a")
     assert store.read(REPO, ISSUE) is None
+
+
+@pytest.mark.parametrize("retry", [False, True])
+def test_queued_snapshot_cannot_adopt_another_dispatch_epoch(mirror: Mock, retry: bool) -> None:
+    pipeline = _pipeline()
+    if retry:
+        assert pipeline.dispatch_child("a")[0]
+        pipeline.report_failed("a", "retry")
+    queued = PipelineSnapshot.model_validate_json(pipeline.snapshot().model_dump_json())
+    duplicate = ExecutorPipeline.from_snapshot(queued, label_fetch_fn=lambda *_: [])
+
+    assert pipeline.dispatch_child("a")[0]
+    store = claim_state.get_store()
+    active = store.read(REPO, ISSUE)
+    assert active is not None
+    mirror.reset_mock()
+
+    ok, _ = duplicate.dispatch_child("a")
+    duplicate.report_failed("a", "late report from duplicate executor")
+    assert store.read(REPO, ISSUE) == active
+    assert not ok
+    assert duplicate.snapshot().lease_tokens == {}
+    mirror.assert_not_called()
+
+    pipeline.report_merged("a")
+    assert store.read(REPO, ISSUE) is None
