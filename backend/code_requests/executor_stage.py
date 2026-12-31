@@ -207,6 +207,13 @@ class ExecutorPipeline:
         if not self.is_child_ready(key):
             return False, f"child_not_ready: {key}"
 
+        # A same-holder claim renews the existing token. Settle a failed attempt
+        # before changing its provider or an old snapshot could close the retry.
+        if key in self._lease_tokens:
+            self._release_lease(child, "retry after interrupted release")
+            if key in self._lease_tokens:
+                return False, "lease_error: previous child lease is unresolved"
+
         # 1. Resolve executor provider and tier
         provider, resolved_tier, route_reason = resolve_child_executor(
             child, request=request, provider_registry=provider_registry

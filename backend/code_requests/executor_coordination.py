@@ -18,7 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from code_requests.executor_models import ChildExecutionRecord
-from coordination.claim_state import validate_lease_token
+from coordination import claim_state
 
 log = logging.getLogger("dashboard.code_requests.executor_coordination")
 
@@ -151,7 +151,7 @@ def post_child_lease(
             intent=f"CR-5 executor dispatch for {child.key}",
         )
         receipt = str(res.get("lease", {}).get("receipt") or "lease_posted")
-        return True, receipt, validate_lease_token(res.get("lease_token"))
+        return True, receipt, claim_state.validate_lease_token(res.get("lease_token"))
     except Exception as exc:  # noqa: BLE001
         # The dispatch reason survives in public rollups. Validation and transport
         # exceptions can include the raw token, even when the claim was refused.
@@ -172,22 +172,23 @@ def release_child_lease(
     if not child.issue_number:
         return True, "simulated_release"
 
-    if lease_releaser_fn is None:
-        try:
+    try:
+        token = claim_state.validate_lease_token(lease_token)
+        if lease_releaser_fn is None:
             from coordination.claims import release as default_release  # noqa: PLC0415
 
+            # Another snapshot may already have finished cleanup. A replacement
+            # row still has to pass the hub's holder and token checks.
+            if claim_state.get_store().read(child.repository, child.issue_number) is None:
+                return True, "already_closed"
             lease_releaser_fn = default_release
-        except ImportError:
-            return False, "release_error: coordination unavailable"
-
-    try:
         lease_releaser_fn(
             child.repository,
             child.issue_number,
             agent=agent,
             session=session,
             reason=reason,
-            lease_token=validate_lease_token(lease_token),
+            lease_token=token,
         )
         return True, "released"
     except Exception as exc:  # noqa: BLE001
