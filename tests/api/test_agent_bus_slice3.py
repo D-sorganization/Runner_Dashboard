@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from unittest import mock
 
 import pytest
@@ -85,7 +86,10 @@ def test_reaper_releases_tracked_claim_when_lease_expires(
     release_agents: list[str] = []
     release_forced: list[bool] = []
 
-    def fake_release(repo: str, issue: int, *, agent: str, session: str, reason: str, force: bool) -> dict:
+    def fake_release(
+        repo: str, issue: int, *, agent: str, session: str, reason: str, force: bool, before_release: Callable[[], None]
+    ) -> dict:
+        before_release()
         released.append((repo, issue, reason))
         release_agents.append(agent)
         release_forced.append(force)

@@ -25,6 +25,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -433,7 +434,7 @@ class ClaimStateStore(JobBoardRows):
         Rejected attempts are observations only. The full audit remains separate.
         """
         row = self._execute(
-            "SELECT c.*, d.event, d.token AS logged_token, d.agent AS logged_agent,"
+            "SELECT c.*, d.id AS revision, d.event, d.token AS logged_token, d.agent AS logged_agent,"
             " d.session AS logged_session, d.abandoned_agent, d.abandoned_session"
             " FROM (SELECT ? AS repo, ? AS kind, ? AS issue) AS k"
             " LEFT JOIN issue_claims AS c USING (repo, kind, issue)"
@@ -471,12 +472,16 @@ class ClaimStateStore(JobBoardRows):
         return row
 
     def read(self, repo: str, issue: int, *, kind: str = "issue") -> ClaimRow | None:
+        return self.read_with_revision(repo, issue, kind=kind)[0]
+
+    def read_with_revision(self, repo: str, issue: int, *, kind: str = "issue") -> tuple[ClaimRow | None, int]:
+        """Snapshot the live claim and its last accepted decision ID. Zero means no live claim."""
         key = self._key(repo, issue, kind)
         with self._lock:
             row = self._claim_row(key)
         if row is None or str(row["state"]) == ClaimState.UNHELD:
-            return None
-        return ClaimRow(
+            return None, 0
+        claim = ClaimRow(
             repo=str(row["repo"]),
             issue=int(row["issue"]),
             agent=str(row["agent"]),
@@ -486,6 +491,7 @@ class ClaimStateStore(JobBoardRows):
             token=validate_lease_token(row["token"]),
             kind=str(row["kind"]),
         )
+        return claim, int(row["revision"])
 
     @staticmethod
     def _row_expires_at(row: sqlite3.Row) -> float | None:
@@ -711,6 +717,8 @@ class ClaimStateStore(JobBoardRows):
         kind: str = "issue",
         expected_agent: str | None = None,
         expected_session: str | None = None,
+        expected_revision: int | None = None,
+        before_close: Callable[[], None] | None = None,
     ) -> int | None:
         """Hub-side close of the live epoch on one key, logged as a force event (#5278).
 
@@ -721,7 +729,11 @@ class ClaimStateStore(JobBoardRows):
         close pass ``expected_agent``/``expected_session`` (both or neither):
         a live epoch held by anyone else is then refused — logged as a
         rejected force entry and left held — so a stale lane's cleanup can
-        never retire its successor's epoch. Returns the closed epoch, or
+        never retire its successor's epoch. Pass the revision from
+        ``read_with_revision`` across remote calls to guard against same-holder
+        renewals and reacquisition under the SQLite writer lock.
+        The local-only before_close guard may abort the write by raising.
+        Returns the closed epoch, or
         ``None`` when nothing was closed — the refusal is logged too, so a
         force event never passes unrecorded. Raises ``ValueError`` unless
         ``actor`` (and any expected holder) is a non-blank single-line string;
@@ -729,6 +741,8 @@ class ClaimStateStore(JobBoardRows):
         """
         if not isinstance(actor, str) or not actor.strip() or not actor.isprintable():
             raise ValueError(f"actor must be a non-blank single-line string, got {actor!r}")
+        if expected_revision is not None and not (type(expected_revision) is int and expected_revision == 0):
+            require_sqlite_int(expected_revision, "expected_revision")
         if (expected_agent is None) != (expected_session is None):
             raise ValueError("expected_agent and expected_session must be given together or not at all")
         for name, expected in (("expected_agent", expected_agent), ("expected_session", expected_session)):
@@ -758,7 +772,10 @@ class ClaimStateStore(JobBoardRows):
                         )
                         return None
                     row_agent, row_session = str(row["agent"]), str(row["session"])
-                    if expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session):
+                    changed = expected_revision is not None and row["revision"] != expected_revision
+                    if changed or (
+                        expected_agent is not None and (row_agent, row_session) != (expected_agent, expected_session)
+                    ):
                         self._log(
                             key,
                             "force_released",
@@ -766,9 +783,11 @@ class ClaimStateStore(JobBoardRows):
                             caller,
                             row_token,
                             (row_agent, row_session),
-                            "expected holder mismatch",
+                            "claim changed during release" if changed else "expected holder mismatch",
                         )
                         return None
+                    if before_close is not None:
+                        before_close()
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
                         (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),

@@ -64,7 +64,7 @@ def test_healthy_remote_node_reaps_as_before(fake_store: MagicMock) -> None:
     result = reaper.reap_once(allows_reap=_gate(peer=True))
 
     fake_store.release_tracked_claims.assert_called_once()
-    fake_store.drop_principal.assert_called_once_with("sess-remote")
+    fake_store.drop_principal.assert_called_once_with(fake_store.list_stale_principals.return_value[0])
     assert result["released_claims"] == 1
     assert snapshot()["deferred_sessions"] == 0
 
@@ -90,7 +90,7 @@ def test_unknown_node_keeps_existing_reap_behaviour(fake_store: MagicMock) -> No
     reaper.reap_once(allows_reap=_gate(local=False, peer=False, calls=calls))
 
     assert calls == []
-    fake_store.drop_principal.assert_called_once_with("sess-elsewhere")
+    fake_store.drop_principal.assert_called_once_with(fake_store.list_stale_principals.return_value[0])
 
 
 @pytest.mark.unit
@@ -118,7 +118,7 @@ def test_stale_local_session_reaped_when_host_metrics_cache_degraded(
         result = reaper.reap_once(allows_reap=node_reap_gate(local_machine="Hub-A", peers=_PEERS))
 
     fake_store.release_tracked_claims.assert_called_once()
-    fake_store.drop_principal.assert_called_once_with("sess-local")
+    fake_store.drop_principal.assert_called_once_with(fake_store.list_stale_principals.return_value[0])
     assert result["released_claims"] == 1
 
 

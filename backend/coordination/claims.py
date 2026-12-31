@@ -575,6 +575,7 @@ def release(
     lease_token: int | None = None,
     kind: str = "issue",
     force: bool = False,
+    before_release: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Release the GitHub mirror, then the SQLite row in the ``kind`` key space (#5301).
 
@@ -587,6 +588,8 @@ def release(
     decision. A force release naming a holder who no longer holds the lease
     is refused (``StaleLeaseTokenError``, one rejected force entry) before any
     GitHub write, so it can never retire a successor's epoch.
+    The optional before_release guard must be local and repeatable. Force
+    closes recheck it under the writer lock after the mirror returns.
     A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
     """
     kind = claim_state_mod.normalize_kind(kind)
@@ -610,12 +613,12 @@ def release(
     with _issue_lock(repo, issue, kind):
         if lease_token is not None:
             require_lease_token(repo, issue, agent=agent, session=session, token=lease_token, kind=kind)
-        elif force:
+        else:
             # A hub force close may only retire the named holder's epoch: if a
             # successor now holds the lease, log the refusal and stop before
             # any GitHub write (#5278 reviewer finding).
             store = claim_state_mod.get_store()
-            current = store.read(repo, issue, kind=kind)
+            current, revision = store.read_with_revision(repo, issue, kind=kind)
             if current is not None and (current.agent, current.session) != (agent, session):
                 store.force_release(
                     repo,
@@ -624,21 +627,32 @@ def release(
                     kind=kind,
                     expected_agent=agent,
                     expected_session=session,
+                    expected_revision=revision,
                 )
                 raise StaleLeaseTokenError(
                     f"force release for {agent}/{session} cannot close {repo}#{kind}#{issue} "
                     f"now held by {current.agent}/{current.session} (#5278)"
                 )
+        if before_release is not None:
+            # Evidence classification can block on GitHub. Recheck the caller's
+            # authority after those reads and immediately before dispatch.
+            before_release()
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         if lease_token is None:
-            claim_state_mod.get_store().force_release(
+            # The issue or the bus may renew while the mirror runs. Check both
+            # under the claim writer lock, after all external calls have finished.
+            closed = store.force_release(
                 repo,
                 issue,
                 actor=holder_principal or "hub",
                 kind=kind,
                 expected_agent=agent,
                 expected_session=session,
+                expected_revision=revision,
+                before_close=before_release,
             )
+            if closed is None and (current is not None or store.read(repo, issue, kind=kind) is not None):
+                raise StaleLeaseTokenError(f"claim changed during force release of {repo}#{kind}#{issue}")
         else:
             claim_state_mod.get_store().release(repo, issue, agent=agent, session=session, kind=kind, token=lease_token)
         receipt = str(done["result"].get("receipt") or "")
