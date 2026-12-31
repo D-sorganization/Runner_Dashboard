@@ -20,6 +20,9 @@ HEAD = "a" * 40
 GENERAL = "d-sorggeneralagent[bot]"
 CODEX = "d-sorgcodexagent[bot]"
 CLAUDE = "d-sorgclaudeagent[bot]"
+CURSOR = "d-sorgcursoragent[bot]"
+HUB_RELAY = "d-sorg-runner-dashboard[bot]"
+EXTERNAL = "random-external-user"
 
 
 def _staff_comment(login: str) -> dict:
@@ -42,6 +45,7 @@ def _explicit_pass_review(login: str) -> dict:
 
 
 CLAUDE_COMMIT = ({"login": GENERAL, "model": "anthropic/claude-sonnet-4"},)
+CLAUDE_LOGIN_COMMIT = ({"login": CLAUDE, "model": "anthropic/claude-sonnet-4"},)
 UNATTRIBUTABLE_COMMIT = ({"login": GENERAL, "model": ""},)
 
 
@@ -267,6 +271,62 @@ def test_github_review_body_declared_model_blocks() -> None:
         "commit": {"oid": HEAD},
     }
     rows = collect_review_passes_from_github_reviews([review], 5657, author_login=GENERAL, contributors=CLAUDE_COMMIT)
+    assert rows == ()
+
+
+def _marker_comment(login: str, model: str = "gpt-5-codex") -> dict:
+    return {
+        "body": f"## Independent Exact-Head Acceptance Review (lane / `{model}`)\nVerdict: PASS @{HEAD}",
+        "author": {"login": login},
+        "createdAt": "2026-12-02T00:00:00Z",
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("login", [EXTERNAL, GENERAL])
+def test_untrusted_login_never_counts_on_comment_surface(login: str) -> None:
+    # #5659 review: a self-declared model in the body cannot authenticate an
+    # external account, and the veto-only general App may never approve.
+    rows = collect_review_passes_from_comments(
+        [_marker_comment(login)], 5657, author_login=GENERAL, contributors=CLAUDE_LOGIN_COMMIT
+    )
+    assert rows == ()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("login", [EXTERNAL, GENERAL])
+def test_untrusted_login_never_counts_on_github_review_surface(login: str) -> None:
+    rows = collect_review_passes_from_github_reviews(
+        [_explicit_pass_review(login)], 5657, author_login=GENERAL, contributors=CLAUDE_LOGIN_COMMIT
+    )
+    assert rows == ()
+
+
+@pytest.mark.unit
+def test_hub_relay_marker_comment_still_counts_with_declared_model() -> None:
+    rows = collect_review_passes_from_comments(
+        [_marker_comment(HUB_RELAY)], 5657, author_login=GENERAL, contributors=CLAUDE_COMMIT
+    )
+    assert [r.verdict for r in rows] == ["approve"]
+    # The relay without a declared model names no family and fails closed.
+    rows = collect_review_passes_from_comments(
+        [_staff_comment(HUB_RELAY)], 5657, author_login=GENERAL, contributors=CLAUDE_COMMIT
+    )
+    assert rows == ()
+
+
+@pytest.mark.unit
+def test_router_contributor_without_model_fails_closed() -> None:
+    # #5100/#5657: a multi-vendor router login names no vendor family, so an
+    # empty Model: trailer cannot prove independence from any reviewer.
+    contributors = ({"login": CURSOR, "model": ""},)
+    rows = collect_review_passes_from_comments(
+        [_staff_comment(CLAUDE)], 5657, author_login=GENERAL, contributors=contributors
+    )
+    assert rows == ()
+    rows = collect_review_passes_from_github_reviews(
+        [_explicit_pass_review(CLAUDE)], 5657, author_login=GENERAL, contributors=contributors
+    )
     assert rows == ()
 
 

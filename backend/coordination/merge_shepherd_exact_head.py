@@ -545,6 +545,26 @@ def _contributor_login_model(entry: Any) -> tuple[str, str] | None:
     return login.strip(), model.strip()
 
 
+def _trusted_approve_publisher(reviewer_login: str, reviewer_provider: str = "") -> bool:
+    """Whether the publisher is an authenticated fleet App that may approve (#5659 review).
+
+    Post: true only for a single-vendor fleet provider App login (or a store row's
+    single-vendor provider provenance), plus the hub relay, which publishes
+    marker comments for other lanes. The veto-only shared general App, multi-vendor
+    router logins, and unauthenticated/external logins are never trusted: a
+    self-declared model string in their message text cannot authenticate them.
+    """
+    if reviewer_login.strip().lower().removesuffix("[bot]") == _HUB_RELAY_STEM:
+        return True
+    provider = _login_provider(reviewer_login) or reviewer_provider.strip().lower()
+    return (
+        bool(provider)
+        and provider != "fleet"
+        and provider not in _MULTI_VENDOR_ROUTERS
+        and bool(_provider_family(provider))
+    )
+
+
 def _approve_is_independent(
     reviewer_login: str,
     reviewer_model: str,
@@ -565,7 +585,9 @@ def _approve_is_independent(
     trailer blocks a claude reviewer. A contributor naming no family and only a
     shared-App (or no) login fails closed, as does one whose only model maps to no
     known family; a specific human login with no model stays distinguishable by
-    login alone.
+    login alone. The reviewer must also be a trusted approve publisher
+    (:func:`_trusted_approve_publisher`): external logins and the veto-only
+    general App never count on either surface, however their body is worded.
     """
     if contributors is None:
         return _independent(_login_provider(reviewer_login), _login_provider(author_login))
@@ -578,6 +600,8 @@ def _approve_is_independent(
             return False
         entries.append(parsed)
     if not entries:
+        return False
+    if not _trusted_approve_publisher(reviewer_login, reviewer_provider):
         return False
     reviewer_families = _identity_families(reviewer_login, reviewer_model, reviewer_provider)
     for extra in reviewer_extra_models:
@@ -594,7 +618,7 @@ def _approve_is_independent(
     }
     for login, model in entries:
         families = _identity_families(login, model)
-        if not families and (not login or _shared_login_key(login)):
+        if not families and (not login or _shared_login_key(login) or _login_provider(login) in _MULTI_VENDOR_ROUTERS):
             return False
         if reviewer_key and reviewer_key == login.strip().lower().removesuffix("[bot]"):
             return False
