@@ -218,7 +218,7 @@ def _tracked(bus: AgentBusStore) -> dict[int, int]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("during", ["readiness", "lookup", "classification"])
+@pytest.mark.parametrize("during", ["readiness", "lookup", "classification", "revision"])
 def test_renewal_before_release_preserves_claims(
     bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, during: str
 ) -> None:
@@ -256,6 +256,22 @@ def test_renewal_before_release_preserves_claims(
         return ScriptResult(0, '{"ok":true}', "")
 
     store = claim_state.ClaimStateStore(db_path.with_name("claims.db"))
+
+    if during == "revision":
+        read = store.read_with_revision
+
+        def read_during_heartbeat(*args: Any, **kwargs: Any) -> tuple[claim_state.ClaimRow | None, int]:
+            peer.heartbeat(SESSION, 600)
+            return read(*args, **kwargs)
+
+        def dispatch(repo: str, issue: int, **kwargs: Any) -> dict[str, Any]:
+            # Renew while the last pre-dispatch guard waits for the claim store.
+            monkeypatch.setattr(store, "read_with_revision", read_during_heartbeat)
+            kwargs["before_release"]()
+            return leases.release(repo, issue, **kwargs)
+
+        monkeypatch.setattr(claims_mod, "release", dispatch)
+
     monkeypatch.setattr(claim_state, "get_store", lambda: store)
     monkeypatch.setattr(claims_mod, "classify_release_reason", classify)
     monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **kw: None)
