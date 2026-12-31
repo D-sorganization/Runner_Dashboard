@@ -93,6 +93,17 @@ class RefillCensus(BaseModel):
 
 
 def current_inventory(db: sqlite3.Connection, now: float) -> dict[str, object]:
+    """Read the census and exits from one snapshot under the service lock."""
+    if db.in_transaction:
+        return _inventory_from_snapshot(db, now)
+    # Autocommit SELECTs can otherwise combine an old census with a late exit
+    # recorded after a different hub has already replaced the occupant.
+    with db:
+        db.execute("BEGIN")
+        return _inventory_from_snapshot(db, now)
+
+
+def _inventory_from_snapshot(db: sqlite3.Connection, now: float) -> dict[str, object]:
     """Never send an old or future observation to the launcher."""
     row = db.execute("SELECT observed_at, payload FROM refill_census WHERE id=1").fetchone()
     if not row or not 0 <= now - row[0] <= LIVE_WINDOW_SECONDS:
