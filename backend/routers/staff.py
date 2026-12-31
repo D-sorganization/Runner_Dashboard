@@ -57,6 +57,7 @@ from staff.models import (
 )
 from staff.rm_sync import source_status as source_status  # noqa: F401
 from staff.role_avatar_paths import avatar_url_for
+from staff.run_admission import admission_paused
 from staff.runner import get_runner
 from staff.scheduler import get_scheduler
 from staff.store import ACTIVE_STATUSES, RUN_STATUSES, default_db_path
@@ -208,10 +209,12 @@ async def activity_summary(
     ``staff.activity_summary`` for the read-only aggregate query).
     """
     try:
-        counts = activity_summary_counts(default_db_path())
-    except ActivitySummaryUnavailable as exc:
+        database = default_db_path()
+        paused = admission_paused(database)
+        counts = activity_summary_counts(database, require_known=paused)
+    except (ActivitySummaryUnavailable, OSError) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return {**counts, "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
+    return {**counts, "admission_paused": paused, "generated_at": datetime.now(UTC).isoformat().replace("+00:00", "Z")}
 
 
 @router.get("/github-app/preflight")

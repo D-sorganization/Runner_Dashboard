@@ -103,6 +103,9 @@ def test_fetch_staff_activity_uses_summary_endpoint(tmp_path: Path, monkeypatch:
     assert opener.request.full_url == "http://127.0.0.1:8321/api/staff/activity/summary"
     assert "runs?limit=" not in opener.request.full_url
     assert opener.request.get_header("Authorization") == "Bearer node-token"
+    opener.response = _Response({"active": 0})
+    with pytest.raises(ActivityUnavailableError, match="admission"):
+        fetch_staff_activity("http://127.0.0.1:8321", "node-token", database, require_fence=True)
 
 
 def test_fetch_staff_activity_takes_max_with_local_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

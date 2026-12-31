@@ -37,7 +37,10 @@ fi
 credential_sync_ok=1
 credential_sync_error=""
 if [[ -f "${SYNC_SCRIPT}" ]]; then
-  if sync_out="$("${PYTHON_BIN}" "${SYNC_SCRIPT}" 2>/dev/null)"; then
+  # Sync reads /mnt/c before recovery can probe it.
+  sync_cmd=("${PYTHON_BIN}" "${SYNC_SCRIPT}")
+  [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]] && sync_cmd=(timeout -k 2s 30s "${sync_cmd[@]}")
+  if sync_out="$("${sync_cmd[@]}" 2>/dev/null)"; then
     if echo "${sync_out}" | grep -q '"\/'; then
       healed_actions+=("synced_provider_credentials")
     fi
@@ -113,6 +116,20 @@ if [[ -f "${ENV_CHECK}" ]]; then
   fi
 fi
 
+# Probe HTTP after drive recovery, which can replace the dashboard process.
+mount_status=healthy
+if [[ "${RD_DRVFS_RECOVERY:-0}" == 1 ]]; then
+  mount_status=deferred
+  if [[ "${env_file_ok}" -eq 1 ]] && ! deploy_busy; then
+    mount_status="$(PYTHONPATH="${DEPLOY_DIR}/backend" "${PYTHON_BIN}" "${DEPLOY_DIR}/deploy/drvfs_recovery.py" || echo failed)"
+  fi
+  case "${mount_status}" in
+    healthy) ;;
+    recovered) healed_actions+=("recovered_drvfs") ;;
+    *) healed_actions+=("alert:drvfs:${mount_status}") ;;
+  esac
+fi
+
 # 3. Verify local Runner Dashboard HTTP health (unauthenticated /health) and restart if hung
 health_ok=0
 for _ in 1 2; do
@@ -123,7 +140,7 @@ for _ in 1 2; do
   sleep 2
 done
 
-if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 ]] && ! deploy_unit_busy; then
+if [[ "${health_ok}" -eq 0 && "${env_file_ok}" -eq 1 && "${mount_status}" == healthy ]] && ! deploy_unit_busy; then
   LOOPBACK_GUARD="${SCRIPT_DIR}/loopback_bind_guard.py"
   if [[ ! -f "${LOOPBACK_GUARD}" && -f "${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py" ]]; then
     LOOPBACK_GUARD="${DASHBOARD_HOME}/actions-runners/dashboard/deploy/loopback_bind_guard.py"
@@ -216,7 +233,7 @@ except json.JSONDecodeError:
 actions = [a for a in sys.argv[7:] if a]
 payload = {
     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-    "healthy": health_ok and credential_sync_ok and env_file_ok,
+    "healthy": health_ok and credential_sync_ok and env_file_ok and not any(a.startswith("alert:drvfs:") for a in actions),
     "http_healthy": health_ok,
     "credential_sync_ok": credential_sync_ok,
     "credential_sync_error": credential_sync_error or None,
