@@ -333,3 +333,50 @@ def test_heartbeat_cannot_report_success_if_reaper_won(
     monkeypatch.setattr(bus_store, "iso_after", reap_before_update)
     with pytest.raises(KeyError, match=SESSION):
         peer.heartbeat(SESSION, 600)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("change", ["mint", "renew", "reacquire"])
+def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
+    bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
+) -> None:
+    """A second hub may acquire or renew under the same identity while RM is busy."""
+    from contextlib import closing
+
+    _dead_session_with_claims(bus, 25)
+    peer = AgentBusStore(db_path)
+    path = db_path.with_name("claims.db")
+    leases = FakeLeases()
+    leases.holders[(REPO, 25)] = (LEASE_AGENT, SESSION)
+    activity: list[dict[str, Any]] = []
+    monkeypatch.setattr(reaper.coordination_jobs, "sweep_expired_job_claims", lambda: {"released": 0})
+    monkeypatch.setattr(claims_mod, "check", leases.check)
+    monkeypatch.setattr(claims_mod, "classify_release_reason", lambda *a, **kw: "expired")
+    monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **kw: activity.append(kw))
+    with closing(claim_state.ClaimStateStore(path)) as store, closing(claim_state.ClaimStateStore(path)) as other:
+        monkeypatch.setattr(claim_state, "get_store", lambda: store)
+        if change != "mint":
+            assert store.try_acquire(REPO, 25, agent=LEASE_AGENT, session=SESSION, reserve_ttl_s=60).acquired
+
+        def mirror(*args: str) -> ScriptResult:
+            leases.release_calls.append({"module": args[0]})
+            peer.heartbeat(SESSION, 600)
+            if change == "reacquire":
+                assert other.release(REPO, 25, agent=LEASE_AGENT, session=SESSION, token=1)
+            acquired = other.try_acquire(REPO, 25, agent=LEASE_AGENT, session=SESSION, reserve_ttl_s=600)
+            assert acquired.acquired and acquired.renewed == (change == "renew")
+            peer.track_claim(SESSION, ROLE, REPO, 25)
+            return ScriptResult(0, '{"ok":true}', "")
+
+        monkeypatch.setattr(claims_mod, "run_module", mirror)
+        result = _reap()
+        assert leases.release_calls == [{"module": "release_agent_lease"}]
+        row = store.read(REPO, 25)
+        assert row is not None and row.token == (2 if change == "reacquire" else 1)
+        decision = store.claim_log(REPO, 25)[-1]
+        assert (decision["event"], decision["outcome"]) == ("force_released", "rejected")
+        assert store.verify_claim_lineage(REPO, 25).consistent
+    assert result["released_claims"] == 0 and not activity
+    assert bus.require_live(SESSION).role == ROLE
+    assert _tracked(bus) == {25: 0}
+    assert snapshot()["errors"] == 0
