@@ -130,9 +130,7 @@ def test_first_mint_during_read_does_not_look_like_lost_history(
 
 @pytest.mark.parametrize("action", ["read", "acquire", "fenced", "release", "force"])
 @pytest.mark.parametrize("damage", ["rewind", "reopen", "premature_close", "holder", "lost_log"])
-def test_restored_claim_cannot_override_accepted_history(
-    store: ClaimStateStore, action: str, damage: str
-) -> None:
+def test_restored_claim_cannot_override_accepted_history(store: ClaimStateStore, action: str, damage: str) -> None:
     if damage in {"rewind", "reopen"}:
         assert store.release(*KEY, agent="codex", session="codex-1", token=1)
         if damage == "rewind":

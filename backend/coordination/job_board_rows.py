@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any, TypeVar
 
 from coordination.issue_bounds import require_sqlite_int
+from coordination.lease_expiry import portable_lease_seconds
 
 _T = TypeVar("_T")
 
@@ -85,6 +86,7 @@ class JobBoardRows:
     _lock: threading.RLock
     _execute: Callable[..., sqlite3.Cursor]
     _retry: Callable[[Callable[[], Any]], Any]
+    _claim_row: Callable[[tuple[str, str, int]], sqlite3.Row | None]
 
     def _create_job_board_tables(self) -> None:
         for statement in _SCHEMA:
@@ -130,6 +132,10 @@ class JobBoardRows:
         # values past SQLite's signed 64-bit range (#5485).
         return repo.casefold(), require_sqlite_int(issue, "issue")
 
+    def _job_claim(self, key: tuple[str, int]) -> sqlite3.Row | None:
+        """Validate accepted issue history under the job writer lock before checking deadlines."""
+        return self._claim_row((key[0], "issue", key[1]))
+
     def _same_lease(self, row: JobLeaseRow) -> tuple[Any, ...]:
         return (*self._job_key(row.repo, row.issue), row.session, row.fence, row.expires_at)
 
@@ -141,12 +147,15 @@ class JobBoardRows:
             if lease_token is not None:
                 from coordination.claim_state import validate_lease_token
 
-                current = self._db.execute(
-                    "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? "
-                    "AND state = 'held' AND token = ? AND expires_at > ?",
-                    (*key, validate_lease_token(lease_token), time.time()),
-                ).fetchone()
-                if current is None:
+                token = validate_lease_token(lease_token)
+                current = self._job_claim(key)
+                if (
+                    current is None
+                    or current["state"] != "held"
+                    or current["token"] != token
+                    or (deadline := portable_lease_seconds(current["expires_at"])) is None
+                    or deadline <= time.time()
+                ):
                     raise StaleFenceError(f"issue lease replaced or expired before fencing {repo}#{issue}")
             self._db.execute(
                 "INSERT INTO job_fences (repo, issue, fence) VALUES (?, ?, 1) "
@@ -170,8 +179,9 @@ class JobBoardRows:
         """Publish a job with a fresh retry budget. Tokened claims require two live deadlines."""
         if row.lease_token is not None:
             self._validate_lease_row(row, name="row")
+        key = self._job_key(row.repo, row.issue)
         values = (
-            *self._job_key(row.repo, row.issue),
+            *key,
             row.repo,
             row.agent,
             row.session,
@@ -183,6 +193,7 @@ class JobBoardRows:
 
         def persist() -> None:
             if row.lease_token is not None:
+                self._job_claim(key)
                 # Both deadlines can pass while waiting for BEGIN IMMEDIATE, even
                 # if the same token and fence are still current (#5502).
                 now = time.time()
@@ -195,7 +206,7 @@ class JobBoardRows:
                     "AND state = 'held' AND agent = ? AND session = ? AND token = ? AND expires_at > ?",
                     (
                         row.expires_at,
-                        *self._job_key(row.repo, row.issue),
+                        *key,
                         row.agent,
                         row.session,
                         row.lease_token,
@@ -261,6 +272,7 @@ class JobBoardRows:
             raise ValueError("replacement must keep the expected lease identity")
 
         def persist() -> None:
+            claim = self._job_claim(key)
             now = clock()
             if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(float(now)):
                 raise ValueError("clock must return a finite number")
@@ -313,13 +325,7 @@ class JobBoardRows:
                 )
                 if changed.rowcount != 1:
                     raise StaleFenceError(f"issue lease replaced for {replacement.repo}#{replacement.issue}")
-            elif (
-                self._db.execute(
-                    "SELECT 1 FROM issue_claims WHERE repo = ? AND kind = 'issue' AND issue = ? AND state = 'held'",
-                    key,
-                ).fetchone()
-                is not None
-            ):
+            elif claim is not None and claim["state"] == "held":
                 # A legacy job has no token proving it owns an issue claimed during the remote call.
                 raise StaleFenceError(f"unbound job lease for {expected.repo}#{expected.issue}")
 
