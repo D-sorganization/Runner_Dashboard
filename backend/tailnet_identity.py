@@ -280,6 +280,18 @@ def _allowed_logins() -> set[str]:
     return {login.strip().lower() for login in raw.split(",") if login.strip()}
 
 
+def windows_serve_enabled() -> bool:
+    """The authenticated bridge may run only with Windows WhoIs enabled in WSL."""
+    return _tailscale_auth_enabled() and _wsl_windows_whois_enabled() and _running_in_wsl()
+
+
+def windows_serve_identity(host: str, login: str) -> WhoIsIdentity | None:
+    """Preflight the claimed peer before calling Windows. The principal check verifies the result."""
+    if "%" in host or not _is_tailnet_addr(host) or login.strip().lower() not in _allowed_logins():
+        return None
+    return _tailscaled_whois_windows_cli(host, None)
+
+
 def _self_tailnet_ips() -> set[str] | None:
     """This host's own tailnet addresses, or ``None`` when not configured."""
     raw = os.environ.get("DASHBOARD_TAILSCALE_SELF_IPS", "")

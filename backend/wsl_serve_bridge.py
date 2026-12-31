@@ -15,30 +15,27 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 
-def _serve_ip(headers: Headers) -> str | None:
+def _serve_peer(headers: Headers) -> tuple[str, str] | None:
     addresses = headers.getlist("x-forwarded-for")
     logins = headers.getlist("tailscale-user-login")
     if (
         len(addresses) != 1
-        or "%" in addresses[0]
-        or not identity._is_tailnet_addr(addresses[0])
         or len(logins) != 1
-        or logins[0].strip().lower() not in identity._allowed_logins()
         or headers.getlist("x-forwarded-proto") != ["https"]
         or "tailscale-funnel-request" in headers
     ):
         return None
-    return addresses[0]
+    return addresses[0], logins[0]
 
 
 def _authenticated(app: ASGIApp) -> ASGIApp:
     async def handle(scope: Scope, receive: Receive, send: Send) -> None:
-        host = _serve_ip(Headers(scope=scope))
+        peer = _serve_peer(Headers(scope=scope))
         client = scope.get("client")
-        if host and scope.get("scheme") in ("https", "wss") and client and client[0] == "127.0.0.1":
-            scope["client"] = (host, 0)
-            who = await asyncio.to_thread(identity._tailscaled_whois_windows_cli, host, None)
+        if peer and scope.get("scheme") in ("https", "wss") and client and client[0] == "127.0.0.1":
+            who = await asyncio.to_thread(identity.windows_serve_identity, *peer)
             if who is not None:
+                scope["client"] = (peer[0], 0)
                 scope["rd.serve_whois"] = who
                 if identity.tailnet_principal(HTTPConnection(scope)) is not None:
                     await app(scope, receive, send)
@@ -56,9 +53,7 @@ async def start_bridge(app: ASGIApp, *, port: int = 8323) -> uvicorn.Server | No
     directory = os.getenv("DASHBOARD_WSL_BRIDGE_DIR")
     if not directory:
         return None
-    if not (
-        identity._tailscale_auth_enabled() and identity._wsl_windows_whois_enabled() and identity._running_in_wsl()
-    ):
+    if not identity.windows_serve_enabled():
         raise RuntimeError("The Serve bridge requires WSL and Windows Tailscale authentication")
     folder = Path(directory)
     if not folder.is_absolute():

@@ -23,11 +23,13 @@ to the running dashboard. Every request incurs a Windows CLI lookup.
    through localhost forwarding. Reserve loopback ports 8322 on Windows and
    8323 in WSL. Keep the existing dashboard on 8321.
 2. Generate two independent self-signed certificates with OpenSSL in private
-   directories outside the checkout. Run once on each side using its own
-   name, `windows` or `wsl`, in place of NAME.
+   directories outside the checkout. Copy [the peer profile](../../deploy/windows_serve_bridge.cnf)
+   into each private directory. It defines the loopback address and a single
+   non-CA constraint, independent of the system OpenSSL request defaults.
+   Run once in each directory, replacing NAME with `windows` or `wsl`.
 
    ```text
-   openssl req -x509 -newkey rsa:3072 -nodes -days 90 -subj "/CN=NAME" -addext "subjectAltName=IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" -keyout NAME.key -out NAME.crt
+   openssl req -x509 -newkey rsa:3072 -nodes -days 90 -subj "/CN=NAME" -config windows_serve_bridge.cnf -keyout NAME.key -out NAME.crt
    ```
 
    Restrict each directory to its service account. Exchange only the public
