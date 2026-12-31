@@ -5,16 +5,19 @@ Covers the fail-closed pieces that apply to the guard copy on main:
 3. ``glm-5.3-flash:cloud`` is configured in ``staff_model_tiers.json`` but named no
    known family in the guard's author-family vocabulary, so it could never satisfy
    a family rule. The other configured tier ids (``opus``/``sonnet``/``haiku``/
-   ``composer-2.5``) get their families too. Recognition cuts both ways (pinned
-   by ``test_newly_familied_author_accepts_cross_family_model_less_pass``): a
-   proven cross-family PASS now counts for a newly familied author, while a
-   same-family PASS that previously slipped the fallback now refuses.
+   ``composer-2.5``) get their families too. Recognition cuts both ways: a
+   proven cross-family PASS now counts for a newly familied author (pinned by
+   ``test_newly_familied_author_accepts_cross_family_model_less_pass``), while a
+   same-family PASS that previously slipped the fallback now refuses (pinned by
+   ``test_newly_familied_author_refuses_same_family_named_pass``).
 4. A later PASS from another provider App displaced the dequeuer's own
    reapproval: Claude dequeues, Claude reapproves, then a Gemini PASS makes the
    arm refuse the head anyway. The dequeuer's own PASS must still release it,
    while a head nobody-but-the-dequeuer approved stays refused — and a PASS the
    dequeuer filed *before* dequeuing was withdrawn by that dequeue and answers
-   nothing (#5653 review).
+   nothing (#5653 review) — and a dequeuer PASS past the 72h TTL answers
+   nothing either, even when a third App PASSed freshly afterwards
+   (``test_expired_reapproval_is_not_revived_by_another_apps_pass``).
 5. The refusal wording separates "a PASS at this head does not count" from
    "no PASS at this head", instead of reporting both as one opaque verdict.
 2. ``REVIEW.md`` asks reviewers for the strict form (one ``Reviewer model:`` line).
@@ -124,6 +127,37 @@ def test_arm_refused_when_dequeuers_only_pass_predates_the_dequeue() -> None:
     assert "manual_dequeue_without_authorization" in result.detail
 
 
+def test_expired_reapproval_is_not_revived_by_another_apps_pass() -> None:
+    """#5653 review 6577428871: an expired dequeuer PASS answers no dequeue.
+
+    Claude dequeued 100h ago and reapproved 90h ago (past the 72h TTL);
+    Gemini PASSed 1h ago. The fresh third-App PASS must not revive the
+    expired reapproval: ``main`` refuses this head.
+    """
+    fake = _QueueTimelineGh(
+        queue_events=[(_ago(100), "removed_from_merge_queue", "manual", CLAUDE_BOT)],
+        reviews=[_pass_review(CLAUDE_BOT, _ago(90)), _pass_review(GEMINI_BOT, _ago(1))],
+        labels=[AUTHOR_LABEL],
+        head_date=_ago(150),
+    )
+    result = automerge_guard.arm_auto_merge("o/r", 1, runner=fake)
+    assert result.armed is False, result.detail
+    assert "manual_dequeue_without_authorization" in result.detail
+
+
+def test_malformed_pass_stamp_answers_no_dequeue() -> None:
+    """#5653 review item 3: stamps are parsed, not compared as raw strings.
+
+    A malformed PASS stamp (dequeue stamp plus a suffix) must not answer the
+    dequeue even though it sorts after it lexically.
+    """
+    dequeued_at = _ago(3)
+    events = [{"createdAt": dequeued_at, "event": "removed_from_merge_queue", "reason": "manual", "actor": CLAUDE_BOT}]
+    assert (
+        automerge_guard._passes_answer_named_dequeues(events, [CLAUDE_BOT], [(CLAUDE_BOT, f"{dequeued_at}x")]) is False
+    )
+
+
 def test_arm_still_refused_when_dequeuer_never_reapproved() -> None:
     """Fail-closed guard: two other Apps' PASSes still do not answer Claude's dequeue."""
     fake = _fake(pass_logins=[(GEMINI_BOT, _ago(2)), (CODEX_BOT, _ago(1))])
@@ -183,6 +217,37 @@ def _model_less_claude_pass(head: str) -> Any:
             }
         ]
     )
+
+
+@pytest.mark.parametrize("author_model", ["sonnet", "opus", "haiku"])
+def test_newly_familied_author_refuses_same_family_named_pass(author_model: str) -> None:
+    """#5653 review 6577428871 item 2: the new refusal direction, pinned.
+
+    ``sonnet``/``opus``/``haiku`` named no family on ``main``, so a Claude App
+    PASS naming a different Claude model id slipped the fallback and counted.
+    Now that the author is familied anthropic, that same-family PASS refuses.
+    (The anthropic-author half of the cross-family test below uses
+    ``claude-sonnet-5``, which already had a family on ``main`` and so pins
+    nothing new.)
+    """
+    head = "d" * 40
+    reviews = parse_github_reviews(
+        [
+            {
+                "state": "APPROVED",
+                "submitted_at": "2026-11-10T07:31:36Z",
+                "user": {"login": CLAUDE_BOT},
+                "commit_id": head,
+                "body": (
+                    "## Independent Exact-Head Acceptance Review (`seat` / `claude-opus-4-5`)\n\n"
+                    f"**Head verified:** {head}\n\nPASS @{head}\n"
+                ),
+                "html_url": "https://github.com/o/r/pull/1#pullrequestreview-9",
+            }
+        ]
+    )
+    held = independent_review_hold_reason(reviews, head_sha=head, author_model=author_model)
+    assert held, f"a same-family PASS must refuse a newly familied {author_model!r} author"
 
 
 @pytest.mark.parametrize("author_model", ["glm-5.3-flash:cloud", "composer-2.5"])

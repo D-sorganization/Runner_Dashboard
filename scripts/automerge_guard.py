@@ -2028,7 +2028,12 @@ def _passes_answer_named_dequeues(
     When stamps are supplied, the dequeuer's own PASS must also postdate that
     dequeue: a PASS filed before the dequeue was withdrawn by it, so the
     dequeuer's earlier PASS plus another App's later PASS answers nothing
-    (#5653 review). Callers that supply logins without stamps keep the
+    (#5653 review). The PASS must also survive the #4831 TTL
+    (:func:`_superseding_pass_at`): an expired reapproval supersedes no
+    dequeue, and a fresh PASS from a third App does not revive it (#5653
+    review 6577428871). Both stamps are parsed with ``parse_utc_stamp``;
+    an unparseable stamp on either side answers nothing (fail closed).
+    Callers that supply logins without stamps keep the
     login-only check. A removal row with a blank ``reason`` is also False:
     GitHub's REST timeline reports ``reason: null`` for removals (#6012,
     RD #5032), and an unattributed dequeue is nobody's question to answer
@@ -2063,9 +2068,15 @@ def _passes_answer_named_dequeues(
         if actor and actor not in authors:
             return False
         if pass_at_by_login is not None:
-            dequeued_at = str(event.get("createdAt", ""))
+            _repo_root_on_path()
+            from shared_scripts.independent_exact_head_review import parse_utc_stamp  # noqa: PLC0415
+
+            dequeued_at = parse_utc_stamp(str(event.get("createdAt", "")))
             candidates = stamps_by_family.get(actor, []) if actor else [s for v in stamps_by_family.values() for s in v]
-            if not any(stamp > dequeued_at for stamp in candidates):
+            if dequeued_at is None or not any(
+                _superseding_pass_at(stamp) and (parsed := parse_utc_stamp(stamp)) is not None and parsed > dequeued_at
+                for stamp in candidates
+            ):
                 return False
     return True
 
