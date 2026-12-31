@@ -10,7 +10,7 @@ from staff.panel_models import MODERATOR_NAME, STANCES, PanelCreateRequest, Pane
 
 TURN_EXCERPT_CHARS = 3000
 _STANCE_RE = re.compile(r"^[\s*_>-]*stance[\s*_]*:[\s*_]*([a-z]+)", re.IGNORECASE | re.MULTILINE)
-_POSITION_RE = re.compile(r"^[\s*_>-]*position[\s*_]*:[\s*_]*(.+?)\s*$", re.IGNORECASE | re.MULTILINE)
+_POSITION_RE = re.compile(r"^[\s*_>-]*position[\s*_]*:[\s*_]*(.*)", re.IGNORECASE)
 _STANCE_ALIASES = {
     "agree": "agree",
     "partly": "partly",
@@ -35,12 +35,14 @@ def parse_stance(text: str) -> tuple[str | None, str | None]:
     """Return the last ``STANCE:`` (normalised to agree/partly/disagree) and ``POSITION:`` in ``text``."""
     stances = _STANCE_RE.findall(text or "")
     stance = _STANCE_ALIASES.get(stances[-1].lower()) if stances else None
-    positions = _POSITION_RE.findall(text or "")
-    position = positions[-1].strip(" *_") if positions else None
     if stance is None:
         return None, None
     assert stance in STANCES  # noqa: S101
-    return stance, position or None
+    # An empty final marker clears any earlier position and cannot consume the next line.
+    for line in reversed(text.splitlines()):
+        if match := _POSITION_RE.match(line):
+            return stance, match[1].strip().strip(" *_") or None
+    return stance, None
 
 
 def _tool_brief(grounded_repos: tuple[str, ...]) -> str:

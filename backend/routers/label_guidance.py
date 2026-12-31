@@ -107,18 +107,25 @@ def _load_policy() -> dict[str, Any]:
         return {}
 
 
-def _load_workflow_labels(workflow_path: Path) -> list[tuple[str, list[str]]]:
-    """Return (job_name, labels) pairs for every job in a workflow file."""
+def _workflow_classes(policy: dict[str, Any], *, policy_errors: list[str] | None = None) -> dict[str, Any]:
+    """Keep guidance usable while reporting invalid class containers to the audit."""
+    classes = policy.get("workflow_classes", {})
+    if isinstance(classes, dict):
+        return classes
+    if policy_errors is not None:
+        policy_errors.append("workflow_classes must be a mapping")
+    return {}
+
+
+def _load_workflow_labels(
+    workflow_path: Path, *, policy_errors: list[str] | None = None
+) -> list[tuple[str, list[str]]]:
+    """Return job labels and distinguish a failed read from a valid label-free workflow for auditors."""
     try:
         data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            return []
-        # PyYAML parses the bare 'on:' key as True
-        if True in data and "on" not in data:
-            data["on"] = data[True]
-        jobs = data.get("jobs") or {}
+        jobs = data.get("jobs") if isinstance(data, dict) else None
         if not isinstance(jobs, dict):
-            return []
+            raise ValueError("expected a workflow with a jobs mapping")
         result: list[tuple[str, list[str]]] = []
         for job_name, job_body in jobs.items():
             if not isinstance(job_body, dict):
@@ -138,6 +145,8 @@ def _load_workflow_labels(workflow_path: Path) -> list[tuple[str, list[str]]]:
         return result
     except Exception as exc:  # noqa: BLE001
         log.debug("label_guidance: could not parse %s: %s", workflow_path, exc)
+        if policy_errors is not None:
+            policy_errors.append(f"audit incomplete: could not read or parse workflow {workflow_path.name}")
         return []
 
 
@@ -146,9 +155,9 @@ def _run_policy_audit(policy: dict[str, Any], workflow_dir: Path) -> dict[str, A
     taxonomy: dict[str, Any] = policy.get("label_taxonomy") or {}
     neutral: set[str] = set(policy.get("neutral_labels") or [])
     known_labels: set[str] = set(taxonomy) | neutral
-    workflow_classes: dict[str, Any] = policy.get("workflow_classes") or {}
 
     policy_errors: list[str] = []
+    workflow_classes = _workflow_classes(policy, policy_errors=policy_errors)
     violations: list[dict[str, Any]] = []
     recommendations: list[dict[str, Any]] = []
 
@@ -176,7 +185,7 @@ def _run_policy_audit(policy: dict[str, Any], workflow_dir: Path) -> dict[str, A
             if workflow_name not in existing_names:
                 policy_errors.append(f"{class_name}: workflow file not found: {workflow_name}")
                 continue
-            for job_name, labels in _load_workflow_labels(workflow_dir / workflow_name):
+            for job_name, labels in _load_workflow_labels(workflow_dir / workflow_name, policy_errors=policy_errors):
                 label_set = set(labels)
                 unknown_tier = sorted(
                     lbl for lbl in label_set if lbl.startswith("d-sorg-fleet-") and lbl not in known_labels
@@ -248,7 +257,7 @@ async def get_label_guidance() -> JSONResponse:
     policy = _load_policy()
     neutral_labels: list[str] = list(policy.get("neutral_labels") or ["d-sorg-fleet", "self-hosted"])
     workflow_classes: dict[str, Any] = {}
-    for cls_name, cls_policy in (policy.get("workflow_classes") or {}).items():
+    for cls_name, cls_policy in _workflow_classes(policy).items():
         if not isinstance(cls_policy, dict):
             continue
         workflow_classes[cls_name] = {
