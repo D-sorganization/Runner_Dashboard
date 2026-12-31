@@ -17,10 +17,10 @@ def test_board_secretary_has_chat_scope() -> None:
 
 
 @pytest.mark.unit
-def test_fleet_watch_prefers_codex() -> None:
+def test_fleet_watch_prefers_claude() -> None:
     from staff.role_provider_chains import approved_chain_for_role
 
-    assert approved_chain_for_role("fleet-watch")[0] == "codex"
+    assert approved_chain_for_role("fleet-watch")[0] == "claude"
 
 
 @pytest.mark.unit
