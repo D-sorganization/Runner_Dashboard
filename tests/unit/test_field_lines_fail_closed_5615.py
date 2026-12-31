@@ -144,6 +144,125 @@ def test_ordinary_commit_prose_is_not_a_declaration(line: str) -> None:
     assert author_families_or_refusal([_commit(f"{line}\n{MUSE}")])[1] == ""
 
 
+# --- 2b. Only the identifier that opens a value names its family (review 6573719113) --
+
+#: ``{}`` stands for the text that must not vouch for the model before it.
+LATER_TEXT = [
+    " | Lane: {}",
+    " | Reviewer: {}",
+    " | {}",
+    "|{}",
+    "; Lane: {}",
+    ", Lane: {}",
+    ",{}",
+    " / Lane: {}",
+    " / {}",
+    "/{}",
+    " - {}",
+    "-{}",
+    " \u2014 {}",
+    "\u2013{}",
+    " ({})",
+    "({})",
+    " [{}]",
+    " {}",
+    " via the {} lane",
+    " Lane: {}",
+    " Lane={}",
+    ":{}",
+    "@{}",
+    "+{}",
+    "_{}",
+    ".{}",
+    " \u00b7 {}",
+    " -> {}",
+    "\t{}",
+    " <!-- x --> {}",
+]
+
+
+@pytest.mark.parametrize("model", ["mystery-9000", "`mystery-9000`", "Mystery 9000", "musette-9000", "| ", "?", '""'])
+@pytest.mark.parametrize("later", LATER_TEXT)
+def test_text_after_an_unknown_model_never_names_its_family(gate: Gate, model: str, later: str) -> None:
+    commit = _commit(f"Model: {model}{later.format('codex')}")
+    assert "unmapped_author_family" in author_families_or_refusal([commit])[1]
+    assert not gate([commit], _post(_body()))
+    for key in ("Model", "Reviewer model", "reviewer_model"):
+        extra = f"{key}: {model}{later.format('cursor')}"
+        assert not gate([_commit()], _post(_body(extra=extra)))
+        assert not gate([_commit()], _claude(extra))
+
+
+@pytest.mark.parametrize("later", [text for text in LATER_TEXT if text[0] in " |;,(\t"])
+def test_known_model_beside_other_text_still_counts(gate: Gate, later: str) -> None:
+    beside = later.format("desk")
+    if beside != " / desk":  # Read as the path ``model/desk``, whose last part is no known model.
+        assert gate([_commit(f"{MUSE}{beside}")], _post(_body(extra=f"Reviewer model: grok-4.7-high{beside}")))
+        assert gate([_commit(f"{MUSE}{beside}")], _claude(f"Reviewer model: claude-opus-5-6{beside}"))
+
+
+def test_known_models_beside_the_lanes_of_the_review_count(gate: Gate) -> None:
+    commit = _commit("Model: muse-ember-1.1 | Lane: codex")
+    assert gate([commit], _post(_body(extra="Reviewer model: grok-4.7-high | Lane: cursor")))
+
+
+@pytest.mark.parametrize(
+    ("name", "family"),
+    [
+        ("Claude Opus 5.6", "anthropic"),
+        ("Claude Code (Opus 5.6)", "anthropic"),
+        ("Anthropic Claude Opus 5.6", "anthropic"),
+        ("Google Gemini 4 Pro", "google"),
+        ("OpenAI GPT-6.3 Astra", "openai"),
+        ("ChatGPT 6", "openai"),
+        ("xAI Grok 4.7", "xai"),
+        ("anthropic/claude-opus-5-5", "anthropic"),
+        ("google/gemini-3-pro", "google"),
+        ("ollama-cloud/deepseek-v4.1-flash", "deepseek"),
+        ("alibaba-cloud/qwen3.8-flash", "qwen"),
+        ("openrouter/anthropic/claude-opus-5-5", "anthropic"),
+        ("qwen3-coder:480b-cloud", "qwen"),
+        ("[gpt-6.3-astra](https://example.com)", "openai"),
+        ('"gpt-6.3-astra"', "openai"),
+        ("__gpt-6.3-astra__", "openai"),
+        ("openai / o3", "openai"),
+    ],
+)
+def test_usual_model_names_keep_their_family(name: str, family: str) -> None:
+    assert review_families("", f"Reviewer model: {name}") == {family}
+    families, refusal = author_families_or_refusal([_commit(f"Model: {name}")])
+    assert refusal == ""
+    assert family in families
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["cursor/mystery-9000", "cursor / mystery-9000", "ollama/mystery-9000", "ollama", "ollama codex", "Meta Llama 4"]
+    + ["google/gemma-4", "Google codex", "anthropic", "mystery/codex", "codex/", "ollama (codex)", "mystery.gpt-5"],
+)
+def test_provider_or_path_never_vouches_for_an_unknown_model(gate: Gate, name: str) -> None:
+    assert "unmapped_author_family" in author_families_or_refusal([_commit(f"Model: {name}")])[1]
+    assert not gate([_commit()], _claude(f"Reviewer model: {name}"))
+
+
+@pytest.mark.parametrize("later", LATER_TEXT)
+def test_heading_model_is_read_from_its_first_identifier(gate: Gate, later: str) -> None:
+    for name in (f"mystery-9000{later.format('grok')}", f"`mystery-9000{later.format('grok')}`"):
+        marker = f"## Independent Exact-Head Acceptance Review (seat / {name})"
+        assert not gate([_commit()], _post(_body(marker)))
+        assert not gate([_commit()], _post(f"{marker}\n\nSTAFF_RESULT: review approve #7 @{HEAD}", CLAUDE))
+
+
+@pytest.mark.parametrize(
+    "later", [text for text in LATER_TEXT if text not in {"-{}", "_{}", ".{}", ":{}", "@{}", "+{}"}]
+)
+def test_text_after_an_unknown_lane_never_names_its_family(gate: Gate, later: str) -> None:
+    commit = _commit(f"Agent-Id: desk-001{later.format('codex')}")
+    assert every_commit_family([commit]) == frozenset()
+    assert not gate([commit], _post(_body()))
+    assert gate([_commit(f"Agent-Id: lm-codex-desk{later.format('x')}")], _post(_body()))
+
+
 # --- 3. An unreadable heading model never falls back to the login -------------------
 
 

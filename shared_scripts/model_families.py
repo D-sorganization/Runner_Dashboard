@@ -3,7 +3,8 @@
 A bot login alone does not prove authorship: Gemini (agy) lanes committed as
 ``d-sorgcodexagent[bot]``. The ``Model:``, ``Agent-Id:`` and ``Co-Authored-By:``
 trailers of every commit are read as well. A value naming two things
-(``agy/claude-opus-5-6``) counts both families. A review that declares a model
+(``agy/claude-opus-5-6``) counts both families. Only the identifier that opens a
+declared value can make it known; text after it never does. A review that declares a model
 naming no known family is independent of nobody.
 """
 
@@ -44,6 +45,34 @@ _FAMILY_TOKENS: tuple[tuple[str, str], ...] = (
 #: OpenAI o-series ids (``o3``, ``openai/o4-mini``) are too short for a substring
 #: match: the id must start its word or path segment and hold a single digit.
 _O_SERIES = re.compile(r"(?<![a-z0-9._-])o[1-9](?![a-z0-9])")
+
+#: Makers whose name may stand before their model (``google/gemini-4``, ``Google Gemini 4``).
+#: A maker alone names no model.
+_MAKERS: dict[str, str] = {
+    "alibaba": "qwen",
+    "anthropic": "anthropic",
+    "google": "google",
+    "meta": "meta",
+    "moonshot": "moonshot",
+    "moonshotai": "moonshot",
+    "openai": "openai",
+    "x-ai": "xai",
+    "xai": "xai",
+    "xiaomi": "xiaomi",
+}
+#: Services that run other makers' models, so their name in a path says nothing about the model.
+_HOSTS = frozenset({"alibaba-cloud", "nvidia", "nvidia-nim", "ollama", "ollama-cloud", "ollama-local", "openrouter"})
+
+#: One part of an identifier: ``qwen3-coder:480b``. A colon before a space ends it.
+_PART = r"[^\W_](?:[\w.+@-]|:(?=\w))*+"
+#: The identifier that opens a value, after at most one opening quote or bracket. A spaced
+#: slash joins two parts unless what follows it is another field (``/ Lane: x``).
+_IDENTIFIER = re.compile(rf"\s*[\"'(\[<\u201c\u2018]?_*+(?P<path>{_PART}(?:[ \t]*+/[ \t]*+{_PART}(?![ \t]*+[:=]))*+)")
+_NEXT_WORD = re.compile(rf"[ \t]++(?P<word>{_PART})")
+#: A part names a family only when it starts with the family's word: ``mystery-codex`` does not.
+_FAMILY_START = re.compile(
+    rf"(?:(?:chat)?(?:{'|'.join(token for token, _ in _FAMILY_TOKENS)})(?![^\W\d_])|o[1-9](?![a-z0-9]))"
+)
 
 #: Stands for a declared model no family is known for. It could be anyone's, so
 #: it is in every author set and a review carrying it is never independent.
@@ -167,9 +196,7 @@ def _author_text(message: str) -> str:
 def _review_families(body: str) -> list[frozenset[str]]:
     """Families of each model a review ``body`` declares; empty for one that names none."""
     return [
-        known_families(f"{found.name}\n{found.rest}") if known_families(found.name) else frozenset()
-        for found in _declarations(body)
-        if found.key in _REVIEW_MODEL_KEYS
+        _declared_families(found.name, found.rest) for found in _declarations(body) if found.key in _REVIEW_MODEL_KEYS
     ]
 
 
@@ -182,15 +209,44 @@ def known_families(text: str) -> frozenset[str]:
     return frozenset(named)
 
 
+def _opens_with_known_model(value: str) -> bool:
+    """True when the identifier that starts ``value`` is a model of a known family (#5615).
+
+    Post: text after the identifier never makes this True, whatever separates it. Every part
+    of a path must be a known family, or a maker or host before the last part. A maker
+    written as a separate word counts only before a model of its own family.
+    """
+    found = _IDENTIFIER.match(plain(value).lower())
+    if found is None:
+        return False
+    *route, model = (part.strip() for part in found["path"].split("/"))
+    if any(part not in _HOSTS and part not in _MAKERS and not _FAMILY_START.match(part) for part in route):
+        return False
+    if model in _MAKERS and (following := _NEXT_WORD.match(found.string, found.end())):
+        model = following["word"]
+        if _MAKERS[found["path"].rsplit("/", 1)[-1].strip()] not in known_families(model):
+            return False
+    return bool(_FAMILY_START.match(model))
+
+
+def _declared_families(name: str, rest: str = "") -> frozenset[str]:
+    """Families of the model ``name`` declares, or empty when its identifier is not a known model.
+
+    Post: once the identifier is known, other families named beside it are added. They can
+    only make a review less independent.
+    """
+    return known_families(f"{name}\n{rest}") if _opens_with_known_model(name) else frozenset()
+
+
 def families_in(model: str) -> frozenset[str]:
     """Families a declared ``model`` value names.
 
-    Post: ``UNMAPPED_FAMILY`` when a non-blank value names no known family;
+    Post: ``UNMAPPED_FAMILY`` when a non-blank value does not open with a known model;
     empty only for a blank value, which declares nothing.
     """
     if not model.strip():
         return frozenset()
-    return known_families(model) or frozenset({UNMAPPED_FAMILY})
+    return _declared_families(model) or frozenset({UNMAPPED_FAMILY})
 
 
 def commit_messages(rows: Any) -> list[str] | None:
@@ -239,7 +295,7 @@ def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str
         if "@anthropic.com" in text.lower():
             families.add("anthropic")
         for found in _declarations(message):
-            if found.key == "model" and not known_families(found.name):
+            if found.key == "model" and not _opens_with_known_model(found.name):
                 unmapped.append(found.name or found.rest.strip())
     return frozenset(families), tuple(unmapped)
 
@@ -277,10 +333,19 @@ def author_families_or_refusal(commits: Any, *signals: str) -> tuple[frozenset[s
     return declared | named | commit_identity_families(commits), ""
 
 
+def _lane_id(value: str) -> str:
+    """The lane id that opens ``value``, without any text after it."""
+    found = _IDENTIFIER.match(value)
+    return found["path"].split("/")[0] if found else ""
+
+
 def _lane_without_family(message: str) -> bool:
-    """True when any one ``Agent-Id:`` names no known family and no ``Model:`` says which it is."""
+    """True when any one ``Agent-Id:`` names no known family and no ``Model:`` says which it is.
+
+    A lane id is not a model, so its family may stand anywhere in it (``lm-codex-desk``).
+    """
     found = _declarations(message)
-    unknown = any(item.key == "lane" and not known_families(item.name) for item in found)
+    unknown = any(item.key == "lane" and not known_families(_lane_id(item.name)) for item in found)
     return unknown and all(item.key != "model" for item in found)
 
 
@@ -304,7 +369,7 @@ def declared_review_families(marker_model: str, body: str) -> frozenset[str]:
 
     Post: empty when any of those values names no known family.
     """
-    named = [known_families(marker_model), *_review_families(body)]
+    named = [_declared_families(marker_model), *_review_families(body)]
     return frozenset().union(*named) if all(named) else frozenset()
 
 
