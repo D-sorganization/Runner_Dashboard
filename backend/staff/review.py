@@ -214,6 +214,7 @@ _MODEL_FAMILY_HINTS: tuple[tuple[str, str], ...] = (
     ("neon", "google"),
     ("grok", "xai"),
     ("qwen", "alibaba"),
+    ("muse", "muse"),
 )
 
 
