@@ -40,6 +40,7 @@ _FAMILY_TOKENS: tuple[tuple[str, str], ...] = (
     ("kimi", "moonshot"),
     ("grok", "xai"),
     ("cursor", "cursor"),
+    ("composer", "cursor"),
 )
 
 #: OpenAI o-series ids (``o3``, ``openai/o4-mini``) are too short for a substring
@@ -51,6 +52,7 @@ _O_SERIES = re.compile(r"(?<![a-z0-9._-])o[1-9](?![a-z0-9])")
 _MAKERS: dict[str, str] = {
     "alibaba": "qwen",
     "anthropic": "anthropic",
+    "anthropic-api": "anthropic",
     "google": "google",
     "meta": "meta",
     "moonshot": "moonshot",
@@ -198,6 +200,11 @@ def _review_families(body: str) -> list[frozenset[str]]:
     return [
         _declared_families(found.name, found.rest) for found in _declarations(body) if found.key in _REVIEW_MODEL_KEYS
     ]
+
+
+def is_model_field(line: str) -> bool:
+    """True when ``line`` holds a ``Model:`` or ``Reviewer model:`` field in any form."""
+    return any(field.key in _REVIEW_MODEL_KEYS for field in _FIELDS.read(line))
 
 
 def known_families(text: str) -> frozenset[str]:

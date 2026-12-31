@@ -46,7 +46,7 @@ def gate(request: pytest.FixtureRequest) -> Gate:
 
 def _claude(extra: str = "", hour: int = 8) -> Item:
     body = _body(MARKER.replace("grok-4.7-high", "claude-opus-5-6"), extra=extra)
-    return _post(body.replace("model: grok", "model: claude-opus-5-6"), CLAUDE, hour)
+    return _post(body.replace("model: grok-4.7-high", "model: claude-opus-5-6"), CLAUDE, hour)
 
 
 # --- 1. Each Agent-Id is checked on its own -----------------------------------------
@@ -72,7 +72,8 @@ def test_nothing_else_names_the_family_of_an_unknown_lane(gate: Gate, lines: tup
     assert every_commit_family([commit]) == frozenset()
     assert not gate([commit], _post(_body()))
     explicit = _commit(ending.join([*lines, "  - Model: muse"]))
-    assert gate([explicit], _post(_body()))
+    assert not gate([explicit], _post(_body()))  # A listed ``Model:`` is not the strict form.
+    assert every_commit_family([explicit])
 
 
 def test_unknown_lane_never_drops_the_co_author_family() -> None:
@@ -194,16 +195,16 @@ def test_text_after_an_unknown_model_never_names_its_family(gate: Gate, model: s
 
 
 @pytest.mark.parametrize("later", [text for text in LATER_TEXT if text[0] in " |;,(\t"])
-def test_known_model_beside_other_text_still_counts(gate: Gate, later: str) -> None:
+def test_known_model_beside_other_text_counts_for_a_provider_app_only(gate: Gate, later: str) -> None:
     beside = later.format("desk")
     if beside != " / desk":  # Read as the path ``model/desk``, whose last part is no known model.
-        assert gate([_commit(f"{MUSE}{beside}")], _post(_body(extra=f"Reviewer model: grok-4.7-high{beside}")))
+        assert not gate([_commit(f"{MUSE}{beside}")], _post(_body(extra=f"Reviewer model: grok-4.7-high{beside}")))
         assert gate([_commit(f"{MUSE}{beside}")], _claude(f"Reviewer model: claude-opus-5-6{beside}"))
 
 
-def test_known_models_beside_the_lanes_of_the_review_count(gate: Gate) -> None:
+def test_known_models_beside_the_lanes_of_the_review_hold(gate: Gate) -> None:
     commit = _commit("Model: muse-ember-1.1 | Lane: codex")
-    assert gate([commit], _post(_body(extra="Reviewer model: grok-4.7-high | Lane: cursor")))
+    assert not gate([commit], _post(_body(extra="Reviewer model: grok-4.7-high | Lane: cursor")))
 
 
 @pytest.mark.parametrize(

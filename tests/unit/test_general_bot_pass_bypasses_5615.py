@@ -30,6 +30,7 @@ from tests.unit.test_general_bot_exact_head_pass_5615 import (
     MARKER,
     MUSE,
     OLD,
+    STRICT,
     Gate,
     Item,
     _body,
@@ -192,12 +193,12 @@ def test_trailer_family_is_an_author(trailer: str, family: str) -> None:
 def test_unmapped_model_on_a_later_line_holds(gap: str) -> None:
     commits = [_commit(f"Model:{gap}mystery-9000", sha=OLD), _commit()]
     assert "unmapped_author_family" in author_families_or_refusal(commits)[1]
-    body = _body(MARKER.replace("grok-4.7-high", "claude-opus-5-6")).replace("model: grok", "model: opus")
+    body = _body(MARKER.replace("grok-4.7-high", "claude-opus-5-6")).replace("model: grok-4.7-high", "model: opus")
     assert _verdict(commits, [_post(body, CLAUDE)], []).held
 
 
 def test_human_co_author_changes_nothing(gate: Gate) -> None:
-    assert gate([_commit(f"Co-Authored-By: Sam Lee <sam@example.com>\n{MUSE}")], _post(_body()))
+    assert gate([_commit(f"Co-Authored-By: Sam Lee <sam@example.com>\n{STRICT}")], _post(_body()))
 
 
 def test_lane_id_of_no_known_family_needs_a_model_trailer() -> None:
@@ -256,7 +257,7 @@ def test_every_real_line_ending_reads_the_same(gate: Gate, ending: str) -> None:
     def ended(body: str) -> Item:
         return _post(body.replace("\r\n", "\n").replace("\n", ending))
 
-    assert gate([_commit()], ended(_body(extra="\tindented by a tab\n")))
+    assert gate([_commit()], ended(_body(extra="\n\tindented by a tab\n")))
     assert not gate([_commit()], ended(_body(extra="Model: muse-ember-1.1")))
     assert not gate([_commit()], ended(_body(extra=f"\n> quoted\n\nFIX-NEEDED @{HEAD}")))
     assert not gate([_commit()], ended(_body(verdict=f"NOT PASS @{HEAD}")))

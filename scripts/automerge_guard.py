@@ -184,6 +184,14 @@ def check_token_identity(
 
 
 @dataclass(frozen=True)
+class ReleasePass:
+    """An independent PASS that may answer a manual dequeue: when it was filed, and by which App."""
+
+    created_at: str = ""
+    author_login: str = ""
+
+
+@dataclass(frozen=True)
 class HoldVerdict:
     """Why a pull request may not have auto-merge armed."""
 
@@ -216,6 +224,10 @@ class HoldVerdict:
     #: when this login is the dequeuer's own (#4972); another reviewer's PASS
     #: leaves the reviewer's veto standing.
     pass_author_login: str = ""
+    #: The newest PASS at the head that may answer a manual dequeue. It differs from the
+    #: PASS above when a later shared-login PASS governs: that login proves no reviewer,
+    #: so it must not displace the dequeuer's own reapproval (#5615).
+    release_pass: ReleasePass | None = None
     #: Latest independent PASS pinned to a previous head the PR actually had,
     #: set only when no PASS covers the current head (#5126). A synchronize
     #: pushed past that approval, so an arm granted on it is stale.
@@ -668,9 +680,27 @@ def _reviews_and_author_families(
     return reviews, families, refusal
 
 
+def _release_pass(reviews: Sequence[Any], selection: Mapping[str, Any]) -> ReleasePass | None:
+    """The newest eligible PASS at the head whose login proves its reviewer, or ``None`` (#5615).
+
+    Pre: the head is accepted, and ``selection`` holds the arguments that selected its PASS.
+    """
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        ACCEPT_VERDICT,
+        is_shared_reviewer_login,
+        latest_independent_verdict_record_at_head,
+    )
+
+    proven = [row for row in reviews if not is_shared_reviewer_login(row.reviewer_login)]
+    row, _detail = latest_independent_verdict_record_at_head(proven, **selection)
+    if row is None or row.verdict != ACCEPT_VERDICT:
+        return None
+    return ReleasePass(row.created_at, row.reviewer_login)
+
+
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
-) -> tuple[list[str], str, str, str, str, str]:
+) -> tuple[list[str], str, str, str, str, str, ReleasePass | None]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
     Both verdict surfaces are read, the same set the review-arm hub binds on
@@ -680,7 +710,7 @@ def _independent_review_state(
     rejected ones (#4802).
 
     Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at,
-    pass_author_login, stale_pass_head_sha)``. ``pass_head_sha`` is the PR head when the latest
+    pass_author_login, stale_pass_head_sha, release_pass)``. ``pass_head_sha`` is the PR head when the latest
     independent verdict at that head is PASS, else empty; ``stale_pass_head_sha``
     is the latest independent PASS pinned to a previous head in the PR history
     while the current head has none (#5126). ``approval_link`` is the
@@ -706,9 +736,9 @@ def _independent_review_state(
         # an unidentifiable/malformed history or one naming no head fails closed here.
         contributors = contributors_from_commits(commits, head_sha=pull.head_sha)
     except IncompleteCommentHistory as exc:
-        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", ""
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", "", None
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], "", "", "", "", ""
+        return ["independent exact-head review state is unreadable"], "", "", "", "", "", None
     try:
         commit_shas = _commit_shas(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -753,6 +783,7 @@ def _independent_review_state(
         winner.created_at if accepted and winner is not None else "",
         winner.reviewer_login if accepted and winner is not None else "",
         stale_pass,
+        _release_pass(reviews, selection) if accepted else None,
     )
 
 
@@ -1094,6 +1125,7 @@ def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -
                     approval_link="",
                     pass_created_at="",
                     pass_author_login="",
+                    release_pass=None,
                 )
             )
             if _disarm_auto_merge(repo, pr, run, queue_expected=disposition.in_merge_queue, reason=reason):
@@ -1267,6 +1299,7 @@ def _verdict_from(
     pass_created_at: str = "",
     pass_author_login: str = "",
     stale_pass_head_sha: str = "",
+    release_pass: ReleasePass | None = None,
 ) -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
@@ -1285,6 +1318,7 @@ def _verdict_from(
         pass_created_at="" if reasons else pass_created_at,
         pass_author_login="" if reasons else pass_author_login,
         stale_pass_head_sha=stale_pass_head_sha,
+        release_pass=None if reasons else release_pass,
     )
 
 
@@ -1356,6 +1390,7 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
             pass_created_at,
             pass_author_login,
             stale_pass_head_sha,
+            release_pass,
         ) = _independent_review_state(run, repo, pr, pull)
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
@@ -1363,7 +1398,15 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
     return _verdict_from(
-        raw, pull, reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login, stale_pass_head_sha
+        raw,
+        pull,
+        reasons,
+        pass_head_sha,
+        approval_link,
+        pass_created_at,
+        pass_author_login,
+        stale_pass_head_sha,
+        release_pass,
     )
 
 
@@ -2178,13 +2221,14 @@ def requeue_suppression_reason(
 
 def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
     """The ``ArmResult.detail`` when #4678 forbids this arm, else ``""``."""
+    released = verdict.release_pass or ReleasePass()
     reason = requeue_suppression_reason(
         repo,
         pr,
         head_sha=verdict.head_sha,
         runner=run,
-        superseding_pass_at=verdict.pass_created_at,
-        pass_author_login=verdict.pass_author_login,
+        superseding_pass_at=released.created_at,
+        pass_author_login=released.author_login,
     )
     if not reason:
         return ""

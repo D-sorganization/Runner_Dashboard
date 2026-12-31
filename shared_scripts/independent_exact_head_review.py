@@ -12,12 +12,14 @@ from shared_scripts.field_lines import LEAD, FieldReader, plain
 from shared_scripts.live_markdown import has_stray_control, live_markdown, with_lf_endings
 from shared_scripts.model_families import (
     UNMAPPED_FAMILY,
+    commit_messages,
     declared_review_families,
     every_commit_family,
     families_in,
     known_families,
     review_families,
 )
+from shared_scripts.strict_model_form import commit_models_are_strict, review_model_is_strict
 
 INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
 
@@ -893,12 +895,20 @@ def _unbound_objection_sha(body: str, head: str) -> str:
     return named[0]
 
 
+def _bound_field_vetoes(body: str, filed_at: str) -> list[_FieldVeto]:
+    """Every blocking verdict line of ``body`` with its commit.
+
+    One that names no commit is about ``filed_at``, the commit its post was filed at.
+    """
+    vetoes = list(_field_vetoes(body))
+    unbound = _unbound_objection_sha(body, filed_at) if any(not veto.sha for veto in vetoes) else ""
+    vetoes = [veto if veto.sha else replace(veto, sha=unbound) for veto in vetoes]
+    return [veto for veto in vetoes if veto.sha]
+
+
 def _field_veto_at(body: str, head: str) -> _FieldVeto | None:
     """The blocking verdict line of ``body`` that objects to ``head``, else its first one, or ``None``."""
-    vetoes = list(_field_vetoes(body))
-    unbound = _unbound_objection_sha(body, head) if any(not veto.sha for veto in vetoes) else ""
-    vetoes = [veto if veto.sha else replace(veto, sha=unbound) for veto in vetoes]
-    bound = [veto for veto in vetoes if veto.sha]
+    bound = _bound_field_vetoes(body, head)
     return next((veto for veto in bound if head_sha_matches(veto.sha, head)), bound[0] if bound else None)
 
 
@@ -967,10 +977,16 @@ def _filed_at_head(item: Mapping[str, Any], head: str) -> bool:
 
 
 def _objects_to_head(post: Any, head_sha: str) -> bool:
-    """True for a live objection at ``head_sha`` in any form this module reads, or an unreadable post."""
+    """True for a live objection at ``head_sha`` in any form this module reads, or an unreadable post.
+
+    A dismissed review objects to nothing. An objection that names no commit is about the
+    commit GitHub recorded for its review, or about ``head_sha`` when there is none.
+    """
     if not isinstance(post, Mapping):
         return True
     state = str(post.get("state") or "").strip().upper()
+    if state == "DISMISSED":
+        return False
     commit_id = str(post.get("commit_id") or "").strip()
     if state == "CHANGES_REQUESTED" and (not commit_id or head_sha_matches(commit_id, head_sha)):
         return True
@@ -979,8 +995,7 @@ def _objects_to_head(post: Any, head_sha: str) -> bool:
     cited = [
         match.group("sha") for match in _VERDICT_AT_SHA.finditer(prose) if match["verdict"].upper() in VETO_VERDICTS
     ]
-    field_veto = _field_veto_at(body, head_sha)
-    cited += [field_veto.sha] if field_veto else []
+    cited += [veto.sha for veto in _bound_field_vetoes(body, commit_id or head_sha)]
     cited += [
         match.group("sha")
         for match in _STAFF_RESULT.finditer(_spaced_staff_colon(plain(prose)))
@@ -997,7 +1012,8 @@ def shared_login_pass(
     Pre: ``item`` was published by ``SHARED_REVIEWER_LOGIN``. Post: a row only for
     a live PASS at the full head SHA under a marker line whose model family is
     known and wrote no commit, on a pull another login opened, with every commit
-    attributed to a family and no objection at the head from anyone. The row holds
+    attributed to a family, models named only in the strict form of
+    :mod:`shared_scripts.strict_model_form`, and no objection at the head from anyone. The row holds
     the verdict, head and model that were checked, never a quoted block's. A body
     with a control character or line separator other than CRLF, CR, LF or tab is refused.
     """
@@ -1012,6 +1028,10 @@ def shared_login_pass(
         return None
     parsed = _live_marked_review(body)
     if parsed is None or parsed.verdict != ACCEPT_VERDICT or normalize_model_token(parsed.head_sha) != head:
+        return None
+    if not commit_models_are_strict(commit_messages(evidence.commits) or ()):
+        return None
+    if not review_model_is_strict(body, _verdict_prose(live_markdown(body))):
         return None
     written_by = every_commit_family(evidence.commits)
     reviewed_by = declared_review_families(parsed.reviewer_model, body)

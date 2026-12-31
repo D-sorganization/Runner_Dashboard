@@ -34,12 +34,14 @@ CODEX = "d-sorgcodexagent[bot]"
 CLAUDE = "d-sorgclaudeagent[bot]"
 MARKER = "## Independent Exact-Head Acceptance Review (cursor / `grok-4.7-high`)"
 MUSE = "Model: muse/muse-ember-1.1"
+#: A strict trailer (configured id), with the ``muse`` family added by a co-author.
+STRICT = "Co-Authored-By: Muse <muse@example.com>\nModel: subq-snap-1.3"
 
 Item = dict[str, Any]
 Gate = Callable[..., bool]
 
 
-def _commit(trailer: str = MUSE, login: str = CODEX, sha: str = HEAD) -> Item:
+def _commit(trailer: str = STRICT, login: str = CODEX, sha: str = HEAD) -> Item:
     return {
         "sha": sha,
         "author": {"login": login},
@@ -55,7 +57,7 @@ def _commit(trailer: str = MUSE, login: str = CODEX, sha: str = HEAD) -> Item:
 
 
 def _body(marker: str = MARKER, verdict: str = f"PASS @{HEAD}", extra: str = "") -> str:
-    return f"{marker}\r\n\r\nVerdict: {verdict}\r\nReviewer model: grok\r\n{extra}"
+    return f"{marker}\r\n\r\nVerdict: {verdict}\r\nReviewer model: grok-4.7-high\r\n{extra}"
 
 
 def _post(body: str, login: str = GENERAL, hour: int = 8, state: str = "") -> Item:
@@ -108,8 +110,9 @@ def gate(request: pytest.FixtureRequest) -> Gate:
 
 
 def test_marked_pass_from_an_unrelated_family_counts(gate: Gate) -> None:
-    commits = [_commit("Model: agy/gemini-4", sha=OLD), _commit(login=CLAUDE)]
+    commits = [_commit("Model: antigravity/gemini-helium-high", sha=OLD), _commit(login=CLAUDE)]
     assert gate(commits, _post(_body()))
+    assert not gate([_commit("Model: agy/gemini-4", sha=OLD), *commits], _post(_body()))
 
 
 @pytest.mark.parametrize("model", ["qwen3-coder", "ollama/deepseek-v4"])
@@ -150,8 +153,8 @@ def test_reviewer_family_that_wrote_any_commit_is_refused(gate: Gate, commits: l
 @pytest.mark.parametrize(
     ("trailer", "line"),
     [
-        (MUSE, "Model: muse-ember-1.1"),
-        (MUSE, "Model: mystery-9000"),
+        (STRICT, "Model: muse-ember-1.1"),
+        (STRICT, "Model: mystery-9000"),
         ("Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>", "Model: opus"),
     ],
     ids=["author-family", "unknown", "claude-co-author"],
@@ -169,7 +172,7 @@ def test_commit_without_trailer_counts_by_its_identity(gate: Gate) -> None:
 def test_commit_of_unknown_family_refuses_only_the_general_bot(gate: Gate, login: str) -> None:
     commits = [_commit("", login=login, sha=OLD), _commit()]
     assert not gate(commits, _post(_body()))
-    body = _body(MARKER.replace("grok-4.7-high", "claude-opus-5-6")).replace("model: grok", "model: opus")
+    body = _body(MARKER.replace("grok-4.7-high", "claude-opus-5-6")).replace("model: grok-4.7-high", "model: opus")
     assert gate(commits, _post(body, CLAUDE))
 
 

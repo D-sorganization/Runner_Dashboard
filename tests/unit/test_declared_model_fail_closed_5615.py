@@ -50,7 +50,7 @@ def gate(request: pytest.FixtureRequest) -> Gate:
 
 def _signed(model: str, login: str, hour: int, verdict: str = "PASS", extra: str = "") -> Item:
     body = _body(MARKER.replace("grok-4.7-high", model), f"{verdict} @{HEAD}", extra)
-    return _post(body.replace("model: grok", f"model: {model}"), login, hour)
+    return _post(body.replace("model: grok-4.7-high", f"model: {model}"), login, hour)
 
 
 def _claude(hour: int, verdict: str = "PASS", extra: str = "", model: str = "claude-opus-5-6") -> Item:
@@ -128,8 +128,8 @@ def test_listed_review_model_is_refused(gate: Gate, lead: str, model: str) -> No
 
 
 @LEADS
-def test_listed_model_of_the_reviewers_family_still_counts(gate: Gate, lead: str) -> None:
-    assert gate([_commit()], _post(_body(extra=f"{lead}Model: grok-4.7")))
+def test_listed_model_of_the_reviewers_family_holds(gate: Gate, lead: str) -> None:
+    assert not gate([_commit()], _post(_body(extra=f"{lead}Model: grok-4.7")))
 
 
 @LEADS
@@ -152,7 +152,11 @@ def test_quoted_or_prose_mention_is_still_not_a_declaration(lead: str) -> None:
 @pytest.mark.parametrize("model", ["mystery-9000", "muse-ember-1.1"], ids=["unmapped", "author-family"])
 @pytest.mark.parametrize("name", ["claude", "gemini", "general"])
 def test_declared_model_is_read_at_every_line_ending(gate: Gate, name: str, model: str, ending: str) -> None:
-    signed = {"claude": ("claude-opus-5-6", CLAUDE), "gemini": ("gemini-4", GEMINI), "general": ("grok-4.7", GENERAL)}
+    signed = {
+        "claude": ("claude-opus-5-6", CLAUDE),
+        "gemini": ("gemini-4", GEMINI),
+        "general": ("grok-4.7-high", GENERAL),
+    }
     assert gate([_commit()], _ended(_signed(*signed[name], 8), ending))
     assert not gate([_commit()], _ended(_signed(*signed[name], 8, extra=f"Model: {model}"), ending))
 
@@ -223,14 +227,14 @@ KEYS = pytest.mark.parametrize(
 @KEYS
 @pytest.mark.parametrize("model", ["mystery-9000", "muse-ember-1.1"], ids=["unmapped", "author-family"])
 def test_reviewer_model_key_variants_are_refused(gate: Gate, key: str, model: str) -> None:
-    body = _body().replace("Reviewer model: grok", f"{key}: {model}")
+    body = _body().replace("Reviewer model: grok-4.7-high", f"{key}: {model}")
     assert not gate([_commit()], _post(body))
 
 
 @KEYS
-def test_reviewer_model_key_variants_of_an_unrelated_family_count(gate: Gate, key: str) -> None:
-    body = _body().replace("Reviewer model: grok", f"{key}: grok")
-    assert gate([_commit()], _post(body))
+def test_reviewer_model_key_variants_of_an_unrelated_family_hold(gate: Gate, key: str) -> None:
+    body = _body().replace("Reviewer model: grok-4.7-high", f"{key}: grok-4.7-high")
+    assert not gate([_commit()], _post(body))
 
 
 @pytest.mark.parametrize(
@@ -278,7 +282,7 @@ def test_no_later_line_vouches_for_an_unmapped_commit_model(lead: str, lines: tu
 
 @pytest.mark.parametrize("trailer", ["  - Model: muse\n  - " + MYSTERY, f"  - {MYSTERY}\n  - Agent-Id: codex"])
 def test_indented_unmapped_commit_model_holds(gate: Gate, trailer: str) -> None:
-    assert gate([_commit("  - Model: muse\n  - Agent-Id: codex")], _post(_body()))
+    assert not gate([_commit("  - Model: muse\n  - Agent-Id: codex")], _post(_body()))
     assert not gate([_commit(trailer)], _post(_body()))
 
 
@@ -339,16 +343,17 @@ REVIEW_KEYS = [
 def test_every_review_key_spelling_is_a_declaration(gate: Gate, key: str, lead: str) -> None:
     def posts(model: str) -> list[Item]:
         line = f"{lead}{key} {model}"
-        return [_post(_body().replace("Reviewer model: grok", line)), _claude(8, extra=line)]
+        return [_post(_body().replace("Reviewer model: grok-4.7-high", line)), _claude(8, extra=line)]
 
     for post in (*posts("mystery-9000"), *posts("muse-ember-1.1")):
         assert not gate([_commit()], post)
     assert gate([_commit()], posts("claude-opus-5-6")[1])
 
 
-@pytest.mark.parametrize("key", ["Reviewer model", "reviewer_model", "Reviewer-Model", "- reviewer_model"])
-def test_unrelated_known_model_counts_under_every_key(gate: Gate, key: str) -> None:
-    assert gate([_commit()], _post(_body().replace("Reviewer model", key)))
+@pytest.mark.parametrize("key", ["reviewer_model", "Reviewer-Model", "- reviewer_model"])
+def test_unrelated_known_model_under_another_key_holds(gate: Gate, key: str) -> None:
+    assert gate([_commit()], _post(_body()))
+    assert not gate([_commit()], _post(_body().replace("Reviewer model", key)))
 
 
 @pytest.mark.parametrize("separator", ["\v", "\f", "\x85", "\u2028", "\u2029"], ids=ascii)
@@ -393,7 +398,7 @@ def test_declaration_scan_is_linear_in_hostile_text() -> None:
 
 def _headed(names: str) -> Item:
     marker = f"{MARKER[: MARKER.index('(')]}({names})"
-    return _post(_body(marker).replace("Reviewer model: grok", ""), CLAUDE)
+    return _post(_body(marker).replace("Reviewer model: grok-4.7-high", ""), CLAUDE)
 
 
 @pytest.mark.parametrize("model", ["`mystery 9000`", "mystery 9000", "`muse-ember` high", "b/mystery", "a / muse"])
