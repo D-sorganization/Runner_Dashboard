@@ -313,3 +313,23 @@ def test_renewal_before_final_delete_keeps_new_tracking(
     _reap()
     assert bus.require_live(SESSION).role == ROLE
     assert _tracked(bus) == {24: 0}
+
+
+@pytest.mark.unit
+def test_heartbeat_cannot_report_success_if_reaper_won(
+    bus: AgentBusStore, db_path: Path, leases: FakeLeases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_bus import store as bus_store
+
+    peer = AgentBusStore(db_path)
+    _dead_session_with_claims(bus)
+    deadline = bus_store.iso_after
+
+    def reap_before_update(seconds: int) -> str:
+        _reap()
+        assert bus.get_principal(SESSION) is None
+        return deadline(seconds)
+
+    monkeypatch.setattr(bus_store, "iso_after", reap_before_update)
+    with pytest.raises(KeyError, match=SESSION):
+        peer.heartbeat(SESSION, 600)
