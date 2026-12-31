@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from shared_scripts.live_markdown import live_markdown
+from shared_scripts.live_markdown import has_stray_control, live_markdown, with_lf_endings
 from shared_scripts.model_families import (
     declared_review_families,
     every_commit_family,
@@ -792,7 +792,7 @@ def _objects_to_head(post: Any, head_sha: str) -> bool:
     commit_id = str(post.get("commit_id") or "").strip()
     if state == "CHANGES_REQUESTED" and (not commit_id or head_sha_matches(commit_id, head_sha)):
         return True
-    prose = _verdict_prose(str(post.get("body") or ""))
+    prose = _verdict_prose(with_lf_endings(str(post.get("body") or "")))
     cited = [
         match.group("sha") for match in _VERDICT_AT_SHA.finditer(prose) if match["verdict"].upper() in VETO_VERDICTS
     ]
@@ -814,7 +814,8 @@ def shared_login_pass(
     a live PASS at the full head SHA under a marker line whose model family is
     known and wrote no commit, on a pull another login opened, with every commit
     attributed to a family and no objection at the head from anyone. The row holds
-    the verdict, head and model that were checked, never a quoted block's.
+    the verdict, head and model that were checked, never a quoted block's. A body
+    with a control character or line separator other than CRLF, CR, LF or tab is refused.
     """
     author = author_login.strip()
     if not author or is_shared_reviewer_login(author):
@@ -822,7 +823,9 @@ def shared_login_pass(
     head = normalize_model_token(evidence.head_sha)
     if not _filed_at_head(item, head):
         return None
-    body = str(item.get("body") or "")
+    body = with_lf_endings(str(item.get("body") or ""))
+    if has_stray_control(body):
+        return None
     parsed = _live_marked_review(body)
     if parsed is None or parsed.verdict != ACCEPT_VERDICT or normalize_model_token(parsed.head_sha) != head:
         return None

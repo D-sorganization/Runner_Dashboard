@@ -22,6 +22,21 @@ _COMMENT_OPEN = "<!--"
 _COMMENT_CLOSE = "-->"
 #: HTML elements whose content is quoted, preformatted or not shown.
 _HTML_TAG = re.compile(r"<(?P<closing>/?)(?:pre|blockquote|script|style|textarea)\b", re.IGNORECASE)
+#: Markdown ends a line only at CRLF, CR or LF. ``str.splitlines`` also splits at the
+#: characters below, so half of a line such as ``NOT\fPASS`` would read as a whole one.
+_LINE_ENDING = re.compile(r"\r\n?|\n")
+#: Every other line separator and control character, except the tab.
+_STRAY_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def with_lf_endings(text: str) -> str:
+    """``text`` with each CRLF, CR and LF line ending written as LF."""
+    return _LINE_ENDING.sub("\n", text)
+
+
+def has_stray_control(text: str) -> bool:
+    """True when ``text`` holds a line separator or control character that Markdown does not end a line at."""
+    return _STRAY_CONTROL.search(text) is not None
 
 
 class _Blocks:
@@ -72,7 +87,7 @@ def live_markdown(text: str) -> str:
     kept: list[str] = []
     blocks = _Blocks()
     quoted = False
-    for line in text.splitlines():
+    for line in with_lf_endings(text).split("\n"):
         was_hiding = blocks.hiding
         blocks.read(line)
         if was_hiding or blocks.hiding:
