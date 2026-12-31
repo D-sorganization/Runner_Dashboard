@@ -267,12 +267,17 @@ Unix seconds from 1970-01-01 UTC up to, but excluding, 3001-01-01 UTC on all pla
 
 Body `{repo, issue, kind?, agent?, session, reason, lease_token}` (`kind` must match the kind the lease was
 taken in; default `issue`) → RM `release_agent_lease` →
-`{released: true, result, warnings, generated_at}`. Same partial-outcome rule as claims: release comment posted
-→ 200 with `warnings`; nothing posted (e.g. RM "Release requires the current lease's exact agent and session")
-→ 502 with RM's errors. The `lease_token` from the claim is required for a lane release (#5278): if that lease
-was released or replaced in its key space, the answer is **409** `{error, reason: "stale lease token",
-guidance}` and nothing is written to GitHub; a bot-principal release that omits it is **422**
-`{error, reason: "lease token required", guidance}` with nothing written — there is no agent+session fallback.
+`{released: true, result, warnings, generated_at}`. A posted release comment with a failed label update returns
+200 with `warnings` if the local close succeeds. If RM posts nothing, the response is 502 with RM's errors.
+A lane must supply its `lease_token` (#5278). Omitting it returns **422** with reason `lease token required`
+before any GitHub write. There is no agent+session fallback.
+
+A released or replaced token returns **409** `{error, reason: "stale lease token", guidance}`. If the hub
+detects the conflict before dispatch, it writes nothing to GitHub. If another process closes or replaces the
+lease while the mirror request is in flight, that request may still complete. The local store logs the
+rejected close and preserves any successor. The hub reports no release activity and does not retry the mirror.
+Once RM confirms the release, the hub discards the cached mirror status even if the local close fails.
+
 Only an unrestricted hub caller (operator principal or the loopback orchestrator peer) may omit the token; that
 closes the named holder's current epoch in the key space as a hub-side force release, recorded in the claim log as
 one `force_released` decision naming the acting principal and the abandoned holder. Naming a holder who no longer
@@ -410,9 +415,11 @@ Rejections never advance the stored generation.
 
 Claim, renewal and release compare the stored row with the latest accepted decision for that
 key in the same write transaction. The epoch, state, holder, lane, run and bound head must agree.
-For a mint or renewal, `claimed_at` must match the decision time. This catches a restored
-deadline from before a renewal even when the epoch and token stayed the same. The log does
-not store the TTL, so it cannot distinguish renewals with identical timestamps.
+For a mint or renewal, `claimed_at` must match the decision time. New grants also record
+the accepted `expires_at` in the decision log. A restored row must match that deadline
+even if two decisions share a timestamp, epoch and token. Upgrading adds a nullable
+`grant_expires_at` column. Earlier decisions keep their original checks because their
+deadlines are unknown. The first renewal by an upgraded writer records the new deadline.
 If any check fails, or if only one of the row and its accepted history exists, the request returns
 **409** without changing the lease or log. Reconcile the row with its history before retrying.
 Valid rejections do not override an accepted decision or prevent a first lease at epoch 1.
@@ -664,8 +671,10 @@ its current job or normal vacancy type. An e2e worker returns to general work
 on exit. The first compatible opening takes eligible e2e work when no e2e
 worker is running or starting. No slot stays reserved.
 
-The sweep response and signed wake data include `inventory` only while the
-census is fresh (90 seconds). Pair `launch_slots` with `refill.launch_kinds`
+Each sweep or signed wake reads the census and matching exits from one database
+snapshot. A late exit recorded after a replacement cannot free the slot in an
+earlier census. The response includes `inventory` only while the census is
+fresh (90 seconds). Pair `launch_slots` with `refill.launch_kinds`
 in order. Treat this as a plan, never a claim. Check the live slot and acquire
 the issue lease before starting work. If the plan is absent, refresh the census.
 Stale, future or incomplete input returns 422. Older or conflicting replacements
