@@ -1285,13 +1285,14 @@ def test_shepherd_cache_rotation_keeps_last_copy_until_next_save(tmp_path: Path)
 
 
 def test_shepherd_rotation_recovers_when_restore_missed_newest_slot_by_version(
-    tmp_path: Path,
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """#5654: a zstd runner cannot see gzip-written slots, so it restores the
-    legacy entry. Rotation must not crash: recycle the older slot and keep
-    the newest slot (the other compression class's copy) untouched.
+    legacy entry. Rotation must not crash and must not delete either slot:
+    the newest slot holds history this run never restored, so the run
+    publishes a fresh unique key and leaves both slots untouched.
     """
-    from scripts.shepherd_cache import rotate
+    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
 
     newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
     older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
@@ -1304,15 +1305,19 @@ def test_shepherd_rotation_recovers_when_restore_missed_newest_slot_by_version(
         state_dir=_write_valid_shepherd_state(tmp_path),
         sleep=lambda _: None,
     )
-    assert target == older["key"]
-    session.delete.assert_called_once_with(
-        f"https://api.github.com/repos/owner/repo/actions/caches/{older['id']}", timeout=15
-    )
-    assert [row["key"] for row in slots] == [newest["key"]]
+    assert _LEGACY_KEY_RE.fullmatch(target)
+    assert target not in {newest["key"], older["key"]}
+    session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [2, 1]
+    warned = capsys.readouterr().err
+    assert "::warning::" in warned
+    assert "merge-shepherd-scan-v1-51965381856-1" in warned
+    assert str(newest["key"]) in warned
+    assert target in warned
 
 
 def test_shepherd_rotation_recovers_legacy_restore_with_single_slot(tmp_path: Path) -> None:
-    from scripts.shepherd_cache import rotate
+    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
 
     newest = _shepherd_slot("slot-b", 7, "2026-12-28T10:05:00Z")
     slots = [dict(newest)]
@@ -1324,17 +1329,22 @@ def test_shepherd_rotation_recovers_legacy_restore_with_single_slot(tmp_path: Pa
         state_dir=_write_valid_shepherd_state(tmp_path),
         sleep=lambda _: None,
     )
-    assert target == "merge-shepherd-scan-v1-slot-a"
+    # Even with a free slot, publishing into it would make this run's
+    # legacy-derived state the newest slot; the next matched run would then
+    # delete the slot holding the unrestored gzip history. Publish unique.
+    assert _LEGACY_KEY_RE.fullmatch(target)
+    assert target != "merge-shepherd-scan-v1-slot-a"
     session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [7]
 
 
 def test_shepherd_rotation_recovers_when_restored_slot_is_not_newest(tmp_path: Path) -> None:
     """#5654: restored is the older slot (newest invisible by version).
 
-    Recycle the newest slot instead, keeping the restored copy available
-    until the save lands, so a failed save never loses the last generation.
+    The run never restored the newest slot, so it must not delete it.
+    Publish a fresh unique key and leave both slots untouched.
     """
-    from scripts.shepherd_cache import rotate
+    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
 
     newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
     older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
@@ -1347,11 +1357,91 @@ def test_shepherd_rotation_recovers_when_restored_slot_is_not_newest(tmp_path: P
         state_dir=_write_valid_shepherd_state(tmp_path),
         sleep=lambda _: None,
     )
-    assert target == newest["key"]
-    session.delete.assert_called_once_with(
-        f"https://api.github.com/repos/owner/repo/actions/caches/{newest['id']}", timeout=15
+    assert _LEGACY_KEY_RE.fullmatch(target)
+    assert target not in {newest["key"], older["key"]}
+    session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [2, 1]
+
+
+def test_shepherd_rotation_two_consecutive_zstd_runs_keep_newest_gzip_history(tmp_path: Path) -> None:
+    """Reviewer repro on PR 5656: after the gzip->zstd switch, the second
+    zstd run must not delete the newest pre-rollout (gzip) slot, whose
+    history neither zstd run restored.
+    """
+    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
+
+    slots = [
+        _shepherd_slot("slot-b", 2, "2026-12-31T15:00:00Z"),
+        _shepherd_slot("slot-a", 1, "2026-12-31T14:00:00Z"),
+    ]
+    session = _mock_shepherd_session(slots)
+    state_dir = _write_valid_shepherd_state(tmp_path)
+    legacy = "merge-shepherd-scan-v1-51965381856-1"
+    first = rotate(session, "owner/repo", legacy, state_dir=state_dir, sleep=lambda _: None)
+    assert _LEGACY_KEY_RE.fullmatch(first)
+    # The run-1 save lands under the unique key, invisible to the slot
+    # inventory query; run 2 restores it and repeats recovery.
+    second = rotate(session, "owner/repo", first, state_dir=state_dir, sleep=lambda _: None)
+    assert _LEGACY_KEY_RE.fullmatch(second)
+    assert second != first
+    session.delete.assert_not_called()
+    assert any(row["id"] == 2 for row in slots), "newest pre-rollout history was deleted"
+    assert [row["id"] for row in slots] == [2, 1]
+
+
+def test_shepherd_rotation_recovers_when_gzip_runner_misses_zstd_only_slots(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A gzip-only runner facing zstd-only slots restores nothing; rotation
+    must recover without deleting the newest zstd slot."""
+    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
+
+    newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
+    older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
+    slots = [dict(newest), dict(older)]
+    session = _mock_shepherd_session(slots)
+    target = rotate(
+        session,
+        "owner/repo",
+        "",
+        state_dir=_write_valid_shepherd_state(tmp_path),
+        sleep=lambda _: None,
     )
-    assert [row["key"] for row in slots] == [older["key"]]
+    assert _LEGACY_KEY_RE.fullmatch(target)
+    session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [2, 1]
+    warned = capsys.readouterr().err
+    assert "::warning::" in warned and str(newest["key"]) in warned and target in warned
+
+
+def test_shepherd_rotation_alternating_runner_classes_never_delete_unrestored_newest(tmp_path: Path) -> None:
+    """Alternating zstd/gzip runs: a mismatched run deletes nothing; only a
+    run that restored the newest slot may recycle its older ancestor."""
+    from scripts.shepherd_cache import rotate
+
+    slots = [
+        _shepherd_slot("slot-b", 2, "2026-12-31T15:00:00Z"),
+        _shepherd_slot("slot-a", 1, "2026-12-31T14:00:00Z"),
+    ]
+    session = _mock_shepherd_session(slots)
+    state_dir = _write_valid_shepherd_state(tmp_path)
+    # zstd run: restores legacy only.
+    zstd_key = rotate(
+        session, "owner/repo", "merge-shepherd-scan-v1-51965381856-1", state_dir=state_dir, sleep=lambda _: None
+    )
+    session.delete.assert_not_called()
+    # gzip run: restores the newest slot; may recycle only its ancestor.
+    gzip_target = rotate(
+        session, "owner/repo", "merge-shepherd-scan-v1-slot-b", state_dir=state_dir, sleep=lambda _: None
+    )
+    assert gzip_target == "merge-shepherd-scan-v1-slot-a"
+    assert [row["id"] for row in slots] == [2]
+    slots.insert(0, _shepherd_slot("slot-a", 3, "2026-12-31T16:00:00Z"))
+    session.delete.reset_mock()
+    # zstd run again: restores its unique-key entry, not the newest slot.
+    rotate(session, "owner/repo", zstd_key, state_dir=state_dir, sleep=lambda _: None)
+    session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [3, 2], "alternating classes deleted each other's newest generation"
 
 
 @pytest.mark.parametrize("restored", ["merge-shepherd-scan-v1-garbage", "slot-a", "../slot-a"])
@@ -1386,24 +1476,30 @@ def test_shepherd_rotation_rejects_non_string_restored_key_before_io(bad_restore
 
 
 def test_merge_shepherd_workflow_ensures_zstd_before_cache_restore() -> None:
-    """#5654: cache compression parity across runner classes."""
+    """#5654: zstd must be installed after restore and before save.
+
+    Installing before restore would make a gzip runner miss the newest
+    gzip slot; installing between restore and save lets that runner carry
+    the newest gzip state forward into its zstd save.
+    """
     workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["shepherd"]["steps"]
     restore_idx = next(
         i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/cache/restore")
     )
-    zstd_steps = [step for step in steps[:restore_idx] if "zstd" in str(step.get("run", ""))]
+    save_idx = next(i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/cache/save"))
+    zstd_steps = [step for step in steps[restore_idx + 1 : save_idx] if "zstd" in str(step.get("run", ""))]
     assert zstd_steps
 
 
-@pytest.mark.parametrize("problem", ["miss", "foreign", "duplicate", "truncated", "invalid-id"])
+@pytest.mark.parametrize("problem", ["foreign", "duplicate", "truncated", "invalid-id"])
 def test_shepherd_rotation_refuses_ambiguous_cache_state(problem: str, tmp_path: Path) -> None:
     from scripts.shepherd_cache import rotate
 
     session = MagicMock()
     newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
     older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
-    restored = {"miss": ""}.get(problem, str(newest["key"]))
+    restored = str(newest["key"])
     if problem == "foreign":
         older["ref"] = "refs/heads/feature"
     if problem == "duplicate":

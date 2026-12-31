@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -262,6 +263,21 @@ def _wait_for_deletion(
     )
 
 
+def _recovery_key(restored: str, *, newest_key: str, taken: set[str]) -> str:
+    """Publish a fresh unique key without deleting any inventoried slot."""
+    stamp = time.time_ns()
+    candidate = f"{_PREFIX}{stamp}-1"
+    while candidate == restored or candidate in taken:
+        stamp += 1
+        candidate = f"{_PREFIX}{stamp}-1"
+    print(
+        f"::warning::Shepherd cache recovery: restored={restored or '(none)'}, "
+        f"preserved newest={newest_key}, recycled=none, publishing={candidate}",
+        file=sys.stderr,
+    )
+    return candidate
+
+
 def _recycle_slot(
     session: requests.Session,
     url: str,
@@ -289,10 +305,15 @@ def rotate(
     delete_poll_interval_s: float = _DEFAULT_DELETE_POLL_INTERVAL_S,
     sleep: Callable[[float], None] | None = None,
 ) -> str:
-    """Return the free key. Only recycle the older of two verified slots.
+    """Return the key to save under, recycling only a verified ancestor.
 
-    A failed upload or cancellation must leave the last restored generation
-    available. The common v1 restore prefix also works across rollout/revert.
+    The older slot is recycled only when this run restored the newest
+    inventoried slot, so the older slot is its ancestor. Recycling happens
+    before the save, so a failed save loses that ancestor generation while
+    the restored newest generation remains available. When the run did not
+    restore the newest slot (compression-version mismatch, legacy or unique
+    recovery entry, or a total miss), no slot is deleted: the newest slot's
+    unrestored history is preserved and a fresh unique key is returned.
     """
     repo = _validate_repository(repository)
     if not isinstance(restored, str):
@@ -329,20 +350,15 @@ def rotate(
     # #5654: actions/cache only restores entries whose version (including the
     # compression method) matches this runner, while the REST inventory above
     # is not version-filtered. A runner that missed the newest slot therefore
-    # restored either the legacy entry or the older slot. Recover without
-    # deleting the copy this run actually restored, and without ever
-    # publishing the newest slot's key while that entry still exists.
-    if _LEGACY_KEY_RE.fullmatch(restored):
-        if len(entries) == 1:
-            return _SLOTS[1] if current["key"] == _SLOTS[0] else _SLOTS[0]
-        older = entries[1][0]
-        _recycle_slot(session, url, older, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn)
-        return str(older["key"])
-
-    if len(entries) == 2 and restored == entries[1][0]["key"]:
-        older = entries[1][0]
-        _recycle_slot(session, url, current, (older["id"], older["key"]), poll_attempts, poll_interval_s, sleep_fn)
-        return str(current["key"])
+    # restored the legacy entry, a unique recovery entry, the older slot, or
+    # nothing. Its state does not contain the newest slot's history, so it
+    # must not delete that slot (or any slot): publish a fresh unique key
+    # outside the slot pair and preserve every inventoried slot untouched.
+    # A later run of the newest slot's own compression class restores that
+    # slot and carries its history forward in the normal matched path.
+    slot_keys = {str(row["key"]) for row, _ in entries}
+    if restored == "" or _LEGACY_KEY_RE.fullmatch(restored) or restored in slot_keys:
+        return _recovery_key(restored, newest_key=str(current["key"]), taken=slot_keys)
 
     raise ValueError("Latest Shepherd state was not restored")
 
