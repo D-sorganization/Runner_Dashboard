@@ -111,8 +111,10 @@ def _release_if_still_held(
             if claims.read_with_revision(repo, issue)[1] != revision:
                 raise _SweepSuperseded
 
-        status = coord_claims.check(repo, issue)
-        require_unchanged()
+        try:
+            status = coord_claims.check(repo, issue)
+        finally:
+            require_unchanged()
         if not status["available"]:
             raise RMScriptError(f"check_agent_claim unavailable: {status['reason']}")
         if not status.get("held") or status.get("session") != session_id:
@@ -132,8 +134,10 @@ def _release_if_still_held(
                 force=True,
                 before_release=require_unchanged,
             )
-        except (RMScriptError, coord_claims.StaleLeaseTokenError):
-            # A timed-out mirror or refused close must not spend a newer lease's retry budget.
+        except _SweepSuperseded:
+            raise
+        except Exception:
+            # Every exception reaching the retry loop spends an attempt, including transport errors.
             require_unchanged()
             raise
         return 1
