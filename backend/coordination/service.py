@@ -363,7 +363,7 @@ def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
         # unrestricted caller: operator UI or loopback peer) may close a live
         # epoch without a token, and that arrives as a force event (#5278).
         raise claims.MissingLeaseTokenError(f"{caller.label} must send the lease_token returned by its claim (#5278)")
-    result = _stamp(
+    return _stamp(
         claims.release(
             body.repo,
             body.issue,
@@ -376,8 +376,6 @@ def release_claim(body: ClaimReleaseBody, caller: Caller) -> dict[str, Any]:
             kind=body.kind,
         )
     )
-    claims_check_cache.invalidate(body.repo, body.issue)
-    return result
 
 
 def claim_job(body: JobClaimBody, caller: Caller) -> dict[str, Any]:
@@ -417,7 +415,7 @@ def heartbeat_job(body: JobHeartbeatBody, caller: Caller) -> dict[str, Any]:
 def release_job(body: JobReleaseBody, caller: Caller) -> dict[str, Any]:
     agent = _bind(caller, body.session, body.agent, needs_agent=True)
     assert agent is not None
-    result = _stamp(
+    return _stamp(
         jobs_mod.release_job(
             body.repo,
             body.issue,
@@ -428,8 +426,6 @@ def release_job(body: JobReleaseBody, caller: Caller) -> dict[str, Any]:
             holder_principal=caller.label.removeprefix("principal:"),
         )
     )
-    claims_check_cache.invalidate(body.repo, body.issue)
-    return result
 
 
 BOARD_SESSION_KEYS = ("session", "agent", "repo", "issue", "branch", "expires")
