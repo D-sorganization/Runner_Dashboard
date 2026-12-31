@@ -1389,12 +1389,14 @@ def test_shepherd_rotation_two_consecutive_zstd_runs_keep_newest_gzip_history(tm
     assert [row["id"] for row in slots] == [2, 1]
 
 
-def test_shepherd_rotation_recovers_when_gzip_runner_misses_zstd_only_slots(
+def test_shepherd_rotation_skips_save_when_gzip_runner_misses_zstd_only_slots(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A gzip-only runner facing zstd-only slots restores nothing; rotation
-    must recover without deleting the newest zstd slot."""
-    from scripts.shepherd_cache import _LEGACY_KEY_RE, rotate
+    must not publish a unique key (it would permanently shadow the good
+    slots) and must not delete any slot. Returning an empty key makes the
+    save step skip, preserving the slots for a matching runner."""
+    from scripts.shepherd_cache import rotate
 
     newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
     older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
@@ -1407,11 +1409,36 @@ def test_shepherd_rotation_recovers_when_gzip_runner_misses_zstd_only_slots(
         state_dir=_write_valid_shepherd_state(tmp_path),
         sleep=lambda _: None,
     )
-    assert _LEGACY_KEY_RE.fullmatch(target)
+    assert target == ""
     session.delete.assert_not_called()
     assert [row["id"] for row in slots] == [2, 1]
     warned = capsys.readouterr().err
-    assert "::warning::" in warned and str(newest["key"]) in warned and target in warned
+    assert "::warning::" in warned and str(newest["key"]) in warned and "publishing=none" in warned
+
+
+def test_shepherd_rotation_miss_once_then_normal_restore_saves_to_slot(tmp_path: Path) -> None:
+    """Reviewer repro on PR 5656: actions/cache reports a failed restore as
+    a miss (restored=""). Publishing a unique key for that near-empty state
+    would make it the newest restored entry on the next run, shadowing the
+    good slots forever. Instead the miss publishes nothing, so the next
+    healthy run restores the newest slot and saves to the other slot."""
+    from scripts.shepherd_cache import _SLOTS, rotate
+
+    newest = _shepherd_slot("slot-a", 2, "2026-12-28T10:05:00Z")
+    older = _shepherd_slot("slot-b", 1, "2026-12-28T10:00:00Z")
+    slots = [dict(newest), dict(older)]
+    session = _mock_shepherd_session(slots)
+    state_dir = _write_valid_shepherd_state(tmp_path)
+    miss_key = rotate(session, "owner/repo", "", state_dir=state_dir, sleep=lambda _: None)
+    assert miss_key == ""
+    session.delete.assert_not_called()
+    assert [row["id"] for row in slots] == [2, 1]
+    # No unique entry was published, so the next run restores the newest
+    # slot normally and its save targets the other slot.
+    next_key = rotate(session, "owner/repo", str(newest["key"]), state_dir=state_dir, sleep=lambda _: None)
+    assert next_key in _SLOTS
+    assert next_key == str(older["key"])
+    assert [row["id"] for row in slots] == [2]
 
 
 def test_shepherd_rotation_alternating_runner_classes_never_delete_unrestored_newest(tmp_path: Path) -> None:
@@ -1475,12 +1502,15 @@ def test_shepherd_rotation_rejects_non_string_restored_key_before_io(bad_restore
     session.delete.assert_not_called()
 
 
-def test_merge_shepherd_workflow_ensures_zstd_before_cache_restore() -> None:
+def test_merge_shepherd_workflow_ensures_zstd_after_cache_restore() -> None:
     """#5654: zstd must be installed after restore and before save.
 
     Installing before restore would make a gzip runner miss the newest
     gzip slot; installing between restore and save lets that runner carry
-    the newest gzip state forward into its zstd save.
+    the newest gzip state forward into its zstd save. The install is gated
+    exactly like the rotate step, so a workflow_dispatch run or a run whose
+    restored state is absent never installs zstd before its history was
+    carried forward by a successful rotate/save.
     """
     workflow = yaml.safe_load(_WORKFLOW_PATH.read_text(encoding="utf-8"))
     steps = workflow["jobs"]["shepherd"]["steps"]
@@ -1490,6 +1520,8 @@ def test_merge_shepherd_workflow_ensures_zstd_before_cache_restore() -> None:
     save_idx = next(i for i, step in enumerate(steps) if str(step.get("uses", "")).startswith("actions/cache/save"))
     zstd_steps = [step for step in steps[restore_idx + 1 : save_idx] if "zstd" in str(step.get("run", ""))]
     assert zstd_steps
+    rotate_step = next(step for step in steps if step.get("id") == "rotate")
+    assert zstd_steps[0].get("if") == rotate_step.get("if")
 
 
 @pytest.mark.parametrize("problem", ["foreign", "duplicate", "truncated", "invalid-id"])

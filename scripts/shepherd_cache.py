@@ -312,8 +312,12 @@ def rotate(
     before the save, so a failed save loses that ancestor generation while
     the restored newest generation remains available. When the run did not
     restore the newest slot (compression-version mismatch, legacy or unique
-    recovery entry, or a total miss), no slot is deleted: the newest slot's
-    unrestored history is preserved and a fresh unique key is returned.
+    recovery entry), no slot is deleted: the newest slot's unrestored history
+    is preserved and a fresh unique key is returned. A total miss
+    (``restored == ""``, which actions/cache also reports for a failed
+    restore) with slots present publishes nothing and returns an empty key:
+    the save step skips it, so the near-empty state can never become the
+    newest restored entry and permanently shadow the good slots.
     """
     repo = _validate_repository(repository)
     if not isinstance(restored, str):
@@ -353,11 +357,25 @@ def rotate(
     # restored the legacy entry, a unique recovery entry, the older slot, or
     # nothing. Its state does not contain the newest slot's history, so it
     # must not delete that slot (or any slot): publish a fresh unique key
-    # outside the slot pair and preserve every inventoried slot untouched.
+    # outside the slot pair and preserve every inventoried slot untouched
+    # (a total miss publishes nothing at all; see below).
     # A later run of the newest slot's own compression class restores that
     # slot and carries its history forward in the normal matched path.
     slot_keys = {str(row["key"]) for row, _ in entries}
-    if restored == "" or _LEGACY_KEY_RE.fullmatch(restored) or restored in slot_keys:
+    if restored == "":
+        # actions/cache reports restore errors (service error, failed
+        # download) as a miss and the step still succeeds. Publishing a
+        # unique key here would make this run's near-empty state the newest
+        # restored entry; every later run would restore it, publish another
+        # unique key, and the good slots would never be restored or written
+        # again. Publish nothing: the empty key makes the save step skip.
+        print(
+            f"::warning::Shepherd cache recovery: restored=(none), "
+            f"preserved newest={current['key']}, recycled=none, publishing=none",
+            file=sys.stderr,
+        )
+        return ""
+    if _LEGACY_KEY_RE.fullmatch(restored) or restored in slot_keys:
         return _recovery_key(restored, newest_key=str(current["key"]), taken=slot_keys)
 
     raise ValueError("Latest Shepherd state was not restored")
