@@ -18,6 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 from code_requests.executor_models import ChildExecutionRecord
+from coordination.claim_state import validate_lease_token
 
 log = logging.getLogger("dashboard.code_requests.executor_coordination")
 
@@ -128,13 +129,10 @@ def post_child_lease(
     ttl: int = 7200,
     *,
     lease_poster_fn: Callable[..., dict[str, Any]] | None = None,
-) -> tuple[bool, str]:
-    """Post an agent lease for a child issue.
-
-    Returns (success, receipt_or_reason).
-    """
+) -> tuple[bool, str, int | None]:
+    """Return success, receipt or reason, and the epoch required for a filed child."""
     if not child.issue_number:
-        return True, "simulated_lease"
+        return True, "simulated_lease", None
 
     if lease_poster_fn is None:
         try:
@@ -142,7 +140,7 @@ def post_child_lease(
 
             lease_poster_fn = default_claim
         except ImportError:
-            return True, "mock_lease_receipt"
+            return False, "lease_error: coordination unavailable", None
 
     try:
         res = lease_poster_fn(
@@ -153,10 +151,10 @@ def post_child_lease(
             intent=f"CR-5 executor dispatch for {child.key}",
         )
         receipt = str(res.get("lease", {}).get("receipt") or "lease_posted")
-        return True, receipt
+        return True, receipt, validate_lease_token(res.get("lease_token"))
     except Exception as exc:  # noqa: BLE001
         log.warning("Failed to post lease for %s#%s: %s", child.repository, child.issue_number, exc)
-        return False, f"lease_error: {exc}"
+        return False, f"lease_error: {exc}", None
 
 
 def release_child_lease(
@@ -165,12 +163,10 @@ def release_child_lease(
     session: str,
     reason: str,
     *,
+    lease_token: int | None,
     lease_releaser_fn: Callable[..., dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
-    """Release an agent lease for a child issue.
-
-    Returns (success, detail).
-    """
+    """Release only the epoch acquired by this child. Never infer it from the holder."""
     if not child.issue_number:
         return True, "simulated_release"
 
@@ -180,7 +176,7 @@ def release_child_lease(
 
             lease_releaser_fn = default_release
         except ImportError:
-            return True, "mock_release"
+            return False, "release_error: coordination unavailable"
 
     try:
         lease_releaser_fn(
@@ -189,7 +185,7 @@ def release_child_lease(
             agent=agent,
             session=session,
             reason=reason,
-            force=True,  # the executor kept no lease token; the hub closes the epoch as a force event (#5278)
+            lease_token=validate_lease_token(lease_token),
         )
         return True, "released"
     except Exception as exc:  # noqa: BLE001

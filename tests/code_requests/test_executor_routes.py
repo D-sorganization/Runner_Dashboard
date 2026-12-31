@@ -142,7 +142,7 @@ class TestExecutorRoutes:
         # Plan children carry filed issue numbers, so dispatch runs the claim check and posts a lease.
         monkeypatch.setattr(executor_router_module, "fetch_issue_labels", lambda _repo, _issue: [])
         monkeypatch.setattr("code_requests.executor_stage.can_dispatch_child", lambda *a, **k: (True, "free"))
-        monkeypatch.setattr("code_requests.executor_stage.post_child_lease", lambda *a, **k: (True, "lease-1"))
+        monkeypatch.setattr("code_requests.executor_stage.post_child_lease", lambda *a, **k: (True, "lease-1", 11))
         sessions.save(_filed_plan(_plan_child("step1")))
         assert client.post(INIT, json={}).status_code == 200
         dispatch_res = client.post(f"/api/code-requests/{CR_ID}/executor/dispatch", json={})
@@ -150,6 +150,7 @@ class TestExecutorRoutes:
         assert "step1" in dispatch_res.json()["dispatched"]
         snap = PipelineStore(Path(executor_router_module._pipeline_store().path)).get(CR_ID)
         assert snap is not None and snap.children["step1"].lease_receipt == "lease-1"
+        assert snap.lease_tokens == {"step1": 11}
 
     def test_dispatch_skips_a_board_deferred_issue_without_posting_a_lease(
         self,
