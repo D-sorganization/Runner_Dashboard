@@ -90,6 +90,22 @@ jobs:
           set -euo pipefail
           python3 scripts/merge_shepherd_pass.py --repo-root "$GITHUB_WORKSPACE" --json \
             --scan-history .merge-shepherd-scan-history.json
+      # #5654: actions/cache versions entries by compression method. Install
+      # zstd only after restore, so a gzip runner still restores the newest
+      # gzip slot; its save below then carries that history forward into a
+      # zstd entry. Best effort parity — if zstd stays unavailable, this
+      # run saves gzip and shepherd_cache.rotate preserves any slot it did
+      # not restore.
+      - name: Ensure zstd for cache compression parity
+        if: ${{ !cancelled() && steps.restore.outcome == 'success' && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json', '.merge-shepherd-holds-snapshot.json', '.merge-shepherd-removal-receipts.json') != '' }}
+        run: |
+          if command -v zstd >/dev/null 2>&1; then zstd --version; exit 0; fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq zstd || true
+          if command -v zstd >/dev/null 2>&1; then
+            zstd --version
+          else
+            echo "::warning::zstd unavailable; save stays gzip and rotation preserves unrestored slots"
+          fi
       - name: Prepare the inactive Shepherd cache slot
         id: rotate
         if: ${{ !cancelled() && steps.restore.outcome == 'success' && github.event_name == 'schedule' && hashFiles('.merge-shepherd-scan-history.json', '.merge-shepherd-holds-snapshot.json', '.merge-shepherd-removal-receipts.json') != '' }}
