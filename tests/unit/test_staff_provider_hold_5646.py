@@ -148,6 +148,8 @@ def test_held_provider_config_ignores_malformed_entries(monkeypatch: pytest.Monk
 
 def _launch(monkeypatch: pytest.MonkeyPatch, data: dict) -> tuple[str, str | None]:
     """Provider and model an issue-scoped launch of ``data`` resolves to."""
+    from dataclasses import replace
+
     import provider_switch
 
     from staff import failover_dispatch
@@ -156,9 +158,16 @@ def _launch(monkeypatch: pytest.MonkeyPatch, data: dict) -> tuple[str, str | Non
     reset_provider_cooldowns()
     monkeypatch.setattr(failover_dispatch, "_provider_auth_blocks", lambda provider, machine: False)
     monkeypatch.setattr(provider_switch, "is_disabled", lambda provider: False)
+    # Hermetic adapters: installed() probes the host PATH, so the real ADAPTERS
+    # make this test pass only on nodes with every CLI installed (CI has none).
+    adapters = {
+        pid: replace(adapter, installed_override=lambda: True)
+        for pid, adapter in ADAPTERS.items()
+        if pid in {"antigravity", "cursor-agent", "codex"}
+    }
     role = parse_role(data, f"{data['name']}.yml")
     provider, model, _tier, _skipped = select_provider_from_chain(
-        ADAPTERS,
+        adapters,
         role,
         req=RunRequest(role=role.name, repo="Runner_Dashboard", issue=5646),
         requested_provider=None,
