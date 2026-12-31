@@ -18,12 +18,12 @@ for _p in (str(_ROOT), str(_ROOT / "backend")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from staff import rd_barb_provider_state as ps  # noqa: E402
 from staff.availability import resolve_provider_chain  # noqa: E402
 from staff.provider_failover_config import FailoverStep, resolve_failover_chain  # noqa: E402
 from staff.role_spec import parse_role  # noqa: E402
 
 from scripts import rd_barb_provider as rp  # noqa: E402
+from staff import rd_barb_provider_state as ps  # noqa: E402
 
 
 def _rd_barb_role_data() -> dict[str, object]:
