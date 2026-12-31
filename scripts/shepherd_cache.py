@@ -6,6 +6,7 @@ import json
 import math
 import os
 import re
+import sys
 import time
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
@@ -262,6 +263,38 @@ def _wait_for_deletion(
     )
 
 
+def _recovery_key(restored: str, *, newest_key: str, taken: set[str]) -> str:
+    """Publish a fresh unique key without deleting any inventoried slot."""
+    stamp = time.time_ns()
+    candidate = f"{_PREFIX}{stamp}-1"
+    while candidate == restored or candidate in taken:
+        stamp += 1
+        candidate = f"{_PREFIX}{stamp}-1"
+    print(
+        f"::warning::Shepherd cache recovery: restored={restored or '(none)'}, "
+        f"preserved newest={newest_key}, recycled=none, publishing={candidate}",
+        file=sys.stderr,
+    )
+    return candidate
+
+
+def _recycle_slot(
+    session: requests.Session,
+    url: str,
+    row: dict[str, Any],
+    surviving: tuple[int, str],
+    poll_attempts: int,
+    poll_interval_s: float,
+    sleep_fn: Callable[[float], None],
+) -> None:
+    if row["id"] == surviving[0] or row["key"] == surviving[1]:
+        raise ValueError("Ambiguous Shepherd cache slots")
+    _request_with_retry(lambda: session.delete(f"{url}/{row['id']}", timeout=15), allow_404=True, sleep=sleep_fn)
+    _wait_for_deletion(
+        session, url, int(row["id"]), str(row["key"]), surviving, poll_attempts, poll_interval_s, sleep_fn
+    )
+
+
 def rotate(
     session: requests.Session,
     repository: str,
@@ -272,10 +305,19 @@ def rotate(
     delete_poll_interval_s: float = _DEFAULT_DELETE_POLL_INTERVAL_S,
     sleep: Callable[[float], None] | None = None,
 ) -> str:
-    """Return the free key. Only recycle the older of two verified slots.
+    """Return the key to save under, recycling only a verified ancestor.
 
-    A failed upload or cancellation must leave the last restored generation
-    available. The common v1 restore prefix also works across rollout/revert.
+    The older slot is recycled only when this run restored the newest
+    inventoried slot, so the older slot is its ancestor. Recycling happens
+    before the save, so a failed save loses that ancestor generation while
+    the restored newest generation remains available. When the run did not
+    restore the newest slot (compression-version mismatch, legacy or unique
+    recovery entry), no slot is deleted: the newest slot's unrestored history
+    is preserved and a fresh unique key is returned. A total miss
+    (``restored == ""``, which actions/cache also reports for a failed
+    restore) with slots present publishes nothing and returns an empty key:
+    the save step skips it, so the near-empty state can never become the
+    newest restored entry and permanently shadow the good slots.
     """
     repo = _validate_repository(repository)
     if not isinstance(restored, str):
@@ -298,18 +340,45 @@ def rotate(
         entries.sort(key=lambda item: item[1], reverse=True)
 
     current = entries[0][0]
-    if current["key"] != restored:
-        raise ValueError("Latest Shepherd state was not restored")
-    target = _SLOTS[1] if restored == _SLOTS[0] else _SLOTS[0]
-    if len(entries) == 2:
-        older = entries[1][0]
-        if older["key"] != target or older["id"] == current["id"]:
-            raise ValueError("Ambiguous Shepherd cache slots")
-        _request_with_retry(lambda: session.delete(f"{url}/{older['id']}", timeout=15), allow_404=True, sleep=sleep_fn)
-        _wait_for_deletion(
-            session, url, older["id"], target, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn
+    if current["key"] == restored:
+        target = _SLOTS[1] if restored == _SLOTS[0] else _SLOTS[0]
+        if len(entries) == 2:
+            older = entries[1][0]
+            if older["key"] != target or older["id"] == current["id"]:
+                raise ValueError("Ambiguous Shepherd cache slots")
+            _recycle_slot(
+                session, url, older, (current["id"], current["key"]), poll_attempts, poll_interval_s, sleep_fn
+            )
+        return target
+
+    # #5654: actions/cache only restores entries whose version (including the
+    # compression method) matches this runner, while the REST inventory above
+    # is not version-filtered. A runner that missed the newest slot therefore
+    # restored the legacy entry, a unique recovery entry, the older slot, or
+    # nothing. Its state does not contain the newest slot's history, so it
+    # must not delete that slot (or any slot): publish a fresh unique key
+    # outside the slot pair and preserve every inventoried slot untouched
+    # (a total miss publishes nothing at all; see below).
+    # A later run of the newest slot's own compression class restores that
+    # slot and carries its history forward in the normal matched path.
+    slot_keys = {str(row["key"]) for row, _ in entries}
+    if restored == "":
+        # actions/cache reports restore errors (service error, failed
+        # download) as a miss and the step still succeeds. Publishing a
+        # unique key here would make this run's near-empty state the newest
+        # restored entry; every later run would restore it, publish another
+        # unique key, and the good slots would never be restored or written
+        # again. Publish nothing: the empty key makes the save step skip.
+        print(
+            f"::warning::Shepherd cache recovery: restored=(none), "
+            f"preserved newest={current['key']}, recycled=none, publishing=none",
+            file=sys.stderr,
         )
-    return target
+        return ""
+    if _LEGACY_KEY_RE.fullmatch(restored) or restored in slot_keys:
+        return _recovery_key(restored, newest_key=str(current["key"]), taken=slot_keys)
+
+    raise ValueError("Latest Shepherd state was not restored")
 
 
 def _require_env(name: str, *, allow_empty: bool = False) -> str:

@@ -216,6 +216,15 @@ class HoldVerdict:
     #: when this login is the dequeuer's own (#4972); another reviewer's PASS
     #: leaves the reviewer's veto standing.
     pass_author_login: str = ""
+    #: Logins of *every* eligible independent PASS at ``pass_head_sha``, newest
+    #: first (#5644 item 4). The latest PASS login alone would let a later PASS
+    #: from another App displace the dequeuer's own earlier reapproval; the
+    #: re-queue gate answers each named dequeue with its own login.
+    pass_author_logins: tuple[str, ...] = ()
+    #: (login, created_at) of every eligible independent PASS at ``pass_head_sha``
+    #: (#5653 review). A PASS filed before a manual dequeue does not answer it,
+    #: so the re-queue gate checks each named dequeuer's own stamps too.
+    pass_at_by_login: tuple[tuple[str, str], ...] = ()
     #: Latest independent PASS pinned to a previous head the PR actually had,
     #: set only when no PASS covers the current head (#5126). A synchronize
     #: pushed past that approval, so an arm granted on it is stale.
@@ -639,7 +648,7 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
 
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
-) -> tuple[list[str], str, str, str, str, str]:
+) -> tuple[list[str], str, str, str, str, str, tuple[str, ...], tuple[tuple[str, str], ...]]:
     """Signal 5 (#4315, #4323) plus the PASS evidence (#4249 B-02).
 
     Both verdict surfaces are read, the same set the review-arm hub binds on
@@ -649,7 +658,8 @@ def _independent_review_state(
     rejected ones (#4802).
 
     Returns ``(hold_reasons, pass_head_sha, approval_link, pass_created_at,
-    pass_author_login, stale_pass_head_sha)``. ``pass_head_sha`` is the PR head when the latest
+    pass_author_login, stale_pass_head_sha, pass_author_logins,
+    pass_at_by_login)``. ``pass_head_sha`` is the PR head when the latest
     independent verdict at that head is PASS, else empty; ``stale_pass_head_sha``
     is the latest independent PASS pinned to a previous head in the PR history
     while the current head has none (#5126). ``approval_link`` is the
@@ -677,9 +687,9 @@ def _independent_review_state(
         # an unidentifiable/malformed history or one naming no head fails closed here.
         contributors = contributors_from_commits(commits, head_sha=pull.head_sha)
     except IncompleteCommentHistory as exc:
-        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", ""
+        return [f"independent verdict history is incomplete and cannot be trusted ({exc})"], "", "", "", "", "", (), ()
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
-        return ["independent exact-head review state is unreadable"], "", "", "", "", ""
+        return ["independent exact-head review state is unreadable"], "", "", "", "", "", (), ()
     try:
         commit_shas = _commit_shas(run, repo, pr)
     except (RuntimeError, json.JSONDecodeError, OSError, TypeError, ValueError):
@@ -711,17 +721,14 @@ def _independent_review_state(
         contributors=contributors,
     )
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
-    stale_pass = (
-        ""
-        if accepted
-        else _stale_pass_head_sha(
-            reviews,
-            head_sha=pull.head_sha,
-            author_model=author_model,
-            author_login=pull.author_login,
-            known_shas=known_shas,
-            contributors=contributors,
-        )
+    stale_pass, pass_logins, pass_at_by_login = _pass_evidence(
+        reviews,
+        accepted=accepted,
+        head_sha=pull.head_sha,
+        author_model=author_model,
+        author_login=pull.author_login,
+        known_shas=known_shas,
+        contributors=contributors,
     )
     return (
         reasons,
@@ -730,7 +737,45 @@ def _independent_review_state(
         winner.created_at if accepted and winner is not None else "",
         winner.reviewer_login if accepted and winner is not None else "",
         stale_pass,
+        pass_logins,
+        pass_at_by_login,
     )
+
+
+def _pass_evidence(
+    reviews: Sequence[Any],
+    *,
+    accepted: bool,
+    head_sha: str,
+    author_model: str,
+    author_login: str,
+    known_shas: Sequence[str],
+    contributors: Sequence[Any] = (),
+) -> tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]]:
+    """(stale PASS head, eligible PASS logins, eligible PASS stamps) for the certified verdict state."""
+    if accepted:
+        from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+            independent_passes_at_head,
+        )
+
+        passes = independent_passes_at_head(
+            reviews,
+            head_sha=head_sha,
+            author_model=author_model,
+            author_login=author_login,
+            contributors=contributors,
+        )
+        logins = tuple(dict.fromkeys(login for login, _stamp in passes))
+        return "", logins, passes
+    stale = _stale_pass_head_sha(
+        reviews,
+        head_sha=head_sha,
+        author_model=author_model,
+        author_login=author_login,
+        known_shas=known_shas,
+        contributors=contributors,
+    )
+    return stale, (), ()
 
 
 def _stale_pass_head_sha(
@@ -1071,6 +1116,7 @@ def disarm_if_held(repo: str, pr: int, *, runner: CommandRunner | None = None) -
                     approval_link="",
                     pass_created_at="",
                     pass_author_login="",
+                    pass_author_logins=(),
                 )
             )
             if _disarm_auto_merge(repo, pr, run, queue_expected=disposition.in_merge_queue, reason=reason):
@@ -1244,6 +1290,8 @@ def _verdict_from(
     pass_created_at: str = "",
     pass_author_login: str = "",
     stale_pass_head_sha: str = "",
+    pass_author_logins: tuple[str, ...] = (),
+    pass_at_by_login: tuple[tuple[str, str], ...] = (),
 ) -> HoldVerdict:
     """Build the verdict, carrying the PR facts later merge steps pin to."""
     head, base = _obj(raw.get("head")), _obj(raw.get("base"))
@@ -1261,6 +1309,8 @@ def _verdict_from(
         approval_link="" if reasons else approval_link,
         pass_created_at="" if reasons else pass_created_at,
         pass_author_login="" if reasons else pass_author_login,
+        pass_author_logins=() if reasons else pass_author_logins,
+        pass_at_by_login=() if reasons else pass_at_by_login,
         stale_pass_head_sha=stale_pass_head_sha,
     )
 
@@ -1333,6 +1383,8 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
             pass_created_at,
             pass_author_login,
             stale_pass_head_sha,
+            pass_author_logins,
+            pass_at_by_login,
         ) = _independent_review_state(run, repo, pr, pull)
         reasons += review_reasons
         reasons += _closing_board_reasons(pull.body)
@@ -1340,7 +1392,16 @@ def evaluate_hold(repo: str, pr: int, *, runner: CommandRunner | None = None) ->
         # Fail closed. An unknown state is not a licence to arm.
         return HoldVerdict(True, (), error=str(exc))
     return _verdict_from(
-        raw, pull, reasons, pass_head_sha, approval_link, pass_created_at, pass_author_login, stale_pass_head_sha
+        raw,
+        pull,
+        reasons,
+        pass_head_sha,
+        approval_link,
+        pass_created_at,
+        pass_author_login,
+        stale_pass_head_sha,
+        pass_author_logins,
+        pass_at_by_login,
     )
 
 
@@ -1945,29 +2006,55 @@ def queue_ejection_refusal(
     return stop
 
 
-def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_author_login: str) -> bool:
-    """Whether the PASS author's own login answers every manual dequeue that names an actor.
+def _passes_answer_named_dequeues(
+    events: Sequence[Mapping[str, str]],
+    pass_author_logins: Sequence[str],
+    pass_at_by_login: Sequence[tuple[str, str]] | None = None,
+) -> bool:
+    """Whether the eligible PASSes answer every manual dequeue that names an actor.
 
     Pre: ``events`` are the parsed re-queue timeline rows (createdAt/event/reason/actor);
-    ``pass_author_login`` is the login that recorded the superseding PASS, empty when the
-    caller cannot name one.
-    Post: True when every manual dequeue names the PASS author's own App account, when no
-    removal row exists, or when the PASS author is unknown. False means a named reviewer
-    pulled this unchanged head out of the queue and nobody but that reviewer has approved
-    it — their veto is unresolved, and #4778's rule ("another reviewer's approval answers
-    nothing") forbids supersession. A removal row with a blank ``reason`` is also False:
-    GitHub's REST timeline reports ``reason: null`` for removals (#6012, RD #5032), and an
-    unattributed dequeue is nobody's question to answer (#4778), so no PASS releases it.
-    When the canonical reason set cannot be read the gate stands down, matching the
-    evaluator-absent posture below.
+    ``pass_author_logins`` are the logins of every eligible independent PASS at the
+    head, empty when the caller cannot name one. ``pass_at_by_login`` optionally
+    carries each such PASS's (login, created_at) (#5653 review).
+    Post: True when every named manual dequeue's actor is among those logins, when
+    no removal row exists, or when no PASS login is known. False means a named
+    reviewer pulled this unchanged head out of the queue and that reviewer has not
+    approved it — their veto is unresolved, and #4778's rule ("another reviewer's
+    approval answers nothing") forbids supersession. Checking every eligible PASS
+    login (not only the latest) keeps the dequeuer's own later reapproval from
+    being displaced by another App's still-later PASS (#5644 item 4); it never
+    lets a PASS answer a dequeue by a different reviewer who never reapproved.
+    When stamps are supplied, the dequeuer's own PASS must also postdate that
+    dequeue: a PASS filed before the dequeue was withdrawn by it, so the
+    dequeuer's earlier PASS plus another App's later PASS answers nothing
+    (#5653 review). The PASS must also survive the #4831 TTL
+    (:func:`_superseding_pass_at`): an expired reapproval supersedes no
+    dequeue, and a fresh PASS from a third App does not revive it (#5653
+    review 6577428871). Both stamps are parsed with ``parse_utc_stamp``;
+    an unparseable stamp on either side answers nothing (fail closed).
+    Callers that supply logins without stamps keep the
+    login-only check. A removal row with a blank ``reason`` is also False:
+    GitHub's REST timeline reports ``reason: null`` for removals (#6012,
+    RD #5032), and an unattributed dequeue is nobody's question to answer
+    (#4778), so no PASS releases it. When the canonical reason set cannot be
+    read the gate stands down, matching the evaluator-absent posture below.
     """
-    if not pass_author_login:
+    authors = {_login_family(login) for login in pass_author_logins}
+    authors.discard("")
+    stamps_by_family: dict[str, list[str]] = {}
+    if pass_at_by_login is not None:
+        for login, stamp in pass_at_by_login:
+            family = _login_family(login)
+            if family and stamp:
+                stamps_by_family.setdefault(family, []).append(stamp)
+                authors.add(family)
+    if not authors:
         return True
     manual = _merge_shepherd_symbol("_MANUAL_DEQUEUE_REASONS")
     if not isinstance(manual, (frozenset, set, tuple, list)):
         return True
     reasons = {str(row).casefold() for row in manual}
-    author = _login_family(pass_author_login)
     for event in events:
         event_type = str(event.get("event", "")).casefold()
         if event_type and event_type != "removed_from_merge_queue":
@@ -1978,8 +2065,19 @@ def _pass_answers_named_dequeues(events: Sequence[Mapping[str, str]], pass_autho
         if reason not in reasons:
             continue
         actor = _login_family(str(event.get("actor", "")))
-        if actor and actor != author:
+        if actor and actor not in authors:
             return False
+        if pass_at_by_login is not None:
+            _repo_root_on_path()
+            from shared_scripts.independent_exact_head_review import parse_utc_stamp  # noqa: PLC0415
+
+            dequeued_at = parse_utc_stamp(str(event.get("createdAt", "")))
+            candidates = stamps_by_family.get(actor, []) if actor else [s for v in stamps_by_family.values() for s in v]
+            if dequeued_at is None or not any(
+                _superseding_pass_at(stamp) and (parsed := parse_utc_stamp(stamp)) is not None and parsed > dequeued_at
+                for stamp in candidates
+            ):
+                return False
     return True
 
 
@@ -2046,6 +2144,49 @@ def _shepherd_would_dequeue(
     return bool(unreleased(**evidence, owner_release_at=_owner_release_at(run, repo, pr, comment_rows)))
 
 
+def _record_bot_ejection(repo: str, pr: int, head_sha: str, events: Sequence[Mapping[str, str]], arrived: str) -> None:
+    """Record the latest counted ejection of this head in the arm-refusals ledger.
+
+    Recorded even when the #4678 gate is the reason reported: the next caller
+    may not be able to read the live timeline at all.
+    """
+    ejections = _bot_ejections_of_head(events, head_committed_at=arrived)
+    latest = max(ejections, key=lambda event: str(event.get("createdAt") or ""))
+    record_queue_ejection(
+        repo,
+        pr,
+        head_sha=head_sha,
+        ejected_at=str(latest.get("createdAt") or ""),
+        reason=str(latest.get("reason") or ""),
+    )
+
+
+def _dequeue_supersession_stamp(
+    events: Sequence[Mapping[str, str]],
+    *,
+    superseding_pass_at: str,
+    pass_author_login: str = "",
+    pass_author_logins: Sequence[str] | None = None,
+    pass_at_by_login: Sequence[tuple[str, str]] | None = None,
+) -> tuple[str, str]:
+    """(gate stamp, shepherd stamp) for a manual-dequeue supersession (#5644 item 4).
+
+    The gate stamp is blanked unless the eligible PASS logins answer every named
+    dequeue; the shepherd stamp keeps the raw PASS stamp, as before. When
+    ``pass_at_by_login`` stamps are supplied they also gate (see
+    ``_passes_answer_named_dequeues``); otherwise the login-only check applies.
+    """
+    stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at)
+    answer_logins = (
+        tuple(pass_author_logins)
+        if pass_author_logins is not None
+        else ((pass_author_login,) if pass_author_login else ())
+    )
+    if stamp and not _passes_answer_named_dequeues(events, answer_logins, pass_at_by_login):
+        stamp = ""
+    return stamp, shepherd_stamp
+
+
 def requeue_suppression_reason(
     repo: str,
     pr: int,
@@ -2054,6 +2195,8 @@ def requeue_suppression_reason(
     runner: CommandRunner | None = None,
     superseding_pass_at: str = "",
     pass_author_login: str = "",
+    pass_author_logins: Sequence[str] | None = None,
+    pass_at_by_login: Sequence[tuple[str, str]] | None = None,
 ) -> str:
     """Why the fleet's #4678 gate forbids re-queuing ``repo#pr``'s unchanged head.
 
@@ -2064,7 +2207,8 @@ def requeue_suppression_reason(
     ``pass_author_login`` names who filed that PASS: since #4972 the stamp only
     supersedes a manual dequeue that names no actor or names the PASS author's own
     App account, so a reviewer's dequeue of an unchanged head stays an unresolved
-    veto no other reviewer's approval answers (#4778).
+    veto no other reviewer's approval answers (#4778). ``pass_author_logins``
+    (#5644 item 4) carries every eligible PASS login; see ``_dequeue_supersession_stamp``.
     Post: a non-empty return is one of the canonical evaluator's reasons
     (``unarmed_owner_direction``, ``deterministic_failure_unchanged_head``,
     ``manual_dequeue_without_authorization``) or the #4976/#4994 same-head
@@ -2103,22 +2247,16 @@ def requeue_suppression_reason(
     comment_rows = _comment_rows(comments)
     bot_stop = queue_ejection_stop(events, comment_rows, head_committed_at=arrived)
     if bot_stop:
-        # Record even when the #4678 gate below is the reason we report: the
-        # next caller may not be able to read the live timeline at all.
-        ejections = _bot_ejections_of_head(events, head_committed_at=arrived)
-        latest = max(ejections, key=lambda event: str(event.get("createdAt") or ""))
-        record_queue_ejection(
-            repo,
-            pr,
-            head_sha=head_sha,
-            ejected_at=str(latest.get("createdAt") or ""),
-            reason=str(latest.get("reason") or ""),
-        )
+        _record_bot_ejection(repo, pr, head_sha, events, arrived)
     evaluate = _requeue_evidence_evaluator()
     if evaluate is not None:
-        stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at)
-        if stamp and not _pass_answers_named_dequeues(events, pass_author_login):
-            stamp = ""
+        stamp, shepherd_stamp = _dequeue_supersession_stamp(
+            events,
+            superseding_pass_at=superseding_pass_at,
+            pass_author_login=pass_author_login,
+            pass_author_logins=pass_author_logins,
+            pass_at_by_login=pass_at_by_login,
+        )
         try:
             suppressed, reason = evaluate(
                 events,
@@ -2155,6 +2293,8 @@ def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: 
         runner=run,
         superseding_pass_at=verdict.pass_created_at,
         pass_author_login=verdict.pass_author_login,
+        pass_author_logins=verdict.pass_author_logins,
+        pass_at_by_login=verdict.pass_at_by_login or None,
     )
     if not reason:
         return ""
