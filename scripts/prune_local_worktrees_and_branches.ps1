@@ -7,7 +7,9 @@
     -Apply the script only writes an audit. Apply skips a dirty worktree, a
     worktree whose path is in use by a live process, any name or path for
     pr-10507 or pr-10633, the Brick repo, and branches named main, master, # pragma: allowlist private-topology
-    gh-pages, release/*, or the checkout's default branch.
+    gh-pages, release/*, or the default branch advertised by origin.
+    Both scans require a reachable origin and local proof of commit
+    containment. Missing or unfetched default heads block pruning.
 
     -ProcessSnapshot is a fixture process table. When it is set, the machine
     is not scanned. The drive root and the user profile are refused before
@@ -246,38 +248,92 @@ function Get-WorktreeLocalDataReason {
     return ''
 }
 
+function Get-RemoteBranches {
+    param([string]$Repo)
+    # One live advertisement per repo. Neither the primary checkout nor a
+    # cached origin/HEAD or deleted remote-tracking branch is authoritative.
+    $remote = [pscustomobject]@{ DefaultBranch = ''; DefaultTip = ''; Tips = @{} }
+    if ((Invoke-Git $Repo @('remote', 'get-url', 'origin')).Code -ne 0) { return $remote }
+    $prompt = $env:GIT_TERMINAL_PROMPT
+    try {
+        $env:GIT_TERMINAL_PROMPT = '0'
+        $refs = Invoke-Git $Repo @('ls-remote', '--symref', 'origin', 'HEAD', 'refs/heads/*')
+    } finally {
+        $env:GIT_TERMINAL_PROMPT = $prompt
+    }
+    if ($refs.Code -ne 0) { return $remote }
+    $heads = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $head = ''
+    foreach ($line in ($refs.Text -split "`n")) {
+        if ($line -cmatch '^ref: refs/heads/(\S+)\tHEAD$') {
+            $remote.DefaultBranch = $Matches[1]
+        } elseif ($line -cmatch '^([0-9a-f]{40}|[0-9a-f]{64})\tHEAD$') {
+            $head = $Matches[1]
+        } elseif ($line -cmatch '^([0-9a-f]{40}|[0-9a-f]{64})\trefs/heads/(\S+)$') {
+            $heads[$Matches[2]] = $Matches[1]
+            $remote.Tips[$Matches[1]] = $true
+        }
+    }
+    if ($head -and $heads[$remote.DefaultBranch] -ceq $head) { $remote.DefaultTip = $head }
+    return $remote
+}
+
 function Get-BranchMergeState {
     param(
         [string]$Repo,
         [string]$Branch,
-        [string]$DefaultBranch
+        $Remote
     )
-    $state = [pscustomobject]@{ Merged = $false; Gone = $false; Unique = $false }
-    if ([string]::IsNullOrWhiteSpace($DefaultBranch)) { return $state }
-    $ancestor = Invoke-Git $Repo @('merge-base', '--is-ancestor', $Branch, $DefaultBranch)
+    $state = [pscustomobject]@{ Merged = $false; Unpushed = $true; Tip = ''; AgeDays = 0 }
+    if (-not $Remote.DefaultTip -or -not $Branch) { return $state }
+    # Local replacement refs can give the remote tip parents it never had.
+    $log = Invoke-Git $Repo @('--no-replace-objects', 'log', '-1', '--format=%H%x09%cI', "refs/heads/$Branch", '--')
+    if ($log.Code -ne 0 -or $log.Text -cnotmatch '^([0-9a-f]{40}|[0-9a-f]{64})\t(\S+)$') { return $state }
+    $state.Tip = $Matches[1]
+    $state.AgeDays = [int]([datetime]::UtcNow - [datetime]::Parse($Matches[2]).ToUniversalTime()).TotalDays
+    $ancestor = Invoke-Git $Repo @('--no-replace-objects', 'merge-base', '--is-ancestor', $state.Tip, $Remote.DefaultTip)
     if ($ancestor.Code -eq 0) {
         $state.Merged = $true
+        $state.Unpushed = $false
         return $state
     }
-    # Issue 4999: [gone] means the remote ref disappeared, not that the work
-    # landed. Squash merges leave no ancestry either, so compare patch ids
-    # with `git cherry`: '-' means already upstream, '+' means unique work.
+    # Only exit 1 means "not an ancestor". An error must never fall through
+    # to the age or patch-equivalence rules, even if we have a tracking ref.
+    if ($ancestor.Code -ne 1) { return $state }
+    $contains = Invoke-Git $Repo @(
+        '--no-replace-objects', 'for-each-ref', "--contains=$($state.Tip)", '--format=%(objectname)', 'refs/remotes/origin'
+    )
+    if ($contains.Code -ne 0) { return $state }
+    $tips = @($state.Tip) + ($contains.Text -split "`n")
+    if (-not $tips.Where({ $Remote.Tips.ContainsKey($_) }, 'First')) { return $state }
+
+    # A gone upstream and equivalent patches can establish a squash merge
+    # only after the original commit has passed the containment check.
     $track = Invoke-Git $Repo @('for-each-ref', '--format=%(upstream:track)', "refs/heads/$Branch")
-    if ($track.Code -ne 0 -or $track.Text -notmatch '\[gone\]') { return $state }
-    $state.Gone = $true
-    $cherry = Invoke-Git $Repo @('cherry', $DefaultBranch, $Branch)
-    if ($cherry.Code -ne 0) {
-        $state.Unique = $true
-        return $state
+    if ($track.Code -ne 0) { return $state }
+    if ($track.Text -match '\[gone\]') {
+        $cherry = Invoke-Git $Repo @('--no-replace-objects', 'cherry', $Remote.DefaultTip, $state.Tip)
+        if ($cherry.Code -ne 0 -or $cherry.Text -match '(?m)^\+') { return $state }
+        $state.Merged = $true
     }
-    foreach ($line in @(($cherry.Text -replace "`r", '') -split "`n")) {
-        if ($line.TrimStart().StartsWith('+')) {
-            $state.Unique = $true
-            break
-        }
-    }
-    $state.Merged = -not $state.Unique
+    $state.Unpushed = $false
     return $state
+}
+
+function Remove-VerifiedItem {
+    param([string]$Repo, [string]$Kind, [string]$Branch, [string]$Path, [string]$Tip)
+    # A branch may have advanced since the audit. Recheck the exact commit
+    # immediately before either forced operation.
+    if (-not $Tip) { return $false }
+    if ($Kind -eq 'worktree' -and $Path) {
+        $current = Invoke-Git $Path @('rev-parse', '--verify', 'HEAD')
+        $remove = @('worktree', 'remove', '--force', '--', $Path)
+    } elseif ($Kind -eq 'branch' -and $Branch) {
+        $current = Invoke-Git $Repo @('rev-parse', '--verify', "refs/heads/$Branch")
+        $remove = @('branch', '-D', '--', $Branch)
+    } else { return $false }
+    if ($current.Code -ne 0 -or $current.Text -cne $Tip) { return $false }
+    return ((Invoke-Git $Repo $remove).Code -eq 0)
 }
 
 function Test-PrimaryCheckout {
@@ -340,15 +396,6 @@ function Test-ProtectedBranchName {
     return $false
 }
 
-function Get-DefaultBranch {
-    param([string]$Repo)
-    $head = Invoke-Git $Repo @('symbolic-ref', '--short', 'HEAD')
-    if ($head.Code -eq 0 -and -not [string]::IsNullOrWhiteSpace($head.Text)) {
-        return $head.Text.Trim()
-    }
-    return ''
-}
-
 function Get-WorktreeRows {
     param([string]$Repo)
     $rows = New-Object System.Collections.Generic.List[object]
@@ -383,22 +430,13 @@ function Get-WorktreeRows {
 function Get-BranchNames {
     param([string]$Repo)
     $names = New-Object System.Collections.Generic.List[string]
-    $listed = Invoke-Git $Repo @('for-each-ref', '--format=%(refname:short)', 'refs/heads')
+    $listed = Invoke-Git $Repo @('for-each-ref', '--format=%(refname:strip=2)', 'refs/heads')
     if ($listed.Code -ne 0) { return ,$names }
     foreach ($line in @(($listed.Text -replace "`r", '') -split "`n")) {
         $trim = $line.Trim()
         if ($trim) { $names.Add($trim) }
     }
     return ,$names
-}
-
-function Test-MergedBranch {
-    param(
-        [string]$Repo,
-        [string]$Branch,
-        [string]$DefaultBranch
-    )
-    return (Get-BranchMergeState -Repo $Repo -Branch $Branch -DefaultBranch $DefaultBranch).Merged
 }
 
 function Read-ProcessSnapshot {
@@ -498,6 +536,18 @@ function New-AuditEntry {
         Reason    = $Reason
         ProcessId = $ProcessId
         RepoPath  = $RepoPath
+        Tip       = ''
+    }
+}
+
+function Set-MergeDecision {
+    param($Entry, $Remote)
+    if ($Entry.Action -ne 'pending') { return }
+    $state = Get-BranchMergeState $Entry.RepoPath $Entry.Branch $Remote
+    $Entry.Tip = $state.Tip
+    if (-not $state.Merged) {
+        $Entry.Action = 'skip'
+        $Entry.Reason = 'unmerged'
     }
 }
 
@@ -548,13 +598,17 @@ function Invoke-FixtureOrRepoRootPrune {
         if ($Item.PSObject.Properties.Name -contains "unpushed") { $unpushed = [bool]$Item.unpushed }
         $kind = "branch"
         if ($Item.PSObject.Properties.Name -contains "kind") { $kind = [string]$Item.kind }
+        $defaultBranch = if ($Item.PSObject.Properties.Name -contains "defaultBranch") { $Item.defaultBranch }
         $reason = "young"
         $action = "keep"
         if ($repo -eq "Brick") { # pragma: allowlist private-topology
             $reason = "excluded"
         }
-        elseif (Test-ProtectedPruneName -Name $name -PathValue $pathValue -DefaultBranch "main") {
+        elseif (Test-ProtectedPruneName -Name $name -PathValue $pathValue -DefaultBranch $defaultBranch) {
             $reason = "protected"
+        }
+        elseif (-not $FixturePath -and $kind -eq "worktree" -and (Test-PrimaryCheckout $pathValue)) {
+            $reason = "primary"
         }
         elseif ($unreadable) {
             $reason = "git_error"
@@ -569,8 +623,7 @@ function Invoke-FixtureOrRepoRootPrune {
             $reason = "active_pid"
         }
         elseif ($unpushed) {
-            # Issue 4999: a [gone] upstream with commits that never landed
-            # must not be deleted, even by the stale branch rule below.
+            # Even stale items need proof that the commit survives remotely.
             $reason = "unpushed_commits"
         }
         elseif ($merged) {
@@ -601,98 +654,39 @@ function Invoke-FixtureOrRepoRootPrune {
         return $false
     }
 
-    function Get-GitOutput {
-        param([string]$RepoPath, [string[]]$GitArgs)
-        return Invoke-Git -Repo $RepoPath -GitArgs $GitArgs
-    }
-
     function Get-LivePruneItems {
         param([string]$Root, [object[]]$Processes = @())
         $repo = Split-Path -Leaf $Root
         if ($repo -eq "Brick") { # pragma: allowlist private-topology
             return @([pscustomobject]@{ repo = "Brick"; name = "."; kind = "repo"; dirty = $false; pid_alive = $false; merged = $false; age_days = 0; unreadable = $false }) # pragma: allowlist private-topology
         }
-        $items = @()
         $checkedOut = @{}
-        $defaultBranch = Get-DefaultBranch $Root
-        if ([string]::IsNullOrWhiteSpace($defaultBranch)) { $defaultBranch = "main" }
-        $porcelain = (Get-GitOutput -RepoPath $Root -GitArgs @("worktree", "list", "--porcelain")).Text
-        $current = @{}
-        foreach ($line in ($porcelain -split "`n")) {
-            $trimmed = $line.Trim()
-            if ($trimmed.StartsWith("worktree ")) {
-                if ($current.Contains("path")) { $items += [pscustomobject]$current }
-                $current = @{ repo = $repo; kind = "worktree"; path = $trimmed.Substring(9).Trim(); dirty = $false; ignored = $false; pid_alive = $false; merged = $false; age_days = 0; name = ""; unreadable = $false }
-            }
-            elseif ($trimmed.StartsWith("branch refs/heads/")) {
-                $current["name"] = $trimmed.Substring(18).Trim()
-            }
-        }
-        if ($current.Contains("path")) { $items += [pscustomobject]$current }
+        $remote = Get-RemoteBranches $Root
         $built = @()
-        foreach ($item in $items) {
-            if ([string]::IsNullOrWhiteSpace([string]$item.name)) { continue }
-            $checkedOut[[string]$item.name] = $true
-            # A worktree that cannot answer for itself stays on disk: an empty
-            # git status from a failed probe must never read as "clean".
-            $status = Get-GitOutput -RepoPath ([string]$item.path) -GitArgs @("status", "--porcelain", "--ignored")
-            if ($status.Code -ne 0) {
-                $item.unreadable = $true
-            } else {
-                foreach ($statusLine in @(($status.Text -replace "`r", '') -split "`n")) {
-                    if ([string]::IsNullOrWhiteSpace($statusLine)) { continue }
-                    if ($statusLine.StartsWith("!! ")) {
-                        $ignoredPath = $statusLine.Substring(3).Trim()
-                        if ($ignoredPath -and -not (Test-RegenerableIgnoredPath $ignoredPath)) { $item.ignored = $true }
-                    }
-                    else {
-                        $item.dirty = $true
-                    }
-                }
-            }
-            $item.pid_alive = Test-PathHeldByProcess -PathValue ([string]$item.path) -Processes $Processes
-            $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", [string]$item.name)).Text
-            if ($stamp) {
-                $item.age_days = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays
-            }
-            $ancestor = Get-GitOutput -RepoPath $Root -GitArgs @("merge-base", "--is-ancestor", [string]$item.name, $defaultBranch)
-            $item.merged = ($ancestor.Code -eq 0)
-            $built += $item
-        }
-        $refs = (Get-GitOutput -RepoPath $Root -GitArgs @("for-each-ref", "--format=%(refname:short)", "refs/heads")).Text
-        foreach ($name in ($refs -split "`n")) {
-            $branch = $name.Trim()
-            if ([string]::IsNullOrWhiteSpace($branch) -or $checkedOut.ContainsKey($branch)) { continue }
-            $stamp = (Get-GitOutput -RepoPath $Root -GitArgs @("log", "-1", "--format=%cI", $branch)).Text
-            $age = 0
-            if ($stamp) { $age = [int]([datetime]::UtcNow - [datetime]::Parse($stamp).ToUniversalTime()).TotalDays }
-            $state = Get-BranchMergeState -Repo $Root -Branch $branch -DefaultBranch $defaultBranch
+        foreach ($row in (Get-WorktreeRows $Root)) {
+            if (-not $row.Branch) { continue }
+            $checkedOut[$row.Branch] = $true
+            $reason = Get-WorktreeLocalDataReason $row.Path
+            $state = Get-BranchMergeState $Root $row.Branch $remote
             $built += [pscustomobject]@{
-                repo       = $repo
-                name       = $branch
-                kind       = "branch"
-                dirty      = $false
-                pid_alive  = $false
-                merged     = $state.Merged
-                unpushed   = ($state.Gone -and $state.Unique)
-                age_days   = $age
-                unreadable = $false
+                repo = $repo; repoPath = $Root; name = $row.Branch; kind = "worktree"; path = $row.Path
+                defaultBranch = $remote.DefaultBranch; tip = $state.Tip
+                dirty = ($reason -eq 'dirty'); ignored = ($reason -eq 'ignored_files')
+                unreadable = ($reason -eq 'git_error')
+                pid_alive = Test-PathHeldByProcess -PathValue $row.Path -Processes $Processes
+                merged = $state.Merged; unpushed = $state.Unpushed; age_days = $state.AgeDays
+            }
+        }
+        foreach ($branch in (Get-BranchNames $Root)) {
+            if ($checkedOut.ContainsKey($branch)) { continue }
+            $state = Get-BranchMergeState $Root $branch $remote
+            $built += [pscustomobject]@{
+                repo = $repo; repoPath = $Root; name = $branch; kind = "branch"
+                defaultBranch = $remote.DefaultBranch; tip = $state.Tip
+                merged = $state.Merged; unpushed = $state.Unpushed; age_days = $state.AgeDays
             }
         }
         return $built
-    }
-
-    function Invoke-LocalPruneRemoval {
-        param($Decision, [string]$Root)
-        if ($Decision.kind -eq "worktree") {
-            if ([string]::IsNullOrWhiteSpace([string]$Decision.path)) { return "worktree path missing for $($Decision.name)" }
-            $removed = Invoke-Git -Repo $Root -GitArgs @("worktree", "remove", "--force", "--", [string]$Decision.path)
-            if ($removed.Code -ne 0) { return "worktree remove failed for $($Decision.name)" }
-            return $null
-        }
-        $deleted = Invoke-Git -Repo $Root -GitArgs @("branch", "-D", "--", [string]$Decision.name)
-        if ($deleted.Code -ne 0) { return "branch delete failed for $($Decision.name)" }
-        return $null
     }
 
     $items = @()
@@ -718,17 +712,11 @@ function Invoke-FixtureOrRepoRootPrune {
         $decisions += $decision
         if ($Apply -and $decision.action -eq "delete") {
             if (-not $FixturePath) {
-                $root = @($RepoRoot) | Where-Object { (Split-Path -Leaf $_) -eq $decision.repo } | Select-Object -First 1
-                if ($root) {
-                    # Report the failure and carry on: one stuck worktree must not
-                    # end the sweep or lose the audit for the repos behind it.
-                    $failure = Invoke-LocalPruneRemoval -Decision $decision -Root $root
-                    if ($failure) {
-                        [Console]::Error.WriteLine("prune: $($decision.repo)/$($decision.name): $failure")
-                        $decision["action"] = "keep"
-                        $decision["reason"] = "git_error"
-                        continue
-                    }
+                if (-not (Remove-VerifiedItem $item.repoPath $decision.kind $decision.name $decision.path $item.tip)) {
+                    [Console]::Error.WriteLine("prune: $($decision.repo)/$($decision.name): tip changed or removal failed")
+                    $decision["action"] = "keep"
+                    $decision["reason"] = "git_error"
+                    continue
                 }
             }
             $decision["action"] = "pruned"
@@ -803,7 +791,6 @@ try {
 $entries = New-Object System.Collections.Generic.List[object]
 foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
     $repoName = Split-Path -Leaf $repo
-    $defaultBranch = Get-DefaultBranch $repo
     $worktrees = Get-WorktreeRows $repo
     $branchNames = Get-BranchNames $repo
     if (Test-BrickRepo $repo) {
@@ -816,6 +803,8 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
         continue
     }
 
+    $remote = Get-RemoteBranches $repo
+    $defaultBranch = $remote.DefaultBranch
     $classified = New-Object System.Collections.Generic.List[object]
     foreach ($row in $worktrees) {
         $leaf = Split-Path -Leaf $row.Path
@@ -849,7 +838,9 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
                 }
             }
         }
-        $classified.Add((New-AuditEntry 'worktree' $repoName $row.Path $leaf $row.Branch $action $reason $processId $repo))
+        $entry = New-AuditEntry 'worktree' $repoName $row.Path $leaf $row.Branch $action $reason $processId $repo
+        Set-MergeDecision $entry $remote
+        $classified.Add($entry)
     }
 
     $held = @{}
@@ -870,11 +861,10 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
         } elseif ($held.ContainsKey($name)) {
             $action = 'skip'
             $reason = 'checked_out'
-        } elseif (-not (Test-MergedBranch $repo $name $defaultBranch)) {
-            $action = 'skip'
-            $reason = 'unmerged'
         }
-        $branchEntries.Add((New-AuditEntry 'branch' $repoName $null $name $name $action $reason $null $repo))
+        $entry = New-AuditEntry 'branch' $repoName $null $name $name $action $reason $null $repo
+        Set-MergeDecision $entry $remote
+        $branchEntries.Add($entry)
     }
 
     if (-not $Apply) {
@@ -893,8 +883,7 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
     } else {
         foreach ($entry in $classified) {
             if ($entry.Action -ne 'pending') { continue }
-            $removed = Invoke-Git $entry.RepoPath @('worktree', 'remove', '--force', '--', $entry.Path)
-            if ($removed.Code -eq 0) {
+            if (Remove-VerifiedItem $entry.RepoPath $entry.Kind $entry.Branch $entry.Path $entry.Tip) {
                 $entry.Action = 'pruned'
                 $entry.Reason = 'eligible'
             } else {
@@ -910,8 +899,7 @@ foreach ($repo in (Get-PrimaryRepos $fullRoot)) {
                 $entry.Reason = 'checked_out'
                 continue
             }
-            $deleted = Invoke-Git $entry.RepoPath @('branch', '-D', '--', $entry.Name)
-            if ($deleted.Code -eq 0) {
+            if (Remove-VerifiedItem $entry.RepoPath $entry.Kind $entry.Branch $entry.Path $entry.Tip) {
                 $entry.Action = 'pruned'
                 $entry.Reason = 'eligible'
             } else {

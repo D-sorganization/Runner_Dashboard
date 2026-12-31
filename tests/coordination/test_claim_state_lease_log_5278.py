@@ -703,3 +703,21 @@ def test_upgrade_baseline_has_no_record_of_prior_closure(tmp_path: Path) -> None
         assert store.verify_claim_lineage(REPO, ISSUE).consistent
         assert store.try_acquire(REPO, ISSUE, agent="cursor", session="next").token == 4
         assert store.verify_claim_lineage(REPO, ISSUE).consistent
+
+
+@pytest.mark.unit
+def test_force_release_revision_ignores_refusals_and_unrelated_decisions(tmp_path: Path) -> None:
+    agent, session = CALLER
+    with closing(_store(tmp_path)) as store:
+        assert store.read_with_revision(REPO, ISSUE) == (None, 0)
+        token = store.try_acquire(REPO, ISSUE, agent=agent, session=session).token
+        row, revision = store.read_with_revision(REPO, ISSUE)
+        assert row is not None and revision > 0
+        for invalid in (True, False, 1.0, "1", -1, 2**63):
+            with pytest.raises(ValueError):
+                store.force_release(REPO, ISSUE, actor="hub", expected_revision=invalid)  # type: ignore[arg-type]
+        assert not store.try_acquire(REPO, ISSUE, agent="other", session="other").acquired
+        assert store.try_acquire(REPO, ISSUE, kind="pr", agent=agent, session=session).acquired
+        assert store.read_with_revision(REPO, ISSUE) == (row, revision)
+        assert store.force_release(REPO, ISSUE, actor="hub", expected_revision=revision) == token
+        assert store.read_with_revision(REPO, ISSUE) == (None, 0)

@@ -275,6 +275,8 @@ def compose_prompt(
             if extra_trim.tier1_tokens <= tier1_room or extra_trim.degraded:
                 skill_block, lessons_block = extra_trim.skill_block, extra_trim.lessons_block
                 if extra_trim.degraded and trim_report is not None:
+                    trim_report["tier1_lessons_tokens"] = extra_trim.lessons_tokens
+                    trim_report["tier1_skills_tokens"] = extra_trim.skill_tokens
                     trim_report["context_degraded"] = True
                     prior = set(trim_report.get("context_trimmed") or [])
                     trim_report["context_trimmed"] = sorted(prior | set(extra_trim.trimmed))

@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from staff.adapter_failure import adapter_failure_classification
+from staff.adapter_failure import adapter_failure_classification, contains_unknown_model
 from staff.adapters import _extract_text
 
 if TYPE_CHECKING:
@@ -127,25 +127,33 @@ _ADAPTER_STATUS_MARKERS = (
     "usage limit",
     "quota",
     "resource_exhausted",
+    "unknown model",
+    "model not found",
+    "invalid model",
+    "unsupported model",
+    "no such model",
 )
 
 
 def adapter_classification_stream(*, error_message: str = "", output_text: str = "") -> str:
-    """Error stream plus provider capacity/quota lines that omit generic error markers."""
+    """Error stream plus provider capacity/quota/unknown-model lines.
+
+    The adapter-marker lines are unioned in even when generic error lines
+    exist: an unknown-model line next to a plain "command failed" line must
+    still reach the adapter classifier (#5645 review), not be masked by it.
+    """
     stream = error_exit_stream_for_classification(error_message=error_message, output_text=output_text)
-    if stream.strip():
-        return stream
-    extra: list[str] = []
+    lines: list[str] = [line for line in stream.splitlines() if line.strip()]
+    seen = set(lines)
     for raw_line in (output_text or "").splitlines():
         line = raw_line.strip()
-        if not line:
+        if not line or line in seen:
             continue
         lower = line.lower()
-        if any(marker in lower for marker in _ADAPTER_STATUS_MARKERS):
-            extra.append(line)
-    if not extra:
-        return stream
-    return "\n".join(extra)
+        if any(marker in lower for marker in _ADAPTER_STATUS_MARKERS) or contains_unknown_model(line):
+            lines.append(line)
+            seen.add(line)
+    return "\n".join(lines)
 
 
 UPGRADE_COMMANDS: dict[str, str] = {

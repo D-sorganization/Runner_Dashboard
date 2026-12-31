@@ -15,6 +15,28 @@ def _rate_limit_signal(text: str) -> bool:
     return bool(_RATE_LIMIT_SIGNAL_RE.search(text or ""))
 
 
+_UNKNOWN_MODEL_PATTERNS = (
+    "unknown model",
+    "model not found",
+    "invalid model",
+    "unsupported model",
+    "no such model",
+)
+
+# `Error: model "gemini-helium" not found` — a quoted/bare name intervenes
+# between "model" and "not found", so the plain substring misses it.
+_UNKNOWN_MODEL_RE = re.compile(
+    r"\bmodel\s+(?:\"[^\"]+\"|'[^']+'|[^\s\"':]+)\s+not\s+found\b",
+    re.IGNORECASE,
+)
+
+
+def contains_unknown_model(text: str) -> bool:
+    """True when text names an unknown/unavailable model (agy exit shape)."""
+    lower = (text or "").lower()
+    return any(pat in lower for pat in _UNKNOWN_MODEL_PATTERNS) or bool(_UNKNOWN_MODEL_RE.search(text or ""))
+
+
 @dataclass(frozen=True)
 class AdapterFailureHint:
     failure_class: str
@@ -101,6 +123,8 @@ def _classify_claude(lower: str, text: str) -> AdapterFailureHint | None:
 
 
 def _classify_antigravity(lower: str, text: str) -> AdapterFailureHint | None:
+    # Quota/capacity signals outrank an incidental unknown-model phrase
+    # (e.g. a stray "invalid model cache" line next to RESOURCE_EXHAUSTED).
     if "resource_exhausted" in lower and "quota" in lower:
         return AdapterFailureHint("quota_exhausted", text.strip()[:300])
     if "resource_exhausted" in lower:
@@ -111,6 +135,11 @@ def _classify_antigravity(lower: str, text: str) -> AdapterFailureHint | None:
         return AdapterFailureHint("provider_capacity", text.strip()[:300])
     if _rate_limit_signal(lower):
         return AdapterFailureHint("rate_limited", text.strip()[:300])
+    if contains_unknown_model(text):
+        # agy exits within ~1s on a model it does not offer (e.g. after a
+        # model rename the node has not picked up). Fail over to the next
+        # chain provider instead of dying as an unclassified failure.
+        return AdapterFailureHint("upstream_unavailable", text.strip()[:300])
     return None
 
 

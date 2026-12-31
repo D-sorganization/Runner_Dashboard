@@ -43,7 +43,6 @@ def test_routine_roles_avoid_opus_and_exclude_subq() -> None:
     assert "subq" not in raw_txt.lower()
 
     routine_haiku_roles = (
-        "fleet-watch",
         "night-watch",
         "sanitation",
         "maintenance",
@@ -112,14 +111,12 @@ def test_antigravity_unrestricted_by_default_and_honors_config(monkeypatch: pyte
     assert not is_antigravity_restricted_repo("Gasification_Model")
 
 
-def test_fleet_watch_chain_includes_antigravity_fallback() -> None:
-    """#5004: codex quota + claude OAuth exhaustion left fleet-watch with no usable provider."""
+def test_fleet_watch_chain_excludes_antigravity() -> None:
+    """#5646: temporary owner hold; fleet-watch leads with Claude Sonnet, no Antigravity."""
     from staff.role_provider_chains import approved_chain_for_role
 
     chain = approved_chain_for_role("fleet-watch")
-    assert chain is not None
-    assert "antigravity" in chain, f"fleet-watch must reach antigravity, got {chain}"
-    assert chain[0] == "codex", "fleet-watch keeps codex primary (#4689)"
+    assert chain == ("claude", "codex", "cursor-agent")
 
 
 @pytest.mark.parametrize("role", ["pm-affinedrift", "pm-gasification"])
@@ -142,16 +139,16 @@ def _legacy_fleet_watch_spec() -> object:
     )
 
 
-def test_fleet_watch_resolves_antigravity_on_unrestricted_repo() -> None:
-    """Non-restricted repo (``Tools``) must keep antigravity in the resolved chain."""
+def test_fleet_watch_resolves_no_antigravity_on_unrestricted_repo() -> None:
+    """#5646: even on unrestricted repos, fleet-watch must not resolve Antigravity."""
     resolved = resolve_failover_chain(_legacy_fleet_watch_spec(), repo="Tools")
-    assert "antigravity" in [s.provider for s in resolved]
+    assert "antigravity" not in [s.provider for s in resolved]
 
 
-def test_fleet_watch_keeps_antigravity_on_private_repo() -> None:
-    """#5028: private-repo restrictions are cleared so antigravity remains eligible."""
+def test_fleet_watch_keeps_no_antigravity_on_private_repo() -> None:
+    """#5646: private repos likewise resolve no Antigravity for fleet-watch."""
     resolved = resolve_failover_chain(_legacy_fleet_watch_spec(), repo="Repository_Management")
-    assert "antigravity" in [s.provider for s in resolved]
+    assert "antigravity" not in [s.provider for s in resolved]
 
 
 def test_resolve_chain_keeps_antigravity_for_gasification_and_drops_when_configured(

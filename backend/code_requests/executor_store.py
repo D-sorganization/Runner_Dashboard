@@ -7,10 +7,12 @@ Code Request id, so a dashboard restart resumes execution where it stopped.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Annotated
 
 from code_requests.executor_models import ChildExecutionRecord, ExecutionConfig
 from code_requests.keyed_json_store import KeyedJsonStore
-from pydantic import BaseModel, Field
+from coordination.claim_state import validate_lease_token
+from pydantic import BaseModel, BeforeValidator, Field
 
 
 class PipelineSnapshot(BaseModel):
@@ -20,6 +22,8 @@ class PipelineSnapshot(BaseModel):
     session_id: str = "executor-pipeline"
     config: ExecutionConfig = Field(default_factory=ExecutionConfig)
     children: dict[str, ChildExecutionRecord] = Field(default_factory=dict)
+    # Private to the pipeline. ChildExecutionRecord also appears in public rollups.
+    lease_tokens: dict[str, Annotated[int, BeforeValidator(validate_lease_token)]] = Field(default_factory=dict)
     waves: list[list[str]] = Field(default_factory=list)
     current_wave_idx: int = Field(default=0, ge=0)
     paused_branches: list[str] = Field(default_factory=list)

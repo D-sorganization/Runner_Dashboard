@@ -9,10 +9,17 @@ request field — it comes from the caller's identity, so a lane cannot smuggle 
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import Mock
+
 import identity
 import pytest
 from coordination import claim_state as claim_state_mod
 from coordination import claims as claims_mod
+from coordination import claims_check_cache
+from coordination.rm_scripts import ScriptResult
 from coordination_fake_rm import FakeRM, bot, claim_status, install, lease_result, release_result
 from fastapi.testclient import TestClient
 
@@ -23,7 +30,7 @@ _RELEASE = "/api/coordination/claims/release"
 
 
 @pytest.fixture()
-def rm(tmp_path, monkeypatch) -> FakeRM:
+def rm(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeRM]:
     principals = {
         "bot-token": bot("agent-codex"),
         "op-token": identity.Principal(id="user", type="human", name="Operator", roles=["operator"]),
@@ -108,3 +115,57 @@ def test_inconsistent_operator_row_blocks_mirror_writes(
     assert _release_scripts(rm).count("post_agent_lease") == 1
     assert "release_agent_lease" not in _release_scripts(rm)
     assert store.claim_log("Tools", 12) == before
+
+
+@pytest.mark.parametrize(
+    ("replacement", "lost_row"),
+    [(None, False), ("codex-12", False), ("another-session", False), pytest.param(None, True, id="lost-row")],
+)
+def test_refused_close_after_mirror_is_a_conflict(
+    client: TestClient,
+    rm: FakeRM,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    replacement: str | None,
+    lost_row: bool,
+) -> None:
+    """Another hub closes or replaces the epoch while this hub waits for RM."""
+    token = _claim(client)
+    rm.respond("check_agent_claim", claim_status(True, "codex"))
+    assert claims_check_cache.read("Tools", 12)["held"] is True
+    activity = Mock()
+    monkeypatch.setattr(claims_mod, "record_job_claim_activity", activity)
+    run = claims_mod.run_module
+
+    def interleave(module: str, *args: str) -> ScriptResult:
+        result = run(module, *args)
+        if module == "release_agent_lease":
+            with closing(claim_state_mod.ClaimStateStore(tmp_path / "claim_state.sqlite3")) as peer:
+                assert peer.release("Tools", 12, agent="codex", session="codex-12", token=token)
+                if lost_row:
+                    peer._execute("DELETE FROM issue_claims")
+                if replacement:
+                    successor = peer.try_acquire("Tools", 12, agent="codex", session=replacement)
+                    assert successor.acquired and successor.token == token + 1
+            rm.respond("check_agent_claim", claim_status(bool(replacement), reason="after mirror"))
+        return result
+
+    monkeypatch.setattr(claims_mod, "run_module", interleave)
+    response = client.post(_RELEASE, json={**_KEY, "reason": "done", "lease_token": token}, headers=_HEADERS)
+    assert response.status_code == 409, response.text
+    assert _release_scripts(rm).count("release_agent_lease") == 1
+    activity.assert_not_called()
+    store = claim_state_mod.get_store()
+    assert claims_check_cache.read("Tools", 12)["reason"] == "after mirror"
+    if lost_row:
+        assert response.json()["detail"]["error"] == "claim history conflict"
+        assert [e["event"] for e in store.claim_log("Tools", 12)] == ["minted", "released"]
+        return
+    assert response.json()["detail"]["reason"] == "stale lease token"
+    assert store.claim_log("Tools", 12)[-1]["outcome"] == "rejected"
+    assert store.verify_claim_lineage("Tools", 12).consistent
+    row = store.read("Tools", 12)
+    if replacement:
+        assert row and (row.session, row.token) == (replacement, token + 1)
+    else:
+        assert row is None

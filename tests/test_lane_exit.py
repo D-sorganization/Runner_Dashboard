@@ -12,12 +12,15 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Mapping
 from pathlib import Path
+from typing import TypedDict
 
 import lane_exit
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from httpx import Response
 from lane_exit import LaneExitConfig, LaneExitService, get_service
 
 TOKEN = "test-bearer-token"  # pragma: allowlist secret
@@ -48,8 +51,11 @@ def _config(**overrides: object) -> LaneExitConfig:
     return LaneExitConfig(**raw)  # type: ignore[arg-type]
 
 
-def _world(tmp_path: Path, **cfg: object):
-    sent: list[tuple[str, dict[str, str], bytes]] = []
+_Deliveries = list[tuple[str, dict[str, str], bytes]]
+
+
+def _world(tmp_path: Path, **cfg: object) -> tuple[TestClient, LaneExitService, Clock, _Deliveries]:
+    sent: _Deliveries = []
 
     def sender(url: str, headers: dict[str, str], body: bytes) -> int:
         sent.append((url, headers, body))
@@ -76,7 +82,7 @@ def _exit(run_id: str = "run-1", **overrides: object) -> dict[str, object]:
     return body
 
 
-def _post(client: TestClient, body: dict[str, object], token: str = TOKEN):
+def _post(client: TestClient, body: dict[str, object], token: str = TOKEN) -> Response:
     return client.post("/api/coordination/lane-exit", json=body, headers={"Authorization": f"Bearer {token}"})
 
 
@@ -446,7 +452,14 @@ def test_atomic_lease_conflict_release_and_expiry(tmp_path: Path) -> None:
     assert sorted(results) == [200, 409]
 
 
-def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
+class _CensusPayload(TypedDict):
+    observed_at: float
+    complete: bool
+    e2e_eligible: bool
+    slots: list[dict[str, object]]
+
+
+def _snapshot(clock: Clock, *slots: Mapping[str, object], eligible: bool = True) -> _CensusPayload:
     from coordination.lane_target import REFILL_HOST
 
     return {
@@ -459,7 +472,7 @@ def _snapshot(clock: Clock, *slots: dict[str, object], eligible: bool = True):
     }
 
 
-def _sweep(client: TestClient, snapshot=None):
+def _sweep(client: TestClient, snapshot: Mapping[str, object] | None = None) -> Response:
     return client.post("/api/coordination/lane-exit/sweep", json=snapshot, headers={"Authorization": f"Bearer {TOKEN}"})
 
 
@@ -488,6 +501,76 @@ def test_failed_start_releases_only_its_own_run_without_waking(tmp_path: Path) -
         _post(client, _exit(run, host=REFILL_HOST, lane_id="slot-0", exit_code=1))
         assert _sweep(client).json()["inventory"]["refill"]["to_start"] == expected
     assert not sent
+
+
+@pytest.mark.parametrize("delivery", ["sweep", "wake"])
+def test_late_exit_during_refill_cannot_vacate_a_replacement(tmp_path: Path, delivery: str) -> None:
+    from coordination.lane_target import REFILL_HOST
+    from coordination.refill_observations import RefillCensus
+
+    client, reader, clock, sent = _world(tmp_path)
+    _, writer, other_clock, _ = _world(tmp_path)
+    slot = {"accepts_e2e": True}
+    first = _sweep(client, _snapshot(clock, {**slot, "run_id": "first"})).json()["inventory"]
+    assert first["observed"]["active_lanes"] == 1
+    assert first["launch_slots"] == []
+    clock.t += 1
+    other_clock.t = clock.t
+    replacement = RefillCensus.model_validate(_snapshot(clock, {**slot, "run_id": "replacement"}))
+    completed: list[object] = []
+
+    def replace_before_exit_lookup(sql: str) -> None:
+        if "FROM lane_exits WHERE run_id IN" in sql:
+            writer.sweep(replacement)
+            result = writer.record_exit(_exit("first", host=REFILL_HOST, lane_id="slot-0", exit_code=1))
+            completed.append(result["accepted"])
+
+    reader._db.set_trace_callback(replace_before_exit_lookup)
+    try:
+        if delivery == "sweep":
+            plan = _sweep(client).json()["inventory"]
+        else:
+            _post(client, _exit("unrelated"))
+            plan = json.loads(sent[0][2])["data"]["inventory"]
+    finally:
+        reader._db.set_trace_callback(None)
+
+    # Both committed observations have an occupant. Only a mixed read invents an opening.
+    assert completed == [True]
+    assert not reader._db.in_transaction
+    assert plan == first
+    assert _sweep(client).json()["inventory"] == {**first, "observed_at": clock.t}
+    writer.record_exit(_exit("replacement", host=REFILL_HOST, lane_id="slot-0", exit_code=1))
+    available = _sweep(client).json()["inventory"]
+    assert available["refill"]["launch_kinds"] == ["e2e"]
+    assert available["launch_slots"] == ["slot-0"]
+
+
+def test_inventory_read_leaves_the_callers_transaction_open(tmp_path: Path) -> None:
+    from coordination.refill_observations import current_inventory
+
+    client, service, clock, _ = _world(tmp_path)
+    first = _sweep(client, _snapshot(clock, {"run_id": "live"})).json()["inventory"]
+    db = service._db
+    db.execute("BEGIN")
+    try:
+        db.execute("DELETE FROM refill_census")
+        assert current_inventory(db, clock.t) == {}
+        assert db.in_transaction
+    finally:
+        db.rollback()
+    assert _sweep(client).json()["inventory"] == first
+
+
+def test_invalid_stored_census_releases_the_read_snapshot(tmp_path: Path) -> None:
+    from pydantic import ValidationError
+
+    client, service, clock, _ = _world(tmp_path)
+    _sweep(client, _snapshot(clock, {"run_id": "live"}))
+    service._db.execute("UPDATE refill_census SET payload='{}'")
+    with pytest.raises(ValidationError):
+        service.sweep()
+    assert not service._db.in_transaction
 
 
 def test_startup_grace_expires_and_stale_inventory_is_not_reused(tmp_path: Path) -> None:

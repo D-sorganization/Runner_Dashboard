@@ -6,6 +6,8 @@ Corroborates a loopback request via /proc/net/tcp* plus Windows tasklist/netstat
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import ipaddress
 import math
@@ -23,10 +25,26 @@ _PROC_NET_TCP_PATHS: tuple[str, ...] = ("/proc/net/tcp", "/proc/net/tcp6")
 IPAddr = ipaddress.IPv4Address | ipaddress.IPv6Address
 
 
+PROXY_TS_SKEW_SECONDS = 30
+
+
 def _is_valid_timeout(timeout: object) -> bool:
     return (
-        isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and math.isfinite(timeout) and timeout > 0
+        isinstance(timeout, (int, float))
+        and not isinstance(timeout, bool)
+        and math.isfinite(timeout)
+        and 0 < timeout <= 10
     )
+
+
+def is_valid_proxy_secret(secret: object) -> TypeGuard[str]:
+    """Pre: secret is str of 32..256 printable ASCII (0x21..0x7E), no whitespace/control."""
+    return isinstance(secret, str) and 32 <= len(secret) <= 256 and all(0x21 <= ord(c) <= 0x7E for c in secret)
+
+
+def sign_proxy_assertion(ts: int, login: str, ip: str, secret: str) -> str:
+    """HMAC-SHA256 over ``ts|login|ip``; shared by the Windows relay and the verifier."""
+    return hmac.new(secret.encode("ascii"), f"{ts}|{login}|{ip}".encode("ascii"), hashlib.sha256).hexdigest()
 
 
 def normalize_ip(host: str | None) -> IPAddr | None:
@@ -48,16 +66,61 @@ def is_tailnet_ip(addr: IPAddr) -> bool:
 
 
 def run_windows_cli(argv: list[str], *, timeout: float) -> str | None:
-    """Run a Windows executable from WSL2, failing closed (``None``) on any error."""
+    """Run a Windows executable from WSL2 (shell=False), failing closed on any error."""
     if not argv or not all(isinstance(arg, str) for arg in argv) or not _is_valid_timeout(timeout):
         return None
     if not os.path.isfile(argv[0]):
         return None
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            check=False,
+            shell=False,
+        )
     except (OSError, subprocess.TimeoutExpired, TypeError, ValueError):
         return None
     return proc.stdout if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def verify_wsl_proxy_assertion(
+    *,
+    login: object,
+    resolved_host: object,
+    ts_header: object,
+    sig_header: object,
+    secret: object,
+    now_epoch: object,
+) -> str | None:
+    """Verify HMAC-SHA256 Windows-relay assertion (Option A, #5530).
+
+    Post: returns login iff secret valid, ts within +/-30s of now_epoch, HMAC
+    matches via compare_digest over ``ts|login|canonical_ip`` and host is a single
+    canonical tailnet IP; otherwise None. WhoIs corroboration is the caller's
+    job. Never logs secret/signature.
+    """
+    if not is_valid_proxy_secret(secret):
+        return None
+    if not isinstance(login, str) or not 0 < len(login) <= 254 or not all(0x21 <= ord(c) <= 0x7E for c in login):
+        return None
+    addr = normalize_ip(resolved_host) if isinstance(resolved_host, str) and "%" not in resolved_host else None
+    if addr is None or not is_tailnet_ip(addr) or str(resolved_host).lower() not in (str(addr), f"::ffff:{addr}"):
+        return None
+    if isinstance(now_epoch, bool) or not isinstance(now_epoch, int) or now_epoch <= 0:
+        return None
+    if not isinstance(ts_header, str) or not ts_header.isdigit() or len(ts_header) > 12:
+        return None
+    ts = int(ts_header)
+    if abs(now_epoch - ts) > PROXY_TS_SKEW_SECONDS:
+        return None
+    if not isinstance(sig_header, str) or len(sig_header) != 64 or not sig_header.isascii():
+        return None
+    expected = sign_proxy_assertion(ts, login, str(addr), secret)
+    return login if hmac.compare_digest(sig_header.lower(), expected) else None
 
 
 def _decode_proc_net_endpoint(raw: str) -> tuple[IPAddr, int] | None:
@@ -98,12 +161,9 @@ def _has_linux_client_socket(target_peer: IPAddr, transport_port: int, server_po
     return False if readable_any else None
 
 
-def _windows_tailscaled_service_pids(*, timeout: float) -> frozenset[int]:
-    cli = os.environ.get("DASHBOARD_WINDOWS_TASKLIST_CLI", _DEFAULT_WINDOWS_TASKLIST_CLI)
-    output = run_windows_cli([cli, "/FI", "IMAGENAME eq tailscaled.exe", "/FO", "CSV", "/NH"], timeout=timeout)
-    if output is None:
-        return frozenset()
-    pids = {
+def parse_tailscaled_service_pids(output: str) -> frozenset[int]:
+    """PIDs of Session-0 ``tailscaled.exe`` rows in ``tasklist /FO CSV /NH`` output."""
+    return frozenset(
         int(row[1].strip())
         for row in csv.reader(io.StringIO(output))
         if len(row) >= 4
@@ -111,8 +171,13 @@ def _windows_tailscaled_service_pids(*, timeout: float) -> frozenset[int]:
         and row[3].strip() == "0"
         and row[1].strip().isdigit()
         and int(row[1].strip()) > 0
-    }
-    return frozenset(pids)
+    )
+
+
+def _windows_tailscaled_service_pids(*, timeout: float) -> frozenset[int]:
+    cli = os.environ.get("DASHBOARD_WINDOWS_TASKLIST_CLI", _DEFAULT_WINDOWS_TASKLIST_CLI)
+    output = run_windows_cli([cli, "/FI", "IMAGENAME eq tailscaled.exe", "/FO", "CSV", "/NH"], timeout=timeout)
+    return parse_tailscaled_service_pids(output) if output is not None else frozenset()
 
 
 def _parse_windows_endpoint(raw: str) -> tuple[IPAddr, int] | None:

@@ -151,21 +151,25 @@ class TestExecutorCoordination:
 
         def fake_post(repo: str, issue: int, **kw: object) -> dict[str, object]:
             posted_records.append((repo, issue, kw))
-            return {"lease": {"receipt": "rcpt-1"}}
+            return {"lease": {"receipt": "rcpt-1"}, "lease_token": 7}
 
         def fake_release(repo: str, issue: int, **kw: object) -> dict[str, object]:
             released_records.append((repo, issue, kw))
             return {"ok": True}
 
-        ok, receipt = post_child_lease(child, "local", "sess-1", lease_poster_fn=fake_post)
+        ok, receipt, token = post_child_lease(child, "local", "sess-1", lease_poster_fn=fake_post)
         assert ok
         assert receipt == "rcpt-1"
         assert len(posted_records) == 1
 
-        rel_ok, rel_msg = release_child_lease(child, "local", "sess-1", "done", lease_releaser_fn=fake_release)
+        rel_ok, rel_msg = release_child_lease(
+            child, "local", "sess-1", "done", lease_token=token, lease_releaser_fn=fake_release
+        )
         assert rel_ok
         assert rel_msg == "released"
         assert len(released_records) == 1
+        assert released_records[0][2]["lease_token"] == 7
+        assert "force" not in released_records[0][2]
 
     def test_pr_metadata_validation(self):
         valid_body = "Summary\n\nFixes #42\n"
@@ -466,7 +470,7 @@ class TestExecutorPipeline:
     def test_dispatch_reads_the_issue_labels_and_still_dispatches_ordinary_ones(self):
         pipeline = self._issue_child_pipeline(
             claim_check_fn=lambda _repo, _issue: {"available": True, "held": False},
-            lease_poster_fn=lambda *args, **kwargs: {"lease": {"receipt": "rcpt-2"}},
+            lease_poster_fn=lambda *args, **kwargs: {"lease": {"receipt": "rcpt-2"}, "lease_token": 9},
             label_fetch_fn=lambda _repo, _issue: ["bug"],
         )
         ok, _ = pipeline.dispatch_child("c1")

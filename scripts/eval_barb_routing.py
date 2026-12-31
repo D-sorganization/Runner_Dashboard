@@ -27,12 +27,11 @@ if str(_REPO_ROOT) not in sys.path:
 
 from staff.conversations import get_conversation_store  # noqa: E402
 from staff.router import BarbRouter  # noqa: E402
-
-from tests.staff.routing_eval.engine import (  # noqa: E402
+from staff.routing_eval.engine import (  # noqa: E402
     post_eval_summary_to_board,
     run_evaluation,
 )
-from tests.staff.routing_eval.models import EvalSummary  # noqa: E402
+from staff.routing_eval.models import EvalSummary  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(name)s: %(message)s")
 log = logging.getLogger("eval_barb_routing")

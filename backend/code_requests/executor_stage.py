@@ -81,6 +81,7 @@ class ExecutorPipeline:
         self.config = config or ExecutionConfig()
         self.session_id = session_id
         self.children: dict[str, ChildExecutionRecord] = {}
+        self._lease_tokens: dict[str, int] = {}
         self.waves: list[list[str]] = []
         self.current_wave_idx: int = 0
         self.paused_branches: set[str] = set()
@@ -107,6 +108,7 @@ class ExecutorPipeline:
         """
         self.waves = compute_waves(payloads)
         self.children.clear()
+        self._lease_tokens.clear()
         self.paused_branches.clear()
         self.current_wave_idx = 0
 
@@ -205,6 +207,13 @@ class ExecutorPipeline:
         if not self.is_child_ready(key):
             return False, f"child_not_ready: {key}"
 
+        # A same-holder claim renews the existing token. Settle a failed attempt
+        # before changing its provider or an old snapshot could close the retry.
+        if key in self._lease_tokens:
+            self._release_lease(child, "retry after interrupted release")
+            if key in self._lease_tokens:
+                return False, "lease_error: previous child lease is unresolved"
+
         # 1. Resolve executor provider and tier
         provider, resolved_tier, route_reason = resolve_child_executor(
             child, request=request, provider_registry=provider_registry
@@ -226,7 +235,7 @@ class ExecutorPipeline:
             return False, claim_reason
 
         # 3. Post lease
-        ok, receipt = post_child_lease(
+        ok, receipt, token = post_child_lease(
             child,
             provider,
             self.session_id,
@@ -237,6 +246,8 @@ class ExecutorPipeline:
             self.audit_log.append(f"Child {key} lease failed: {receipt}")
             return False, receipt
 
+        if token is not None:
+            self._lease_tokens[key] = token
         child.lease_receipt = receipt
         child.state = ChildExecutionState.CLAIMED
         self.audit_log.append(f"Dispatched {key} to {provider} ({resolved_tier.value}): {route_reason}")
@@ -272,6 +283,22 @@ class ExecutorPipeline:
             if status.lower() in ("in_progress", "pending", "running"):
                 child.state = ChildExecutionState.CI
 
+    def _release_lease(self, child: ChildExecutionRecord, reason: str) -> None:
+        """Retire this attempt's token without exposing it in the public audit log."""
+        if not child.agent:
+            return
+        token = self._lease_tokens.get(child.key)
+        if child.issue_number and token is None:
+            self.audit_log.append(f"Child {child.key} lease release skipped: no recorded epoch")
+            return
+        released, _ = release_child_lease(
+            child, child.agent, self.session_id, reason, lease_token=token, lease_releaser_fn=self._lease_releaser_fn
+        )
+        if released:
+            self._lease_tokens.pop(child.key, None)
+        else:
+            self.audit_log.append(f"Child {child.key} lease release failed")
+
     def report_merged(self, key: str, cost: float = 0.0) -> None:
         """Record successful PR merge and advance waves when current wave completes."""
         child = self.children.get(key)
@@ -280,10 +307,7 @@ class ExecutorPipeline:
 
         child.state = ChildExecutionState.MERGED
         child.cost += max(0.0, cost)
-        if child.agent:
-            release_child_lease(
-                child, child.agent, self.session_id, "merged", lease_releaser_fn=self._lease_releaser_fn
-            )
+        self._release_lease(child, "merged")
 
         self.audit_log.append(f"Child {key} merged (cost: ${child.cost:.2f})")
         self._check_and_advance_wave()
@@ -306,14 +330,7 @@ class ExecutorPipeline:
         if updated_handoff:
             child.handoff = updated_handoff
 
-        if child.agent:
-            release_child_lease(
-                child,
-                child.agent,
-                self.session_id,
-                f"failed: {reason}",
-                lease_releaser_fn=self._lease_releaser_fn,
-            )
+        self._release_lease(child, f"failed: {reason}")
 
         # Check if attempts exceed max per tier
         if child.attempts >= self.config.max_tier_attempts:
@@ -372,6 +389,7 @@ class ExecutorPipeline:
             session_id=self.session_id,
             config=self.config,
             children={k: c.model_copy(deep=True) for k, c in self.children.items()},
+            lease_tokens=self._lease_tokens.copy(),
             waves=[list(w) for w in self.waves],
             current_wave_idx=self.current_wave_idx,
             paused_branches=sorted(self.paused_branches),
@@ -383,6 +401,7 @@ class ExecutorPipeline:
         """Rebuild a pipeline from :meth:`snapshot`; ``coordination_fns`` are the ``*_fn`` hooks."""
         pipeline = cls(snap.code_request_id, snap.config, session_id=snap.session_id, **coordination_fns)
         pipeline.children = {k: c.model_copy(deep=True) for k, c in snap.children.items()}
+        pipeline._lease_tokens = snap.lease_tokens.copy()
         pipeline.waves = [list(w) for w in snap.waves]
         pipeline.current_wave_idx = snap.current_wave_idx
         pipeline.paused_branches = set(snap.paused_branches)

@@ -27,14 +27,14 @@ def reap_once(allows_reap: ReapGate | None = None) -> dict[str, int]:
             log.info("agent_bus reaper: deferring stale session %s until %s readyz passes", row.session_id, row.node)
             continue
         try:
-            released += store.release_tracked_claims(row.session_id, row.role, reason=RELEASE_REASON)
+            released += store.release_tracked_claims(row.session_id, row.role, reason=RELEASE_REASON, expected=row)
         except Exception as exc:  # noqa: BLE001 — reaper must not stall the loop
             if isinstance(exc, TrackedClaimReleaseError):
                 released += exc.released  # claims released before the one still pending
             errors += 1
             log.warning("agent_bus reaper: claim release failed for %s: %s", row.session_id, exc)
             continue
-        store.drop_principal(row.session_id)
+        store.drop_principal(row)
     try:
         board = coordination_jobs.sweep_expired_job_claims()
         released += int(board.get("released") or 0)
@@ -45,7 +45,7 @@ def reap_once(allows_reap: ReapGate | None = None) -> dict[str, int]:
         errors += 1
         log.warning("agent_bus reaper: job-board sweep failed: %s", exc)
     if stale:
-        log.info("agent_bus reaper: cleared %d stale sessions, released %d claims", len(stale), released)
+        log.info("agent_bus reaper: scanned %d stale sessions, released %d claims", len(stale), released)
     result = {"released_claims": released, "stale_sessions": len(stale)}
     record_reap(result, deferred_sessions=deferred, errors=errors)
     return result

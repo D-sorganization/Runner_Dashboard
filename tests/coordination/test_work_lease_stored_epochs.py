@@ -85,9 +85,13 @@ def test_final_epoch_remains_usable_but_has_no_successor(service: LaneExitServic
     service._db.execute("UPDATE work_lease_log SET event='baseline', epoch=?, prev_epoch=?", (MAX_EPOCH, MAX_EPOCH - 1))
     assert service.verify_work_lease_lineage(*KEY) == []
     held = {**CLAIM, "lease_token": token, "expect_epoch": MAX_EPOCH}
-    assert service.claim(held)["epoch"] == MAX_EPOCH
+    renewed = service.claim(held)
+    assert renewed["epoch"] == MAX_EPOCH
     if expired:
-        service._db.execute("UPDATE work_leases SET expires_at=99")
+        # Exercise exhaustion at the real expiry without corrupting the grant.
+        deadline = renewed["expires_at"]
+        assert isinstance(deadline, float)
+        service._clock = lambda: deadline
     else:
         service.release(held)
     before = service._db.execute("SELECT * FROM work_leases").fetchone()

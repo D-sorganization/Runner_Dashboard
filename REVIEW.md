@@ -44,6 +44,17 @@ only when it's cited here or in `AGENTS.md`, by file and section.
 - Backend changes need a `SPEC.md` change row from the fragment, or the
   `spec-exempt` label (`.github/workflows/ci-spec-check.yml`).
 
+## Verdict Form
+
+- A PASS published through the shared general bot counts only in the strict
+  form (#5644): exactly one `Reviewer model: <id>` line naming the reviewer's
+  model id, and no other model-looking field anywhere in the post. Write the
+  id once, in that line only — not as `Model:`, not in prose, not in a table.
+- Commits name their model the same way: one unindented `Model: <id>` trailer
+  per commit, nothing else model-shaped in the message.
+- Provider-App reviews are unaffected. Anything looser still holds the head
+  (fail-closed); repost in the strict form at the same head to clear it.
+
 ## Merging
 
 - A PR that deletes files says `deletions-acknowledged: yes` on its own line

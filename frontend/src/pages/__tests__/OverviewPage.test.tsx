@@ -381,6 +381,63 @@ describe("OverviewPage", () => {
     },
   );
 
+  describe("Retry Check with overlapping requests (#5222)", () => {
+    async function retryWithUsagePending(attempts = 1) {
+      const requests: { signal: RequestInit["signal"]; answer: (response: Response) => void }[] = [];
+      let audits = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url === "/api/runner-routing-audit" && audits++ < attempts) {
+          return jsonResponse({}, { status: 503 });
+        }
+        if (url === "/api/usage") {
+          // Allow replies even after cancellation to exercise the state guards.
+          return new Promise<Response>((answer) => requests.push({ signal: init?.signal, answer }));
+        }
+        if (url.startsWith("/api/events")) return jsonResponse({ events: [] });
+        return jsonResponse(endpointPayload(url));
+      });
+
+      const { unmount } = renderOverview();
+      for (let i = 0; i < attempts; i++) {
+        fireEvent.click(await screen.findByRole("button", { name: "Retry Check" }));
+      }
+      expect(requests).toHaveLength(attempts + 1);
+      return { requests, unmount };
+    }
+
+    it.each([200, 503])("ignores a late HTTP %i after the retry succeeds", async (status) => {
+      const { requests: [original, retry] } = await retryWithUsagePending();
+      await act(async () => retry.answer(jsonResponse(endpointPayload("/api/usage"))));
+      const stale = { providers: [{ provider: "codex", used_percent: 83, limit_label: "Weekly" }] };
+      await act(async () => original.answer(jsonResponse(stale, { status })));
+
+      const row = screen.getByTestId("provider-usage-row-codex");
+      expect(row).toHaveTextContent("Limit: Unknown");
+      expect(within(row).queryByRole("progressbar")).not.toBeInTheDocument();
+      expect(screen.queryByText(/Failed to load provider usage/)).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Retry Check" })).not.toBeInTheDocument();
+    });
+
+    it("keeps the retry pending when the original finishes first", async () => {
+      const { requests: [original, retry] } = await retryWithUsagePending();
+      await act(async () => original.answer(jsonResponse({ providers: [] })));
+      expect(screen.getByText("Loading provider usage…")).toBeInTheDocument();
+      expect(screen.getByRole("link", { name: /#5227/ })).toBeInTheDocument();
+
+      await act(async () => retry.answer(jsonResponse({}, { status: 502 })));
+      expect(screen.queryByText("Loading provider usage…")).not.toBeInTheDocument();
+      expect(screen.getByText(/Failed to load provider usage: .*HTTP 502/)).toBeInTheDocument();
+    });
+
+    it("cancels each superseded request and the active retry on unmount", async () => {
+      const { requests, unmount } = await retryWithUsagePending(2);
+      expect(requests.map((r) => r.signal?.aborted)).toEqual([true, true, false]);
+      unmount();
+      expect(requests[2].signal?.aborted).toBe(true);
+    });
+  });
+
   it("renders every source that answered while one diagnostic call is stalled (#5216)", async () => {
     // Issue #5216 acceptance: one pending diagnostic must not hold the shared
     // loading state. Host rows and run links render from the sources that
