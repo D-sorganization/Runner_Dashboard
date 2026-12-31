@@ -343,6 +343,8 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     """A second hub may acquire or renew under the same identity while RM is busy."""
     from contextlib import closing
 
+    # Even the exact same renewal deadline can be emitted on a coarse clock.
+    monkeypatch.setattr(claim_state.time, "time", lambda: 1_800_000_000.0)
     _dead_session_with_claims(bus, 25)
     peer = AgentBusStore(db_path)
     path = db_path.with_name("claims.db")
@@ -356,7 +358,7 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     with closing(claim_state.ClaimStateStore(path)) as store, closing(claim_state.ClaimStateStore(path)) as other:
         monkeypatch.setattr(claim_state, "get_store", lambda: store)
         if change != "mint":
-            assert store.try_acquire(REPO, 25, agent=LEASE_AGENT, session=SESSION, reserve_ttl_s=60).acquired
+            assert store.try_acquire(REPO, 25, agent=LEASE_AGENT, session=SESSION, reserve_ttl_s=600).acquired
 
         def mirror(*args: str) -> ScriptResult:
             leases.release_calls.append({"module": args[0]})
