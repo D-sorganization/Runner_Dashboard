@@ -65,6 +65,38 @@ def test_antigravity_unknown_model_fails_over(text: str) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Another generic error line must not mask the unknown-model line (#5645 review).
+        "command failed\nmodel not found: gemini-helium",
+        'Error: model "gemini-helium" not found',
+        "Error: model 'gemini-helium' not found",
+        'command failed\nError: model "gemini-helium" not found',
+    ],
+)
+def test_antigravity_unknown_model_fails_over_with_other_error_lines(text: str) -> None:
+    """Unknown-model lines reach the adapter classifier alongside other errors."""
+    diag = classify_run_failure(provider="antigravity", exit_code=1, output_text=text)
+    assert diag.failure_class == "upstream_unavailable"
+    assert diag.retryable is True
+    hint = classify_adapter_output("antigravity", text)
+    assert hint is not None
+    assert hint.failure_class == "upstream_unavailable"
+
+
+@pytest.mark.unit
+def test_antigravity_quota_beats_incidental_invalid_model_line() -> None:
+    """Quota signals outrank an incidental invalid-model cache line (#5645 review)."""
+    text = "RESOURCE_EXHAUSTED quota exceeded\ninvalid model cache"
+    diag = classify_run_failure(provider="antigravity", exit_code=1, output_text=text)
+    assert diag.failure_class == "quota_exhausted"
+    hint = classify_adapter_output("antigravity", text)
+    assert hint is not None
+    assert hint.failure_class == "quota_exhausted"
+
+
+@pytest.mark.unit
 def test_grok_auth_expired_classification() -> None:
     msg = "Error: Authentication expired. Please run grok login."
     diag = classify_run_failure(provider="grok", exit_code=1, output_text=msg)
