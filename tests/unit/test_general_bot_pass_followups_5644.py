@@ -91,6 +91,8 @@ def _fake(*, pass_logins: list[tuple[str, str]]) -> _QueueTimelineGh:
         ("sonnet", "anthropic"),
         ("haiku", "anthropic"),
         ("composer-2.5", "cursor"),
+        ("muse-ember-1.1", "muse"),
+        ("muse/muse-ember-1.1", "muse"),
     ],
 )
 def test_configured_tier_ids_name_their_family(model: str, family: str) -> None:
@@ -102,6 +104,29 @@ def test_glm_author_is_not_confused_with_another_family() -> None:
     assert author_provider_family("glm-5.3-flash:cloud") != "anthropic"
     assert author_provider_family("glm-5.3-flash:cloud") != "openai"
     assert author_provider_family("") == ""
+
+
+def test_muse_author_is_not_confused_with_another_family() -> None:
+    """Item 1: a Muse author's family is muse, never anthropic/openai/google."""
+    assert author_provider_family("muse-ember-1.1") != "anthropic"
+    assert author_provider_family("muse-ember-1.1") != "openai"
+    assert author_provider_family("muse-ember-1.1") != "google"
+    assert author_provider_family("unknown-model-x") == ""
+
+
+def test_muse_family_agrees_in_backend_vocabulary() -> None:
+    """Item 1: the backend copies name the same muse family (no drift).
+
+    A conflicting provider/model pair fails closed to no family, exactly like
+    every other vendor pair in ``_model_family``.
+    """
+    from coordination.merge_shepherd_exact_head import _model_family, resolve_author_family
+
+    assert _model_family("muse-ember-1.1") == "muse"
+    assert _model_family("muse/muse-ember-1.1") == "muse"
+    assert _model_family("muse/claude-opus-5-6") == ""
+    assert resolve_author_family("muse", "muse-ember-1.1") == "muse"
+    assert resolve_author_family("claude", "muse-ember-1.1") == ""
 
 
 # --- 4. the dequeuer's own reapproval is not displaced by a later PASS ----------
@@ -250,7 +275,7 @@ def test_newly_familied_author_refuses_same_family_named_pass(author_model: str)
     assert held, f"a same-family PASS must refuse a newly familied {author_model!r} author"
 
 
-@pytest.mark.parametrize("author_model", ["glm-5.3-flash:cloud", "composer-2.5"])
+@pytest.mark.parametrize("author_model", ["glm-5.3-flash:cloud", "composer-2.5", "muse-ember-1.1"])
 def test_newly_familied_author_accepts_cross_family_model_less_pass(author_model: str) -> None:
     """Pin #5653 review item 2: naming the author family lets a proven cross-family PASS count.
 

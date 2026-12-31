@@ -59,6 +59,8 @@ _AUTHOR_PROVIDER_TOKENS: dict[str, str] = {
     # without these tokens it named no family and could never satisfy one (#5644 item 3).
     "glm": "zhipu",
     "zhipu": "zhipu",
+    # Muse lane ids (#5644 item 1): lanes declare ``muse-ember-1.1``, which named no family.
+    "muse": "muse",
 }
 
 #: The only verdict that clears a review gate.
