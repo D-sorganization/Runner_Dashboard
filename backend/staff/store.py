@@ -189,7 +189,6 @@ class RunStore:
         with self._lock:
             return {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
 
-    # ── runs ─────────────────────────────────────────────────────────────
     def create_run(self, rec: RunRecord) -> RunRecord:
         assert rec.status in RUN_STATUSES, rec.status  # noqa: S101
         cols = ", ".join(_COLUMNS)

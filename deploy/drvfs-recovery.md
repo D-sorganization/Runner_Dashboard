@@ -12,8 +12,7 @@ Leave `RD_DRVFS_RECOVERY` unset except on WSL system units where the watchdog ru
 
 4. As that account, run `sudo -n /usr/local/sbin/rd-drvfs inspect`. Expect MainPID and two zero errno values. Set `RD_DRVFS_RECOVERY=1` in the watchdog environment and run `deploy/install-node-self-heal.sh`.
 
-Credential sync times out after 30 seconds so the drive check can run. Concurrent checks, busy or unknown staff, or changes to the PID or fault during drain produce `alert:drvfs:deferred` even with healthy HTTP.
-
-With no dashboard PID, the watchdog probes only the root drive and allows normal startup once it is healthy. Only EIO permits repair. Restore the drive manually if remounting fails. Invalid counters block recovery. Each incident allows three remounts and three restarts. Deferrals spend no restart. Healthy views reset both counters.
+Credential sync times out after 30 seconds so the drive check can run. With no dashboard PID, the watchdog checks the root drive and allows startup once it is healthy. Concurrent checks, busy or unknown staff, or changes to the PID or fault during drain produce `alert:drvfs:deferred` even with healthy HTTP.
+Only EIO permits repair. Restore the drive manually if remounting fails. Invalid counters block recovery. Each incident allows three remounts and three restarts. Deferrals spend no restart. Healthy views reset both counters.
 
 Verify the new MainPID, both probes and `self-heal-status.json`. Unset the flag before removing the grants and helper. No host or WSL restart is needed.
