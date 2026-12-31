@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import sqlite3
+import sys
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -89,3 +91,20 @@ def test_activity_summary_does_not_initialise_runner_or_providers(
     resp = client.get("/api/staff/activity/summary")
 
     assert resp.status_code == 200
+    assert not Path(f"{activity_db}.admission").exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
+@pytest.mark.parametrize("status", ["succeeded", "needs_input", "launching", None])
+def test_activity_reports_exclusive_admission_lock(client, activity_db, status):
+    from staff.run_admission import admission
+
+    with closing(_database(activity_db)) as db, db:
+        db.execute("INSERT INTO runs VALUES ('r1', ?)", (status,))
+    url = "/api/staff/activity/summary"
+    with admission(activity_db, exclusive=True):
+        response = client.get(url)
+        assert response.status_code == (200 if status in ("succeeded", "needs_input") else 503)
+        if response.is_success:
+            assert response.json()["admission_paused"] is True
+    assert client.get(url).json()["admission_paused"] is False

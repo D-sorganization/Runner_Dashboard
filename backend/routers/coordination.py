@@ -57,7 +57,7 @@ from coordination import provider_marker_restore as provider_marker_restore_mod
 from coordination.auth import Caller, require_coordination_writer, require_priorities_writer
 from coordination.board import BOARD_REPO, RMScriptError
 from coordination.briefing import build_briefing
-from coordination.claim_state import MissingClaimRowError
+from coordination.claim_state import ClaimHistoryConflictError
 from coordination.claims import (
     AgingPrBlockedError,
     ClaimHeldError,
@@ -128,7 +128,7 @@ async def _write(action: Callable[[], dict[str, Any]], caller: Caller, what: str
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
     except (JobIneligibleError, StaleFenceError, StaleLeaseTokenError) as exc:
         raise HTTPException(status_code=409, detail=exc.to_detail()) from exc
-    except MissingClaimRowError as exc:
+    except ClaimHistoryConflictError as exc:
         raise HTTPException(
             status_code=409,
             detail={

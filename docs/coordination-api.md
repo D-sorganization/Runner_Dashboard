@@ -250,6 +250,13 @@ releases return **409** with reason `missing durable claim row`. Reconcile the r
 decision log before retrying. This includes released claims and migration baselines. Rejected
 attempts alone do not prevent a first claim.
 
+After a partial restore, the hub compares the row with the latest accepted decision for
+the same repository, kind and number. A missing decision or a mismatch in token, holder
+or recorded state returns **409** with `error: "claim history conflict"` before a claim or
+release writes to GitHub. A migration baseline records the holder and token only. The
+same check prevents a stale issue claim from authorizing a job fence, publication or
+heartbeat. Reconcile the row and history before retrying.
+
 A reservation must advance the UTC timestamp by at least one displayed microsecond. If the
 stored deadline is unreadable, the current holder keeps the claim and a rival receives **409**
 with `expires_at: null`. Only a legacy null deadline can use the last heartbeat plus the configured
