@@ -382,3 +382,44 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     assert bus.require_live(SESSION).role == ROLE
     assert _tracked(bus) == {25: 0}
     assert snapshot()["errors"] == 0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("during", ["lookup", "classification"])
+def test_reaper_defers_when_issue_renews_before_bus_heartbeat(
+    bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, during: str
+) -> None:
+    """A second hub can renew the issue before its next agent-bus heartbeat."""
+    _dead_session_with_claims(bus, 26)
+    path = db_path.with_name("claims.db")
+    leases = FakeLeases()
+    leases.holders[(REPO, 26)] = (LEASE_AGENT, SESSION)
+    monkeypatch.setattr(reaper.coordination_jobs, "sweep_expired_job_claims", lambda: {"released": 0})
+    monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **kw: None)
+    with closing(claim_state.ClaimStateStore(path)) as store, closing(claim_state.ClaimStateStore(path)) as peer:
+        monkeypatch.setattr(claim_state, "get_store", lambda: store)
+        assert store.try_acquire(REPO, 26, agent=LEASE_AGENT, session=SESSION).acquired
+
+        def lookup(repo: str, issue: int) -> dict[str, Any]:
+            if during == "lookup":
+                assert peer.try_acquire(repo, issue, agent=LEASE_AGENT, session=SESSION).renewed
+            return leases.check(repo, issue)
+
+        def classify(*args: Any, **kwargs: Any) -> str:
+            if during == "classification":
+                assert peer.try_acquire(REPO, 26, agent=LEASE_AGENT, session=SESSION).renewed
+            return "expired"
+
+        def mirror(*args: str) -> ScriptResult:
+            leases.release_calls.append({"module": args[0]})
+            return ScriptResult(0, '{"ok":true}', "")
+
+        monkeypatch.setattr(claims_mod, "check", lookup)
+        monkeypatch.setattr(claims_mod, "classify_release_reason", classify)
+        monkeypatch.setattr(claims_mod, "run_module", mirror)
+        assert _reap()["released_claims"] == 0
+        assert leases.release_calls == []
+        assert store.claim_log(REPO, 26)[-1]["event"] == "renewed"
+        assert store.read(REPO, 26) is not None
+    assert _tracked(bus) == {26: 0}
+    assert snapshot()["errors"] == 0
