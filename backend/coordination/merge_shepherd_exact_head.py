@@ -444,6 +444,83 @@ def _independent(reviewer: str, author: str) -> bool:
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
+def _validate_collect_args(pr: int, author_login: str) -> None:
+    """Pre: ``pr`` is an int >= 1 (never a bool) and ``author_login`` is a str (#5657)."""
+    if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1:
+        raise ValueError(f"pr must be an int >= 1, got {pr!r}")
+    if not isinstance(author_login, str):
+        raise ValueError(f"author_login must be a str, got {author_login!r}")
+
+
+def _bare_model_id(value: str) -> str:
+    """Model id without provider prefix or routing suffix, lowercased."""
+    return value.strip().lower().rsplit("/", 1)[-1].split(":", 1)[0].strip()
+
+
+def _shared_login_key(login: str) -> bool:
+    """Whether ``login`` names a shared App (general fleet or hub relay), not one lane."""
+    stem = login.strip().lower().removesuffix("[bot]")
+    return stem in {"d-sorggeneralagent", _HUB_RELAY_STEM}
+
+
+def _contributor_login_model(entry: Any) -> tuple[str, str] | None:
+    """``(login, model)`` for a contributor mapping/object, or ``None`` when malformed."""
+    if isinstance(entry, Mapping):
+        login, model = entry.get("login"), entry.get("model")
+    else:
+        login, model = getattr(entry, "login", None), getattr(entry, "model", None)
+    if not isinstance(login, str) or not isinstance(model, str):
+        return None
+    return login.strip(), model.strip()
+
+
+def _approve_is_independent(
+    reviewer_login: str,
+    reviewer_model: str,
+    author_login: str,
+    contributors: Sequence[Any] | None,
+) -> bool:
+    """Whether an approve verdict is independent under the contributor-family rule (#5657).
+
+    Pre: ``contributors`` is ``None`` (legacy opener-login rule) or a sequence of
+    ``{"login", "model"}`` mappings / login+model objects. Post: with contributors
+    supplied, the reviewer must be attributable and must match no contributor by
+    login, bare model or vendor family; a contributor naming no family, no model
+    and only a shared-App (or no) login fails closed, mirroring the guard's
+    ``contributors_from_commits`` / ``verdict_is_independent`` rule. A specific
+    human login with no model stays distinguishable by login alone.
+    """
+    if contributors is None:
+        return _independent(_login_provider(reviewer_login), _login_provider(author_login))
+    if isinstance(contributors, (str, bytes)) or not isinstance(contributors, Sequence):
+        return False
+    entries: list[tuple[str, str]] = []
+    for entry in contributors:
+        parsed = _contributor_login_model(entry)
+        if parsed is None:
+            return False
+        entries.append(parsed)
+    if not entries:
+        return False
+    model_channel = "" if reviewer_model.strip().lower() == reviewer_login.strip().lower() else reviewer_model
+    reviewer_family = resolve_actor_family("", model_channel, reviewer_login)
+    if not reviewer_family:
+        return False
+    reviewer_key = reviewer_login.strip().lower().removesuffix("[bot]")
+    reviewer_bare = _bare_model_id(model_channel)
+    for login, model in entries:
+        family = resolve_actor_family("", model, login)
+        if not family and not _bare_model_id(model) and (not login or _shared_login_key(login)):
+            return False
+        if reviewer_key and reviewer_key == login.strip().lower().removesuffix("[bot]"):
+            return False
+        if reviewer_bare and _bare_model_id(model) and reviewer_bare == _bare_model_id(model):
+            return False
+        if family and reviewer_family == family:
+            return False
+    return True
+
+
 def _run_provider(rec: object) -> str:
     """Use the successful executor, rather than the initially requested provider."""
     chain = getattr(rec, "provider_chain", "")
@@ -683,13 +760,19 @@ def collect_review_passes_from_comments(
     pr: int,
     *,
     author_login: str = "",
+    contributors: Sequence[Any] | None = None,
 ) -> tuple[HeadReviewPass, ...]:
     """Parse PASS records from PR issue comments carrying STAFF_RESULT approve verdicts.
 
     Marker rows carry the reviewer's own model token, not the publisher's login: every
     dashboard-published verdict shares the ``d-sorg-runner-dashboard[bot]`` login, so a
     retraction keyed to it would silence every independent model at once (#4782).
+
+    When ``contributors`` is supplied, approve independence is judged against the
+    commit contributor families instead of the PR opener's login (#5657); ``None``
+    keeps the legacy opener-login rule.
     """
+    _validate_collect_args(pr, author_login)
     from staff.review import parse_review_verdict
 
     rows: list[HeadReviewPass] = []
@@ -767,7 +850,9 @@ def collect_review_passes_from_comments(
         if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
-        if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
+        if mapped == "approve" and not _approve_is_independent(
+            reviewer_login, reviewer_model, author_login, contributors
+        ):
             continue
         rows.append(
             HeadReviewPass(
@@ -960,8 +1045,14 @@ def collect_review_passes_from_github_reviews(
     pr: int,
     *,
     author_login: str = "",
+    contributors: Sequence[Any] | None = None,
 ) -> tuple[HeadReviewPass, ...]:
-    """Build verdict records from GitHub PR reviews (APPROVED, CHANGES_REQUESTED, or COMMENTED FIX-NEEDED)."""
+    """Build verdict records from GitHub PR reviews (APPROVED, CHANGES_REQUESTED, or COMMENTED FIX-NEEDED).
+
+    Approve independence follows ``contributors`` when supplied, else the legacy
+    opener-login rule (#5657).
+    """
+    _validate_collect_args(pr, author_login)
     rows: list[HeadReviewPass] = []
     for r in reviews:
         if not isinstance(r, Mapping):
@@ -984,7 +1075,9 @@ def collect_review_passes_from_github_reviews(
             mapped = "reject"
         else:
             continue
-        if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
+        if mapped == "approve" and not _approve_is_independent(
+            reviewer_login, reviewer_login, author_login, contributors
+        ):
             continue
         rows.append(
             HeadReviewPass(

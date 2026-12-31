@@ -328,10 +328,14 @@ _OPEN_PR_NODE_SELECTION = """        number
         autoMergeRequest { enabledAt }
         mergeQueueEntry { position state enqueuedAt }
         commits(last: 20) {
+          pageInfo { hasPreviousPage }
           nodes {
             commit {
               oid
               committedDate
+              messageHeadline
+              messageBody
+              author { login }
               statusCheckRollup { state }
             }
           }
@@ -932,6 +936,64 @@ def _commit_nodes(node: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         if isinstance(commit, Mapping):
             commits.append(commit)
     return commits
+
+
+_COMMIT_MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def pr_contributors_from_node(node: Mapping[str, Any]) -> tuple[dict[str, str], ...] | None:
+    """Commit contributors (GitHub login + declared ``Model:``) from a snapshot node (#5657).
+
+    Post: ``None`` when the node carries no attribution fields at all (legacy
+    fixtures, so callers keep the opener-login rule); ``()`` when the commits
+    connection is truncated (``hasPreviousPage``), so no approve can be proven
+    independent of an unseen contributor; otherwise one ``{"login", "model"}``
+    entry per distinct attributed commit author, with unattributable commits
+    kept as empty entries so the independence check fails closed on them.
+    """
+    if not isinstance(node, Mapping):
+        return None
+    connection = node.get("commits")
+    if not isinstance(connection, Mapping):
+        return None
+    page_info = connection.get("pageInfo")
+    if isinstance(page_info, Mapping) and page_info.get("hasPreviousPage") is True:
+        return ()
+    raw = connection.get("nodes")
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)) or not raw:
+        return None
+    entries: list[dict[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    saw_attribution = False
+    for item in raw:
+        commit = item.get("commit") if isinstance(item, Mapping) else None
+        if not isinstance(commit, Mapping):
+            entries.append({"login": "", "model": ""})
+            continue
+        message = "\n".join(str(commit.get(field) or "") for field in ("messageHeadline", "messageBody", "message"))
+        match = _COMMIT_MODEL_TRAILER.search(message)
+        model = match.group(1).strip() if match else ""
+        logins: list[str] = []
+        authors = commit.get("authors")
+        author_nodes = authors.get("nodes") if isinstance(authors, Mapping) else None
+        if isinstance(author_nodes, Sequence) and not isinstance(author_nodes, (str, bytes)):
+            logins = [
+                str(a.get("login") or "").strip()
+                for a in author_nodes
+                if isinstance(a, Mapping) and str(a.get("login") or "").strip()
+            ]
+        if not logins:
+            author = commit.get("author")
+            single = str(author.get("login") or "").strip() if isinstance(author, Mapping) else ""
+            logins = [single] if single else []
+        if logins or model:
+            saw_attribution = True
+        for login in logins or [""]:
+            key = (login, model)
+            if key not in seen:
+                seen.add(key)
+                entries.append({"login": login, "model": model})
+    return tuple(entries) if saw_attribution else None
 
 
 def _head_commit(node: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -2434,9 +2496,14 @@ def plan_repo_disarms(
         head = head_sha_or_empty(node.get("headRefOid"))
         node_comments = (node.get("comments") or {}).get("nodes") or []
         author_login = str((node.get("author") or {}).get("login") or "")
-        comment_passes = collect_review_passes_from_comments(node_comments, pr=number, author_login=author_login)
+        contributors = pr_contributors_from_node(node)
+        comment_passes = collect_review_passes_from_comments(
+            node_comments, pr=number, author_login=author_login, contributors=contributors
+        )
         node_reviews = (node.get("reviews") or {}).get("nodes") or []
-        github_passes = collect_review_passes_from_github_reviews(node_reviews, pr=number, author_login=author_login)
+        github_passes = collect_review_passes_from_github_reviews(
+            node_reviews, pr=number, author_login=author_login, contributors=contributors
+        )
         all_passes = (*review_passes, *comment_passes, *github_passes)
         hub_hold = hub_hold_blocks_pr(repo=repo, pr_number=number, holds=holds)
         cand = node_to_candidate(
@@ -2542,9 +2609,14 @@ def plan_repo_pass(
         paths, additions, deletions, files_complete = _pr_file_metadata(node)
         node_comments = (node.get("comments") or {}).get("nodes") or []
         author_login = str((node.get("author") or {}).get("login") or "")
-        comment_passes = collect_review_passes_from_comments(node_comments, pr=number, author_login=author_login)
+        contributors = pr_contributors_from_node(node)
+        comment_passes = collect_review_passes_from_comments(
+            node_comments, pr=number, author_login=author_login, contributors=contributors
+        )
         node_reviews = (node.get("reviews") or {}).get("nodes") or []
-        github_passes = collect_review_passes_from_github_reviews(node_reviews, pr=number, author_login=author_login)
+        github_passes = collect_review_passes_from_github_reviews(
+            node_reviews, pr=number, author_login=author_login, contributors=contributors
+        )
         all_passes = (*review_passes, *comment_passes, *github_passes)
         cand = node_to_candidate(
             repo,
