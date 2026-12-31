@@ -25,6 +25,7 @@ import os
 import sqlite3
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -715,6 +716,7 @@ class ClaimStateStore(JobBoardRows):
         expected_agent: str | None = None,
         expected_session: str | None = None,
         expected_revision: int | None = None,
+        before_close: Callable[[], None] | None = None,
     ) -> int | None:
         """Hub-side close of the live epoch on one key, logged as a force event (#5278).
 
@@ -728,6 +730,7 @@ class ClaimStateStore(JobBoardRows):
         never retire its successor's epoch. Pass the revision from
         ``read_with_revision`` across remote calls to guard against same-holder
         renewals and reacquisition under the SQLite writer lock.
+        The local-only before_close guard may abort the write by raising.
         Returns the closed epoch, or
         ``None`` when nothing was closed — the refusal is logged too, so a
         force event never passes unrecorded. Raises ``ValueError`` unless
@@ -781,6 +784,8 @@ class ClaimStateStore(JobBoardRows):
                             "claim changed during release" if changed else "expected holder mismatch",
                         )
                         return None
+                    if before_close is not None:
+                        before_close()
                     self._db.execute(
                         "UPDATE issue_claims SET state = ?, updated_at = ? WHERE repo = ? AND kind = ? AND issue = ?",
                         (ClaimState.UNHELD, now, repo_key, kind_key, issue_num),

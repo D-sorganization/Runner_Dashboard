@@ -12,6 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from agent_bus import reaper, store_ops
@@ -208,13 +209,9 @@ def test_existing_bus_database_gains_the_failure_counter(db_path: Path) -> None:
 
 
 def _tracked(bus: AgentBusStore) -> dict[int, int]:
-    conn = bus._conn()
-    try:
-        return dict(
-            conn.execute("SELECT issue, release_failures FROM agent_bus_claims WHERE session_id = ?", (SESSION,))
-        )
-    finally:
-        conn.close()
+    with closing(bus._conn()) as conn:
+        rows = conn.execute("SELECT issue, release_failures FROM agent_bus_claims WHERE session_id = ?", (SESSION,))
+        return dict(rows)
 
 
 @pytest.mark.unit
@@ -226,7 +223,7 @@ def test_renewal_before_release_preserves_claims(
     _dead_session_with_claims(bus, 21)
     leases = FakeLeases()
     leases.holders[(REPO, 21)] = (LEASE_AGENT, SESSION)
-    sweeps: list[bool] = []
+    sweep = Mock(return_value={"released": 0})
 
     def renew(stage: str) -> None:
         if during == stage:
@@ -239,10 +236,6 @@ def test_renewal_before_release_preserves_claims(
     def lookup(repo: str, issue: int) -> dict[str, Any]:
         renew("lookup")
         return leases.check(repo, issue)
-
-    def sweep() -> dict[str, int]:
-        sweeps.append(True)
-        return {"released": 0}
 
     monkeypatch.setattr(reaper.coordination_jobs, "sweep_expired_job_claims", sweep)
     monkeypatch.setattr(claims_mod, "check", lookup)
@@ -276,13 +269,11 @@ def test_renewal_before_release_preserves_claims(
     monkeypatch.setattr(claims_mod, "classify_release_reason", classify)
     monkeypatch.setattr(claims_mod, "record_job_claim_activity", lambda **kw: None)
     monkeypatch.setattr(claims_mod, "run_module", mirror)
-    try:
+    with closing(store):
         result = reaper.reap_once(allows_reap=ready)
-    finally:
-        store.close()
     assert leases.release_calls == []
     assert result["released_claims"] == 0
-    assert sweeps == [True]
+    sweep.assert_called_once_with()
     assert bus.require_live(SESSION).role == ROLE
     assert _tracked(bus) == {21: 0}
     assert snapshot()["errors"] == 0
@@ -354,7 +345,7 @@ def test_heartbeat_cannot_report_success_if_reaper_won(
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("change", ["mint", "renew", "reacquire", "heartbeat"])
+@pytest.mark.parametrize("change", ["mint", "renew", "reacquire", "heartbeat", "unchanged"])
 def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
     bus: AgentBusStore, db_path: Path, monkeypatch: pytest.MonkeyPatch, change: str
 ) -> None:
@@ -378,8 +369,9 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
 
         def mirror(*args: str) -> ScriptResult:
             leases.release_calls.append({"module": args[0]})
-            peer.heartbeat(SESSION, 600)
-            if change == "heartbeat":
+            if change != "unchanged":
+                peer.heartbeat(SESSION, 600)
+            if change in ("heartbeat", "unchanged"):
                 return ScriptResult(0, '{"ok":true}', "")
             if change == "reacquire":
                 assert other.release(REPO, 25, agent=LEASE_AGENT, session=SESSION, token=1)
@@ -392,6 +384,10 @@ def test_reaper_cannot_close_a_claim_changed_during_the_mirror_write(
         result = _reap()
         assert leases.release_calls == [{"module": "release_agent_lease"}]
         row = store.read(REPO, 25)
+        if change == "unchanged":
+            assert row is None and result["released_claims"] == 1 and len(activity) == 1
+            assert bus.get_principal(SESSION) is None and not _tracked(bus)
+            return
         assert row is not None and row.token == (2 if change == "reacquire" else 1)
         decision = store.claim_log(REPO, 25)[-1]
         if change != "heartbeat":

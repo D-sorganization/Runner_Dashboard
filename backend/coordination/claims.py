@@ -581,7 +581,9 @@ def release(
     agent+session fallback (#5278). The only token-less close is the hub-side
     ``force=True`` path: it mirrors the release for ``agent``/``session`` and
     closes that holder's current epoch as one logged ``force_released``
-    decision. A force release naming a holder who no longer holds the lease
+    decision. The optional before_release guard must be local and repeatable.
+    Force closes recheck it under the writer lock after the mirror returns.
+    A force release naming a holder who no longer holds the lease
     is refused (``StaleLeaseTokenError``, one rejected force entry) before any
     GitHub write, so it can never retire a successor's epoch.
     A ``kind`` outside ``{issue, pr}`` raises ``ValueError`` before any I/O.
@@ -633,8 +635,8 @@ def release(
             before_release()
         done = _write_result("release_agent_lease", run_module("release_agent_lease", *args))
         if lease_token is None:
-            # A renewal may keep both token and deadline. Its accepted decision
-            # still changes, even when a second hub uses the same session ID.
+            # The issue or the bus may renew while the mirror runs. Check both
+            # under the claim writer lock, after all external calls have finished.
             closed = store.force_release(
                 repo,
                 issue,
@@ -643,6 +645,7 @@ def release(
                 expected_agent=agent,
                 expected_session=session,
                 expected_revision=revision,
+                before_close=before_release,
             )
             if closed is None and (current is not None or store.read(repo, issue, kind=kind) is not None):
                 raise StaleLeaseTokenError(f"claim changed during force release of {repo}#{kind}#{issue}")
