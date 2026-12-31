@@ -117,5 +117,7 @@
     "expert-panel",
     "rd-barb"
   ],
-  "antigravity_restricted_repo_bases": []
+  "antigravity_restricted_repo_bases": [],
+  "held_providers": ["antigravity"],
+  "held_provider_roles": ["fleet-watch", "rd-barb"]
 }

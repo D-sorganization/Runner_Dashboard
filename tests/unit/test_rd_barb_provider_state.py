@@ -89,7 +89,8 @@ def test_router_reads_active_provider_state(tmp_path: Path, monkeypatch: pytest.
     spec = parse_role(_rd_barb_role_data(), "rd-barb.yml")
     failover_steps = resolve_failover_chain(spec)
     assert failover_steps[0] == FailoverStep("codex", "gpt-6-luna")
-    assert [s.provider for s in failover_steps] == ["codex", "claude", "antigravity", "cursor-agent"]
+    # rd-barb is a scheduled role under the repo-configured Antigravity hold (#5646).
+    assert [s.provider for s in failover_steps] == ["codex", "claude", "cursor-agent"]
 
 
 def test_stale_provider_active_falls_back_to_primary_with_warning(

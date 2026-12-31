@@ -54,6 +54,28 @@ def reset_role_provider_chains_cache() -> None:
     _config.cache_clear()
 
 
+def _config_str_set(key: str) -> frozenset[str]:
+    """Normalised string entries of a list config key; non-strings never name anything."""
+    raw = _config().get(key)
+    if not isinstance(raw, list):
+        return frozenset()
+    return frozenset(v.strip().lower() for v in raw if type(v) is str and v.strip())
+
+
+def held_providers_for_role(role_name: str) -> frozenset[str]:
+    """Repo-configured provider hold for ``role_name`` (#5646 option 2).
+
+    ``held_providers`` in ``staff_role_provider_chains.json`` applies only to the
+    roles named in ``held_provider_roles`` (the scheduled roles), so unscheduled
+    roles keep their approved Antigravity fallbacks (#4888, #5066). The hold lives
+    in the repo config, not a per-node ``STAFF_DISABLED_PROVIDERS`` env file.
+    """
+    norm = (role_name or "").strip().lower()
+    if not norm or norm not in _config_str_set("held_provider_roles"):
+        return frozenset()
+    return _config_str_set("held_providers")
+
+
 def unchanged_roles() -> frozenset[str]:
     raw = _config().get("unchanged_roles") or []
     return frozenset(str(r).strip().lower() for r in raw if str(r).strip())
@@ -80,7 +102,8 @@ def approved_chain_for_role(role_name: str) -> tuple[str, ...] | None:
     raw = roles.get(norm)
     if not isinstance(raw, list) or not raw:
         return None
-    return tuple(str(p).strip() for p in raw if str(p).strip())
+    held = held_providers_for_role(norm)
+    return tuple(str(p).strip() for p in raw if str(p).strip() and str(p).strip().lower() not in held)
 
 
 def role_provider_model(role_name: str, provider: str) -> str | None:
@@ -120,6 +143,16 @@ def filter_chain_for_repo(chain: tuple[FailoverStep, ...], repo: str) -> tuple[F
     if not chain or not is_antigravity_restricted_repo(repo):
         return chain
     return tuple(s for s in chain if s.provider != "antigravity")
+
+
+def filter_chain_for_role(chain: tuple[FailoverStep, ...], role_name: str) -> tuple[FailoverStep, ...]:
+    """Drop the role's repo-configured held providers from ``chain`` (#5646 option 2)."""
+    if not chain:
+        return chain
+    held = held_providers_for_role(role_name)
+    if not held:
+        return chain
+    return tuple(s for s in chain if s.provider.strip().lower() not in held)
 
 
 # Independent code-reviewer providers: they carry no stake in the PR's changes (#5085).
@@ -215,19 +248,76 @@ def _yaml_awaits_policy_enrichment(data: dict[str, Any], role_name: str) -> bool
     return False
 
 
+def _provider_is_held(entry: Any, held: frozenset[str]) -> bool:
+    return isinstance(entry, dict) and str(entry.get("provider") or "").strip().lower() in held
+
+
+def _strip_held_providers(data: dict[str, Any], held: frozenset[str]) -> dict[str, Any] | None:
+    """Copy of ``data`` with held providers removed from providers and explicit chains.
+
+    Returns ``None`` when no held provider is present, so callers keep the
+    original object (and its identity).
+    """
+    changed = False
+    out = dict(data)
+    providers = data.get("providers")
+    if isinstance(providers, list):
+        kept = [p for p in providers if str(p).strip().lower() not in held]
+        if len(kept) != len(providers):
+            out["providers"] = kept
+            changed = True
+    retry = data.get("retry")
+    if isinstance(retry, dict):
+        new_retry = dict(retry)
+        chain_raw = retry.get("failover_chain")
+        if isinstance(chain_raw, list):
+            kept_chain = [s for s in chain_raw if not _provider_is_held(s, held)]
+            if len(kept_chain) != len(chain_raw):
+                new_retry["failover_chain"] = kept_chain
+                changed = True
+        fallback = retry.get("fallback_providers")
+        if isinstance(fallback, list):
+            kept_fb = [p for p in fallback if str(p).strip().lower() not in held]
+            if len(kept_fb) != len(fallback):
+                new_retry["fallback_providers"] = kept_fb
+                changed = True
+        if changed:
+            out["retry"] = new_retry
+    top_chain = data.get("failover_chain")
+    if isinstance(top_chain, list):
+        kept_top = [s for s in top_chain if not _provider_is_held(s, held)]
+        if len(kept_top) != len(top_chain):
+            out["failover_chain"] = kept_top
+            changed = True
+    return out if changed else None
+
+
 def enrich_role_provider_policy(data: dict[str, Any]) -> dict[str, Any]:
-    """Copy-on-write: apply approved chains when the YAML has no explicit failover_chain."""
+    """Copy-on-write: apply approved chains when the YAML has no explicit failover_chain.
+
+    The repo-configured provider hold (#5646 option 2) applies first and even to
+    explicit chains and unchanged (YAML-owned) roles; approved-chain enrichment
+    then proceeds only when the YAML has no explicit chain left.
+    """
     if not isinstance(data, dict):
         return data
     name = str(data.get("name") or "").strip().lower()
+    work = data
+    held = held_providers_for_role(name)
+    if held:
+        stripped = _strip_held_providers(data, held)
+        if stripped is not None:
+            work = stripped
+            if _has_explicit_failover_chain(work):
+                return work
     chain = approved_chain_for_role(name)
     if chain is None:
-        return data
-    if _has_explicit_failover_chain(data):
-        return data
-    if not _yaml_awaits_policy_enrichment(data, name):
-        return data
-    out = dict(data)
+        return work
+    if _has_explicit_failover_chain(work):
+        return work
+    if not _yaml_awaits_policy_enrichment(work, name):
+        return work
+    out = dict(work)
     out["providers"] = list(chain)
     steps = [
         {"provider": s.provider, **({"model": s.model} if s.model else {})}
