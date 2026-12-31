@@ -23,7 +23,7 @@ class _NoRedirectHandler(HTTPRedirectHandler):
         return None
 
 
-def fetch_staff_activity(base_url: str, token: str | None, database: Path) -> int:
+def fetch_staff_activity(base_url: str, token: str | None, database: Path, *, require_fence: bool = False) -> int:
     """Return the conservative active count from the local API and its full DB.
 
     The API request reads a small server-side aggregate
@@ -63,6 +63,8 @@ def fetch_staff_activity(base_url: str, token: str | None, database: Path) -> in
         payload = json.loads(body.decode("utf-8"))
         if not isinstance(payload, dict):
             raise ActivityUnavailableError("staff activity summary probe returned an invalid response")
+        if require_fence and payload.get("admission_paused") is not True:
+            raise ActivityUnavailableError("service has not confirmed the admission lock")
         active = payload.get("active")
         if not isinstance(active, int) or isinstance(active, bool) or active < 0:
             raise ActivityUnavailableError("staff activity summary probe returned an invalid active count")

@@ -1,0 +1,11 @@
+# Self-signed loopback peers only. Supply the distinct common names with -subj.
+[req]
+distinguished_name = dn
+x509_extensions = peer
+
+[dn]
+commonName = Bridge peer
+
+[peer]
+basicConstraints = critical,CA:FALSE
+subjectAltName = IP:127.0.0.1

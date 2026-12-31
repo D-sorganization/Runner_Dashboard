@@ -9,12 +9,14 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from staff.run_status import RUN_STATUSES
+
 
 class ActivitySummaryUnavailable(Exception):
     """The activity summary database could not be read safely."""
 
 
-def activity_summary_counts(path: Path) -> dict[str, int]:
+def activity_summary_counts(path: Path, *, require_known: bool = False) -> dict[str, int]:
     try:
         resolved = path.expanduser().resolve(strict=True)
         if not resolved.is_file():
@@ -29,6 +31,11 @@ def activity_summary_counts(path: Path) -> dict[str, int]:
             message_columns = {row[1] for row in connection.execute("PRAGMA table_info(messages)")}
             if not {"status"}.issubset(run_columns) or not {"delivery", "author_kind"}.issubset(message_columns):
                 raise ActivitySummaryUnavailable("activity summary schema is incomplete")
+            connection.execute("BEGIN")  # Validate statuses and count activity in the same snapshot.
+            if require_known and any(
+                row[0] not in RUN_STATUSES for row in connection.execute("SELECT DISTINCT status FROM runs")
+            ):
+                raise ActivitySummaryUnavailable("cannot confirm idle staff with an unknown run status")
             active, queued = connection.execute(
                 "SELECT "
                 "SUM(CASE WHEN status IN ('queued', 'preparing', 'running') THEN 1 ELSE 0 END), "

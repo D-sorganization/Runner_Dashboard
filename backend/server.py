@@ -3022,9 +3022,12 @@ async def _startup() -> None:
     The capture window is what the lifespan-shutdown sweep later cancels, so no
     ``create_task`` call site — here or inside a ``start_*`` helper — can escape it.
     """
+    from wsl_serve_bridge import start_bridge
+
     graceful_shutdown.begin_task_capture()
     try:
         await _startup_background()
+        app.state.wsl_bridge = await start_bridge(app)
     finally:
         graceful_shutdown.end_task_capture()
 
@@ -3247,6 +3250,9 @@ async def _shutdown() -> None:
     scheduler, review-arm and live ``agent_communicate`` children outlived
     SIGTERM until systemd's TimeoutStopSec killed the unit mid-GitHub-write.
     """
+    if bridge := getattr(app.state, "wsl_bridge", None):
+        await bridge.shutdown()
+        app.state.wsl_bridge = None
     report = await graceful_shutdown.shutdown_all()
     _usage_metrics_router.get_usage_tracker().flush()
     await shutdown_http_clients()

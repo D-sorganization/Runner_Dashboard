@@ -946,7 +946,8 @@ jobs:
       ${{ github.event.pull_request &&
       github.event.pull_request.head.repo.full_name != github.repository &&
       'ubuntu-latest' || needs.pick-runner.outputs.fast_checks_runner }}
-    timeout-minutes: 30
+    # merge_group runs the full suite with coverage; other events keep 30 (#4910).
+    timeout-minutes: ${{ github.event_name == 'merge_group' && 45 || 30 }}
     env:
       PIP_CACHE_DIR: ${{ github.workspace }}/.cache/pip
     strategy:
