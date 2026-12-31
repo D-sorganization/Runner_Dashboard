@@ -229,3 +229,17 @@ def test_reviewer_model_key_variants_are_refused(gate: Gate, key: str, model: st
 def test_reviewer_model_key_variants_of_an_unrelated_family_count(gate: Gate, key: str) -> None:
     body = _body().replace("Reviewer model: grok", f"{key}: grok")
     assert gate([_commit()], _post(body))
+
+
+@pytest.mark.parametrize(
+    "trailers",
+    [
+        "Model: muse\n  - claude",
+        "Model:\n  - muse\n  - claude",
+        "Agent-Id: desk-001\n  - claude",
+        "Co-Authored-By: Someone\n  - claude",
+        "Model: muse\n  - Agent-Id: desk-001\n  claude",
+    ],
+)
+def test_ending_a_value_early_never_drops_an_author_family(trailers: str) -> None:
+    assert "anthropic" in author_families_or_refusal([_commit(trailers)])[0]

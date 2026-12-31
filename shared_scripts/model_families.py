@@ -56,12 +56,15 @@ _KEY_END = r"[*_` \t]*:"
 # ``Reviewer model``, ``reviewer_model`` and ``Reviewer-Model`` are the same key.
 _REVIEWER_KEY = r"(?:Reviewer[ \t_-]*)?Model"
 # A value left blank on its own line is read from the next one with text, as
-# ``author_model_from_commit_messages`` does. Git also folds indented lines into it,
-# but the next declaration or list item starts its own line and is never folded in.
+# ``author_model_from_commit_messages`` does. Git also folds indented lines into it.
+# Families are read from that whole block, so no author family is lost. Each
+# ``Model:`` is also validated alone: its value ends at the next declaration or list item.
 _NEW_ENTRY = rf"(?:{_LEAD}(?:{_REVIEWER_KEY}|Agent-Id|Co-Authored-By){_KEY_END}|[ \t]*(?:[-*+]|[0-9]{{1,9}}[.)])[ \t])"
 _VALUE = _KEY_END + r"\s*(\S.*)$"
-_FOLDED_VALUE = _KEY_END + rf"\s*(\S.*(?:\n(?!{_NEW_ENTRY})[ \t]+\S.*)*)$"
+_FOLDED_VALUE = _KEY_END + r"\s*(\S.*(?:\n[ \t]+\S.*)*)$"
+_OWN_VALUE = _KEY_END + rf"\s*(\S.*(?:\n(?!{_NEW_ENTRY})[ \t]+\S.*)*)$"
 _COMMIT_MODEL = re.compile(_LEAD + "Model" + _FOLDED_VALUE, _FLAGS)
+_EACH_COMMIT_MODEL = re.compile(_LEAD + "Model" + _OWN_VALUE, _FLAGS)
 _COMMIT_LANE = re.compile(_LEAD + "Agent-Id" + _FOLDED_VALUE, _FLAGS)
 _COMMIT_COAUTHOR = re.compile(_LEAD + "Co-Authored-By" + _FOLDED_VALUE, _FLAGS)
 _REVIEW_MODEL = re.compile(_LEAD + _REVIEWER_KEY + _VALUE, _FLAGS)
@@ -134,6 +137,8 @@ def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str
     unmapped: list[str] = []
     for message in messages:
         for value in _declared(_COMMIT_MODEL, message):
+            families |= _known_families(value)
+        for value in _declared(_EACH_COMMIT_MODEL, message):
             named = _known_families(value)
             families |= named
             if not named:
