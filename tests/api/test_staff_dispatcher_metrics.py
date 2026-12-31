@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,7 +11,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from identity import Principal, principal_has_scope, require_scope
 from routers import staff_dispatcher
-from staff.dispatcher_metrics import DispatcherRateLimitError, dispatcher_origin, record_dispatcher_fallback
+from staff.dispatcher_metrics import (
+    DispatcherRateLimitError,
+    dispatcher_origin,
+    dispatcher_rows_since,
+    record_dispatcher_fallback,
+)
 from staff.store import RunRecord, RunStore
 
 from staff import idempotency
@@ -96,6 +103,8 @@ def test_metrics_aggregate_dispatches_and_fallbacks_by_day(client: TestClient) -
     assert day["verified_success_rate"] == pytest.approx(0.5)
     assert day["false_success_count"] == 1
     assert day["estimated_grok_turns_avoided"] == {"value": 3, "estimate": True}
+    assert day["reported_fallback_hours_by_role"] == {}
+    assert day["unmeasured_fallbacks"] == 1
 
 
 @pytest.mark.unit
@@ -144,7 +153,87 @@ def test_ledger_is_idempotent_and_rejects_unknown_reason(client: TestClient) -> 
 
     assert first.status_code == replay.status_code == 200
     assert first.json() == replay.json()
+    assert first.json()["fallback"].keys() == {*body, "created_at"}
     assert invalid.status_code == 422
+
+
+@pytest.mark.unit
+def test_fallback_hours_use_only_reported_seconds_once_per_key_and_utc_day(client: TestClient) -> None:
+    base = {"reason": "held", "task_class": "small", "est_grok_turns": 2}
+    url = "/api/v1/staff/dispatcher/ledger"
+    for index, (role, seconds) in enumerate([("pm", 1800), ("pm", 900), ("bob", 3600), ("other", 0)]):
+        body = {**base, "role": role, "fallback_seconds": seconds}
+        headers = {"Idempotency-Key": f"duration-{index}"}
+        first = client.post(url, json=body, headers=headers)
+        assert first.status_code == 200, first.text
+        assert first.json()["fallback"]["fallback_seconds"] == seconds
+        assert client.post(url, json=body, headers=headers).json() == first.json()
+        assert client.post(url, json={**body, "fallback_seconds": seconds + 1}, headers=headers).status_code == 409
+    assert client.post(url, json=base, headers={"Idempotency-Key": "legacy"}).status_code == 200
+    yesterday = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+    record_dispatcher_fallback(
+        staff_dispatcher.get_runner().store.path,
+        reason="held",
+        task_class="small",
+        est_grok_turns=1,
+        principal="principal:other",
+        idempotency_key="previous-day",
+        created_at=f"{yesterday}T00:00:00.500000Z",
+        rate_window_since=yesterday,
+        role="bob",
+        fallback_seconds=4500,
+    )
+    prior, today = client.get("/api/v1/staff/dispatcher/metrics?days=2").json()["days"]
+    assert prior["reported_fallback_hours_by_role"] == {"bob": 1.25}
+    assert prior["unmeasured_fallbacks"] == 0
+    assert today["reported_fallback_hours_by_role"] == {"pm": 0.75, "bob": 1.0, "other": 0.0}
+    assert today["unmeasured_fallbacks"] == 1
+    assert today["fallbacks_by_reason"] == {"held": 5}
+    assert today["estimated_grok_turns_avoided"] == {"value": 10, "estimate": True}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("role", "seconds"),
+    [
+        ("bob", None),
+        (None, 1),
+        (" Bob ", 1),
+        (" ", 1),
+        ("bob", -1),
+        ("bob", True),
+        ("bob", "1"),
+        ("bob", 1.5),
+        ("bob", 2**53),
+    ],
+)
+def test_ledger_rejects_invalid_measurements(client: TestClient, role: str | None, seconds: object) -> None:
+    response = client.post(
+        "/api/v1/staff/dispatcher/ledger",
+        json={"reason": "held", "task_class": "test", "est_grok_turns": 0, "role": role, "fallback_seconds": seconds},
+        headers={"Idempotency-Key": "invalid-duration"},
+    )
+    assert response.status_code == 422
+    assert client.get("/api/v1/staff/dispatcher/metrics?days=1").json()["days"][0]["grok_fallbacks"] == 0
+
+
+@pytest.mark.unit
+def test_old_ledger_migrates_twice_without_inventing_a_duration(tmp_path: Path) -> None:
+    path = tmp_path / "old.sqlite3"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.executescript("""
+            CREATE TABLE dispatcher_fallbacks (
+                id INTEGER PRIMARY KEY, idempotency_key TEXT, principal TEXT, reason TEXT,
+                task_class TEXT, est_grok_turns INTEGER, created_at TEXT, UNIQUE(principal, idempotency_key)
+            );
+            INSERT INTO dispatcher_fallbacks VALUES (1, 'key', 'test', 'held', 'task', 2, '2026-01-01T00:00:00Z');
+        """)
+    for _ in range(2):
+        RunStore(path).close()
+        _, rows = dispatcher_rows_since(path, "2026-01-01")
+        assert len(rows) == 1
+        assert rows[0]["role"] is rows[0]["fallback_seconds"] is None
+        assert rows[0]["est_grok_turns"] == 2
 
 
 @pytest.mark.unit

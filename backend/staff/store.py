@@ -17,7 +17,7 @@ from staff.dispatcher_metrics import dispatcher_origin
 from staff.redaction import redact_value
 from staff.run_admission import admission
 from staff.run_events import MAX_EVENT_TEXT_CHARS, latest_result_line, migrate_event_evidence, prepare_lesson_evidence
-from staff.run_schema import _ADDED_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
+from staff.run_schema import _ADDED_COLUMNS, _FALLBACK_COLUMNS, _REDACTED_COLUMNS, _SCHEMA, stored_lease_token
 from staff.run_status import (  # noqa: F401 — re-exported for importers
     ACTIVE_STATUSES,
     RUN_STATUSES,
@@ -163,11 +163,11 @@ class RunStore:
         self._seq: dict[str, int] = {}
 
     def _migrate(self) -> None:
-        """Add any column in ``_ADDED_COLUMNS`` that the on-disk table lacks (idempotent)."""
-        present = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
-        for name, decl in _ADDED_COLUMNS:
-            if name not in present:
-                self._conn.execute(f"ALTER TABLE runs ADD COLUMN {name} {decl}")  # noqa: S608
+        for table, additions in (("runs", _ADDED_COLUMNS), ("dispatcher_fallbacks", _FALLBACK_COLUMNS)):
+            present = {str(r["name"]) for r in self._conn.execute(f"PRAGMA table_info({table})")}
+            for name, decl in additions:
+                if name not in present:
+                    self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")  # noqa: S608
         migrate_event_evidence(self._conn)
         self._conn.execute("CREATE INDEX IF NOT EXISTS runs_thread_idx ON runs(thread_id)")
 

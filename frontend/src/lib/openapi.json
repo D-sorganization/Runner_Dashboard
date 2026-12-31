@@ -2703,6 +2703,20 @@
             "title": "Est Grok Turns",
             "type": "integer"
           },
+          "fallback_seconds": {
+            "anyOf": [
+              {
+                "maximum": 9007199254740991.0,
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Completed fallback duration for this role, attributed to the UTC recording day.",
+            "title": "Fallback Seconds"
+          },
           "reason": {
             "enum": [
               "hub_unreachable",
@@ -2713,6 +2727,19 @@
             ],
             "title": "Reason",
             "type": "string"
+          },
+          "role": {
+            "anyOf": [
+              {
+                "maxLength": 80,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Persona slug, required with fallback_seconds.",
+            "title": "Role"
           },
           "task_class": {
             "maxLength": 80,

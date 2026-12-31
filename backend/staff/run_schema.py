@@ -58,6 +58,7 @@ CREATE INDEX IF NOT EXISTS dispatcher_fallbacks_created_idx ON dispatcher_fallba
 # Columns added after the first schema shipped. Applied with a guarded
 # ``ALTER TABLE ... ADD COLUMN`` so an existing store upgrades in place and a
 # rollback to the previous code keeps working (extra columns are ignored).
+_FALLBACK_COLUMNS = (("role", "TEXT"), ("fallback_seconds", "INTEGER"))
 _ADDED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("cost_method", "TEXT NOT NULL DEFAULT ''"),
     ("strategy_mode", "TEXT NOT NULL DEFAULT ''"),

@@ -10,6 +10,21 @@ from typing import Any
 
 from staff.barb_lease_fence import BARB_ID_SUFFIXES, BARB_SEAT_IDS, is_barb_seat
 
+MAX_FALLBACK_SECONDS = 2**53 - 1  # Largest safe integer for JSON clients, also fits SQLite.
+MAX_FALLBACK_ROLE_LENGTH = 80
+
+
+def validate_fallback_measurement(role: str | None, fallback_seconds: int | None) -> None:
+    """A completed interval needs both a canonical persona and a whole duration, or neither."""
+    if role is None and fallback_seconds is None:
+        return
+    from staff.persona_fallback_lease import validate_role_name  # noqa: PLC0415 — imports staff.store transitively
+
+    if not isinstance(role, str) or len(role) > MAX_FALLBACK_ROLE_LENGTH or validate_role_name(role) != role:
+        raise ValueError("fallback_seconds requires a canonical persona role")
+    if type(fallback_seconds) is not int or not 0 <= fallback_seconds <= MAX_FALLBACK_SECONDS:
+        raise ValueError("role requires non-negative whole fallback_seconds")
+
 
 class DispatcherRateLimitError(RuntimeError):
     """The dispatcher fallback ledger exceeded its per-principal write rate."""
@@ -45,8 +60,11 @@ def record_dispatcher_fallback(
     principal: str,
     idempotency_key: str,
     rate_window_since: str,
+    role: str | None = None,
+    fallback_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Persist a fallback once per key and enforce a 60 writes/minute principal cap."""
+    validate_fallback_measurement(role, fallback_seconds)
     conn = sqlite3.connect(database, timeout=30.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     try:
@@ -61,12 +79,12 @@ def record_dispatcher_fallback(
                 raise DispatcherRateLimitError(principal)
             conn.execute(
                 """INSERT OR IGNORE INTO dispatcher_fallbacks
-                (idempotency_key, principal, reason, task_class, est_grok_turns, created_at)
-                VALUES (?, ?, ?, ?, ?, ?)""",
-                (idempotency_key, principal, reason, task_class, est_grok_turns, created_at),
+                (idempotency_key, principal, reason, task_class, est_grok_turns, created_at, role, fallback_seconds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (idempotency_key, principal, reason, task_class, est_grok_turns, created_at, role, fallback_seconds),
             )
             row = conn.execute(
-                """SELECT reason, task_class, est_grok_turns, created_at
+                """SELECT reason, task_class, est_grok_turns, created_at, role, fallback_seconds
                 FROM dispatcher_fallbacks WHERE principal = ? AND idempotency_key = ?""",
                 (principal, idempotency_key),
             ).fetchone()
@@ -74,7 +92,7 @@ def record_dispatcher_fallback(
         except BaseException:
             conn.execute("ROLLBACK")
             raise
-        return dict(row)
+        return {key: row[key] for key in row.keys() if row[key] is not None}
     finally:
         conn.close()
 
@@ -91,7 +109,7 @@ def dispatcher_rows_since(database: str | Path, since: str) -> tuple[list[dict[s
             (since,),
         ).fetchall()
         fallbacks = conn.execute(
-            """SELECT reason, task_class, est_grok_turns, created_at
+            """SELECT reason, task_class, est_grok_turns, created_at, role, fallback_seconds
             FROM dispatcher_fallbacks WHERE created_at >= ?""",
             (since,),
         ).fetchall()
@@ -133,6 +151,13 @@ def aggregate_dispatcher_metrics(
         ]
         verified = sum(1 for run in successes if run.get("verification") == "verified")
         reason_counts = dict(Counter(str(row["reason"]) for row in day_fallbacks))
+        seconds_by_role: Counter[str] = Counter()
+        unmeasured = 0
+        for row in day_fallbacks:
+            if row.get("role") is None or row.get("fallback_seconds") is None:
+                unmeasured += 1
+            else:
+                seconds_by_role[row["role"]] += row["fallback_seconds"]
         turns = sum(int(row["est_grok_turns"]) for row in day_fallbacks)
         issue_prs: dict[str, set[str]] = defaultdict(set)
         for run in day_runs:
@@ -147,6 +172,8 @@ def aggregate_dispatcher_metrics(
                 "grok_fallbacks": fallback_count,
                 "dispatch_ratio": grok_runs / denominator if denominator else 0.0,
                 "fallbacks_by_reason": reason_counts,
+                "reported_fallback_hours_by_role": {role: seconds / 3600 for role, seconds in seconds_by_role.items()},
+                "unmeasured_fallbacks": unmeasured,
                 "verified_success_rate": verified / len(successes) if successes else 0.0,
                 "false_success_count": sum(1 for run in successes if run.get("verification") != "verified"),
                 "duplicate_prs_by_issue": duplicates,

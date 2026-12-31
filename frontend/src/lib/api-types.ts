@@ -11368,10 +11368,20 @@ export interface components {
             /** Est Grok Turns */
             est_grok_turns: number;
             /**
+             * Fallback Seconds
+             * @description Completed fallback duration for this role, attributed to the UTC recording day.
+             */
+            fallback_seconds?: number | null;
+            /**
              * Reason
              * @enum {string}
              */
             reason: "hub_unreachable" | "held" | "rejected" | "no_provider" | "small_task";
+            /**
+             * Role
+             * @description Persona slug, required with fallback_seconds.
+             */
+            role?: string | null;
             /** Task Class */
             task_class: string;
         };
