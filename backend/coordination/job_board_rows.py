@@ -136,6 +136,21 @@ class JobBoardRows:
         """Validate accepted issue history under the job writer lock before checking deadlines."""
         return self._claim_row((key[0], "issue", key[1]))
 
+    def _require_live_reservation(self, key: tuple[str, int], token: int) -> float:
+        """Under the writer lock, return the admission time after checking accepted history."""
+        current = self._job_claim(key)
+        now = time.time()
+        # SQLite compares TEXT and BLOB above numbers, even in an expires_at > now clause.
+        if (
+            current is None
+            or current["state"] != "held"
+            or current["token"] != token
+            or (deadline := portable_lease_seconds(current["expires_at"])) is None
+            or not now < deadline
+        ):
+            raise StaleFenceError(f"issue lease replaced or expired for {key[0]}#{key[1]}")
+        return now
+
     def _same_lease(self, row: JobLeaseRow) -> tuple[Any, ...]:
         return (*self._job_key(row.repo, row.issue), row.session, row.fence, row.expires_at)
 
@@ -147,16 +162,7 @@ class JobBoardRows:
             if lease_token is not None:
                 from coordination.claim_state import validate_lease_token
 
-                token = validate_lease_token(lease_token)
-                current = self._job_claim(key)
-                if (
-                    current is None
-                    or current["state"] != "held"
-                    or current["token"] != token
-                    or (deadline := portable_lease_seconds(current["expires_at"])) is None
-                    or deadline <= time.time()
-                ):
-                    raise StaleFenceError(f"issue lease replaced or expired before fencing {repo}#{issue}")
+                self._require_live_reservation(key, validate_lease_token(lease_token))
             self._db.execute(
                 "INSERT INTO job_fences (repo, issue, fence) VALUES (?, ?, 1) "
                 "ON CONFLICT (repo, issue) DO UPDATE SET fence = fence + 1",
@@ -193,10 +199,8 @@ class JobBoardRows:
 
         def persist() -> None:
             if row.lease_token is not None:
-                self._job_claim(key)
-                # Both deadlines can pass while waiting for BEGIN IMMEDIATE, even
-                # if the same token and fence are still current (#5502).
-                now = time.time()
+                # Both deadlines can pass while waiting for BEGIN IMMEDIATE (#5502).
+                now = self._require_live_reservation(key, row.lease_token)
                 if row.expires_at <= now:
                     raise StaleFenceError(f"job deadline expired before publication for {row.repo}#{row.issue}")
                 if self.current_fence(row.repo, row.issue) != row.fence:
@@ -238,6 +242,8 @@ class JobBoardRows:
                 raise ValueError(f"{name}.{field} must be a non-empty string")
         if isinstance(row.fence, bool) or not isinstance(row.fence, int) or row.fence < 1:
             raise ValueError(f"{name}.fence must be a positive int")
+        if row.lease_token is not None and portable_lease_seconds(row.expires_at) is None:
+            raise ValueError(f"{name}.expires_at must be a portable lease timestamp")
         for field in ("expires_at", "ttl_hours"):
             value = getattr(row, field)
             if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
