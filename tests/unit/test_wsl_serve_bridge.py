@@ -100,6 +100,14 @@ async def test_nat_handoff_and_denials(tmp_path: Path, monkeypatch: pytest.Monke
 
     from deploy import windows_serve_bridge as windows
 
+    # System req defaults can add a CA constraint twice or restrict both peers to code signing.
+    defaults = tmp_path / "defaults.cnf"
+    defaults.write_text(
+        "[req]\ndistinguished_name=dn\nx509_extensions=ca\n[dn]\n[ca]\n"
+        "basicConstraints=critical,CA:TRUE\nextendedKeyUsage=codeSigning\n",
+        encoding="ascii",
+    )
+    monkeypatch.setenv("OPENSSL_CONF", str(defaults))
     _certificates(tmp_path)
     for key, value in {
         "DASHBOARD_WSL_BRIDGE_DIR": str(tmp_path),
