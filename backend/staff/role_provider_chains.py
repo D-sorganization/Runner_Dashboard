@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from staff.provider_failover_config import FailoverStep
+from staff.provider_failover_config import FailoverStep, parse_role_failover_chain
 
 log = logging.getLogger("dashboard.staff.role_provider_chains")
 
@@ -252,9 +252,22 @@ def _provider_is_held(entry: Any, held: frozenset[str]) -> bool:
     return isinstance(entry, dict) and str(entry.get("provider") or "").strip().lower() in held
 
 
+def _role_model_owner(data: dict[str, Any]) -> str:
+    """Provider the role-level ``model`` belongs to: the first explicit chain step, else ``providers[0]``."""
+    chain = parse_role_failover_chain(data)
+    if chain:
+        return chain[0].provider.lower()
+    providers = data.get("providers")
+    if isinstance(providers, list) and providers:
+        return str(providers[0]).strip().lower()
+    return ""
+
+
 def _strip_held_providers(data: dict[str, Any], held: frozenset[str]) -> dict[str, Any] | None:
     """Copy of ``data`` with held providers removed from providers and explicit chains.
 
+    A role-level ``model`` owned by a held provider is dropped with it, so launch
+    resolves the next provider's own tier model instead of rejecting a foreign one.
     Returns ``None`` when no held provider is present, so callers keep the
     original object (and its identity).
     """
@@ -289,7 +302,11 @@ def _strip_held_providers(data: dict[str, Any], held: frozenset[str]) -> dict[st
         if len(kept_top) != len(top_chain):
             out["failover_chain"] = kept_top
             changed = True
-    return out if changed else None
+    if not changed:
+        return None
+    if _role_model_owner(data) in held:
+        out.pop("model", None)
+    return out
 
 
 def enrich_role_provider_policy(data: dict[str, Any]) -> dict[str, Any]:
@@ -315,7 +332,8 @@ def enrich_role_provider_policy(data: dict[str, Any]) -> dict[str, Any]:
         return work
     if _has_explicit_failover_chain(work):
         return work
-    if not _yaml_awaits_policy_enrichment(work, name):
+    # The pre-hold shape counts too: stripping must not hide a legacy provider set.
+    if not (_yaml_awaits_policy_enrichment(work, name) or _yaml_awaits_policy_enrichment(data, name)):
         return work
     out = dict(work)
     out["providers"] = list(chain)
