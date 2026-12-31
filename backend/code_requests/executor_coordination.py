@@ -153,8 +153,10 @@ def post_child_lease(
         receipt = str(res.get("lease", {}).get("receipt") or "lease_posted")
         return True, receipt, validate_lease_token(res.get("lease_token"))
     except Exception as exc:  # noqa: BLE001
-        log.warning("Failed to post lease for %s#%s: %s", child.repository, child.issue_number, exc)
-        return False, f"lease_error: {exc}", None
+        # The dispatch reason survives in public rollups. Validation and transport
+        # exceptions can include the raw token, even when the claim was refused.
+        log.warning("Failed to post lease for %s#%s: %s", child.repository, child.issue_number, type(exc).__name__)
+        return False, "lease_error: could not acquire a valid child lease", None
 
 
 def release_child_lease(
@@ -189,8 +191,8 @@ def release_child_lease(
         )
         return True, "released"
     except Exception as exc:  # noqa: BLE001
-        log.warning("Failed to release lease for %s#%s: %s", child.repository, child.issue_number, exc)
-        return False, f"release_error: {exc}"
+        log.warning("Failed to release lease for %s#%s: %s", child.repository, child.issue_number, type(exc).__name__)
+        return False, "release_error: could not release child lease"
 
 
 def build_pr_metadata(child: ChildExecutionRecord, agent: str) -> dict[str, Any]:
