@@ -27,15 +27,13 @@ def probe(path: str) -> int:
 
 
 def main_pid() -> int:
-    pid = int(subprocess.check_output(["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", UNIT], timeout=4))
-    if pid <= 1:
-        raise RuntimeError("no live dashboard")
-    return pid
+    return int(subprocess.check_output(["/usr/bin/systemctl", "show", "-p", "MainPID", "--value", UNIT], timeout=4))
 
 
 def inspect_mounts() -> tuple[int, int, int]:
     pid = main_pid()
-    root, service = probe("/mnt/c/Users"), probe(f"/proc/{pid}/root/mnt/c/Users")
+    root = probe("/mnt/c/Users")
+    service = probe(f"/proc/{pid}/root/mnt/c/Users") if pid > 1 else 0
     if main_pid() != pid:
         raise RuntimeError("dashboard changed during probe")
     return pid, root, service

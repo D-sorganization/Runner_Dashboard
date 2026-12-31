@@ -1,21 +1,25 @@
 """Only simulated namespace and service operations. Never touch a real mount."""
 
-import errno
 import sqlite3
 import sys
 from contextlib import closing
+from errno import EACCES, EIO, ENOENT, ETIMEDOUT
 from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock
 
 import pytest
-from staff.store import RunRecord, RunStore
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "deploy"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "deploy"), str(ROOT / "backend")]
+import drvfs_helper as helper  # noqa: E402
+from staff.run_admission import admission_paused  # noqa: E402
+from staff.store import RunRecord, RunStore  # noqa: E402
+
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="WSL only")
 
-STALE = (12, 0, errno.EIO)
-DEAD = (12, errno.EIO, errno.EIO)
+STALE = (12, 0, EIO)
+DEAD = (12, EIO, EIO)
 
 
 @pytest.fixture
@@ -37,29 +41,26 @@ def recovery(store, monkeypatch):
     return recovery
 
 
-@pytest.mark.parametrize("root", [0, errno.EIO])
+@pytest.mark.parametrize("root", [0, EIO])
 def test_only_remount_dead_root_then_verify_new_namespace(recovery, tmp_path, root):
-    views = [DEAD] if root else []
-    recovery.inspect_mounts.side_effect = [*views, STALE, STALE, (34, 0, 0)]
+    recovery.inspect_mounts.side_effect = ([DEAD] if root else []) + [STALE, STALE, (34, 0, 0)]
     assert recovery.heal(tmp_path) == "recovered"
     expected = ["repair"] if root else []
     assert [c.args[-1] for c in recovery.command.call_args_list] == [*expected, "runner-dashboard.service"]
     assert recovery.activity.fetch_staff_activity.call_args.kwargs["require_fence"]
 
 
-@pytest.mark.parametrize("root", [0, errno.EIO])
-def test_stopped_service_allows_normal_startup_only_after_root_is_healthy(recovery, tmp_path, monkeypatch, root):
-    import drvfs_helper as helper
-
+@pytest.mark.parametrize("probes,expected", [([0], "healthy"), ([EIO, 0], "healthy"), ([EIO] * 2, "failed")])
+def test_stopped_service_requires_healthy_root(recovery, tmp_path, monkeypatch, probes, expected):
     monkeypatch.setattr(helper.subprocess, "check_output", Mock(return_value=b"0"))
-    monkeypatch.setattr(helper, "probe", Mock(side_effect=[root, 0] if root else [0]))
+    monkeypatch.setattr(helper, "probe", Mock(side_effect=probes))
     recovery.inspect_mounts.side_effect = helper.inspect_mounts
-    assert recovery.heal(tmp_path) == "healthy"
-    assert [c.args[-1] for c in recovery.command.call_args_list] == (["repair"] if root else [])
-    assert all(c.args == ("/mnt/c/Users",) for c in helper.probe.call_args_list)
+    assert recovery.heal(tmp_path) == expected
+    assert [c.args[-1] for c in recovery.command.call_args_list] == (["repair"] if probes[0] == EIO else [])
+    assert [c.args[0] for c in helper.probe.call_args_list] == ["/mnt/c/Users"] * len(probes)
 
 
-@pytest.mark.parametrize("current", [(34, 0, errno.EIO), (12, 0, 0), DEAD, (12, 0, errno.ENOENT)])
+@pytest.mark.parametrize("current", [(34, 0, EIO), (12, 0, 0), DEAD, (12, 0, ENOENT)])
 def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, current):
     recovery.inspect_mounts.side_effect = [STALE, current]
     assert recovery.heal(tmp_path) == "deferred"
@@ -71,19 +72,18 @@ def test_restart_requires_same_fault_after_staff_check(recovery, tmp_path, curre
 def test_busy_or_unknown_never_restarts(recovery, tmp_path, count):
     result = recovery.activity.ActivityUnavailableError() if count == "unavailable" else count
     recovery.activity.fetch_staff_activity.side_effect = [result] * 4
-    for _ in range(4):
-        assert recovery.heal(tmp_path) == "deferred"
+    assert [recovery.heal(tmp_path) for _ in range(4)] == ["deferred"] * 4
     recovery.command.assert_not_called()
 
 
-@pytest.mark.parametrize("code", [errno.ENOENT, errno.EACCES, errno.ETIMEDOUT])
+@pytest.mark.parametrize("code", [ENOENT, EACCES, ETIMEDOUT])
 def test_non_io_errors_are_not_permission_to_repair(recovery, tmp_path, code):
     recovery.inspect_mounts.return_value = (12, code, code)
     assert recovery.heal(tmp_path) == "unknown"
     recovery.command.assert_not_called()
 
 
-@pytest.mark.parametrize("pid", [0, 12])
+@pytest.mark.parametrize("pid", [0, 1, 12])
 def test_missing_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path, pid):
     for _ in range(3):
         recovery.inspect_mounts.side_effect = [STALE, STALE, (pid, 0, 0)]
@@ -97,15 +97,11 @@ def test_missing_or_unchanged_pid_trips_breaker_until_healthy(recovery, tmp_path
 
 
 def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path, store):
-    waiting = RunRecord("paused", "role", "agent", None, "m", "repo", "prompt", "", "", status="needs_input")
     new = RunRecord("new", "role", "agent", None, "m", "repo", "prompt", "", "")
-    store.create_run(waiting)
+    store.create_run(RunRecord("paused", "role", "agent", None, "m", "repo", "prompt", "", "", status="needs_input"))
 
     def race(*args, **kwargs):
-        import fcntl
-
-        with Path(f"{store.path}.admission").open("a") as guard, pytest.raises(BlockingIOError):
-            fcntl.flock(guard, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        assert admission_paused(store.path)
         with pytest.raises(BlockingIOError):
             store.create_run(new)
         with pytest.raises(BlockingIOError):
@@ -120,11 +116,9 @@ def test_no_run_can_start_or_resume_between_count_and_restart(recovery, tmp_path
     store.create_run(new)
 
 
-@pytest.mark.parametrize("root,service", [(0, errno.EIO), (errno.ETIMEDOUT, errno.EIO), (errno.EIO, errno.ETIMEDOUT)])
+@pytest.mark.parametrize("root,service", [(0, EIO), (ETIMEDOUT, EIO), (EIO, ETIMEDOUT)])
 def test_probe_reads_both_views_with_timeout(monkeypatch, root, service):
-    import drvfs_helper as helper
-
-    probes = [TimeoutExpired("stat", 4) if n == errno.ETIMEDOUT else str(n).encode() for n in (root, service)]
+    probes = [TimeoutExpired("stat", 4) if n == ETIMEDOUT else str(n).encode() for n in (root, service)]
     run = Mock(side_effect=[b"12\n", *probes, b"12\n"])
     monkeypatch.setattr(helper.subprocess, "check_output", run)
     assert helper.inspect_mounts() == (12, root, service)
@@ -133,19 +127,14 @@ def test_probe_reads_both_views_with_timeout(monkeypatch, root, service):
 
 
 @pytest.mark.parametrize("source", [r"C:\134", r"D:\134", "tmpfs"])
-def test_helper_limits_repair_to_confirmed_c_drive(monkeypatch, source):
-    import drvfs_helper as helper
-
+@pytest.mark.parametrize("error", [ENOENT, EIO])
+def test_helper_limits_repair_to_confirmed_c_drive(monkeypatch, source, error):
     row = f"25 1 0:2 / /mnt/c rw - 9p {source} rw,aname=drvfs"
     monkeypatch.setattr(Path, "read_text", lambda _: row)
     run = Mock()
     monkeypatch.setattr(helper.subprocess, "run", run)
-    monkeypatch.setattr(helper, "probe", lambda _: errno.ENOENT)
-    with pytest.raises(RuntimeError):
-        helper.repair()
-    run.assert_not_called()
-    monkeypatch.setattr(helper, "probe", lambda _: errno.EIO)
-    if source == r"C:\134":
+    monkeypatch.setattr(helper, "probe", lambda _: error)
+    if source == r"C:\134" and error == EIO:
         helper.repair()
         assert [c.args[0][0] for c in run.call_args_list] == ["/usr/bin/umount", "/usr/bin/mount"]
     else:

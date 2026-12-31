@@ -66,7 +66,7 @@ def _heal(state: Path) -> str:
             return "failed"
         if not service:
             state.unlink()
-            return "recovered"
+            return "recovered" if pid > 1 else "healthy"
     database = activity.staff_database_path()
     # Avoid disrupting active work. The authoritative second count is under lock.
     if activity.local_activity_count(database):
@@ -79,7 +79,7 @@ def _heal(state: Path) -> str:
         save_attempts(remounts, restarts + 1)
         command("/usr/bin/systemctl", "restart", "runner-dashboard.service")
     new_pid, root, service = inspect_mounts()
-    if new_pid == pid or root or service:
+    if new_pid <= 1 or new_pid == pid or root or service:
         return "failed"
     state.unlink()
     return "recovered"
