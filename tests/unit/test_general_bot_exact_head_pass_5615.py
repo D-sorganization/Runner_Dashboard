@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import textwrap
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -277,3 +278,68 @@ def test_general_bot_pass_never_answers_a_manual_dequeue(
     )
     assert reason == "manual_dequeue_without_authorization"
     assert seen == [passed if answers else ""]
+
+
+# --- Text a reader does not see as a live PASS (reviews 6571050547, 6571086499) -----
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        textwrap.indent(_body(), "    "),
+        textwrap.indent(_body(), "\t"),
+        _body(verdict=f"NOT PASS @{HEAD}"),
+        _body(verdict=f"PASS @{HEAD} is withheld"),
+        _body().replace("Verdict: ", "Verdict: NOT\r\n"),
+        _body(verdict=f"PASS @{HEAD}0"),
+        _body(MARKER.replace("cursor", "")),
+        _body(MARKER.replace("cursor ", "")),
+        _body(MARKER.replace("cursor", "\u00a0")),
+        _body().replace("Verdict:", "> example\r\nVerdict:"),
+        _body().replace("Verdict:", "- > example\r\nstill quoted\r\nVerdict:"),
+        "> example\r\n" + _body(),
+        "<pre>\n</pre><pre>\n" + _body() + "</pre>",
+        "<pre></pre><pre>\n" + _body() + "</pre>",
+        "<pre>\n<pre>\n</pre>\n" + _body() + "</pre>",
+        "<!--\n--> <pre>\n" + _body() + "</pre>",
+        "<blockquote>\n" + _body() + "</blockquote>",
+        "<!--\n" + _body() + "-->",
+    ],
+    ids=[
+        "indented",
+        "tab-indented",
+        "negated",
+        "trailing-words",
+        "soft-wrapped-negation",
+        "41-hex",
+        "blank-lane",
+        "no-lane",
+        "nbsp-lane",
+        "quote-continuation",
+        "list-quote-continuation",
+        "marker-in-quote-continuation",
+        "pre-reopened-on-closing-line",
+        "pre-reopened-on-opening-line",
+        "pre-nested",
+        "pre-after-comment",
+        "html-blockquote",
+        "html-comment",
+    ],
+)
+def test_text_that_is_not_a_live_pass_is_refused(gate: Gate, body: str) -> None:
+    assert not gate([_commit()], _post(body))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "> example\r\nstill quoted\r\n\r\n" + _body(),
+        "<pre>\nexample\n</pre>\n\n" + _body(),
+        "Run `<pre>` first.\n\n" + _body(),
+        _body(verdict=f"**PASS @{HEAD}**"),
+        _body().replace("Verdict: ", ""),
+    ],
+    ids=["quote-then-blank", "closed-pre", "code-span-tag", "bold", "unlabelled"],
+)
+def test_live_pass_beside_hidden_text_still_counts(gate: Gate, body: str) -> None:
+    assert gate([_commit()], _post(body))

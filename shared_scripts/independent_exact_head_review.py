@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
+from shared_scripts.live_markdown import live_markdown
 from shared_scripts.model_families import (
     declared_review_families,
     every_commit_family,
@@ -153,9 +154,16 @@ _REVIEWER_MODEL = re.compile(
 _ANY_CASE_MARKER = re.compile(re.escape(INDEPENDENT_REVIEW_MARKER), re.IGNORECASE)
 #: The marker line a shared-login PASS needs: it opens its line and names a model in a code span.
 #: Case-sensitive, like the parser, so both read the same marker (PR 5616 review).
+#: The lane needs a letter or digit, so a blank one names no reviewer.
 _SHARED_LOGIN_MARKER = re.compile(
-    rf"^[ \t#*_]*(?P<marker>{re.escape(INDEPENDENT_REVIEW_MARKER)})[ \t]*\([^)\n]*/[ \t]*`[^`\n]+`[ \t]*\)",
+    rf"^[ \t#*_]*(?P<marker>{re.escape(INDEPENDENT_REVIEW_MARKER)})"
+    r"[ \t]*\([^)\n`]*?[A-Za-z0-9][^)\n`]*/[ \t]*`[^`\n]+`[ \t]*\)",
     re.MULTILINE,
+)
+#: The whole verdict line of a shared-login PASS: an optional label, PASS and exactly 40 hex digits.
+_POSITIVE_VERDICT_LINE = re.compile(
+    r"[ \t#*_`]*(?P<label>Verdict[*_ \t]*:[*_` \t]*)?PASS[ \t]*@[ \t]*(?P<sha>[0-9a-f]{40})[*_` \t.]*",
+    re.IGNORECASE,
 )
 #: Fences ``_FENCED_BLOCK`` cannot strip reliably, so text inside them could pass for live prose.
 _UNSTRIPPED_FENCE = re.compile(r"~{3}|`{4}")
@@ -725,21 +733,42 @@ def _verdict_prose(text: str) -> str:
     return _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", text))
 
 
+def _positive_verdict_sha(prose: str) -> str:
+    """The SHA of the last block's verdict when its whole line is a PASS, else ``""``.
+
+    Pre: ``prose`` holds the review marker. Post: the line checked is the one the
+    parser read its verdict from, so no other line can vouch for it. An unlabelled
+    line must start its own paragraph, or it may finish a sentence such as ``NOT``.
+    """
+    segment = prose[prose.rfind(INDEPENDENT_REVIEW_MARKER) :]
+    verdict = _VERDICT_AT_SHA.search(segment)
+    if verdict is None:
+        return ""
+    start = segment.rfind("\n", 0, verdict.start()) + 1
+    positive = _POSITIVE_VERDICT_LINE.fullmatch(segment[start:].split("\n", 1)[0].rstrip("\r"))
+    if positive is None or (not positive["label"] and segment[:start].split("\n")[-2:-1] not in ([""], ["\r"])):
+        return ""
+    return normalize_model_token(positive["sha"])
+
+
 def _live_marked_review(body: str) -> IndependentHeadReview | None:
     """The review block of a shared-login ``body``, or ``None`` when it is ambiguous.
 
     Post: a row parsed from the live prose only. The last marker in any letter case is the one
-    :func:`parse_independent_review_comment` reads, and it opens its line and names a model in a
-    code span. A body with a fence the stripper cannot remove yields nothing.
+    :func:`parse_independent_review_comment` reads, and it opens its line and names a lane and a
+    model in a code span. A body with a fence the stripper cannot remove yields nothing.
     """
-    prose = _verdict_prose(body)
-    if _UNSTRIPPED_FENCE.search(body) or "```" in prose:
+    if _UNSTRIPPED_FENCE.search(body) or "```" in _verdict_prose(body):
         return None
+    prose = _verdict_prose(live_markdown(body))
     mentions = [match.start() for match in _ANY_CASE_MARKER.finditer(prose)]
     headings = [match.start("marker") for match in _SHARED_LOGIN_MARKER.finditer(prose)]
     if not mentions or not headings or mentions[-1] != headings[-1]:
         return None
-    return parse_independent_review_comment(prose)
+    parsed = parse_independent_review_comment(prose)
+    if parsed is None or _positive_verdict_sha(prose) != normalize_model_token(parsed.head_sha):
+        return None
+    return parsed
 
 
 def _filed_at_head(item: Mapping[str, Any], head: str) -> bool:
