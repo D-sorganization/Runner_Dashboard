@@ -55,6 +55,7 @@ from coordination.merge_shepherd_exact_head import (
     collect_review_passes_from_comments,
     collect_review_passes_from_github_reviews,
     collect_review_passes_from_store,
+    filter_independent_store_passes,
     latest_approve_stamp,
 )
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
@@ -335,7 +336,7 @@ _OPEN_PR_NODE_SELECTION = """        number
               committedDate
               messageHeadline
               messageBody
-              author { login }
+              author { user { login } }
               statusCheckRollup { state }
             }
           }
@@ -938,18 +939,38 @@ def _commit_nodes(node: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return commits
 
 
-_COMMIT_MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_COMMIT_MODEL_TRAILER = re.compile(r"^(?:Model|Agent-Id):\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_COMMIT_CO_AUTHOR = re.compile(r"^Co-Authored-By:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _commit_author_login(commit: Mapping[str, Any]) -> str:
+    """GitHub login of a commit's ``GitActor`` author: ``user.login``, legacy ``login``."""
+    author = commit.get("author")
+    if not isinstance(author, Mapping):
+        return ""
+    user = author.get("user")
+    if isinstance(user, Mapping) and str(user.get("login") or "").strip():
+        return str(user["login"]).strip()
+    return str(author.get("login") or "").strip()
 
 
 def pr_contributors_from_node(node: Mapping[str, Any]) -> tuple[dict[str, str], ...] | None:
-    """Commit contributors (GitHub login + declared ``Model:``) from a snapshot node (#5657).
+    """Commit contributors (GitHub login + declared models) from a snapshot node (#5657).
 
-    Post: ``None`` when the node carries no attribution fields at all (legacy
-    fixtures, so callers keep the opener-login rule); ``()`` when the commits
-    connection is truncated (``hasPreviousPage``), so no approve can be proven
-    independent of an unseen contributor; otherwise one ``{"login", "model"}``
-    entry per distinct attributed commit author, with unattributable commits
-    kept as empty entries so the independence check fails closed on them.
+    Post: ``None`` only when the node carries no attribution data at all (no
+    commits connection, or commit rows naming none of the selected attribution
+    fields — legacy fixtures, so callers keep the opener-login rule); ``()``
+    when the commits connection is truncated (``hasPreviousPage``), so no
+    approve can be proven independent of an unseen contributor — a PR with more
+    than the requested 20 commits therefore fails closed here until the history
+    is paginated. Otherwise one ``{"login", "model"}`` entry per distinct
+    (author, declared model) pair: *every* ``Model:``/``Agent-Id:`` trailer and
+    every ``Co-Authored-By:`` identity on a commit contributes, and a commit
+    whose attribution fields are present but name neither login nor model is
+    kept as an empty entry so the independence check fails closed on it
+    (#5657 review). The live snapshot always selects those fields, so a real
+    unattributable commit — null author, empty body — is present-but-empty,
+    never absent.
     """
     if not isinstance(node, Mapping):
         return None
@@ -964,36 +985,28 @@ def pr_contributors_from_node(node: Mapping[str, Any]) -> tuple[dict[str, str], 
         return None
     entries: list[dict[str, str]] = []
     seen: set[tuple[str, str]] = set()
-    saw_attribution = False
+
+    def _add(login: str, model: str) -> None:
+        if (login, model) not in seen:
+            seen.add((login, model))
+            entries.append({"login": login, "model": model})
+
     for item in raw:
         commit = item.get("commit") if isinstance(item, Mapping) else None
         if not isinstance(commit, Mapping):
-            entries.append({"login": "", "model": ""})
+            _add("", "")
             continue
+        if not any(field in commit for field in ("author", "messageHeadline", "messageBody", "message")):
+            continue  # Absent attribution data (legacy fixture row), not an empty attribution.
         message = "\n".join(str(commit.get(field) or "") for field in ("messageHeadline", "messageBody", "message"))
-        match = _COMMIT_MODEL_TRAILER.search(message)
-        model = match.group(1).strip() if match else ""
-        logins: list[str] = []
-        authors = commit.get("authors")
-        author_nodes = authors.get("nodes") if isinstance(authors, Mapping) else None
-        if isinstance(author_nodes, Sequence) and not isinstance(author_nodes, (str, bytes)):
-            logins = [
-                str(a.get("login") or "").strip()
-                for a in author_nodes
-                if isinstance(a, Mapping) and str(a.get("login") or "").strip()
-            ]
-        if not logins:
-            author = commit.get("author")
-            single = str(author.get("login") or "").strip() if isinstance(author, Mapping) else ""
-            logins = [single] if single else []
-        if logins or model:
-            saw_attribution = True
-        for login in logins or [""]:
-            key = (login, model)
-            if key not in seen:
-                seen.add(key)
-                entries.append({"login": login, "model": model})
-    return tuple(entries) if saw_attribution else None
+        models = [m.strip() for m in _COMMIT_MODEL_TRAILER.findall(message) if m.strip()]
+        co_authors = [c.strip() for c in _COMMIT_CO_AUTHOR.findall(message) if c.strip()]
+        login = _commit_author_login(commit)
+        for model in models or [""]:
+            _add(login, model)
+        for co_author in co_authors:
+            _add("", co_author)
+    return tuple(entries) if entries else None
 
 
 def _head_commit(node: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -2504,7 +2517,10 @@ def plan_repo_disarms(
         github_passes = collect_review_passes_from_github_reviews(
             node_reviews, pr=number, author_login=author_login, contributors=contributors
         )
-        all_passes = (*review_passes, *comment_passes, *github_passes)
+        store_passes = filter_independent_store_passes(
+            review_passes, author_login=author_login, contributors=contributors
+        )
+        all_passes = (*store_passes, *comment_passes, *github_passes)
         hub_hold = hub_hold_blocks_pr(repo=repo, pr_number=number, holds=holds)
         cand = node_to_candidate(
             repo,
@@ -2617,7 +2633,10 @@ def plan_repo_pass(
         github_passes = collect_review_passes_from_github_reviews(
             node_reviews, pr=number, author_login=author_login, contributors=contributors
         )
-        all_passes = (*review_passes, *comment_passes, *github_passes)
+        store_passes = filter_independent_store_passes(
+            review_passes, author_login=author_login, contributors=contributors
+        )
+        all_passes = (*store_passes, *comment_passes, *github_passes)
         cand = node_to_candidate(
             repo,
             node,

@@ -315,7 +315,7 @@ _MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("kimi-", "moonshot"), "moonshot"),
     (("glm-", "z-ai", "zhipu"), "zhipu"),
     (("nemotron", "nvidia"), "nvidia"),
-    (("llama-", "meta-llama"), "meta"),
+    (("llama-", "meta-llama", "muse-"), "meta"),
     (("mistral", "mixtral", "codestral"), "mistral"),
 )
 
@@ -463,6 +463,77 @@ def _shared_login_key(login: str) -> bool:
     return stem in {"d-sorggeneralagent", _HUB_RELAY_STEM}
 
 
+#: Bare tokens that name a vendor family, mirroring
+#: ``shared_scripts.independent_exact_head_review._AUTHOR_PROVIDER_TOKENS`` (#5657 review).
+_TOKEN_FAMILIES: dict[str, str] = {
+    "claude": "anthropic",
+    "anthropic": "anthropic",
+    "codex": "openai",
+    "gpt": "openai",
+    "openai": "openai",
+    "gemini": "google",
+    "agy": "google",
+    "antigravity": "google",
+    "google": "google",
+    "cursor": "cursor",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "grok": "xai",
+    "xai": "xai",
+    "deepseek": "deepseek",
+    "muse": "meta",
+}
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _identity_families(login: str, model: str = "", provider: str = "") -> frozenset[str]:
+    """Every vendor family an identity names, by login, provider, or any model token.
+
+    Mirrors the guard's ``_identity_families`` union (#5657 review): a login saying
+    codex with a claude trailer names both families, so neither side's disagreement
+    can launder the other. Router/shared tokens (``fleet``, ``ollama``) name none.
+    """
+    families: set[str] = set()
+    for channel in (_login_provider(login), provider):
+        raw = str(channel or "").strip().lower()
+        if raw and raw not in _MULTI_VENDOR_ROUTERS:
+            family = _strip_unattributable(_provider_family(raw))
+            if family:
+                families.add(family)
+    text = str(model or "")
+    if text.strip().lower() != str(login or "").strip().lower():
+        family = _strip_unattributable(_model_family(text))
+        if family:
+            families.add(family)
+        for token in _TOKEN_RE.findall(text.lower()):
+            token_family = (
+                _TOKEN_FAMILIES.get(token)
+                or _strip_unattributable(_provider_family(token))
+                or _token_model_family(token)
+            )
+            if token_family:
+                families.add(token_family)
+    return frozenset(families)
+
+
+#: Declared-model lines a verdict body carries about its author (#5657 review).
+_DECLARED_MODEL_LINE = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_DECLARED_AGENT_LINE = re.compile(r"^Agent-Id:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _declared_models_from_body(body: str) -> tuple[str, ...]:
+    """Every ``Model:``/``Agent-Id:`` value declared in a verdict body, in order."""
+    visible = _strip_quoted_text(body)
+    found: list[str] = []
+    for pattern in (_DECLARED_MODEL_LINE, _DECLARED_AGENT_LINE):
+        for match in pattern.finditer(visible):
+            value = match.group(1).strip().strip("`*_ ")
+            if value and value not in found:
+                found.append(value)
+    return tuple(found)
+
+
 def _contributor_login_model(entry: Any) -> tuple[str, str] | None:
     """``(login, model)`` for a contributor mapping/object, or ``None`` when malformed."""
     if isinstance(entry, Mapping):
@@ -479,16 +550,22 @@ def _approve_is_independent(
     reviewer_model: str,
     author_login: str,
     contributors: Sequence[Any] | None,
+    *,
+    reviewer_provider: str = "",
+    reviewer_extra_models: Sequence[str] = (),
 ) -> bool:
     """Whether an approve verdict is independent under the contributor-family rule (#5657).
 
     Pre: ``contributors`` is ``None`` (legacy opener-login rule) or a sequence of
     ``{"login", "model"}`` mappings / login+model objects. Post: with contributors
-    supplied, the reviewer must be attributable and must match no contributor by
-    login, bare model or vendor family; a contributor naming no family, no model
-    and only a shared-App (or no) login fails closed, mirroring the guard's
-    ``contributors_from_commits`` / ``verdict_is_independent`` rule. A specific
-    human login with no model stays distinguishable by login alone.
+    supplied, independence is the guard's union rule (#5657 review): the reviewer
+    must be attributable and share no login, bare model id, or vendor family with
+    any contributor, where each side's families are the *union* of its login,
+    provider and every model token it declares — a codex login carrying a claude
+    trailer blocks a claude reviewer. A contributor naming no family and only a
+    shared-App (or no) login fails closed, as does one whose only model maps to no
+    known family; a specific human login with no model stays distinguishable by
+    login alone.
     """
     if contributors is None:
         return _independent(_login_provider(reviewer_login), _login_provider(author_login))
@@ -502,23 +579,59 @@ def _approve_is_independent(
         entries.append(parsed)
     if not entries:
         return False
-    model_channel = "" if reviewer_model.strip().lower() == reviewer_login.strip().lower() else reviewer_model
-    reviewer_family = resolve_actor_family("", model_channel, reviewer_login)
-    if not reviewer_family:
+    reviewer_families = _identity_families(reviewer_login, reviewer_model, reviewer_provider)
+    for extra in reviewer_extra_models:
+        reviewer_families = reviewer_families | _identity_families("", extra)
+    if not reviewer_families:
         return False
     reviewer_key = reviewer_login.strip().lower().removesuffix("[bot]")
-    reviewer_bare = _bare_model_id(model_channel)
+    reviewer_bares = {
+        bare
+        for candidate in (reviewer_model, *reviewer_extra_models)
+        if candidate.strip().lower() != reviewer_login.strip().lower()
+        for bare in [_bare_model_id(candidate)]
+        if bare
+    }
     for login, model in entries:
-        family = resolve_actor_family("", model, login)
-        if not family and not _bare_model_id(model) and (not login or _shared_login_key(login)):
+        families = _identity_families(login, model)
+        if not families and (not login or _shared_login_key(login)):
             return False
         if reviewer_key and reviewer_key == login.strip().lower().removesuffix("[bot]"):
             return False
-        if reviewer_bare and _bare_model_id(model) and reviewer_bare == _bare_model_id(model):
+        if reviewer_bares and _bare_model_id(model) in reviewer_bares:
             return False
-        if family and reviewer_family == family:
+        if families & reviewer_families:
             return False
     return True
+
+
+def filter_independent_store_passes(
+    passes: Sequence[HeadReviewPass],
+    *,
+    author_login: str = "",
+    contributors: Sequence[Any] | None = None,
+) -> tuple[HeadReviewPass, ...]:
+    """Store-sourced rows with contributor-dependent approves removed (#5657 review).
+
+    Post: with ``contributors`` supplied, an ``approve`` row survives only when its
+    reviewer (login, provider, declared model) matches no contributor; verdicts
+    other than approve pass through untouched, and ``contributors=None`` keeps the
+    legacy merge unchanged.
+    """
+    if contributors is None:
+        return tuple(passes)
+    return tuple(
+        row
+        for row in passes
+        if row.verdict != "approve"
+        or _approve_is_independent(
+            row.reviewer_login,
+            row.reviewer_model,
+            author_login,
+            contributors,
+            reviewer_provider=row.reviewer_provider,
+        )
+    )
 
 
 def _run_provider(rec: object) -> str:
@@ -851,7 +964,11 @@ def collect_review_passes_from_comments(
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
         if mapped == "approve" and not _approve_is_independent(
-            reviewer_login, reviewer_model, author_login, contributors
+            reviewer_login,
+            reviewer_model,
+            author_login,
+            contributors,
+            reviewer_extra_models=_declared_models_from_body(unquoted),
         ):
             continue
         rows.append(
@@ -1076,7 +1193,14 @@ def collect_review_passes_from_github_reviews(
         else:
             continue
         if mapped == "approve" and not _approve_is_independent(
-            reviewer_login, reviewer_login, author_login, contributors
+            reviewer_login,
+            reviewer_login,
+            author_login,
+            contributors,
+            reviewer_extra_models=(
+                _reviewer_model_from_body(str(r.get("body") or "")),
+                *_declared_models_from_body(str(r.get("body") or "")),
+            ),
         ):
             continue
         rows.append(
