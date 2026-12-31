@@ -851,6 +851,61 @@ def test_restored_work_lease_cannot_overrule_newer_decisions(
     assert _c(client, item_type="pr", head_sha=SHA_A).status_code == 200
 
 
+@pytest.mark.parametrize("action", ["reclaim", "renew", "release"])
+def test_same_time_pr_renewal_survives_a_partial_restore(tmp_path: Path, action: str) -> None:
+    client, writer, now = _world(tmp_path)
+    first = _c(client, item_type="pr", head_sha=SHA_A).json()
+    token = first["lease_token"]
+    writer._db.execute("CREATE TEMP TABLE prior AS SELECT * FROM work_leases")
+    ttl = 60 if action == "reclaim" else 5
+    renewed = _c(client, item_type="pr", head_sha=SHA_A, lease_token=token, ttl_sec=ttl).json()
+    assert renewed["claimed_at"] == first["claimed_at"] == now[0]
+    assert renewed["expires_at"] == now[0] + ttl
+    rejected = _c(client, item_type="pr", head_sha=SHA_B, expect_epoch=0)
+    assert rejected.status_code == 409 and "stale_read" in rejected.json()["detail"]
+    writer._db.execute("INSERT OR REPLACE INTO work_leases SELECT * FROM prior")
+
+    # A second hub sees the original row but the complete decision log.
+    other, reader, clock = _world(tmp_path)
+    clock[0] = min(first["expires_at"], renewed["expires_at"])
+    before = reader._db.execute("SELECT * FROM work_leases").fetchall()
+    history = reader._db.execute("SELECT * FROM work_lease_log ORDER BY id").fetchall()
+    key = {"repo": "runner_dashboard", "item_type": "pr"}
+    if action == "reclaim":
+        response = _c(other, **key, head_sha=SHA_B, holder="peer", run_id="second", expect_epoch=1)
+    elif action == "renew":
+        response = _c(other, **key, head_sha=SHA_A, lease_token=token)
+    else:
+        response = _r(other, token, **key)
+    assert response.status_code == 409
+    assert "history" in response.json()["detail"] and token not in response.text
+    assert not reader._db.in_transaction
+    assert reader._db.execute("SELECT * FROM work_leases").fetchall() == before
+    assert reader._db.execute("SELECT * FROM work_lease_log ORDER BY id").fetchall() == history
+
+
+def test_old_work_log_gains_deadlines_only_on_new_grants(tmp_path: Path) -> None:
+    client, original, _ = _world(tmp_path)
+    first = _c(client).json()
+    old_log = original.work_lease_log("Runner_Dashboard", "issue", 5278)
+    if "grant_expires_at" in {r[1] for r in original._db.execute("PRAGMA table_info(work_lease_log)")}:
+        original._db.execute("ALTER TABLE work_lease_log DROP COLUMN grant_expires_at")
+    original._db.close()
+
+    client, upgraded, clock = _world(tmp_path)
+    renewed = _c(client, lease_token=first["lease_token"], ttl_sec=60).json()
+    assert renewed["epoch"] == 1
+    clock[0] = first["expires_at"]
+    assert _c(client, run_id="second", expect_epoch=1).status_code == 409
+    clock[0] = renewed["expires_at"]
+    second = _c(client, run_id="second", expect_epoch=1).json()
+    assert second["epoch"] == 2
+    history = upgraded.work_lease_log("Runner_Dashboard", "issue", 5278)
+    assert history[:1] == old_log and all(row.keys() == old_log[0].keys() for row in history)
+    deadlines = upgraded._db.execute("SELECT grant_expires_at FROM work_lease_log ORDER BY id").fetchall()
+    assert deadlines == [(None,), (renewed["expires_at"],), (None,), (None,), (second["expires_at"],)]
+
+
 @pytest.mark.parametrize("action", ["first", "renew", "reclaim", "release"])
 def test_work_decision_uses_clock_after_history_lookup(tmp_path: Path, action: str) -> None:
     """The previous grant reaches its exact deadline while the writer reads history."""
