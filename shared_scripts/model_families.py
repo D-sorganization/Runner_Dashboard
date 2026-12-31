@@ -11,9 +11,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from itertools import dropwhile, takewhile
 from typing import Any
 
-from shared_scripts.live_markdown import with_lf_endings
+from shared_scripts.field_lines import FieldReader, plain
+from shared_scripts.live_markdown import is_quoted, with_lf_endings
 
 #: Substrings of a bot login or declared model id, and the family each one names.
 _FAMILY_TOKENS: tuple[tuple[str, str], ...] = (
@@ -46,36 +49,131 @@ _O_SERIES = re.compile(r"(?<![a-z0-9._-])o[1-9](?![a-z0-9])")
 #: it is in every author set and a review carrying it is never independent.
 UNMAPPED_FAMILY = "unmapped"
 
-# A trailer or declaration may sit behind a BOM, a list marker of any kind, a task
-# box, a heading, bold or a code span. A ``>`` quote is somebody else's text and never
-# matches. The lead stays on one line and is possessive, so a long body costs linear time.
-_LEAD = r"^(?:[^\S\n]|[\ufeff*_`#+-]|[0-9]{1,9}[.)]|\[[xX \t]?\])*+"
-_FLAGS = re.IGNORECASE | re.MULTILINE
-# What closes a key: any bold or code markup around it, then the colon.
-_KEY_END = r"[*_` \t]*:"
-# ``Reviewer model``, ``reviewer_model`` and ``Reviewer-Model`` are the same key.
-_REVIEWER_KEY = r"(?:Reviewer[ \t_-]*)?Model"
-# A value left blank on its own line is read from the next one with text, as
-# ``author_model_from_commit_messages`` does. Git also folds indented lines into it.
-# Families are read from that whole block, so no author family is lost. Each
-# ``Model:`` is also validated alone: its value ends at the next declaration or list item.
-_NEW_ENTRY = rf"(?:{_LEAD}(?:{_REVIEWER_KEY}|Agent-Id|Co-Authored-By){_KEY_END}|[ \t]*(?:[-*+]|[0-9]{{1,9}}[.)])[ \t])"
-_VALUE = _KEY_END + r"\s*(\S.*)$"
-_FOLDED_VALUE = _KEY_END + r"\s*(\S.*(?:\n[ \t]+\S.*)*)$"
-_OWN_VALUE = _KEY_END + rf"\s*(\S.*(?:\n(?!{_NEW_ENTRY})[ \t]+\S.*)*)$"
-_COMMIT_MODEL = re.compile(_LEAD + "Model" + _FOLDED_VALUE, _FLAGS)
-_EACH_COMMIT_MODEL = re.compile(_LEAD + "Model" + _OWN_VALUE, _FLAGS)
-_COMMIT_LANE = re.compile(_LEAD + "Agent-Id" + _FOLDED_VALUE, _FLAGS)
-_COMMIT_COAUTHOR = re.compile(_LEAD + "Co-Authored-By" + _FOLDED_VALUE, _FLAGS)
-_REVIEW_MODEL = re.compile(_LEAD + _REVIEWER_KEY + _VALUE, _FLAGS)
+_FIELDS = FieldReader(
+    {
+        "reviewer_model": ("reviewer s? model", "reviewer model (?:id|name|used)"),
+        "model": ("model",),
+        "lane": ("agent id",),
+        "coauthor": ("co authored by",),
+    },
+    loose=frozenset({"reviewer_model"}),
+)
+_REVIEW_MODEL_KEYS = frozenset({"model", "reviewer_model"})
+#: Characters some readers end a line at and Git and Markdown do not. What follows one is
+#: read as a folded line: it may open a declaration, and otherwise still counts in the value.
+_OTHER_LINE_BREAK = re.compile(r"[\v\f\x1c-\x1e\x85\u2028\u2029]")
+_LIST_ITEM = re.compile(r"\s*(?:[-+\u2022\u2023\u25e6\u2013]|[0-9]{1,9}[.)])\s+")
+_LINK_TARGET = re.compile(r"\]\([^()\s]*\)")
+#: An identifier cut by a line break, such as ``ollama/``.
+_CUT_IDENTIFIER = re.compile(r"\S*\w[/-]")
 
 
-def _declared(pattern: re.Pattern[str], text: str) -> list[str]:
-    """Every value ``pattern`` declares in ``text``, whether its lines end in CRLF, CR or LF."""
-    return pattern.findall(with_lf_endings(text))
+@dataclass(frozen=True)
+class _Declaration:
+    """One declared value. ``name`` alone must name a family; ``rest`` is folded text that may add one.
+
+    ``name`` is empty when the value is blank or cannot be read as a name.
+    """
+
+    key: str
+    name: str
+    rest: str = ""
 
 
-def _known_families(text: str) -> frozenset[str]:
+def _lines(text: str) -> list[str]:
+    """The lines of ``text``, whatever its line endings, with text after another break folded."""
+    return _OTHER_LINE_BREAK.sub("\n ", with_lf_endings(text)).split("\n")
+
+
+def _is_folded(line: str) -> bool:
+    return line[:1] in {" ", "\t"} and bool(line.strip())
+
+
+def _shown_name(value: str) -> str:
+    """``value`` without link targets and closed HTML comments, which a reader does not see."""
+    shown, opened, rest = value.partition("<!--")
+    while opened:
+        hidden, closed, after = rest.partition("-->")
+        if not closed:
+            shown += rest
+            break
+        before, opened, rest = after.partition("<!--")
+        shown += " " + before
+    return _LINK_TARGET.sub("]", shown).strip()
+
+
+def _read_value(key: str, value: str, following: Sequence[str]) -> _Declaration:
+    """The declaration of ``value``, continued on ``following`` up to the next declaration.
+
+    A value left blank is read from the next line with text when that is one word, and an
+    identifier cut at ``/`` or ``-`` takes one folded word. Prose on a later line never
+    vouches for a name.
+    """
+    after = list(following)
+    if not value.strip():
+        after = list(dropwhile(lambda line: not line.strip(), after))
+        if not after or is_quoted(after[0]):
+            return _Declaration(key, "")
+        value = _LIST_ITEM.sub("", plain(after.pop(0)), count=1)
+        if len(value.split()) != 1:
+            return _Declaration(key, "", value)
+    name = _shown_name(value)
+    folded = [plain(line) for line in takewhile(_is_folded, after)]
+    if name.endswith(("/", "-")):
+        words = folded[0].split() if folded else []
+        joined = _CUT_IDENTIFIER.fullmatch(name) and len(words) == 1
+        name = name + words[0] if joined else ""
+    return _Declaration(key, name, "\n".join([value, *(line for line in folded if not _LIST_ITEM.match(line))]))
+
+
+def _declarations(text: str) -> list[_Declaration]:
+    """Every declaration in ``text``, in order, whatever its line endings.
+
+    Post: each value ends at the next declaration, so none hides or vouches for another. A
+    value that cannot be read is kept with an empty name, so the caller can refuse it.
+    """
+    lines = _lines(text)
+    opened = [(at, fields) for at, line in enumerate(lines) if (fields := _FIELDS.read(line))]
+    ends = [*(at for at, _ in opened), len(lines)][1:]
+    return [
+        _read_value(field.key, field.value, lines[at + 1 : end] if field.last else ())
+        for (at, fields), end in zip(opened, ends, strict=True)
+        for field in fields
+    ]
+
+
+def _author_text(message: str) -> str:
+    """The text of every author trailer, with the whole folded block under it.
+
+    Post: no author family is lost to a value that ends early. A reviewer key adds nothing
+    unless it is folded into an author trailer.
+    """
+    kept: list[str] = []
+    in_block = waiting = False
+    for line in _lines(message):
+        if in_block and (_is_folded(line) or (waiting and line.strip())):
+            kept.append(plain(line))
+            waiting = False
+            continue
+        author = [field for field in _FIELDS.read(line) if field.key != "reviewer_model"]
+        if author:
+            kept += [field.value for field in author]
+            in_block, waiting = True, not author[-1].value.strip()
+        elif line.strip() or not waiting:
+            in_block = waiting = False
+    return "\n".join(kept)
+
+
+def _review_families(body: str) -> list[frozenset[str]]:
+    """Families of each model a review ``body`` declares; empty for one that names none."""
+    return [
+        known_families(f"{found.name}\n{found.rest}") if known_families(found.name) else frozenset()
+        for found in _declarations(body)
+        if found.key in _REVIEW_MODEL_KEYS
+    ]
+
+
+def known_families(text: str) -> frozenset[str]:
     """Every model family named in ``text``; empty when none is known."""
     lowered = text.lower()
     named = {family for token, family in _FAMILY_TOKENS if token in lowered}
@@ -92,7 +190,7 @@ def families_in(model: str) -> frozenset[str]:
     """
     if not model.strip():
         return frozenset()
-    return _known_families(model) or frozenset({UNMAPPED_FAMILY})
+    return known_families(model) or frozenset({UNMAPPED_FAMILY})
 
 
 def commit_messages(rows: Any) -> list[str] | None:
@@ -124,29 +222,25 @@ def commit_identity_families(rows: Iterable[Any]) -> frozenset[str]:
                 actor = node.get(role) if isinstance(node, Mapping) else None
                 if isinstance(actor, Mapping):
                     names.append(str(actor.get(key) or ""))
-    return _known_families("\n".join(names))
+    return known_families("\n".join(names))
 
 
 def trailer_families(messages: Iterable[str]) -> tuple[frozenset[str], tuple[str, ...]]:
     """Return (families in commit trailers, ``Model:`` values naming none).
 
     A co-author or ``Agent-Id:`` naming no family adds nothing: it may be a person
-    or a plain lane name.
+    or a plain lane name. A ``Model:`` that is blank or unreadable names no family.
     """
     families: set[str] = set()
     unmapped: list[str] = []
     for message in messages:
-        for value in _declared(_COMMIT_MODEL, message):
-            families |= _known_families(value)
-        for value in _declared(_EACH_COMMIT_MODEL, message):
-            named = _known_families(value)
-            families |= named
-            if not named:
-                unmapped.append(value.strip())
-        for value in (*_declared(_COMMIT_LANE, message), *_declared(_COMMIT_COAUTHOR, message)):
-            families |= _known_families(value)
-            if "@anthropic.com" in value.lower():
-                families.add("anthropic")
+        text = _author_text(message)
+        families |= known_families(text)
+        if "@anthropic.com" in text.lower():
+            families.add("anthropic")
+        for found in _declarations(message):
+            if found.key == "model" and not known_families(found.name):
+                unmapped.append(found.name or found.rest.strip())
     return frozenset(families), tuple(unmapped)
 
 
@@ -179,14 +273,15 @@ def author_families_or_refusal(commits: Any, *signals: str) -> tuple[frozenset[s
         return frozenset(), (
             f"REFUSED unmapped_author_family: commit trailer Model: {unmapped[0][:60]!r} names no known family"
         )
-    named = _known_families("\n".join(signals)) | {UNMAPPED_FAMILY}
+    named = known_families("\n".join(signals)) | {UNMAPPED_FAMILY}
     return declared | named | commit_identity_families(commits), ""
 
 
 def _lane_without_family(message: str) -> bool:
-    """True when an ``Agent-Id:`` names no known family and no ``Model:`` says which it is."""
-    unknown = any(not _known_families(lane) for lane in _declared(_COMMIT_LANE, message))
-    return unknown and not _declared(_COMMIT_MODEL, message)
+    """True when any one ``Agent-Id:`` names no known family and no ``Model:`` says which it is."""
+    found = _declarations(message)
+    unknown = any(item.key == "lane" and not known_families(item.name) for item in found)
+    return unknown and all(item.key != "model" for item in found)
 
 
 def every_commit_family(commits: Any) -> frozenset[str]:
@@ -209,15 +304,15 @@ def declared_review_families(marker_model: str, body: str) -> frozenset[str]:
 
     Post: empty when any of those values names no known family.
     """
-    named = [_known_families(v) for v in (marker_model, *_declared(_REVIEW_MODEL, body))]
+    named = [known_families(marker_model), *_review_families(body)]
     return frozenset().union(*named) if all(named) else frozenset()
 
 
 def review_families(login: str, body: str) -> frozenset[str]:
     """Families behind a review: its login's and each declared ``Model:`` line's.
 
-    Post: a declared value naming no known family adds ``UNMAPPED_FAMILY``; the
-    login's family never stands in for it.
+    Post: a declared value that is blank or names no known family adds
+    ``UNMAPPED_FAMILY``; the login's family never stands in for it.
     """
-    declared = (families_in(value) for value in _declared(_REVIEW_MODEL, body))
-    return _known_families(login).union(*declared)
+    declared = (families or {UNMAPPED_FAMILY} for families in _review_families(body))
+    return known_families(login).union(*declared)

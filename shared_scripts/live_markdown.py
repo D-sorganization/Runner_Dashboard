@@ -56,6 +56,11 @@ def is_blank(line: str) -> bool:
     return not line.strip(" \t")
 
 
+def is_quoted(line: str) -> bool:
+    """True when ``line`` starts a ``>`` quote, also one inside a list item."""
+    return _QUOTED.match(line) is not None
+
+
 def has_stray_control(text: str) -> bool:
     """True when ``text`` holds a line separator or control character that Markdown does not end a line at."""
     return _STRAY_CONTROL.search(text) is not None
@@ -190,7 +195,7 @@ def live_markdown(text: str) -> str:
     for line in with_lf_endings(text).split("\n"):
         was_hiding = blocks.hiding
         blocks.read(line)
-        quoted = bool(_QUOTED.match(line)) or (quoted and not is_blank(line))
+        quoted = is_quoted(line) or (quoted and not is_blank(line))
         if was_hiding or blocks.hiding:
             continue
         if not quoted and not _INDENTED.match(line):

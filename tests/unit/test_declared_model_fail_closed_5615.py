@@ -7,6 +7,8 @@ hid one from every publisher but the shared login.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 from shared_scripts.independent_exact_head_review import parse_issue_comments, unresolved_veto_at_head
@@ -243,3 +245,162 @@ def test_reviewer_model_key_variants_of_an_unrelated_family_count(gate: Gate, ke
 )
 def test_ending_a_value_early_never_drops_an_author_family(trailers: str) -> None:
     assert "anthropic" in author_families_or_refusal([_commit(trailers)])[0]
+
+
+# --- 6. One declaration never hides another (review 6572943938) ---------------------
+
+
+def _refusal(trailer: str) -> str:
+    return author_families_or_refusal([_commit(trailer)])[1]
+
+
+@pytest.mark.parametrize("ending", ["\r\n", "\n", "\r", "\u2028", "\v", "\x85"], ids=ascii)
+@pytest.mark.parametrize("lead", ["  - ", "  ", "\t* ", "  + ", "  1. ", "- ", "", "  - **", "  `"])
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ("Model: muse", MYSTERY),
+        (MYSTERY, "Model: muse"),
+        (MYSTERY, "Agent-Id: codex"),
+        (MYSTERY, "agent_id: codex"),
+        (MYSTERY, "Co-Authored-By: Codex <codex@example.com>"),
+        (MYSTERY, "Reviewer-Model: codex"),
+        (MYSTERY, "Reviewed-By: codex"),
+        (MYSTERY, "codex checked it"),
+        ("Model:", "Agent-Id: codex"),
+        ("Model:", "> codex"),
+    ],
+    ids=lambda lines: "+".join(lines),
+)
+def test_no_later_line_vouches_for_an_unmapped_commit_model(lead: str, lines: tuple[str, str], ending: str) -> None:
+    assert "unmapped_author_family" in _refusal(ending.join(lead + line for line in lines))
+
+
+@pytest.mark.parametrize("trailer", ["  - Model: muse\n  - " + MYSTERY, f"  - {MYSTERY}\n  - Agent-Id: codex"])
+def test_indented_unmapped_commit_model_holds(gate: Gate, trailer: str) -> None:
+    assert gate([_commit("  - Model: muse\n  - Agent-Id: codex")], _post(_body()))
+    assert not gate([_commit(trailer)], _post(_body()))
+
+
+@pytest.mark.parametrize("trailer", ["Model:", "Model: ", "- **Model**:\n\n"])
+def test_blank_commit_model_is_unmapped(trailer: str) -> None:
+    assert "unmapped_author_family" in _refusal(trailer)
+
+
+def test_later_line_never_vouches_for_an_unknown_lane() -> None:
+    assert every_commit_family([_commit("  - Agent-Id: desk-001\n  - codex checked it")]) == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("trailer", "family"),
+    [
+        ("Model: ollama/\n  deepseek-v4", "deepseek"),
+        ("Model: agy/\n  grok-4.7", "xai"),
+        ("Model:\n  - grok-4.7", "xai"),
+        ("  - Model: muse\n    with grok-4.7", "xai"),
+        ("Model: muse\vgrok-4.7", "xai"),
+        ("Agent-Id:\n  grok-desk-001", "xai"),
+    ],
+)
+def test_folded_value_still_names_its_family(trailer: str, family: str) -> None:
+    families, refusal = author_families_or_refusal([_commit(trailer)])
+    assert refusal == ""
+    assert family in families
+
+
+# --- 7. Every spelling of a key reads the same --------------------------------------
+
+REVIEW_KEYS = [
+    "Reviewer model:",
+    "reviewer_model:",
+    "Reviewer-Model:",
+    "REVIEWER_MODEL :",
+    "reviewerModel:",
+    "Reviewer  model:",
+    "Reviewer\u00a0model:",
+    "**Reviewer model**:",
+    "**Reviewer** **model:**",
+    "**`reviewer_model`:**",
+    "~~Reviewer model:~~",
+    '"reviewer_model":',
+    "'model':",
+    "\u201cModel\u201d:",
+    "(Model:",
+    "<b>Reviewer model</b>:",
+    "<Model:",
+    "<!-- Model:",
+    "Model\uff1a",
+    "MODEL:",
+]
+
+
+@pytest.mark.parametrize("lead", ["", "- ", "* ", "+ ", "1) ", "  - [x] ", "\u2022 ", "\u2013 ", "\u200b", "\u00a0"])
+@pytest.mark.parametrize("key", REVIEW_KEYS)
+def test_every_review_key_spelling_is_a_declaration(gate: Gate, key: str, lead: str) -> None:
+    def posts(model: str) -> list[Item]:
+        line = f"{lead}{key} {model}"
+        return [_post(_body().replace("Reviewer model: grok", line)), _claude(8, extra=line)]
+
+    for post in (*posts("mystery-9000"), *posts("muse-ember-1.1")):
+        assert not gate([_commit()], post)
+    assert gate([_commit()], posts("claude-opus-5-6")[1])
+
+
+@pytest.mark.parametrize("key", ["Reviewer model", "reviewer_model", "Reviewer-Model", "- reviewer_model"])
+def test_unrelated_known_model_counts_under_every_key(gate: Gate, key: str) -> None:
+    assert gate([_commit()], _post(_body().replace("Reviewer model", key)))
+
+
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x85", "\u2028", "\u2029"], ids=ascii)
+def test_trusted_review_model_after_another_line_separator_is_read(gate: Gate, separator: str) -> None:
+    assert not gate([_commit()], _claude(8, extra=f"Notes{separator}{MYSTERY}"))
+
+
+@pytest.mark.parametrize("line", ["Model:", "reviewer_model:\n> grok", "Model:\nReviewer model: grok"])
+def test_blank_review_model_is_unmapped(gate: Gate, line: str) -> None:
+    assert not gate([_commit()], _post(_body(extra=line)))
+    assert UNMAPPED_FAMILY in review_families(CLAUDE, line)
+
+
+def test_review_identifier_cut_by_a_line_break_names_both_parts(gate: Gate) -> None:
+    assert not gate([_commit()], _post(_body(extra="Model: cursor/\n  muse-ember-1.1")))
+
+
+@pytest.mark.parametrize("key", ["model", "MODEL", "**Model**", '"Model"', "Model\uff1a "])
+def test_commit_model_key_spellings_are_read(key: str) -> None:
+    assert "unmapped_author_family" in _refusal(f"{key}: mystery-9000")
+
+
+@pytest.mark.parametrize("key", ["agent_id", "Agent Id", "AgentId", "**Agent-Id**", "co_authored_by", "Coauthored-By"])
+def test_commit_identity_key_spellings_are_read(key: str) -> None:
+    assert "xai" in author_families_or_refusal([_commit(f"{key}: grok-desk")])[0]
+
+
+@pytest.mark.parametrize("line", ["Data model: x", "Models: x", "Model x", "The Model: x", "Reviewer-Model: grok"])
+def test_other_commit_keys_declare_no_author(line: str) -> None:
+    assert author_families_or_refusal([_commit(f"{line}\n{MUSE}")]) == ({"meta", "openai", UNMAPPED_FAMILY}, "")
+
+
+def test_declaration_scan_is_linear_in_hostile_text() -> None:
+    start = time.perf_counter()
+    for text in ("Model:\n" * 20000, "<a " * 40000, "- " * 40000, "Reviewer" + " " * 80000, "Model: x/\n " * 20000):
+        review_families(CLAUDE, text)
+    assert time.perf_counter() - start < 5
+
+
+# --- 8. A heading model the marker parser cannot read is still declared -------------
+
+
+def _headed(names: str) -> Item:
+    marker = f"{MARKER[: MARKER.index('(')]}({names})"
+    return _post(_body(marker).replace("Reviewer model: grok", ""), CLAUDE)
+
+
+@pytest.mark.parametrize("model", ["`mystery 9000`", "mystery 9000", "`muse-ember` high", "b/mystery", "a / muse"])
+def test_unreadable_heading_model_never_falls_back_to_the_login(gate: Gate, model: str) -> None:
+    assert not gate([_commit()], _headed(f"claude / {model}"))
+
+
+@pytest.mark.parametrize("names", ["seat / claude opus 5.6", "seat / `claude-opus-5-6` high", "seat"])
+def test_heading_of_the_logins_own_family_still_counts(gate: Gate, names: str) -> None:
+    assert gate([_commit()], _headed(names))
