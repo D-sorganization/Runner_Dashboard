@@ -97,3 +97,28 @@ def test_no_dispatch_with_unusable_epoch(bad: object) -> None:
 def test_snapshot_does_not_coerce_epochs(bad: object) -> None:
     with pytest.raises(ValueError, match="lease_tokens"):
         PipelineSnapshot.model_validate({"code_request_id": "cr", "lease_tokens": {"a": bad}})
+
+
+@pytest.mark.parametrize("failure", ["malformed", "post", "release"])
+def test_lease_errors_keep_epoch_private_after_restart(failure: str, caplog: pytest.LogCaptureFixture) -> None:
+    epoch = 87654321
+    error = RuntimeError(f"rejected lease_token={epoch}")
+    post = Mock(return_value={"lease_token": str(epoch) if failure == "malformed" else epoch})
+    if failure == "post":
+        post.side_effect = error
+    release = Mock(side_effect=error)
+    pipeline = _pipeline(lease_poster_fn=post, lease_releaser_fn=release)
+    ok, reason = pipeline.dispatch_child("a")
+    if failure == "release":
+        assert ok
+        pipeline.report_merged("a")
+        release.assert_called_once()
+        assert pipeline.snapshot().lease_tokens == {"a": epoch}
+    else:
+        assert not ok and "lease_error" in reason
+        release.assert_not_called()
+    rollup = _restore(pipeline).get_rollup().model_dump_json()
+    assert "failed" in rollup
+    assert str(epoch) not in rollup
+    assert str(epoch) not in reason
+    assert str(epoch) not in caplog.text
