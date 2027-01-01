@@ -187,11 +187,42 @@ def build_report(
     return {"rows": rows, "totals": totals, "sources": ["lane-ledger", "openbot"]}
 
 
-def report_from_runs(runs: Iterable[Any]) -> dict[str, Any]:
+def quota_snapshots_from_sources() -> list[dict[str, Any]]:
+    """Quota readings from this node's sources, in :func:`build_report` shape (#5679).
+
+    Uses :func:`staff.quota.history_snapshots`: Codex session-log history plus
+    the newest stored snapshot per plan account. ``remaining_fraction`` is
+    ``1 - peak_used_percent/100`` of the snapshot's fullest window; snapshots
+    with no window contribute nothing. Providers with no readable on-node
+    source (all but Claude/Codex) yield no readings, so their ``quota_drop``
+    stays ``None`` rather than a fabricated value.
+    """
+    from staff import quota as quota_mod  # noqa: PLC0415 - keep module import light
+
+    readings: list[dict[str, Any]] = []
+    for snap in quota_mod.history_snapshots():
+        peak = snap.peak()
+        if peak is None:
+            continue
+        readings.append(
+            {
+                "provider": snap.account,
+                "remaining_fraction": 1.0 - peak.used_percent / 100.0,
+                "captured_at": snap.observed_at,
+            }
+        )
+    return readings
+
+
+def report_from_runs(
+    runs: Iterable[Any], *, quota_snapshots: Iterable[Mapping[str, Any]] | None = None
+) -> dict[str, Any]:
     """Report over staff run records (the ledger that exists on this node today).
 
     A run finished when its status is ``succeeded``; its model falls back to
-    ``unknown`` when unset, matching the ``model`` usage grouping.
+    ``unknown`` when unset, matching the ``model`` usage grouping. Quota
+    readings default to this node's sources (:func:`quota_snapshots_from_sources`);
+    pass ``quota_snapshots`` explicitly to override (e.g. in tests).
     """
     sessions = []
     for run in runs:
@@ -204,7 +235,9 @@ def report_from_runs(runs: Iterable[Any]) -> dict[str, Any]:
                 "output_tokens": run.output_tokens,
             }
         )
-    return build_report(sessions, openbot_turns_from_env())
+    if quota_snapshots is None:
+        quota_snapshots = quota_snapshots_from_sources()
+    return build_report(sessions, openbot_turns_from_env(), quota_snapshots=quota_snapshots)
 
 
 def openbot_turns_from_env(env: Mapping[str, str] | None = None, *, root: Path | None = None) -> list[dict[str, Any]]:

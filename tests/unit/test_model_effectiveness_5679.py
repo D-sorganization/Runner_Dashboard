@@ -187,3 +187,86 @@ def test_report_from_runs_adapter() -> None:
     ]
     row = me.report_from_runs(runs)["rows"][0]
     assert row["provider"] == "codex" and row["tokens_per_finished_lane"] == pytest.approx(10.0)
+
+
+@pytest.mark.unit
+def test_report_from_runs_wires_quota_snapshots() -> None:
+    """quota_drop must be reachable from report_from_runs, not only build_report."""
+    runs = [
+        store_mod.RunRecord(
+            id="a",
+            role="r",
+            provider="codex",
+            model="gpt-x",
+            machine="m",
+            repo="",
+            target_kind="prompt",
+            target_ref="",
+            prompt="x",
+            status="succeeded",
+            input_tokens=7,
+            output_tokens=3,
+        )
+    ]
+    report = me.report_from_runs(
+        runs,
+        quota_snapshots=[
+            {"provider": "codex", "remaining_fraction": 0.9, "captured_at": "2027-01-01T00:00:00Z"},
+            {"provider": "codex", "remaining_fraction": 0.4, "captured_at": "2027-01-01T12:00:00Z"},
+        ],
+    )
+    assert report["rows"][0]["quota_drop"] == pytest.approx(0.5)
+
+
+@pytest.mark.unit
+def test_report_from_runs_defaults_to_node_quota_history(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        me,
+        "quota_snapshots_from_sources",
+        lambda: [
+            {"provider": "codex", "remaining_fraction": 0.8, "captured_at": "2027-01-01T00:00:00Z"},
+            {"provider": "codex", "remaining_fraction": 0.3, "captured_at": "2027-01-01T12:00:00Z"},
+        ],
+        raising=True,
+    )
+    runs = [
+        store_mod.RunRecord(
+            id="a",
+            role="r",
+            provider="codex",
+            model="gpt-x",
+            machine="m",
+            repo="",
+            target_kind="prompt",
+            target_ref="",
+            prompt="x",
+            status="succeeded",
+            input_tokens=7,
+            output_tokens=3,
+        )
+    ]
+    assert me.report_from_runs(runs)["rows"][0]["quota_drop"] == pytest.approx(0.5)
+
+
+@pytest.mark.unit
+def test_codex_quota_history_collects_every_reading(tmp_path) -> None:
+    import json
+
+    from staff import quota as quota_mod
+
+    log = tmp_path / "2027" / "01" / "01" / "rollout.jsonl"
+    log.parent.mkdir(parents=True)
+    lines = [
+        {
+            "timestamp": "2027-01-01T00:00:00Z",
+            "payload": {"rate_limits": {"primary": {"used_percent": 10, "window_minutes": 300}}},
+        },
+        {
+            "timestamp": "2027-01-01T06:00:00Z",
+            "payload": {"rate_limits": {"primary": {"used_percent": 60, "window_minutes": 300}}},
+        },
+        {"not": "a quota line"},
+    ]
+    log.write_text("\n".join(json.dumps(x) for x in lines), encoding="utf-8")
+    snaps = quota_mod.snapshots_from_codex_sessions([tmp_path])
+    assert [s.peak().used_percent for s in snaps] == [10.0, 60.0]

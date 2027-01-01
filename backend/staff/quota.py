@@ -284,16 +284,24 @@ def _newest_session_files(dirs: Iterable[Path], limit: int) -> list[Path]:
     return [path for _mtime, path in files[:limit]]
 
 
-def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
+def _tail_text(path: Path) -> str | None:
     try:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - _CODEX_TAIL_BYTES))
-            tail = fh.read().decode("utf-8", errors="replace")
+            return fh.read().decode("utf-8", errors="replace")
     except OSError:
         return None
-    for line in reversed(tail.splitlines()):
+
+
+def _snapshots_in(path: Path) -> list[QuotaSnapshot]:
+    """Every Codex quota reading in a session log's tail, oldest first."""
+    tail = _tail_text(path)
+    if tail is None:
+        return []
+    found: list[QuotaSnapshot] = []
+    for line in tail.splitlines():
         if '"rate_limits"' not in line:
             continue
         try:
@@ -301,8 +309,14 @@ def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, Mapping) and (snap := from_codex_line(obj)) is not None:
-            return snap
-    return None
+            found.append(snap)
+    found.sort(key=lambda s: s.observed_at)
+    return found
+
+
+def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
+    snaps = _snapshots_in(path)
+    return snaps[-1] if snaps else None
 
 
 def read_codex_sessions(dirs: Sequence[Path] | None = None) -> QuotaSnapshot | None:
@@ -315,6 +329,37 @@ def read_codex_sessions(dirs: Sequence[Path] | None = None) -> QuotaSnapshot | N
     if not found:
         return None
     return max(found, key=lambda s: s.observed_at)
+
+
+def snapshots_from_codex_sessions(dirs: Sequence[Path] | None = None) -> list[QuotaSnapshot]:
+    """Every Codex quota reading in the most recent session logs, oldest first (#5679).
+
+    Session logs carry a ``rate_limits`` reading per token-count event, so the
+    history needed for a first-to-last quota drop exists on disk even though
+    :class:`QuotaStore` keeps only the newest snapshot per account.
+    """
+    snaps: list[QuotaSnapshot] = []
+    for path in _newest_session_files(dirs if dirs is not None else codex_session_dirs(), _CODEX_FILES_SCANNED):
+        snaps.extend(_snapshots_in(path))
+    snaps.sort(key=lambda s: s.observed_at)
+    return snaps
+
+
+def history_snapshots(store: QuotaStore | None = None, codex_dirs: Sequence[Path] | None = None) -> list[QuotaSnapshot]:
+    """All quota readings available on this node: Codex log history + newest per account.
+
+    Post: de-duplicated by (account, observed_at), oldest first. Providers other
+    than Claude/Codex have no on-node quota source, so they contribute nothing.
+    """
+    snaps = snapshots_from_codex_sessions(codex_dirs)
+    seen = {(s.account, s.observed_at) for s in snaps}
+    active_store = store or _STORE
+    for account in sorted(set(QUOTA_ACCOUNT.values())):
+        snap = active_store.get(account)
+        if snap is not None and (snap.account, snap.observed_at) not in seen:
+            snaps.append(snap)
+    snaps.sort(key=lambda s: s.observed_at)
+    return snaps
 
 
 # ── store ────────────────────────────────────────────────────────────────
