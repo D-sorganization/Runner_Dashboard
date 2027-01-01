@@ -8,7 +8,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
-    [string]$Effort = "medium",
+    [ValidateSet("low", "medium", "high", "xhigh", "max")][string]$Effort = "medium",
     [int]$MaxConcurrent = 0,
     [switch]$ValidateConfig
 )
@@ -163,6 +163,8 @@ $meta = [ordered]@{
     host = $hostLower
     provider = 'claude'
     model = $Model
+    effort = $Effort
+    reasoning_effort = $Effort
     mode = 'work'
     lane = $Lane
     status = 'running'
