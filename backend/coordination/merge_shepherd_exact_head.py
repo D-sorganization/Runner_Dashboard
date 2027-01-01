@@ -445,6 +445,220 @@ def _independent(reviewer: str, author: str) -> bool:
     return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
+def _validate_collect_args(pr: int, author_login: str) -> None:
+    """Pre: ``pr`` is an int >= 1 (never a bool) and ``author_login`` is a str (#5657)."""
+    if isinstance(pr, bool) or not isinstance(pr, int) or pr < 1:
+        raise ValueError(f"pr must be an int >= 1, got {pr!r}")
+    if not isinstance(author_login, str):
+        raise ValueError(f"author_login must be a str, got {author_login!r}")
+
+
+def _bare_model_id(value: str) -> str:
+    """Model id without provider prefix or routing suffix, lowercased."""
+    return value.strip().lower().rsplit("/", 1)[-1].split(":", 1)[0].strip()
+
+
+def _shared_login_key(login: str) -> bool:
+    """Whether ``login`` names a shared App (general fleet or hub relay), not one lane."""
+    stem = login.strip().lower().removesuffix("[bot]")
+    return stem in {"d-sorggeneralagent", _HUB_RELAY_STEM}
+
+
+#: Bare tokens that name a vendor family, mirroring
+#: ``shared_scripts.independent_exact_head_review._AUTHOR_PROVIDER_TOKENS`` (#5657 review).
+_TOKEN_FAMILIES: dict[str, str] = {
+    "claude": "anthropic",
+    "anthropic": "anthropic",
+    "codex": "openai",
+    "gpt": "openai",
+    "openai": "openai",
+    "gemini": "google",
+    "agy": "google",
+    "antigravity": "google",
+    "google": "google",
+    "cursor": "cursor",
+    "qwen": "alibaba",
+    "alibaba": "alibaba",
+    "grok": "xai",
+    "xai": "xai",
+    "deepseek": "deepseek",
+    "muse": "muse",
+}
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+
+
+def _identity_families(login: str, model: str = "", provider: str = "") -> frozenset[str]:
+    """Every vendor family an identity names, by login, provider, or any model token.
+
+    Mirrors the guard's ``_identity_families`` union (#5657 review): a login saying
+    codex with a claude trailer names both families, so neither side's disagreement
+    can launder the other. Router/shared tokens (``fleet``, ``ollama``) name none.
+    """
+    families: set[str] = set()
+    for channel in (_login_provider(login), provider):
+        raw = str(channel or "").strip().lower()
+        if raw and raw not in _MULTI_VENDOR_ROUTERS:
+            family = _strip_unattributable(_provider_family(raw))
+            if family:
+                families.add(family)
+    text = str(model or "")
+    if text.strip().lower() != str(login or "").strip().lower():
+        family = _strip_unattributable(_model_family(text))
+        if family:
+            families.add(family)
+        for token in _TOKEN_RE.findall(text.lower()):
+            token_family = (
+                _TOKEN_FAMILIES.get(token)
+                or _strip_unattributable(_provider_family(token))
+                or _token_model_family(token)
+            )
+            if token_family:
+                families.add(token_family)
+    return frozenset(families)
+
+
+#: Declared-model lines a verdict body carries about its author (#5657 review).
+_DECLARED_MODEL_LINE = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+_DECLARED_AGENT_LINE = re.compile(r"^Agent-Id:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+
+
+def _declared_models_from_body(body: str) -> tuple[str, ...]:
+    """Every ``Model:``/``Agent-Id:`` value declared in a verdict body, in order."""
+    visible = _strip_quoted_text(body)
+    found: list[str] = []
+    for pattern in (_DECLARED_MODEL_LINE, _DECLARED_AGENT_LINE):
+        for match in pattern.finditer(visible):
+            value = match.group(1).strip().strip("`*_ ")
+            if value and value not in found:
+                found.append(value)
+    return tuple(found)
+
+
+def _contributor_login_model(entry: Any) -> tuple[str, str] | None:
+    """``(login, model)`` for a contributor mapping/object, or ``None`` when malformed."""
+    if isinstance(entry, Mapping):
+        login, model = entry.get("login"), entry.get("model")
+    else:
+        login, model = getattr(entry, "login", None), getattr(entry, "model", None)
+    if not isinstance(login, str) or not isinstance(model, str):
+        return None
+    return login.strip(), model.strip()
+
+
+def _trusted_approve_publisher(reviewer_login: str, reviewer_provider: str = "") -> bool:
+    """Whether the publisher is an authenticated fleet App that may approve (#5659 review).
+
+    Post: true only for a single-vendor fleet provider App login (or a store row's
+    single-vendor provider provenance), plus the hub relay, which publishes
+    marker comments for other lanes. The veto-only shared general App, multi-vendor
+    router logins, and unauthenticated/external logins are never trusted: a
+    self-declared model string in their message text cannot authenticate them.
+    """
+    if reviewer_login.strip().lower().removesuffix("[bot]") == _HUB_RELAY_STEM:
+        return True
+    provider = _login_provider(reviewer_login) or reviewer_provider.strip().lower()
+    return (
+        bool(provider)
+        and provider != "fleet"
+        and provider not in _MULTI_VENDOR_ROUTERS
+        and bool(_provider_family(provider))
+    )
+
+
+def _approve_is_independent(
+    reviewer_login: str,
+    reviewer_model: str,
+    author_login: str,
+    contributors: Sequence[Any] | None,
+    *,
+    reviewer_provider: str = "",
+    reviewer_extra_models: Sequence[str] = (),
+) -> bool:
+    """Whether an approve verdict is independent under the contributor-family rule (#5657).
+
+    Pre: ``contributors`` is ``None`` (legacy opener-login rule) or a sequence of
+    ``{"login", "model"}`` mappings / login+model objects. Post: with contributors
+    supplied, independence is the guard's union rule (#5657 review): the reviewer
+    must be attributable and share no login, bare model id, or vendor family with
+    any contributor, where each side's families are the *union* of its login,
+    provider and every model token it declares — a codex login carrying a claude
+    trailer blocks a claude reviewer. A contributor naming no family and only a
+    shared-App (or no) login fails closed, as does one whose only model maps to no
+    known family; a specific human login with no model stays distinguishable by
+    login alone. The reviewer must also be a trusted approve publisher
+    (:func:`_trusted_approve_publisher`): external logins and the veto-only
+    general App never count on either surface, however their body is worded.
+    """
+    if contributors is None:
+        return _independent(_login_provider(reviewer_login), _login_provider(author_login))
+    if isinstance(contributors, (str, bytes)) or not isinstance(contributors, Sequence):
+        return False
+    entries: list[tuple[str, str]] = []
+    for entry in contributors:
+        parsed = _contributor_login_model(entry)
+        if parsed is None:
+            return False
+        entries.append(parsed)
+    if not entries:
+        return False
+    if not _trusted_approve_publisher(reviewer_login, reviewer_provider):
+        return False
+    reviewer_families = _identity_families(reviewer_login, reviewer_model, reviewer_provider)
+    for extra in reviewer_extra_models:
+        reviewer_families = reviewer_families | _identity_families("", extra)
+    if not reviewer_families:
+        return False
+    reviewer_key = reviewer_login.strip().lower().removesuffix("[bot]")
+    reviewer_bares = {
+        bare
+        for candidate in (reviewer_model, *reviewer_extra_models)
+        if candidate.strip().lower() != reviewer_login.strip().lower()
+        for bare in [_bare_model_id(candidate)]
+        if bare
+    }
+    for login, model in entries:
+        families = _identity_families(login, model)
+        if not families and (not login or _shared_login_key(login) or _login_provider(login) in _MULTI_VENDOR_ROUTERS):
+            return False
+        if reviewer_key and reviewer_key == login.strip().lower().removesuffix("[bot]"):
+            return False
+        if reviewer_bares and _bare_model_id(model) in reviewer_bares:
+            return False
+        if families & reviewer_families:
+            return False
+    return True
+
+
+def filter_independent_store_passes(
+    passes: Sequence[HeadReviewPass],
+    *,
+    author_login: str = "",
+    contributors: Sequence[Any] | None = None,
+) -> tuple[HeadReviewPass, ...]:
+    """Store-sourced rows with contributor-dependent approves removed (#5657 review).
+
+    Post: with ``contributors`` supplied, an ``approve`` row survives only when its
+    reviewer (login, provider, declared model) matches no contributor; verdicts
+    other than approve pass through untouched, and ``contributors=None`` keeps the
+    legacy merge unchanged.
+    """
+    if contributors is None:
+        return tuple(passes)
+    return tuple(
+        row
+        for row in passes
+        if row.verdict != "approve"
+        or _approve_is_independent(
+            row.reviewer_login,
+            row.reviewer_model,
+            author_login,
+            contributors,
+            reviewer_provider=row.reviewer_provider,
+        )
+    )
+
+
 def _run_provider(rec: object) -> str:
     """Use the successful executor, rather than the initially requested provider."""
     chain = getattr(rec, "provider_chain", "")
@@ -684,13 +898,19 @@ def collect_review_passes_from_comments(
     pr: int,
     *,
     author_login: str = "",
+    contributors: Sequence[Any] | None = None,
 ) -> tuple[HeadReviewPass, ...]:
     """Parse PASS records from PR issue comments carrying STAFF_RESULT approve verdicts.
 
     Marker rows carry the reviewer's own model token, not the publisher's login: every
     dashboard-published verdict shares the ``d-sorg-runner-dashboard[bot]`` login, so a
     retraction keyed to it would silence every independent model at once (#4782).
+
+    When ``contributors`` is supplied, approve independence is judged against the
+    commit contributor families instead of the PR opener's login (#5657); ``None``
+    keeps the legacy opener-login rule.
     """
+    _validate_collect_args(pr, author_login)
     from staff.review import parse_review_verdict
 
     rows: list[HeadReviewPass] = []
@@ -768,7 +988,13 @@ def collect_review_passes_from_comments(
         if verdict.verdict not in DETERMINED_VERDICTS:
             continue
         mapped = "approve" if verdict.verdict == "approve" else "reject"
-        if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
+        if mapped == "approve" and not _approve_is_independent(
+            reviewer_login,
+            reviewer_model,
+            author_login,
+            contributors,
+            reviewer_extra_models=_declared_models_from_body(unquoted),
+        ):
             continue
         rows.append(
             HeadReviewPass(
@@ -961,8 +1187,14 @@ def collect_review_passes_from_github_reviews(
     pr: int,
     *,
     author_login: str = "",
+    contributors: Sequence[Any] | None = None,
 ) -> tuple[HeadReviewPass, ...]:
-    """Build verdict records from GitHub PR reviews (APPROVED, CHANGES_REQUESTED, or COMMENTED FIX-NEEDED)."""
+    """Build verdict records from GitHub PR reviews (APPROVED, CHANGES_REQUESTED, or COMMENTED FIX-NEEDED).
+
+    Approve independence follows ``contributors`` when supplied, else the legacy
+    opener-login rule (#5657).
+    """
+    _validate_collect_args(pr, author_login)
     rows: list[HeadReviewPass] = []
     for r in reviews:
         if not isinstance(r, Mapping):
@@ -985,7 +1217,16 @@ def collect_review_passes_from_github_reviews(
             mapped = "reject"
         else:
             continue
-        if mapped == "approve" and not _independent(_login_provider(reviewer_login), _login_provider(author_login)):
+        if mapped == "approve" and not _approve_is_independent(
+            reviewer_login,
+            reviewer_login,
+            author_login,
+            contributors,
+            reviewer_extra_models=(
+                _reviewer_model_from_body(str(r.get("body") or "")),
+                *_declared_models_from_body(str(r.get("body") or "")),
+            ),
+        ):
             continue
         rows.append(
             HeadReviewPass(
