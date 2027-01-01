@@ -257,6 +257,25 @@ class RDHubPort:
     def dispatch(self, candidate: Candidate, decision: Decision) -> None:
         from identity import Principal  # noqa: PLC0415
         from staff.dispatch_service import DispatchCommand, dispatch_staff_run  # noqa: PLC0415
+        from staff.lane_preflight import check_lane_launch  # noqa: PLC0415
+
+        # Script preflight before launch (#5684): eligible identity, no known
+        # blocker, and never relaunch a head the ledger already blocked.
+        preflight = check_lane_launch(
+            lane_identity=REQUESTER,
+            provider=decision.provider,
+            repo=candidate.repo,
+            pr=candidate.pr,
+            head_sha=candidate.head_sha,
+            blocked_heads=(candidate.head_sha,)
+            if self.ledger.is_blocked(candidate.repo, candidate.pr, candidate.head_sha)
+            else (),
+            known_blockers=("held PR",) if (candidate.repo, candidate.pr) in self.holds() else (),
+        )
+        if not preflight.allowed:
+            raise RuntimeError(
+                f"lane launch preflight refused {candidate.repo}#{candidate.pr}: {'; '.join(preflight.reasons)}"
+            )
 
         round_no = candidate.prior_runs + 1
         cmd = DispatchCommand(
