@@ -13,6 +13,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from staff.fleet_measurement import compare_to_baseline, measure_window
 from staff.outcomes import PrFact, PrKey, full_repo, pr_key, rate
 from staff.run_outcome import classify_outcome
 from staff.store import ACTIVE_STATUSES, RunRecord
@@ -464,4 +465,18 @@ def build_report_cards(
         "role_tier_breakdown": role_tier_cards,
         "routing_recommendations": _build_routing_recommendations(role_tier_cards, available=available_providers),
         "bean_counter_ledger": _build_bean_counter_ledger(agent_cards, role_tier_cards),
+        # #5685: blocked share + tokens/completed vs the 24h baseline, from the same runs.
+        "fleet_measurement": compare_to_baseline(
+            measure_window(
+                [
+                    {
+                        "status": r.status,
+                        "input_tokens": int(r.input_tokens or 0),
+                        "output_tokens": int(r.output_tokens or 0),
+                        "completed": _is_clean_success(r),
+                    }
+                    for r in filtered
+                ]
+            )
+        ),
     }
