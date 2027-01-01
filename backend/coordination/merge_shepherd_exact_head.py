@@ -783,22 +783,20 @@ def collect_review_passes_from_comments(
     return tuple(rows)
 
 
-# MIRRORED from shared_scripts.independent_exact_head_review._FIELD_COMMIT/_FIELD_VETO/_FIELD_META:
-# the deploy artifact does not put shared_scripts on sys.path (#4359). Field-list vetoes
-# (``- Commit: <sha>`` / ``- Verdict: FIX-NEEDED``) carry no ``@sha`` token (RM#3152, GM#5994).
-# Keep this state machine aligned with ``_paired_field_veto`` (#4897).
+# MIRRORED from shared_scripts.independent_exact_head_review._field_vetoes: the deploy artifact
+# does not put shared_scripts on sys.path (#4359). Field-list vetoes (``- Commit: <sha>`` /
+# ``- Verdict: FIX-NEEDED``) carry no ``@sha`` token (RM#3152, GM#5994). Any list marker, bold
+# or code is read (#5615). Keep this state machine aligned with ``_paired_field_veto`` (#4897).
+_FIELD_LEAD = r"^(?:[ \t*_`#+\u2022\u2013-]|[0-9]{1,9}[.)]|\[[xX ]?\])*+"
 _FIELD_COMMIT = re.compile(
-    r"^[ 	]*[-*]?[ 	]*Commit:[ 	]*`?(?P<sha>[0-9a-fA-F]{7,40})`?[ 	]*$",
+    _FIELD_LEAD + r"Commit[*_`]*:[ \t*_`]*(?P<sha>[0-9a-fA-F]{7,64})[ \t*_`.]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _FIELD_VETO = re.compile(
-    r"^[ 	]*[-*]?[ 	]*Verdict:[ 	]*`?(?:FIX-NEEDED|BLOCKED)`?[ 	]*$",
+    _FIELD_LEAD + r"Verdict[*_`]*:[ \t*_`]*(?:FIX-NEEDED|BLOCKED)[ \t*_`.]*$",
     re.IGNORECASE | re.MULTILINE,
 )
-_FIELD_META = re.compile(
-    r"^[ \t]*[-*]?[ \t]*[A-Za-z][A-Za-z0-9]*(?:[ \t_-][A-Za-z0-9]+)*[ \t]*:",
-    re.MULTILINE,
-)
+_FIELD_META = re.compile(_FIELD_LEAD + r"[A-Za-z][A-Za-z0-9]*(?:[ \t_-][A-Za-z0-9]+)*[ \t*_`]*:")
 
 
 def _field_form_veto_sha(text: str) -> str:

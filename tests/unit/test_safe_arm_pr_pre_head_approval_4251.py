@@ -23,7 +23,7 @@ from tests.unit.test_safe_arm_pr_4919 import REPO, safe_arm_pr
 
 pytestmark = pytest.mark.unit
 
-AUTHOR_LABEL = "agent-model:agy-desk-001"
+AUTHOR_LABEL = "agent-model:codex-desk-001"
 REVIEWED_SHA = "b" * 40
 REVIEWED_TREE = "c" * 40
 HEAD_TREE = "d" * 40

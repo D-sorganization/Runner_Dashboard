@@ -646,6 +646,37 @@ def _commit_shas(run: CommandRunner, repo: str, pr: int) -> list[str]:
     return [str(item["sha"]) for item in _commit_rows(run, repo, pr) if item.get("sha")]
 
 
+def _reviews_and_author_families(
+    pull: _PullRequest,
+    author_model: str,
+    commits: Sequence[dict[str, Any]],
+    comments: Sequence[dict[str, Any]],
+    review_rows: Sequence[dict[str, Any]],
+) -> tuple[list[Any], frozenset[str], str]:
+    """``(verdict rows, model families that wrote the pull, refusal)`` (RM #3431/#3436, #5615).
+
+    Pre: every row list was read completely. Post: ``refusal`` is a hold reason when a
+    commit's ``Model:`` trailer names no known family. A shared general-App PASS is a row
+    only when ``shared_login_pass`` accepts it against all of these rows.
+    """
+    from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
+        SharedLoginEvidence,
+        author_label_models,
+        parse_github_reviews,
+        parse_issue_comments,
+    )
+    from shared_scripts.model_families import author_families_or_refusal  # noqa: PLC0415
+
+    author = pull.author_login
+    families, refusal = author_families_or_refusal(commits, author, author_model, *author_label_models(pull.labels))
+    evidence = SharedLoginEvidence(pull.head_sha, commits, (*comments, *review_rows), families)
+    reviews = [
+        *parse_issue_comments(comments, pr_number=pull.number, author_login=author, evidence=evidence),
+        *parse_github_reviews(review_rows, author_login=author, evidence=evidence),
+    ]
+    return reviews, families, refusal
+
+
 def _independent_review_state(
     run: CommandRunner, repo: str, pr: int, pull: _PullRequest
 ) -> tuple[list[str], str, str, str, str, str, tuple[str, ...], tuple[tuple[str, str], ...]]:
@@ -673,8 +704,6 @@ def _independent_review_state(
         contributors_from_commits,
         independent_review_hold_reason,
         latest_independent_verdict_record_at_head,
-        parse_github_reviews,
-        parse_issue_comments,
         resolve_author_model,
     )
 
@@ -702,24 +731,18 @@ def _independent_review_state(
         commit_messages=messages,
         author_login=pull.author_login,
     )
-    reviews = [*parse_issue_comments(comments, pr_number=pr), *parse_github_reviews(review_rows)]
-    reasons = independent_review_hold_reason(
-        reviews,
-        head_sha=pull.head_sha,
-        author_model=author_model,
-        labels=pull.labels,
-        known_shas=known_shas,
-        author_login=pull.author_login,
-        contributors=contributors,
-    )
+    reviews, families, refusal = _reviews_and_author_families(pull, author_model, commits, comments, review_rows)
+    selection: dict[str, Any] = {
+        "head_sha": pull.head_sha,
+        "author_model": author_model,
+        "author_login": pull.author_login,
+        "contributors": contributors,
+        "author_families": families,
+    }
+    reasons = [refusal] if refusal else []
+    reasons += independent_review_hold_reason(reviews, labels=pull.labels, known_shas=known_shas, **selection)
     reasons += _conflicting_verdict_reasons(reviews, pull.head_sha)
-    winner, approval_link = latest_independent_verdict_record_at_head(
-        reviews,
-        head_sha=pull.head_sha,
-        author_model=author_model,
-        author_login=pull.author_login,
-        contributors=contributors,
-    )
+    winner, approval_link = latest_independent_verdict_record_at_head(reviews, **selection)
     accepted = winner is not None and winner.verdict == "PASS" and not reasons
     stale_pass, pass_logins, pass_at_by_login = _pass_evidence(
         reviews,
@@ -729,6 +752,7 @@ def _independent_review_state(
         author_login=pull.author_login,
         known_shas=known_shas,
         contributors=contributors,
+        author_families=families,
     )
     return (
         reasons,
@@ -751,20 +775,25 @@ def _pass_evidence(
     author_login: str,
     known_shas: Sequence[str],
     contributors: Sequence[Any] = (),
+    author_families: frozenset[str] = frozenset(),
 ) -> tuple[str, tuple[str, ...], tuple[tuple[str, str], ...]]:
     """(stale PASS head, eligible PASS logins, eligible PASS stamps) for the certified verdict state."""
     if accepted:
         from shared_scripts.independent_exact_head_review import (  # noqa: PLC0415
             independent_passes_at_head,
+            is_shared_reviewer_login,
         )
 
-        passes = independent_passes_at_head(
+        eligible = independent_passes_at_head(
             reviews,
             head_sha=head_sha,
             author_model=author_model,
             author_login=author_login,
             contributors=contributors,
+            author_families=author_families,
         )
+        # Only a login that proves its reviewer may answer a manual dequeue (#5615).
+        passes = tuple(row for row in eligible if not is_shared_reviewer_login(row[0]))
         logins = tuple(dict.fromkeys(login for login, _stamp in passes))
         return "", logins, passes
     stale = _stale_pass_head_sha(
@@ -1630,7 +1659,7 @@ def _ejection_stop_evaluator() -> Callable[..., str] | None:
     return _merge_shepherd_symbol("same_head_ejection_stop")
 
 
-def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -> str:
+def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None, pass_author_login: str = "") -> str:
     """The #4831 supersession stamp the canonical evaluator expects, or ``""``.
 
     Pre: ``pass_created_at`` is the UTC stamp of the independent exact-head PASS
@@ -1642,6 +1671,11 @@ def _superseding_pass_at(pass_created_at: str, *, now: datetime | None = None) -
     restated so the guard and the planner can never disagree (#4831).
     """
     if not pass_created_at:
+        return ""
+    _repo_root_on_path()
+    from shared_scripts.independent_exact_head_review import is_shared_reviewer_login  # noqa: PLC0415
+
+    if is_shared_reviewer_login(pass_author_login):
         return ""
     try:
         from coordination.merge_shepherd_exact_head import (  # noqa: PLC0415
@@ -2176,7 +2210,7 @@ def _dequeue_supersession_stamp(
     ``pass_at_by_login`` stamps are supplied they also gate (see
     ``_passes_answer_named_dequeues``); otherwise the login-only check applies.
     """
-    stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at)
+    stamp = shepherd_stamp = _superseding_pass_at(superseding_pass_at, pass_author_login=pass_author_login)
     answer_logins = (
         tuple(pass_author_logins)
         if pass_author_logins is not None
@@ -2215,6 +2249,8 @@ def requeue_suppression_reason(
     ejection stop (``ejection_cap_unchanged_head``), all anchored to this head.
     A head the ledger already records is refused before any live read, so the
     callers that only share the ledger block it even when ``gh`` is failing.
+    A PASS from the shared general App supersedes no dequeue: that login does not prove
+    which reviewer changed their mind, and the shepherd would undo the arm (#5615).
     When the evidence cannot be read and the ledger is silent, ``""`` is
     returned: this gate never blocks an arm its callers made before #4784, and
     never invents a hold from a failed read. When both the #4678 evaluator and
@@ -2286,13 +2322,16 @@ def requeue_suppression_reason(
 
 def _requeue_suppression_refusal(repo: str, pr: int, verdict: HoldVerdict, run: CommandRunner) -> str:
     """The ``ArmResult.detail`` when #4678 forbids this arm, else ``""``."""
+    # The newest PASS that proves its reviewer, so a later shared-login PASS cannot
+    # displace the dequeuer's own reapproval (#5615). Without one, the governing PASS.
+    login, stamp = next(iter(verdict.pass_at_by_login), (verdict.pass_author_login, verdict.pass_created_at))
     reason = requeue_suppression_reason(
         repo,
         pr,
         head_sha=verdict.head_sha,
         runner=run,
-        superseding_pass_at=verdict.pass_created_at,
-        pass_author_login=verdict.pass_author_login,
+        superseding_pass_at=stamp,
+        pass_author_login=login,
         pass_author_logins=verdict.pass_author_logins,
         pass_at_by_login=verdict.pass_at_by_login or None,
     )

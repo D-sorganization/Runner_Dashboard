@@ -33,6 +33,7 @@ import pytest
 
 from scripts import automerge_guard
 from shared_scripts.independent_exact_head_review import (
+    IndependentHeadReview,
     author_provider_family,
     independent_review_hold_reason,
     parse_github_reviews,
@@ -298,3 +299,47 @@ def test_review_md_asks_for_the_strict_model_form() -> None:
     text = (Path(__file__).resolve().parents[2] / "REVIEW.md").read_text(encoding="utf-8")
     assert "Reviewer model:" in text
     assert "Model:" in text
+
+
+def test_verdict_pass_evidence_leaves_out_the_shared_login() -> None:
+    """#5615 with #5644: a shared-login PASS proves no reviewer, so it answers no dequeue."""
+    rows = [
+        _row(CLAUDE_BOT, _ago(2)),
+        _row("d-sorggeneralagent[bot]", _ago(1)),
+    ]
+    _stale, logins, stamps = automerge_guard._pass_evidence(
+        rows,
+        accepted=True,
+        head_sha="a" * 40,
+        author_model="gpt-5-codex",
+        author_login="someone",
+        known_shas=(),
+    )
+    assert logins == (CLAUDE_BOT,)
+    assert [login for login, _at in stamps] == [CLAUDE_BOT]
+
+
+def test_verdict_pass_evidence_leaves_out_an_author_family() -> None:
+    """#5615: a family that wrote a commit cannot answer a dequeue with its PASS."""
+    _stale, logins, _stamps = automerge_guard._pass_evidence(
+        [_row(CLAUDE_BOT, _ago(1))],
+        accepted=True,
+        head_sha="a" * 40,
+        author_model="gpt-5-codex",
+        author_login="someone",
+        known_shas=(),
+        author_families=frozenset({"anthropic", "openai"}),
+    )
+    assert logins == ()
+
+
+def _row(login: str, at: str) -> Any:
+    model = "claude-opus-5-6" if login == CLAUDE_BOT else "grok-4.7-high"
+    return IndependentHeadReview(
+        verdict="PASS",
+        head_sha="a" * 40,
+        reviewer_login=login,
+        reviewer_model=model,
+        created_at=at,
+        reviewer_families=frozenset({"anthropic" if login == CLAUDE_BOT else "xai"}),
+    )

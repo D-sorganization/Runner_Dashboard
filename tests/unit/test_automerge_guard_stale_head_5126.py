@@ -17,7 +17,7 @@ from tests.test_automerge_guard import FakeGh, _completed, _independent_pass_com
 OLD_HEAD = "a" * 40
 NEW_HEAD = "b" * 40
 TYPO_HEAD = "c" * 40
-LABELS = ["agent-model:agy-desk-001"]
+LABELS = ["agent-model:codex-desk-001"]
 
 
 class StaleGh(FakeGh):

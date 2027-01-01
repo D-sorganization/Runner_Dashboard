@@ -1170,7 +1170,7 @@ def _independent_pass_comment(sha: str = HEAD_SHA) -> dict[str, str | dict[str, 
 
 def test_independent_fix_needed_at_head_holds_arm_and_merge() -> None:
     fake = CleanGh(
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         issue_comments=[_independent_fix_needed_comment()],
     )
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
@@ -1183,7 +1183,7 @@ def test_independent_fix_needed_at_head_holds_arm_and_merge() -> None:
 def test_independent_pass_at_head_clears_hold_but_clean_pr_is_never_merged() -> None:
     fake = CleanGh(
         queue=False,
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         issue_comments=[_independent_pass_comment()],
     )
     assert automerge_guard.evaluate_hold("o/r", 7, runner=fake).held is False
@@ -1196,7 +1196,7 @@ def test_stale_fix_needed_does_not_hold_when_pass_at_head() -> None:
     other = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
     fake = CleanGh(
         queue=False,
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         commit_shas=[other],
         issue_comments=[
             _independent_fix_needed_comment(other),
@@ -1213,7 +1213,7 @@ def test_arm_disarms_when_hold_at_arm_time(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     fake = CleanGh(
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         issue_comments=[_independent_fix_needed_comment()],
     )
     result = automerge_guard.arm_auto_merge("o/r", 7, runner=fake)
@@ -1223,7 +1223,7 @@ def test_arm_disarms_when_hold_at_arm_time(
 
 def test_disarm_if_held_author_bot_path_disarms_armed_pr() -> None:
     fake = FakeGh(
-        labels=["agent-model:agy-desk-001"],
+        labels=["agent-model:codex-desk-001"],
         issue_comments=[_independent_fix_needed_comment()],
     )
     verdict = automerge_guard.disarm_if_held("o/r", 7, runner=fake)

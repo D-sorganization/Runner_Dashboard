@@ -80,7 +80,7 @@ class FakeGh4976:
         self,
         *,
         repo: str = "o/r",
-        labels: Sequence[str] = ("agent-model:agy-desk-001",),
+        labels: Sequence[str] = ("agent-model:codex-desk-001",),
         issue_comments: Sequence[dict[str, object]] = (),
         queue_events: Sequence[tuple[str, str]] = (),
         head_arrived: str = ARRIVED,
