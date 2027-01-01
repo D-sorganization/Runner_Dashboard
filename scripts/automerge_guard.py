@@ -2701,8 +2701,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
     ``--require-app-token`` refused a non-App token (GOV-1, #1917), 3 means
     an unverified REST arm could not be revoked (auto-merge may still be ON), 4
     is the armed-PR cap refusal, 5 means a hold appeared after merge or
-    enqueue completed (#4315), and 6 (only with
-    ``--distinct-refusal-exit``) the #4678 re-queue refusal (#5668). On the protected fleet mains a not-held head
+    enqueue completed (#4315), 6 a re-queue refusal (``--distinct-refusal-exit``). On the protected fleet mains a not-held head
     without an independent exact-head PASS also reports 1: exit 0 there means
     the PASS gate is satisfied too (#4976).
     """
@@ -2755,11 +2754,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
         action="store_true",
         help="disarm an already-armed PR whose PASS is pinned to a previous head (#5126 synchronize hook)",
     )
-    parser.add_argument(
-        "--distinct-refusal-exit",
-        action="store_true",
-        help=f"exit {EXIT_REQUEUE_SUPPRESSED}, not 1, when the re-queue gate refuses the arm (#5668)",
-    )
+    parser.add_argument("--distinct-refusal-exit", action="store_true", help="exit 6 on a re-queue refusal (#5668)")
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
