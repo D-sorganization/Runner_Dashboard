@@ -41,6 +41,8 @@ _FAMILY_TOKENS: tuple[tuple[str, str], ...] = (
     ("grok", "xai"),
     ("cursor", "cursor"),
     ("composer", "cursor"),
+    ("glm", "zhipu"),
+    ("zhipu", "zhipu"),
 )
 
 #: OpenAI o-series ids (``o3``, ``openai/o4-mini``) are too short for a substring
@@ -61,6 +63,8 @@ _MAKERS: dict[str, str] = {
     "x-ai": "xai",
     "xai": "xai",
     "xiaomi": "xiaomi",
+    "z-ai": "zhipu",
+    "zhipu": "zhipu",
 }
 #: Services that run other makers' models, so their name in a path says nothing about the model.
 _HOSTS = frozenset({"alibaba-cloud", "nvidia", "nvidia-nim", "ollama", "ollama-cloud", "ollama-local", "openrouter"})

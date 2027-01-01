@@ -17,7 +17,7 @@ import pytest
 
 from scripts import automerge_guard
 from shared_scripts import strict_model_form
-from shared_scripts.model_families import author_families_or_refusal
+from shared_scripts.model_families import UNMAPPED_FAMILY, author_families_or_refusal, families_in
 from tests import test_automerge_guard as guard_fakes
 from tests.unit import test_automerge_guard_admission_veto_4972 as veto_fakes
 from tests.unit.test_automerge_guard_queue_hygiene_4784 import _QueueTimelineGh
@@ -155,9 +155,37 @@ def test_id_outside_the_configured_list_holds(gate: Gate, name: str) -> None:
     assert not gate([_commit(f"Model: {name}")], _reviewed("Reviewer model: opus", "opus"))
 
 
-def test_configured_id_of_no_known_family_still_holds(gate: Gate) -> None:
-    assert "glm-5.3-flash:cloud" in strict_model_form.configured_model_ids()
-    assert not gate([_commit()], _reviewed("Reviewer model: glm-5.3-flash:cloud", "glm-5.3-flash:cloud"))
+def test_configured_id_of_no_known_family_still_holds(gate: Gate, monkeypatch: Any, tmp_path: Path) -> None:
+    path = tmp_path / "tiers.json"
+    table = {"ollama": "mystery-9000", "grok": "grok-4.7-high"}
+    path.write_text(json.dumps({"models_by_tier": {"routine": table}}), encoding="utf-8")
+    monkeypatch.setattr(strict_model_form, "_CONFIG_PATH", path)
+    commits = [_commit("Co-Authored-By: Muse <muse@example.com>")]
+    assert "mystery-9000" in strict_model_form.configured_model_ids()
+    assert gate(commits, _post(_body()))
+    assert not gate(commits, _reviewed("Reviewer model: mystery-9000", "mystery-9000"))
+
+
+def test_every_configured_id_names_a_family() -> None:
+    """A tier model the guard cannot family would hold every pull it commits to (#5653)."""
+    ids = strict_model_form.configured_model_ids()
+    assert ids
+    assert sorted(model for model in ids if UNMAPPED_FAMILY in families_in(model)) == []
+
+
+@pytest.mark.parametrize(
+    "model", ["glm-5.3-flash:cloud", "ollama/glm-5.3-flash:cloud", "z-ai/glm-5.3", "zhipu/glm-5.3"]
+)
+def test_glm_commit_accepts_a_provider_app_approval(gate: Gate, model: str) -> None:
+    commits = [_commit(f"Model: {model}")]
+    assert families_in(model) == {"zhipu"}
+    assert author_families_or_refusal(commits)[1] == ""
+    assert gate(commits, _claude())
+
+
+@pytest.mark.parametrize("model", ["z-ai/mystery-9000", "zhipu/mystery-9000", "z-ai"])
+def test_a_zhipu_maker_vouches_for_no_model(model: str) -> None:
+    assert families_in(model) == {UNMAPPED_FAMILY}
 
 
 @pytest.mark.parametrize("form", ["- **Model:** `subq-snap-1.3`", "Model: muse-ember-1.1", "Model: agy/gemini-4"])
@@ -204,7 +232,9 @@ def test_unreadable_config_holds(gate: Gate, monkeypatch: Any, tmp_path: Path, t
 
 
 @pytest.mark.parametrize(
-    "text", ["model(" * 11000, "model " * 11000, "<!--" * 16000, "model" + " -" * 32000, "a|" * 32000]
+    "text",
+    ["model(" * 11000, "model " * 11000, "<!--" * 16000, "model" + " -" * 32000, "a|" * 32000],
+    ids=["paren", "space", "comment", "dash", "pipe"],  # Windows caps PYTEST_CURRENT_TEST at 32767.
 )
 def test_strict_scan_is_linear_in_hostile_text(text: str) -> None:
     start = time.perf_counter()
