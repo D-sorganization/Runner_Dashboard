@@ -2701,7 +2701,8 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
     ``--require-app-token`` refused a non-App token (GOV-1, #1917), 3 means
     an unverified REST arm could not be revoked (auto-merge may still be ON), 4
     is the armed-PR cap refusal, 5 means a hold appeared after merge or
-    enqueue completed (#4315), 6 a re-queue refusal (``--distinct-refusal-exit``). On the protected fleet mains a not-held head
+    enqueue completed (#4315), 6 a re-queue refusal (``--distinct-refusal-exit``).
+    On the protected fleet mains a not-held head
     without an independent exact-head PASS also reports 1: exit 0 there means
     the PASS gate is satisfied too (#4976).
     """
