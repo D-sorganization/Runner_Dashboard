@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import pytest
 from coordination.merge_shepherd_exact_head import (
+    _identity_families,
+    _model_family,
     collect_review_passes_from_comments,
     collect_review_passes_from_github_reviews,
 )
@@ -47,6 +49,15 @@ def _explicit_pass_review(login: str) -> dict:
 CLAUDE_COMMIT = ({"login": GENERAL, "model": "anthropic/claude-sonnet-4"},)
 CLAUDE_LOGIN_COMMIT = ({"login": CLAUDE, "model": "anthropic/claude-sonnet-4"},)
 UNATTRIBUTABLE_COMMIT = ({"login": GENERAL, "model": ""},)
+
+
+@pytest.mark.unit
+def test_muse_family_is_muse_not_meta() -> None:
+    # #5644 vocabulary: muse-* is its own family, distinct from meta (llama-*),
+    # so a muse contributor must not block, or be blocked by, a meta reviewer.
+    assert _model_family("muse-ember-1.1") == "muse"
+    assert _identity_families(GENERAL, "muse/muse-ember-1.1") == frozenset({"muse"})
+    assert _identity_families(GENERAL, "meta/llama-3") == frozenset({"meta"})
 
 
 @pytest.mark.unit

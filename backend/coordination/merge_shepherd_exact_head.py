@@ -315,7 +315,7 @@ _MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("kimi-", "moonshot"), "moonshot"),
     (("glm-", "z-ai", "zhipu"), "zhipu"),
     (("nemotron", "nvidia"), "nvidia"),
-    (("llama-", "meta-llama", "muse-"), "meta"),
+    (("llama-", "meta-llama"), "meta"),
     (("mistral", "mixtral", "codestral"), "mistral"),
     (("muse-",), "muse"),
 )
@@ -482,7 +482,7 @@ _TOKEN_FAMILIES: dict[str, str] = {
     "grok": "xai",
     "xai": "xai",
     "deepseek": "deepseek",
-    "muse": "meta",
+    "muse": "muse",
 }
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
