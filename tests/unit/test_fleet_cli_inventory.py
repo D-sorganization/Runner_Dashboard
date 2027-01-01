@@ -431,7 +431,10 @@ def _session_remote_probe() -> str:
 
 
 def _run_session_probe(
-    tmp_path: Path, sessions: dict[str, list[str]], provider: str = "claude"
+    tmp_path: Path,
+    sessions: dict[str, list[str]],
+    provider: str = "claude",
+    state_fields: dict[str, object] | None = None,
 ) -> dict[str, dict[str, Any]]:
     profile = tmp_path / "profile"
     for sid, lines in sessions.items():
@@ -445,6 +448,7 @@ def _run_session_probe(
                     "provider": provider,
                     "model": "deepseek-chat",
                     "pid": 0,
+                    **(state_fields or {}),
                 }
             ),
             encoding="utf-8",
@@ -461,6 +465,66 @@ def _run_session_probe(
     if isinstance(rows, dict):
         rows = [rows]
     return {row["session_id"]: row for row in rows}
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_passes_effort_from_session_metadata(tmp_path: Path) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {"sess-effort": ["waiting for next task"]},
+        state_fields={"effort": "low", "reasoning_effort": "low"},
+    )
+    row = rows["sess-effort"]
+    assert row["effort"] == "low"
+    assert row["reasoning_effort"] == "low"
+
+
+@needs_pwsh
+@pytest.mark.unit
+def test_session_inventory_passes_muse_effort_and_legacy_effort_key(tmp_path: Path) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {"sess-muse-effort": ["waiting for next task"]},
+        provider="muse",
+        state_fields={"effort": "xhigh"},
+    )
+    row = rows["sess-muse-effort"]
+    assert row["effort"] == "xhigh"
+    assert row["reasoning_effort"] == "xhigh"
+
+
+@needs_pwsh
+@pytest.mark.unit
+@pytest.mark.parametrize("invalid_effort", [True, 3.5, "invalid-level", None, float("nan"), float("inf")])
+def test_session_inventory_rejects_noncanonical_effort_metadata(
+    tmp_path: Path, invalid_effort: object
+) -> None:
+    rows = _run_session_probe(
+        tmp_path,
+        {"sess-invalid-effort": ["waiting for next task"]},
+        state_fields={"reasoning_effort": invalid_effort},
+    )
+    row = rows["sess-invalid-effort"]
+    assert row["effort"] == ""
+    assert row["reasoning_effort"] == ""
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "launcher,effort_variable",
+    [
+        ("launch-claude-api-lane.ps1", "$Effort"),
+        ("launch-claude-sub-lane.ps1", "$Effort"),
+        ("launch-muse-lane.ps1", "$ReasoningEffort"),
+    ],
+)
+def test_effort_capable_launchers_persist_both_effort_keys(launcher: str, effort_variable: str) -> None:
+    launcher_path = REPO_ROOT / "scripts" / "launchers" / launcher
+    text = launcher_path.read_text(encoding="utf-8")
+    assert '[ValidateSet("low", "medium", "high")]' in text or launcher == "launch-muse-lane.ps1"
+    assert re.search(rf"(?m)^\s*effort\s*=\s*{re.escape(effort_variable)}\s*$", text)
+    assert re.search(rf"(?m)^\s*reasoning_effort\s*=\s*{re.escape(effort_variable)}\s*$", text)
 
 
 @needs_pwsh

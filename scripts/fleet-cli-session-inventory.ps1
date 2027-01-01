@@ -221,11 +221,21 @@ if (Test-Path $root) {
         $lastLine = ($lastLine -replace '[\x00-\x1f\x7f]', ' ').Trim()
         $providerStr = [string]$st.provider
         if (-not $providerStr -and $sid -like 'muse-cli-*') { $providerStr = 'muse' }
+        $effortValue = $st.reasoning_effort
+        if ($null -eq $effortValue -or ($effortValue -is [string] -and [string]::IsNullOrWhiteSpace($effortValue))) {
+            $effortValue = $st.effort
+        }
+        $effortStr = ''
+        if ($effortValue -is [string] -and $effortValue -in @('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra')) {
+            $effortStr = $effortValue
+        }
         $rows.Add([PSCustomObject]@{
             host       = $env:COMPUTERNAME
             session_id = $sid
             provider   = $providerStr
             model      = [string]$st.model
+            effort     = $effortStr
+            reasoning_effort = $effortStr
             pid        = $pidInt
             alive      = $alive
             log_age_m  = $logAgeMin
