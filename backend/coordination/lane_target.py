@@ -23,6 +23,12 @@ REVIEWER_RESERVE = 4
 REFILL_HOST = DEFAULT_REFILL_HOST
 _REVIEWER_ROLES = frozenset({"reviewer", "review"})
 
+#: Model tiers for refill lanes (#5678), mirroring ``staff.model_tiers.TIER_NAMES``:
+#: ``routine`` is the cheap default; only ``complex`` is premium.
+REFILL_TIERS: Final = ("routine", "standard", "complex")
+REFILL_TIER_DEFAULT: Final = "routine"
+PREMIUM_TIER: Final = "complex"
+
 #: ``activity_sessions.SessionStatus`` values that no longer occupy a lane slot.
 #: Anything else (``live``/``idle``/``blocked``/``uncaptured`` and unknown statuses)
 #: counts as occupying — fail-closed, so vocabulary drift never over-refills.
@@ -57,6 +63,63 @@ def _require_row(name: str, row: object) -> Mapping[str, object]:
     return row
 
 
+def _require_bool(name: str, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a bool, got {value!r}")
+    return value
+
+
+def _require_tier(name: str, value: object) -> str:
+    if not isinstance(value, str) or value.strip().lower() not in REFILL_TIERS:
+        raise ValueError(f"{name} must be one of {', '.join(REFILL_TIERS)}, got {value!r}")
+    return value.strip().lower()
+
+
+def resolve_refill_model_tier(*, complex_work: object = False, model_tier: object = None) -> str:
+    """Refill tier (#5678): cheap ``routine`` by default; premium only via explicit complex work.
+
+    Pre: ``complex_work`` is a real bool; ``model_tier`` is None or a known tier string.
+    Post: returns a known tier; ``complex`` (premium) is returned only when
+    ``complex_work`` is True or an explicit complex tier was gated by it.
+    Explicit non-premium tiers are preserved as given.
+    """
+    explicit = _require_bool("complex_work", complex_work)
+    if model_tier is None:
+        return PREMIUM_TIER if explicit else REFILL_TIER_DEFAULT
+    tier = _require_tier("model_tier", model_tier)
+    if tier == PREMIUM_TIER and not explicit:
+        raise ValueError("model_tier 'complex' is premium and requires explicit complex_work=True")
+    return tier
+
+
+def is_premium_tier(tier: object) -> bool:
+    """True only for the premium ``complex`` tier; unknown/wrong-type tiers raise."""
+    return _require_tier("model_tier", tier) == PREMIUM_TIER
+
+
+def annotate_premium_lanes(lanes: Iterable[Mapping[str, object]]) -> tuple[dict[str, object], ...]:
+    """Copy lane rows with ``is_premium``/``premium_lane`` flags for the tile (#5678).
+
+    Observational counterpart to :func:`resolve_refill_model_tier`: a lane already
+    running a complex tier (or marked complex work) is flagged premium even without
+    the planning gate. Rows are validated (mapping, known tier, real-bool flag) and
+    never mutated. Post: each copy's flags equal ``tier == complex or complex_work``.
+    """
+    annotated: list[dict[str, object]] = []
+    for row in lanes:
+        record = _require_row("lane row", row)
+        premium = False
+        if "model_tier" in record:
+            premium = _require_tier("model_tier", record.get("model_tier")) == PREMIUM_TIER
+        if "complex_work" in record:
+            premium = premium or _require_bool("complex_work", record.get("complex_work"))
+        copied = dict(record)
+        copied["is_premium"] = premium
+        copied["premium_lane"] = premium
+        annotated.append(copied)
+    return tuple(annotated)
+
+
 @dataclass(frozen=True)
 class LaneTargetStatus:
     active: int
@@ -87,11 +150,14 @@ class RefillPlan:
     reason: str
     online: bool
     free_slots: int
+    model_tier: str = REFILL_TIER_DEFAULT
+    is_premium: bool = False
+    complex_work: bool = False
 
 
 def lane_target_status(active: int) -> LaneTargetStatus:
-    """Band status for ``active`` lanes. Precondition: ``active >= 0``."""
-    _require_non_negative("active", active)
+    """Band status for ``active`` lanes. Precondition: ``active`` is a real int ``>= 0``."""
+    active = _require_int_slot("active", active)
     if active < LANE_TARGET_MIN:
         status = "below_minimum"
     elif active > LANE_TARGET_MAX:
@@ -115,7 +181,7 @@ def _is_reviewer(role: str) -> bool:
 
 def lane_admission(active: int, *, role: str = "implementer") -> LaneAdmission:
     """Reviewer-first admission: implementers stop at ``max - reserve``; reviewers may use the reserved slots."""
-    _require_non_negative("active", active)
+    active = _require_int_slot("active", active)
     reviewer = _is_reviewer(role)
     effective_max = LANE_TARGET_MAX if reviewer else LANE_TARGET_MAX - REVIEWER_RESERVE
     if active >= LANE_TARGET_MAX:
@@ -134,10 +200,27 @@ def lane_admission(active: int, *, role: str = "implementer") -> LaneAdmission:
     )
 
 
-def plan_refill(active: int, *, host: str = REFILL_HOST, refill_online: bool, refill_free_slots: int) -> RefillPlan:
-    """Refill-host auto-refill: start only enough lanes on the refill host to reach the 18 floor."""
-    _require_non_negative("active", active)
-    _require_non_negative("refill_free_slots", refill_free_slots)
+def plan_refill(
+    active: int,
+    *,
+    host: str = REFILL_HOST,
+    refill_online: bool,
+    refill_free_slots: int,
+    complex_work: bool = False,
+    model_tier: str | None = None,
+) -> RefillPlan:
+    """Refill-host auto-refill: start only enough lanes on the refill host to reach the 18 floor.
+
+    Model routing (#5678): refilled lanes default to the cheap ``routine`` tier;
+    the premium ``complex`` tier requires ``complex_work=True`` (see
+    :func:`resolve_refill_model_tier`). ``refill_online`` must be a real bool and
+    the counts real ints ``>= 0`` (bool/NaN/inf/wrong types raise).
+    """
+    active = _require_int_slot("active", active)
+    refill_free_slots = _require_int_slot("refill_free_slots", refill_free_slots)
+    refill_online = _require_bool("refill_online", refill_online)
+    tier = resolve_refill_model_tier(complex_work=complex_work, model_tier=model_tier)
+    complex_flag = _require_bool("complex_work", complex_work)
     if host.strip().lower() != REFILL_HOST:
         raise ValueError(f"host must be {REFILL_HOST!r} for refill, got {host!r}")
     deficit = max(0, LANE_TARGET_MIN - active)
@@ -157,6 +240,9 @@ def plan_refill(active: int, *, host: str = REFILL_HOST, refill_online: bool, re
         reason=reason,
         online=refill_online,
         free_slots=refill_free_slots,
+        model_tier=tier,
+        is_premium=tier == PREMIUM_TIER,
+        complex_work=complex_flag,
     )
 
 
@@ -168,13 +254,30 @@ def _refill_section(refill: RefillPlan) -> dict[str, object]:
         "deficit": refill.deficit,
         "to_start": refill.to_start,
         "reason": refill.reason,
+        "model_tier": refill.model_tier,
+        "is_premium": refill.is_premium,
+        "premium_lane": refill.is_premium,
+        "complex_work": refill.complex_work,
     }
 
 
-def lane_target_payload(active: int, *, refill_online: bool = False, refill_free_slots: int = 0) -> dict[str, object]:
+def lane_target_payload(
+    active: int,
+    *,
+    refill_online: bool = False,
+    refill_free_slots: int = 0,
+    complex_work: bool = False,
+    model_tier: str | None = None,
+) -> dict[str, object]:
     """JSON-ready inventory section combining target band, reviewer reservation, and refill."""
     status = lane_target_status(active)
-    refill = plan_refill(active, refill_online=refill_online, refill_free_slots=refill_free_slots)
+    refill = plan_refill(
+        active,
+        refill_online=refill_online,
+        refill_free_slots=refill_free_slots,
+        complex_work=complex_work,
+        model_tier=model_tier,
+    )
     return {
         "lane_target": {
             "min": status.minimum,
@@ -266,6 +369,8 @@ def plan_observed_refill(
     vacancies: Iterable[Mapping[str, object]],
     *,
     host: str = REFILL_HOST,
+    complex_work: bool = False,
+    model_tier: str | None = None,
 ) -> ObservedRefillPlan:
     """Observed-state refill (#5302): derive every counter from what the fleet reports.
 
@@ -281,7 +386,13 @@ def plan_observed_refill(
         raise ValueError(f"host must be {REFILL_HOST!r} for refill, got {host!r}")
     lanes_observed, active = _observed_active_lanes(lanes)
     records, free_slots, e2e_free_slots, e2e_runs, other_runs = _observed_refill_vacancies(vacancies, host)
-    refill = plan_refill(active, refill_online=records > 0, refill_free_slots=free_slots)
+    refill = plan_refill(
+        active,
+        refill_online=records > 0,
+        refill_free_slots=free_slots,
+        complex_work=complex_work,
+        model_tier=model_tier,
+    )
     return ObservedRefillPlan(
         refill=refill,
         lanes_observed=lanes_observed,
@@ -297,13 +408,17 @@ def observed_refill_payload(
     vacancies: Iterable[Mapping[str, object]],
     *,
     host: str = REFILL_HOST,
+    complex_work: bool = False,
+    model_tier: str | None = None,
 ) -> dict[str, object]:
     """JSON-ready inventory section from observations; same shape as ``lane_target_payload``."""
-    plan = plan_observed_refill(lanes, vacancies, host=host)
+    plan = plan_observed_refill(lanes, vacancies, host=host, complex_work=complex_work, model_tier=model_tier)
     base = lane_target_payload(
         plan.refill.active,
         refill_online=plan.refill.online,
         refill_free_slots=plan.refill.free_slots,
+        complex_work=plan.refill.complex_work,
+        model_tier=plan.refill.model_tier if plan.refill.model_tier != PREMIUM_TIER else PREMIUM_TIER,
     )
     refill_section = _refill_section(plan.refill)
     refill_section.update(
@@ -371,6 +486,10 @@ def derive_observed_state(
     return ObservedState(lanes=tuple(lanes), vacancies=tuple(vacancies))
 
 
-def planned_observed_state_payload(state: ObservedState, *, host: str = REFILL_HOST) -> dict[str, object]:
+def planned_observed_state_payload(
+    state: ObservedState, *, host: str = REFILL_HOST, complex_work: bool = False, model_tier: str | None = None
+) -> dict[str, object]:
     """JSON-ready refill payload recomputed from a derived :class:`ObservedState`."""
-    return observed_refill_payload(state.lanes, state.vacancies, host=host)
+    return observed_refill_payload(
+        state.lanes, state.vacancies, host=host, complex_work=complex_work, model_tier=model_tier
+    )
