@@ -27,6 +27,10 @@ Declarative phrases state the merge decision outright and hold anywhere in prose
 - `remain unarmed`
 - `deliberately unarmed`
 - `intentionally unarmed`
+- `leave this pr unarmed`
+- `do not re-arm`
+- `do not enqueue`
+- `do not auto-merge`
 
 Imperative phrases hold in pull-request descriptions only in a directive
 position — line start (including markdown list bullets, checkboxes, emphasis,

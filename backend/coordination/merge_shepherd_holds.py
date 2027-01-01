@@ -80,6 +80,11 @@ OWNER_HOLD_DECLARATIVE_PHRASES: tuple[str, ...] = (
     "remain unarmed",
     "deliberately unarmed",
     "intentionally unarmed",
+    # #5669 (FC-028). "do not arm" stays out of this tuple: see #4931.
+    "leave this pr unarmed",
+    "do not re-arm",
+    "do not enqueue",
+    "do not auto-merge",
 )
 
 #: Imperative owner-hold phrases (#5369). They only hold in directive position,
