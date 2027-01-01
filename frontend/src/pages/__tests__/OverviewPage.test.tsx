@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+// One import block from @testing-library/react: a duplicated `within` binding fails transform (#5675 review).
 import "@testing-library/jest-dom/vitest";
 import {
   act,
@@ -6,7 +7,6 @@ import {
   fireEvent,
   render,
   screen,
-  within,
   waitFor,
   within,
 } from "@testing-library/react";
