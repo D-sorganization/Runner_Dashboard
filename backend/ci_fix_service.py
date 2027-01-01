@@ -12,18 +12,23 @@ existing eligibility rules and never raises, so a CI-fix failure cannot affect o
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 from typing import Any, Literal
 
+import ci_fix_dispatch
 import gh_client
 from cache_utils import cache_set
 from ci_fix_attempt_store import global_ci_fix_attempt_store
 from ci_fix_dispatch import (
     GLOBAL_CI_FIX_LOCK_MGR,
     NIGHT_WATCH_ROLE,
+    _maybe_route_ci_fix_canary,
     build_ci_fix_prompt,
     classify_failure_type,
     evaluate_ci_fix_trigger,
@@ -35,7 +40,7 @@ from ci_fix_dispatch import (
     truncate_log_tail,
 )
 from ci_fix_events import ACCEPTED_RUN_CONCLUSIONS, FAILED_CONCLUSIONS, CIFixEvent
-from ci_fix_shadow_buckets import submit_shadow_sample
+from ci_fix_shadow_buckets import shadow_db_path, submit_shadow_sample
 from ci_fix_sweep import count_stale_red_prs_without_fix_attempts, select_sweep_candidates
 from dashboard_config import ORG
 from fastapi import HTTPException
@@ -61,6 +66,18 @@ WEBHOOK_PRINCIPAL = Principal(
     scopes=["remediation.dispatch"],
 )
 MERGE_QUEUE_WORKFLOW = "merge-queue"
+# #5305 canary: when the promotion gate passes, routing follows the shadow bucket
+# through this map instead of the live classifier's (coarser) failure type. Buckets
+# absent here keep the live routing type.
+CANARY_BUCKET_FAILURE_TYPE = {
+    "runner_infra": "infra",
+    "lint_format": "lint",
+    "merge_conflict": "conflict",
+    "test_failure": "test",
+    "type_check": "test",
+    "dependency_install": "test",
+    "timeout": "test",
+}
 
 Launcher = Callable[[DispatchCommand, Principal], Awaitable[dict[str, Any]]]
 FailureType = Literal["lint", "test", "security", "spec", "conflict", "unknown"]
@@ -245,6 +262,7 @@ async def _dispatch_cursor_cloud_handoff(
     workflow_name: str,
     signature: str,
     failing_tests: list[str],
+    canary_decision: Any = None,
 ) -> dict[str, Any]:
     """Emit a Cursor cloud handoff check-in (#3377 / #4273 E-21) instead of a local CLI launch."""
     import sys
@@ -294,9 +312,42 @@ async def _dispatch_cursor_cloud_handoff(
         "prompt": "",
         "session_id": session_id,
         "failing_tests": failing_tests,
+        "failure_type": failure_type,
+        "canary": _canary_result(canary_decision) if canary_decision is not None else {},
         "attempt_number": attempt,
         "staff_run_id": "",
         "cursor_handoff": handoff,
+    }
+
+
+async def _resolve_canary(workflow_name: str, log_tail: str) -> Any:
+    """Consult the #5305 canary gate off-loop; never raises (legacy fallback inside).
+
+    Production paths: shadow DB via :func:`shadow_db_path`, config/audit beside the
+    CI-fix audit file unless ``CI_FIX_CANARY_CONFIG`` / ``CI_FIX_CANARY_AUDIT`` say
+    otherwise. The kill-switch env (``CI_FIX_CANARY_ENABLED``) is read by the gate
+    on every call, so flipping it takes effect without a restart.
+    """
+    data_dir = ci_fix_dispatch.DEFAULT_AUDIT_PATH.parent
+    return await asyncio.to_thread(
+        _maybe_route_ci_fix_canary,
+        workflow_name,
+        log_tail,
+        db_path=shadow_db_path(),
+        config_path=Path(os.environ.get("CI_FIX_CANARY_CONFIG") or data_dir / "ci_fix_canary_config.json"),
+        audit_path=Path(os.environ.get("CI_FIX_CANARY_AUDIT") or data_dir / "ci_fix_canary_audit.jsonl"),
+    )
+
+
+def _canary_result(decision: Any) -> dict[str, Any]:
+    return {
+        "route": decision.route,
+        "kill_switch_on": decision.kill_switch_on,
+        "gate_eligible": decision.gate_eligible,
+        "clean_samples": decision.clean_samples,
+        "reason_code": decision.reason_code,
+        "bucket": decision.bucket,
+        "fingerprint": decision.fingerprint,
     }
 
 
@@ -329,8 +380,15 @@ async def _route_and_launch(
         raise CIFixAttemptCapError(cap.reason)
     attempt = req.attempt_number if req.attempt_number is not None else cap.head_attempts
     try:
+        # #5305: the kill-switched canary gate is consulted on every dispatch. Only a
+        # passing gate (route == "canary") changes routing, via the shadow bucket;
+        # switch-off, a blocked gate and any gate error keep the live failure type.
+        canary_decision = await _resolve_canary(workflow_name, log_tail)
+        effective_failure_type = failure_type
+        if canary_decision.route == "canary":
+            effective_failure_type = CANARY_BUCKET_FAILURE_TYPE.get(canary_decision.bucket, failure_type)
         route = route_ci_fix(
-            failure_type,
+            effective_failure_type,
             attempt_number=attempt,
             branch=req.branch,
             allow_strong_escalation=req.allow_strong_escalation,
@@ -362,6 +420,7 @@ async def _route_and_launch(
                 workflow_name=workflow_name,
                 signature=signature,
                 failing_tests=failing_tests,
+                canary_decision=canary_decision,
             )
             shadow_sample()
             return handed_off
@@ -440,6 +499,8 @@ async def _route_and_launch(
             "prompt": prompt,
             "session_id": session_id,
             "failing_tests": failing_tests,
+            "failure_type": failure_type,
+            "canary": _canary_result(canary_decision),
             "attempt_number": attempt,
             "staff_run_id": staff_run_id,
         }
