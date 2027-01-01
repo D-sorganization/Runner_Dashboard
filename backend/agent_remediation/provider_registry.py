@@ -163,6 +163,7 @@ _META_MUSE_MODELS = ("muse-ember-1.1",)
 # ``_PROVIDERS_WITH_MODEL_SELECTION`` set in the remediation router).
 _CLAUDE_MODELS = (
     "claude-opus-5-5",
+    "claude-opus-5-6",
     "claude-sonnet-5-6",
     "claude-fable-5-2",
     "claude-fable-5-1",
@@ -207,6 +208,7 @@ _CURSOR_AGENT_MODELS = (
 )
 _ANTIGRAVITY_MODELS = (
     "gemini-4-neon",
+    "gemini-4-neon-high",
     "gemini-4-carbon",
     "gemini-helium",
     "gemini-helium-medium",

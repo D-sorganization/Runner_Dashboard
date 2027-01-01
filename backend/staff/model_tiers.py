@@ -39,6 +39,7 @@ _CLAUDE_CLI_ALIASES = frozenset(
         "sonnet",
         "opus",
         "claude-opus-5-5",
+        "claude-opus-5-6",
         "claude-haiku-5-5",
         "claude-sonnet-5-6",
         "claude-sonnet-5-5",
@@ -46,13 +47,22 @@ _CLAUDE_CLI_ALIASES = frozenset(
         "claude-fable-5-1",
     }
 )
+# Validation only, like the sets above: agy lanes declare ``gemini-4-neon-high``
+# (#5644 item 1) but the antigravity catalog/adapter list only the base id.
+_ANTIGRAVITY_CLI_MODELS = frozenset({"gemini-4-neon-high"})
 _CODEX_CLI_MODELS = frozenset(
     {"gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-luna", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra"}
 )
 
 
 def allowed_models_for_provider(provider_id: str, adapter: ProviderAdapter | None = None) -> frozenset[str]:
-    """CLI-accepted model ids for validation (fail closed on unknown)."""
+    """CLI-accepted model ids for validation (fail closed on unknown).
+
+    Precondition: ``provider_id`` is a non-blank ``str``; anything else
+    (bool/int/None/NaN) names no provider and returns an empty set.
+    """
+    if not isinstance(provider_id, str) or not provider_id.strip():
+        return frozenset()
     adapter = adapter or ADAPTERS.get(provider_id)
     allowed: set[str] = set(catalog_models_for_provider(provider_id))
     canonical = normalize_catalog_provider(provider_id)
@@ -71,6 +81,8 @@ def allowed_models_for_provider(provider_id: str, adapter: ProviderAdapter | Non
         allowed.update(_CLAUDE_CLI_ALIASES)
     if provider_id == "codex":
         allowed.update(_CODEX_CLI_MODELS)
+    if provider_id == "antigravity":
+        allowed.update(_ANTIGRAVITY_CLI_MODELS)
     return frozenset(m for m in allowed if m)
 
 
@@ -151,7 +163,9 @@ def next_tier_up(tier: TierName) -> TierName | None:
 
 
 def validate_role_model(provider_id: str, model: str | None) -> list[str]:
-    if not model or not str(model).strip():
+    if model is not None and not isinstance(model, str):
+        return [f"model {model!r} is not a string model id"]
+    if not model or not model.strip():
         return []
     mid = str(model).strip()
     allowed = allowed_models_for_provider(provider_id)
