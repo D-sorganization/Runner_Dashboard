@@ -5,6 +5,7 @@ import {
   FleetStatusBanner,
   FleetCapacityTiles,
   FleetHostLanesSection,
+  FleetLanesByModelTile,
   FleetProviderUsageSection,
   FleetMachinesSection,
   FleetRunnersSection,
@@ -517,6 +518,14 @@ export function OverviewPage({ inventoryOnly = false }: { inventoryOnly?: boolea
 
       {/* 1c. Fleet Host Lanes: host > repo > lane > PR rows with Unattributed work (#5217) */}
       <FleetHostLanesSection
+        payload={state.hostLanes}
+        loading={sourcePending("hostLanes")}
+        error={hostLanesError}
+        onRetry={() => refresh()}
+      />
+
+      {/* 1c2. Lanes by model: one combined tile grouped by provider (#5675) */}
+      <FleetLanesByModelTile
         payload={state.hostLanes}
         loading={sourcePending("hostLanes")}
         error={hostLanesError}

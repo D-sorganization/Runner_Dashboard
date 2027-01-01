@@ -1,0 +1,77 @@
+"""Lanes-by-model lane fields (#5675): carried only when explicitly present and valid."""
+
+from __future__ import annotations
+
+import math
+from datetime import UTC, datetime
+from typing import Any
+
+import fleet_status_cache as fsc
+
+_NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+_FRESH = "2026-12-22T11:59:30Z"
+
+
+def _lane(session: str, machine: str | None, **extra: Any) -> dict[str, Any]:
+    return {"session": session, "agent": "codex", "machine": machine, "repo": "Tools", "source": "hub", **extra}
+
+
+def _build(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+    from coordination.host_lanes import build_host_rows
+
+    status = fsc.with_host_telemetry_freshness({"Desk": {"timestamp": _FRESH}}, now=_NOW)
+    return build_host_rows(status, sessions, [], registry={"machines": []})
+
+
+def _lanes(rows: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for host in rows["hosts"]:
+        for repo in host["repos"]:
+            out.extend(repo["lanes"])
+    for repo in rows["unattributed"]["repos"]:
+        out.extend(repo["lanes"])
+    return out
+
+
+def test_explicit_model_reasoning_effort_and_surface_are_carried() -> None:
+    rows = _build(
+        [
+            _lane("a", "Desk", model=" gpt-6.1-sol ", reasoning="high", effort="medium", surface="host"),
+            _lane("b", None, model="muse-ember-1.1", reasoning="low", surface="cloud"),
+        ]
+    )
+    by_session = {lane["session"]: lane for lane in _lanes(rows)}
+    assert by_session["a"]["model"] == "gpt-6.1-sol"
+    assert by_session["a"]["reasoning"] == "high"
+    assert by_session["a"]["effort"] == "medium"
+    assert by_session["a"]["surface"] == "host"
+    assert by_session["b"]["surface"] == "cloud"
+
+
+def test_missing_or_invalid_values_are_none_never_guessed() -> None:
+    rows = _build(
+        [
+            _lane("plain", "Desk"),
+            _lane("bad", "Desk", model=True, reasoning=math.nan, effort=float("inf"), surface="moon"),
+            _lane("wrong", "Desk", model=["x"], reasoning={"level": 1}, effort=3, surface=42),
+            _lane("blank", "Desk", model="  ", reasoning="", effort=None, surface=" HOST "),
+        ]
+    )
+    by_session = {lane["session"]: lane for lane in _lanes(rows)}
+    for sid in ("plain", "bad", "wrong"):
+        assert by_session[sid]["model"] is None, sid
+        assert by_session[sid]["reasoning"] is None, sid
+        assert by_session[sid]["effort"] is None, sid
+    # Invalid explicit surface on a resolved host lane falls back to the factual host row.
+    assert by_session["bad"]["surface"] == "host"
+    assert by_session["wrong"]["surface"] == "host"
+    assert by_session["plain"]["surface"] == "host"
+    assert by_session["blank"]["model"] is None
+    assert by_session["blank"]["surface"] == "host"
+
+
+def test_unattributed_lane_without_explicit_surface_has_no_surface() -> None:
+    rows = _build([_lane("lost", "nowhere", model="grok-4.7-high", surface="moon")])
+    (lane,) = _lanes(rows)
+    assert lane["surface"] is None
+    assert lane["model"] == "grok-4.7-high"

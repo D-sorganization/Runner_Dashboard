@@ -22,6 +22,13 @@ export interface HostLanesLane {
   issue: number | null;
   branch: string;
   repo: string;
+  machine: string;
+  source: string;
+  /** Explicit model/reasoning only (#5675); null means unknown, never guessed. */
+  model: string | null;
+  reasoning: string | null;
+  effort: string | null;
+  surface: "host" | "cloud" | null;
   prs: HostLanesPr[];
 }
 
@@ -79,6 +86,21 @@ function normalizePrs(raw: unknown): HostLanesPr[] {
     : [];
 }
 
+const MAX_LANE_TEXT = 128;
+
+/** A trimmed short string, else null. Non-strings (bool/number/NaN/container) are rejected. */
+function asLaneText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const text = value.trim();
+  return text && text.length <= MAX_LANE_TEXT ? text : null;
+}
+
+function asSurface(value: unknown): "host" | "cloud" | null {
+  if (typeof value !== "string") return null;
+  const lowered = value.trim().toLowerCase();
+  return lowered === "host" || lowered === "cloud" ? lowered : null;
+}
+
 function normalizeLane(raw: unknown): HostLanesLane | null {
   if (!isRecord(raw)) return null;
   const session = asString(raw.session);
@@ -91,6 +113,12 @@ function normalizeLane(raw: unknown): HostLanesLane | null {
     issue: asFiniteNumber(raw.issue),
     branch: asString(raw.branch),
     repo: asString(raw.repo),
+    machine: asString(raw.machine),
+    source: asString(raw.source),
+    model: asLaneText(raw.model),
+    reasoning: asLaneText(raw.reasoning),
+    effort: asLaneText(raw.effort),
+    surface: asSurface(raw.surface),
     prs: normalizePrs(raw.prs),
   };
 }
