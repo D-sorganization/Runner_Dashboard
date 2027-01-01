@@ -42,7 +42,7 @@ _SLUG = re.compile(r"[a-z0-9][a-z0-9._/-]*")
 
 @lru_cache(maxsize=4)
 def _author_token_table(path: Path) -> dict[str, str]:
-    """Token -> family from the registry at ``path``; ``{}`` when absent (fail closed)."""
+    """Token -> family from the registry at ``path``; raises when absent (fail closed)."""
     try:
         doc = tomllib.loads(path.read_text(encoding="utf-8"))
         version, rows = (doc.get("schema_version"), doc.get("families")) if isinstance(doc, dict) else (None, None)
@@ -58,8 +58,8 @@ def _author_token_table(path: Path) -> dict[str, str]:
                     raise ValueError(f"bad or duplicate author token {token!r} for {family!r}")
                 tokens[token] = family
         return tokens
-    except FileNotFoundError:
-        return {}
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"model-family registry missing: {path}") from exc
     except (KeyError, TypeError, ValueError) as exc:
         raise ValueError(f"malformed model-family registry {path}: {exc}") from exc
 

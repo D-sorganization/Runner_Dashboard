@@ -2,7 +2,7 @@
 
 Rows live once in ``config/model_family_registry.toml``; the arm gate reads its ``author_tokens``
 inline from the same file because the guard cannot import the backend (#4359). A missing file
-yields no families (lookups fail closed).
+raises ``FileNotFoundError`` (lookups fail closed instead of reading as "no families").
 """
 
 from __future__ import annotations
@@ -63,11 +63,11 @@ def parse_families(raw: Any) -> tuple[dict[str, Any], ...]:
 
 @lru_cache(maxsize=8)
 def load_families(path: Path) -> tuple[dict[str, Any], ...]:
-    """Families read from ``path``; ``()`` when the file is absent so lookups fail closed."""
+    """Families read from ``path``; raises when the file is absent so lookups fail closed."""
     try:
         text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return ()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"model-family registry missing: {path}") from exc
     return parse_families(tomllib.loads(text))
 
 

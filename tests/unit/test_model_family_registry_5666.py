@@ -179,9 +179,42 @@ def _malformed_docs() -> list[Any]:
     return docs
 
 
+def test_missing_registry_raises_fail_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A missing registry must raise rather than collapse to no families (#5667)."""
+    absent = tmp_path / "absent.toml"
+    with pytest.raises(FileNotFoundError):
+        backend_registry.load_families(absent)
+    with pytest.raises(FileNotFoundError):
+        guard._author_token_table(absent)
+
+    monkeypatch.setattr(backend_registry, "REGISTRY_PATH", absent)
+    monkeypatch.setattr(guard, "_REGISTRY_PATH", absent)
+    # Staff reviewer selection: same-family providers must not read as independent.
+    with pytest.raises(FileNotFoundError):
+        staff_review._resolved_family("cursor-agent", "claude-opus-5-6")
+    with pytest.raises(FileNotFoundError):
+        staff_review.select_reviewers_for_risk_tier(
+            repo="D-sorganization/Runner_Dashboard",
+            author_provider="claude",
+            author_model="claude-opus-5-6",
+            risk_req=1,
+        )
+    # Arm gate: a same-family Claude PASS must not clear the gate when families are unreadable.
+    row = guard.IndependentHeadReview(
+        verdict="PASS",
+        head_sha="a" * 40,
+        reviewer_model="claude-sonnet-4-6",
+        created_at="2027-01-01T00:00:00Z",
+        reviewer_login="d-sorgclaudeagent[bot]",
+    )
+    contributor = guard.PullContributor(login="d-sorggeneralagent[bot]", model="claude-opus-5-6")
+    with pytest.raises(FileNotFoundError):
+        guard.verdict_is_independent(row, "claude-opus-5-6", contributors=[contributor])
+    with pytest.raises(FileNotFoundError):
+        guard.reviewer_is_same_provider_lane("d-sorgclaudeagent[bot]", "claude-opus-5-6")
+
+
 def test_malformed_registry_raises(tmp_path: Path) -> None:
-    assert not backend_registry.load_families(tmp_path / "absent.toml")
-    assert not guard._author_token_table(tmp_path / "absent.toml")
     path = tmp_path / "syntax.toml"
     path.write_text("schema_version = 1\nfamilies = [\n", encoding="utf-8")
     with pytest.raises(ValueError):
