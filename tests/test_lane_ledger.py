@@ -77,8 +77,8 @@ def test_quota_snapshots_append_periodically(tmp_path: Path) -> None:
         {"effort": True},
         {"exit_code": True},
         {"exit_code": 1.5},
-        {"exit_code": 999},
-        {"exit_code": -999},
+        {"exit_code": 2**32},
+        {"exit_code": -(2**31) - 1},
         {"input_tokens": True},
         {"input_tokens": -1},
         {"input_tokens": 1.5},
@@ -135,6 +135,26 @@ def test_from_dict_round_trip_and_missing_field() -> None:
     del bad["exit_code"]
     with pytest.raises(ValueError, match="missing"):
         SessionRecord.from_dict(bad)
+
+
+def test_windows_exit_codes_accepted(tmp_path: Path) -> None:
+    ledger = LaneLedger(tmp_path / "l.jsonl")
+    ledger.append_session(session(session_id="av", exit_code=3221225477))
+    ledger.append_session(session(session_id="ctrlc", exit_code=0xC000013A))
+    assert [s.exit_code for s in ledger.sessions()] == [3221225477, 0xC000013A]
+
+
+def test_truncated_final_line_recovered_on_read_and_append(tmp_path: Path) -> None:
+    path = tmp_path / "l.jsonl"
+    ledger = LaneLedger(path)
+    ledger.append_session(session())
+    with open(path, "a", encoding="utf-8") as handle:
+        handle.write('{"kind": "quota_snapshot", "provider": "Cl')
+    assert [s.session_id for s in ledger.sessions()] == ["sess-1"]
+    ledger.append_quota(QuotaSnapshot(provider="Muse", captured_at=START, remaining_fraction=0.5))
+    ledger.append_session(session(session_id="sess-2", exit_code=3221225477))
+    assert [s.session_id for s in ledger.sessions()] == ["sess-1", "sess-2"]
+    assert [q.remaining_fraction for q in ledger.quota_snapshots("Muse")] == [0.5]
 
 
 def test_token_usage_absent_when_log_does_not_report_it(tmp_path: Path) -> None:

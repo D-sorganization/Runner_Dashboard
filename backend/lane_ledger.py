@@ -116,7 +116,7 @@ class SessionRecord:
             raise ValueError("ended_at must not be before started_at")
         object.__setattr__(self, "started_at", start)
         object.__setattr__(self, "ended_at", end)
-        object.__setattr__(self, "exit_code", _require_int(self.exit_code, "exit_code", lo=-128, hi=255))
+        object.__setattr__(self, "exit_code", _require_int(self.exit_code, "exit_code", lo=-(2**31), hi=2**32 - 1))
         result = _require_str(self.result_line, "result_line")
         if "\n" in result or "\r" in result:
             raise ValueError("result_line must be a single line")
@@ -227,7 +227,20 @@ class LaneLedger:
         if not self.path.exists():
             return ()
         lines = self.path.read_text(encoding="utf-8").splitlines()
-        return tuple(MappingProxyType(json.loads(line)) for line in lines if line.strip())
+        rows: list[Mapping[str, Any]] = []
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except json.JSONDecodeError:
+                log.warning("lane ledger: skipping undecodable line (truncated append?)")
+                continue
+            if not isinstance(parsed, dict):
+                log.warning("lane ledger: skipping non-object line")
+                continue
+            rows.append(MappingProxyType(parsed))
+        return tuple(rows)
 
     def sessions(self) -> tuple[SessionRecord, ...]:
         return self._sessions_unlocked()
@@ -251,7 +264,13 @@ class LaneLedger:
 
     def _append_unlocked(self, row: Mapping[str, Any]) -> Mapping[str, Any]:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        prefix = ""
+        if self.path.exists() and self.path.stat().st_size > 0:
+            with open(self.path, "rb") as handle:
+                handle.seek(-1, 2)
+                if handle.read(1) != b"\n":
+                    prefix = "\n"
         with open(self.path, "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(dict(row), sort_keys=True) + "\n")
+            handle.write(prefix + json.dumps(dict(row), sort_keys=True) + "\n")
         log.debug("lane ledger appended kind=%s", row.get("kind"))
         return MappingProxyType(dict(row))
