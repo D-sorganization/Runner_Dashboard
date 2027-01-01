@@ -24,7 +24,7 @@ from staff.models_insights import (
 )
 from staff.runner import get_runner
 
-from staff import outcomes, report_cards, scorecard
+from staff import model_effectiveness, outcomes, report_cards, scorecard
 
 log = logging.getLogger("dashboard.staff.outcomes")
 router = APIRouter(tags=["staff"])
@@ -115,6 +115,23 @@ async def get_daily_scorecard(
     facts = await outcomes.read_pr_facts(wanted)
     body = scorecard.daily_scorecard(runs, facts, model=model or None)
     return {**body, "since": start, "until": end, "days": days, "machine": runner.machine, "prs_truncated": truncated}
+
+
+@router.get("/model-effectiveness")
+async def get_model_effectiveness(
+    since: str | None = Query(default=None, max_length=40),
+    _peer: Principal = Depends(require_scope("staff.read")),
+) -> dict[str, Any]:
+    """Per-model completion rate, tokens per finished lane and quota drop (#5679).
+
+    Rows come from this node's staff runs; OpenBot agent turns (which the lane
+    ledger does not cover) are folded in from ``OPENBOT_USAGE_JSONL`` when set.
+    """
+    start = _checked_since(since)
+    runner = get_runner()
+    runs = runner.store.list_runs(limit=RUN_LIMIT, since=start)
+    body = model_effectiveness.report_from_runs(runs)
+    return {**body, "since": start, "machine": runner.machine}
 
 
 @router.get("/report-cards", response_model=StaffReportCardsResponse)

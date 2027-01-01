@@ -32606,6 +32606,65 @@
         "tags": ["staff-proposals"]
       }
     },
+    "/api/v1/staff/model-effectiveness": {
+      "get": {
+        "description": "Per-model completion rate, tokens per finished lane and quota drop (#5679).\n\nRows come from this node's staff runs; OpenBot agent turns (which the lane\nledger does not cover) are folded in from ``OPENBOT_USAGE_JSONL`` when set.",
+        "operationId": "get_model_effectiveness_api_v1_staff_model_effectiveness_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 40,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Model Effectiveness Api V1 Staff Model Effectiveness Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "APIKeyHeader": []
+          },
+          {
+            "APIKeyCookie": []
+          }
+        ],
+        "summary": "Get Model Effectiveness",
+        "tags": ["staff"]
+      }
+    },
     "/api/v1/staff/outcomes": {
       "get": {
         "description": "Scorecard per ``group_by`` for runs created since ``since`` (default: 14 days).",

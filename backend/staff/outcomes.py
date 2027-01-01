@@ -33,6 +33,8 @@ GROUP_BY: dict[str, Callable[[RunRecord], str]] = {
     "role": lambda r: r.role,
     "provider": lambda r: r.provider,
     "repo": lambda r: r.repo,
+    # Per-model effectiveness (#5679); unset models group as ``unknown``.
+    "model": lambda r: r.model or "unknown",
 }
 DEFAULT_WINDOW = timedelta(days=14)
 FIX_WINDOW = timedelta(hours=48)
