@@ -522,7 +522,12 @@ def test_session_inventory_rejects_noncanonical_effort_metadata(
 def test_effort_capable_launchers_persist_both_effort_keys(launcher: str, effort_variable: str) -> None:
     launcher_path = REPO_ROOT / "scripts" / "launchers" / launcher
     text = launcher_path.read_text(encoding="utf-8")
-    assert '[ValidateSet("low", "medium", "high")]' in text or launcher == "launch-muse-lane.ps1"
+    if launcher == "launch-muse-lane.ps1":
+        assert '[ValidateSet("none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra")]' in text
+    else:
+        # claude --help lists low, medium, high, xhigh, max; xhigh/max must not be rejected.
+        assert '[ValidateSet("low", "medium", "high", "xhigh", "max")]' in text
+        assert '"invalid-level"' not in text
     assert re.search(rf"(?m)^\s*effort\s*=\s*{re.escape(effort_variable)}\s*$", text)
     assert re.search(rf"(?m)^\s*reasoning_effort\s*=\s*{re.escape(effort_variable)}\s*$", text)
 

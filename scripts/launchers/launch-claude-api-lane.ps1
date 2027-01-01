@@ -9,7 +9,7 @@ param(
     [Parameter(Mandatory = $true)][string]$Focus,
     [string]$Model = "claude-sonnet-5-5",
     [string]$WorkDir = "C:\Users\diete\dev\UpstreamDrift",
-    [ValidateSet("low", "medium", "high")][string]$Effort = "medium",
+    [ValidateSet("low", "medium", "high", "xhigh", "max")][string]$Effort = "medium",
     [switch]$ValidateConfig
 )
 $ErrorActionPreference = 'Stop'
