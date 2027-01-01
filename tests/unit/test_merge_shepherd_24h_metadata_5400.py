@@ -90,7 +90,7 @@ def test_replay_baseline_fails_on_the_incomplete_scan_itself() -> None:
 
 
 def test_clean_window_still_passes_the_metadata_check() -> None:
-    window = _assess(_rows(target=0), bad_run=None)
+    window = _assess(_rows(mutate={"conclusion": "success"}), bad_run=None)
     assert window.defects == ()
     assert checker.evaluate_runs(window.assessments).ok is True
 

@@ -2,7 +2,7 @@
 """Read-only 24h check of scheduled Merge Shepherd coverage (PR #5170 follow-up).
 
 Lists the last 24h of *scheduled* Merge Shepherd workflow runs via the fleet
-``gh`` wrapper, reads each run's log, and FAILS (exit 1) unless every scheduled
+``gh`` wrapper, reads each run's log, and FAILS (exit 1) on any red run, and unless every scheduled
 run shows ``UpstreamDrift`` with ``scan_complete=True``. Also fails — as a
 repeated-partial-coverage alert — when any repo has 2+ consecutive
 incomplete scans, and escalates a starvation streak once 3+ consecutive scheduled
@@ -103,6 +103,8 @@ SHEPHERD_WORKFLOW_PATH = ".github/workflows/merge-shepherd.yml"
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _CRON_FIELDS = 5
+#: Run conclusions that fail the check whatever the scan ledger says (#5668).
+RED_CONCLUSIONS = frozenset({"failure", "timed_out", "startup_failure"})
 
 
 @dataclass(frozen=True)
@@ -124,6 +126,7 @@ class RunAssessment:
     cancelled_before_start: bool = False
     log_diagnostic: str = ""
     log_error: str = ""
+    conclusion: str = ""
 
     def __post_init__(self) -> None:
         if not isinstance(self.log_diagnostic, str):
@@ -352,6 +355,9 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
             )
             continue
+        if assessment.conclusion in RED_CONCLUSIONS:
+            # Coverage is still judged below: a red run can also be a partial one (#5668).
+            failures.append(f"run {assessment.run_id}: concluded {assessment.conclusion}")
         if assessment.log_diagnostic:
             detail = (
                 "the log fetch failed, so this tick's coverage is unverified"
@@ -848,6 +854,7 @@ def assess_window(
                 scan_complete=ledger,
                 refusal=refusal,
                 cancelled_before_start=cancelled_before_start,
+                conclusion=str(row.get("conclusion") or ""),
                 # Verified zero-job cancellation is proven without the log and
                 # keeps its own state; the log diagnostic only stands alone.
                 log_diagnostic="" if cancelled_before_start else diagnostic,
