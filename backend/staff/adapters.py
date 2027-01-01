@@ -258,6 +258,7 @@ class ProviderAdapter:
         model: str | None = None,
         session_id: str | None = None,
         read_only_tools: Sequence[str] = (),
+        images: Sequence[str] = (),
     ) -> list[str]:
         """Return argv for a read-only chat turn (SC-B4 #1307, hardened by #1484).
 
@@ -271,7 +272,18 @@ class ProviderAdapter:
             raise ChatReadOnlyUnsupportedError(
                 f"provider {self.provider_id!r} has no read-only chat mode; refusing the turn"
             )
-        allowed = claude_allowed_tools(read_only_tools)
+        image_rules: list[str] = []
+        if images and self.provider_id == "claude":
+            prompt += "\nInspect these images with Read. Do not repeat file paths or raw data.\n" + "\n".join(images)
+            if "view_file" not in read_only_tools:
+                # Ungrounded seat: scope Read to the staged copies only; a bare
+                # Read would pre-approve reading any path the service can read.
+                for staged in images:
+                    if any(ch in staged for ch in ",()"):
+                        raise ValueError(f"staged image path contains rule metacharacters: {staged!r}")
+                    image_rules.append(f"Read({staged})")
+            # Grounded seats already carry view_file (bare Read) from grounding.
+        allowed = claude_allowed_tools(read_only_tools) + image_rules
         chosen_model = model or self.default_model or default_model_for_provider(self.provider_id) or ""
         if self.provider_id == "deepseek-api" and chosen_model not in self.models:
             raise ValueError("unsupported DeepSeek model")
@@ -298,6 +310,9 @@ class ProviderAdapter:
             if self.provider_id == "ollama":
                 cmd += ["--oss", "--local-provider", "ollama"]
             cmd += read_only + (["resume"] if session_id else []) + ["--json", "--skip-git-repo-check"]
+            if self.provider_id == "codex":
+                for image in images:
+                    cmd += ["--image", image]
             if session_id:
                 cmd.append(session_id)
         elif self.provider_id == "antigravity":

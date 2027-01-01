@@ -460,3 +460,18 @@ def test_a_malformed_ref_is_422_before_any_github_call(client: TestClient) -> No
         res = client.post("/api/v1/staff/panels", json={**BODY, "refs": ["not-a-ref"]})
     assert res.status_code == 422, res.text
     get.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_panel_images_api(client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("STAFF_PANEL_IMAGE_DIR", str(tmp_path))
+    path = tmp_path / "private.png"
+    payload = {**BODY, "images": [str(path)]}
+    url = "/api/v1/staff/panels"
+    assert client.post(url, json=payload).status_code == 422
+    path.write_bytes((Path(__file__).parents[2] / "frontend/public/icons/icon-180.png").read_bytes())
+    response = client.post(url, json=payload)
+    assert response.status_code == 202
+    assert path.name not in response.text
+    result = _wait_done(client, response.json()["thread"]["id"])
+    assert [turn["image_status"] for turn in result["turns"]] == ["attached"] * 3
