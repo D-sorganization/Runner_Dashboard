@@ -14,6 +14,7 @@ from coordination.merge_shepherd_carry_forward import fix_pass_decision, fix_pas
 from coordination.merge_shepherd_exact_head import (
     DEFAULT_REVIEW_PASS_TTL_HOURS,
     HeadReviewPass,
+    fresh_approve_passes,
     latest_approve_stamp,
     pass_at_head,
     shepherd_arm_eligibility,
@@ -26,6 +27,7 @@ from coordination.merge_shepherd_holds import (
 from coordination.merge_shepherd_low_risk import DEFAULT_LOW_RISK_LINE_CAP
 from coordination.merge_shepherd_requeue import (
     NOT_A_BOUNCE,
+    pass_answers_named_dequeues,
     pass_supersedes_dequeue,
     release_clears_incident,
     retry_authorized,
@@ -162,6 +164,8 @@ class PRCandidate:
     now: datetime | None = None
     owner_release_at: str = ""
     hub_hold_reason: str = ""
+    #: Removal-actor-qualified supersession stamp (#5668); ``None`` derives it from ``review_passes``.
+    superseding_pass_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -615,8 +619,43 @@ def is_pr_held(labels: Sequence[str] = (), title: str = "") -> bool:
     return any(label_is_merge_shepherd_hold(lbl) for lbl in labels) or pr_title_indicates_hold(title)
 
 
+def qualifying_superseding_pass(
+    passes: Sequence[HeadReviewPass],
+    *,
+    pr: int,
+    head_sha: str,
+    removal_actors: Sequence[tuple[str, str, str]],
+    now: datetime | None = None,
+    ttl_hours: int = DEFAULT_REVIEW_PASS_TTL_HOURS,
+) -> str:
+    """Newest fresh approve stamp, blanked when it cannot answer the named dequeues (#5668).
+
+    Post: ``""`` when no fresh approve binds this head, or when the fresh approve logins
+    do not answer every named manual dequeue under the guard's rule
+    (:func:`pass_answers_named_dequeues`); otherwise the newest fresh approve stamp.
+    """
+    stamp = latest_approve_stamp(passes, pr=pr, head_sha=head_sha, now=now, ttl_hours=ttl_hours)
+    if not stamp:
+        return ""
+    fresh = fresh_approve_passes(passes, pr=pr, head_sha=head_sha, now=now, ttl_hours=ttl_hours)
+    if not pass_answers_named_dequeues(removal_actors, fresh):
+        return ""
+    return stamp
+
+
 def requeue_suppression(candidate: PRCandidate) -> str:
     """Why this head must not be requeued, or ``""`` when requeue is still allowed."""
+    stamp = candidate.superseding_pass_at
+    if stamp is None:
+        stamp = latest_approve_stamp(
+            candidate.review_passes,
+            pr=candidate.pr_number,
+            head_sha=candidate.head_sha,
+            now=candidate.now,
+            ttl_hours=candidate.review_pass_ttl_hours,
+        )
+    elif not isinstance(stamp, str):
+        raise TypeError(f"superseding_pass_at must be a string or None, got {type(stamp).__name__}")
     return suppression_detail(
         head_sha=candidate.head_sha,
         head_committed_at=candidate.head_committed_at,
@@ -626,13 +665,7 @@ def requeue_suppression(candidate: PRCandidate) -> str:
         queue_history_truncated=candidate.queue_history_truncated,
         comments_truncated=candidate.comments_truncated,
         checks_truncated=candidate.checks_truncated,
-        superseding_pass_at=latest_approve_stamp(
-            candidate.review_passes,
-            pr=candidate.pr_number,
-            head_sha=candidate.head_sha,
-            now=candidate.now,
-            ttl_hours=candidate.review_pass_ttl_hours,
-        ),
+        superseding_pass_at=stamp,
         owner_release_at=candidate.owner_release_at,
         labels=candidate.labels,
         required_checks_passing=candidate.checks_status.upper() == "SUCCESS",

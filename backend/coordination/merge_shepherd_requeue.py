@@ -660,6 +660,9 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     same workflow run are one attempt, so a replayed event spends no budget
     (#5316). ``removed_at`` is the removal stamp, or ``""`` when the row names no
     removal of its own.
+    ``queue_removal_actors`` holds ``(created_at, reason, actor_login)`` for every
+    removal row so the planner can apply the guard's named-dequeue rule (#5668);
+    GraphQL ``actor { login }`` and a REST login string are both read, verbatim.
     The head is the pull request ``headRefOid``, not the merge-group commit.
     Comment records
     keep ``(created_at, author, body)`` so a later retry note can be checked
@@ -671,6 +674,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     head_at = _text((last.get("commit") or {}).get("committedDate"))
     head_sha = head_sha_or_empty(node.get("headRefOid"))
     removals: list[tuple[str, str]] = []
+    removal_actors: list[tuple[str, str, str]] = []
     failures: list[tuple[str, str, str, str]] = []
     checks_truncated = False
     attributed: set[str] = set()
@@ -679,10 +683,13 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
             continue
         created_at = _text(event.get("createdAt"))
         reason = _text(event.get("reason")).casefold()
+        actor_block = event.get("actor")
+        actor_login = _text(actor_block.get("login") if isinstance(actor_block, Mapping) else actor_block)
         # The query window is removal-only, and a blank reason is still a removal:
         # REST reports ``reason: null`` where GraphQL reports ``manual`` (#6012).
         if created_at:
             removals.append((created_at, reason))
+            removal_actors.append((created_at, reason, actor_login))
         if not head_sha or not _after_head(created_at, head_at):
             continue
         checks_truncated = checks_truncated or _removal_checks_truncated(event)
@@ -727,6 +734,7 @@ def evidence_from_node(node: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "head_committed_at": head_at,
         "queue_removals": tuple(removals),
+        "queue_removal_actors": tuple(removal_actors),
         "merge_group_failures": tuple(failures),
         "comment_bodies": tuple(comments),
         "queue_history_truncated": _queue_history_hides_events_after_head(node, head_at),
@@ -993,6 +1001,61 @@ def pass_supersedes_dequeue(*, dequeue_at: str, pass_at: str) -> bool:
     a hold (#4831).
     """
     return bool(pass_at) and bool(dequeue_at) and pass_at > dequeue_at
+
+
+def _login_family(login: str) -> str:
+    """One App account across API shapes: lowercased, ``[bot]`` suffix dropped."""
+    return login.strip().casefold().removesuffix("[bot]").strip()
+
+
+def _string_rows(rows: object, width: int, name: str) -> list[tuple[str, ...]]:
+    """Rows must be a sequence of ``width``-tuples of strings (TypeError otherwise)."""
+    if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+        raise TypeError(f"{name} must be a sequence of rows, got {type(rows).__name__}")
+    for row in rows:
+        if not isinstance(row, tuple) or len(row) != width or not all(isinstance(v, str) for v in row):
+            raise TypeError(f"each {name} row must be a {width}-tuple of strings, got {row!r}")
+    return list(rows)
+
+
+def pass_answers_named_dequeues(
+    removals: Sequence[tuple[str, str, str]],
+    passes: Sequence[tuple[str, str]],
+) -> bool:
+    """True when the fresh eligible PASSes answer every named manual dequeue (#5668).
+
+    Pre: ``removals`` are ``(created_at, reason, actor)`` timeline rows and ``passes`` are
+    fresh independent ``(reviewer_login, pass_at)`` approves. Post: mirrors
+    ``automerge_guard._passes_answer_named_dequeues`` (#4972) so the planner never arms a
+    head the guard refuses. Malformed rows raise TypeError; bad ordering stamps ValueError.
+    """
+    pass_rows = _string_rows(passes, 2, "pass")
+    removal_rows = _string_rows(removals, 3, "removal")
+    stamps_by_family: dict[str, list[datetime]] = {}
+    for login, stamp_text in pass_rows:
+        stamp = _stamp(stamp_text)
+        if stamp is None:
+            raise ValueError(f"pass stamp is not an ISO-8601 UTC instant: {stamp_text!r}")
+        family = _login_family(login)
+        if family:
+            stamps_by_family.setdefault(family, []).append(stamp)
+    if not stamps_by_family:
+        return True
+    all_stamps = [stamp for stamps in stamps_by_family.values() for stamp in stamps]
+    for created_at, reason, actor_login in removal_rows:
+        reason_key = reason.strip().casefold()
+        if not reason_key:
+            return False
+        if reason_key not in MANUAL_REASONS:
+            continue
+        dequeued_at = _stamp(created_at)
+        if dequeued_at is None:
+            raise ValueError(f"removal stamp is not an ISO-8601 UTC instant: {created_at!r}")
+        actor = _login_family(actor_login)
+        candidates = stamps_by_family.get(actor, []) if actor else all_stamps
+        if not candidates or not any(stamp > dequeued_at for stamp in candidates):
+            return False
+    return True
 
 
 def manual_dequeue_unreleased(

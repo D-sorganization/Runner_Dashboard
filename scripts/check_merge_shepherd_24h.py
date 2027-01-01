@@ -24,6 +24,9 @@ silence (anchored leading edge, between ticks, or trailing to ``window_end``)
 exceeds :data:`SCHEDULE_GAP_INTERVAL_FACTOR` intervals, ``zero_runs`` when no
 tick fired, and ``history_truncated`` when ``--limit`` stopped inside the window.
 
+It judges workflow run results too (#5668): a completed run whose ``conclusion`` is not
+``success`` fails even with complete scans; a missing/unknown conclusion is a defect.
+
 This checker is where cross-pass repetition lives: the shepherd pass itself
 keeps only in-memory cut streaks plus last-complete scan timestamps, so it
 cannot see that the same repo was cut run after run.
@@ -87,6 +90,13 @@ _LOG_ERROR_TO_DIAGNOSTIC = {error: diagnostic for diagnostic, error in _LOG_DIAG
 #: history, not progress, and must fail the check (#5400).
 LIVE_STATUSES = frozenset({"queued", "in_progress", "requested", "waiting", "pending"})
 
+#: Completed-run workflow conclusions (#5668); only "success" passes, unknown values are defects.
+SUCCESS_CONCLUSION = "success"
+TERMINAL_CONCLUSIONS = frozenset(
+    {"success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required"}
+    | {"stale", "startup_failure"}
+)
+
 #: Consecutive no-work scheduled runs (one per ``*/20`` tick, so ~1h of starvation) at
 #: which the per-run refusals escalate into one explicit streak alarm (#5367). The
 #: observed outage ran 13 such ticks while each refusal was reported in isolation.
@@ -115,6 +125,8 @@ class RunAssessment:
     ``log_diagnostic`` is :data:`LOG_UNAVAILABLE` or :data:`LOG_EMPTY` when the
     log itself could not be read (#5447), else ``""``; ``log_error`` is the same
     distinction in short form (``"unavailable"`` / ``"empty"``) kept in sync.
+    ``conclusion`` is the completed run's workflow conclusion (#5668); ``""`` is
+    allowed for direct unit constructions, any other value must be terminal.
     """
 
     run_id: int
@@ -124,8 +136,13 @@ class RunAssessment:
     cancelled_before_start: bool = False
     log_diagnostic: str = ""
     log_error: str = ""
+    conclusion: str = ""
 
     def __post_init__(self) -> None:
+        if not isinstance(self.conclusion, str):
+            raise TypeError(f"conclusion must be a string, got {type(self.conclusion).__name__}")
+        if self.conclusion and self.conclusion not in TERMINAL_CONCLUSIONS:
+            raise ValueError(f"conclusion must be a terminal conclusion, got {self.conclusion!r}")
         if not isinstance(self.log_diagnostic, str):
             raise TypeError(f"log_diagnostic must be a string, got {type(self.log_diagnostic).__name__}")
         if self.log_diagnostic not in LOG_DIAGNOSTICS | {""}:
@@ -336,9 +353,11 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
     consecutive runs did no work; any run missing UpstreamDrift or with it
     ``scan_complete=False``; any repo with
     :data:`REPEATED_PARTIAL_THRESHOLD`+ partial scans without a completed scan of
-    that repo between them. An omitted row or a no-work tick is neither credit nor debit:
-    it does not reset a partial streak, because the #5367 outage alternated
-    partial/queue_stale and stayed unalarmed under the old reset-on-any-run rule.
+    that repo between them; any completed run whose conclusion is not ``success``
+    (#5668), even when every scan row is complete. An omitted row or a no-work tick
+    is neither credit nor debit: it does not reset a partial streak, because the
+    #5367 outage alternated partial/queue_stale and stayed unalarmed under the old
+    reset-on-any-run rule.
     """
     failures: list[str] = []
     if not assessments:
@@ -352,6 +371,11 @@ def evaluate_runs(assessments: Sequence[RunAssessment]) -> Verdict:
                 f"run {assessment.run_id}: refused before scanning ({assessment.refusal}); this run never scanned"
             )
             continue
+        if assessment.conclusion and assessment.conclusion != SUCCESS_CONCLUSION:
+            failures.append(
+                f"run {assessment.run_id}: workflow conclusion={assessment.conclusion} "
+                "(the run result is not success) (#5668)"
+            )
         if assessment.log_diagnostic:
             detail = (
                 "the log fetch failed, so this tick's coverage is unverified"
@@ -808,6 +832,12 @@ def assess_window(
         if live:
             skipped += 1
             continue
+        conclusion = row.get("conclusion")
+        if not isinstance(conclusion, str) or conclusion not in TERMINAL_CONCLUSIONS:
+            defects.append(
+                f"scheduled run {run_id}: invalid conclusion {conclusion!r}; completed run result unreadable (#5668)"
+            )
+            continue
         pending.append((run_id, row))
     if defects:
         assessments = []
@@ -852,6 +882,7 @@ def assess_window(
                 # keeps its own state; the log diagnostic only stands alone.
                 log_diagnostic="" if cancelled_before_start else diagnostic,
                 log_error=("" if cancelled_before_start else _LOG_DIAGNOSTIC_TO_ERROR.get(diagnostic, "")),
+                conclusion=str(row["conclusion"]),
             )
         )
     # Preserve fetch order and the reported timestamps. Only streaks need chronological order.
@@ -936,6 +967,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "log_error": item.log_error,
                 "cancelled_before_start": item.cancelled_before_start,
                 "log_diagnostic": item.log_diagnostic,
+                "conclusion": item.conclusion,
             }
             for item in window.assessments
         ],

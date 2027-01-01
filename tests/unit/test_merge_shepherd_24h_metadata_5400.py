@@ -34,12 +34,12 @@ def _log(complete: bool) -> str:
     return "```json\n" + json.dumps(ledger) + "\n```"
 
 
-def _row(index: int, mutate: dict[str, object] | None) -> dict[str, object]:
+def _row(index: int, mutate: dict[str, object] | None, failed: int | None = _BAD_RUN) -> dict[str, object]:
     row: dict[str, object] = {
         "databaseId": index,
         "createdAt": (_START + timedelta(hours=index - 1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "status": "completed",
-        "conclusion": "failure" if index == _BAD_RUN else "success",
+        "conclusion": "failure" if index == failed else "success",
         "event": "schedule",
     }
     if mutate:
@@ -54,9 +54,11 @@ def _row(index: int, mutate: dict[str, object] | None) -> dict[str, object]:
     return row
 
 
-def _rows(*, mutate: dict[str, object] | None = None, target: int = _BAD_RUN) -> list[object]:
+def _rows(
+    *, mutate: dict[str, object] | None = None, target: int = _BAD_RUN, failed: int | None = _BAD_RUN
+) -> list[object]:
     """24 hourly scheduled ticks, run 13 with an incomplete scan, newest first."""
-    return [_row(i, mutate if i == target else None) for i in range(24, 0, -1)]
+    return [_row(i, mutate if i == target else None, failed) for i in range(24, 0, -1)]
 
 
 def _assess(
@@ -90,7 +92,7 @@ def test_replay_baseline_fails_on_the_incomplete_scan_itself() -> None:
 
 
 def test_clean_window_still_passes_the_metadata_check() -> None:
-    window = _assess(_rows(target=0), bad_run=None)
+    window = _assess(_rows(target=0, failed=None), bad_run=None)
     assert window.defects == ()
     assert checker.evaluate_runs(window.assessments).ok is True
 

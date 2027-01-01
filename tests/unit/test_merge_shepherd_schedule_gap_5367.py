@@ -45,6 +45,7 @@ def _rows(*before_minutes: float) -> list[dict[str, object]]:
             "databaseId": i + 1,
             "createdAt": (_END - timedelta(minutes=m)).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "status": "completed",
+            "conclusion": "success",
             "event": "schedule",
         }
         for i, m in enumerate(before_minutes, start=1)

@@ -32,6 +32,7 @@ from coordination.merge_shepherd import (
     get_auto_merge_flag,
     has_deterministic_failure_or_unauthorized_requeue,
     latest_bot_ejection,
+    qualifying_superseding_pass,
     rank_candidates_for_shepherding,
     same_head_bot_ejection_stop,
 )
@@ -56,7 +57,6 @@ from coordination.merge_shepherd_exact_head import (
     collect_review_passes_from_github_reviews,
     collect_review_passes_from_store,
     filter_independent_store_passes,
-    latest_approve_stamp,
 )
 from coordination.merge_shepherd_holds import MERGE_SHEPHERD_HOLD_LABELS, normalize_hold_label
 from coordination.merge_shepherd_low_risk import low_risk_line_cap as default_low_risk_line_cap
@@ -2402,18 +2402,20 @@ def node_to_candidate(
     comments = (node.get("comments") or {}).get("nodes") or []
     label_names = _label_names(node)
     owner_release_at = str(evidence["owner_release_at"])
+    superseding_pass_at = qualifying_superseding_pass(
+        review_passes,
+        pr=number,
+        head_sha=head_sha,
+        removal_actors=evidence["queue_removal_actors"],
+        now=now,
+        ttl_hours=review_pass_ttl_hours,
+    )
     retry_suppressed, retry_detail = has_deterministic_failure_or_unauthorized_requeue(
         timeline_events,
         comments,
         head_sha=head_sha,
         head_committed_at=head_committed_at,
-        superseding_pass_at=latest_approve_stamp(
-            review_passes,
-            pr=number,
-            head_sha=head_sha,
-            now=now,
-            ttl_hours=review_pass_ttl_hours,
-        ),
+        superseding_pass_at=superseding_pass_at,
         owner_release_at=owner_release_at,
         force_hold=stale_hold_label_present(label_names),
     )
@@ -2457,6 +2459,7 @@ def node_to_candidate(
         now=now,
         owner_release_at=owner_release_at,
         hub_hold_reason=hub_hold_reason,
+        superseding_pass_at=superseding_pass_at,
     )
 
 

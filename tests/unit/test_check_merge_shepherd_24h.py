@@ -15,6 +15,8 @@ if str(_REPO_ROOT / "scripts") not in sys.path:
 
 import check_merge_shepherd_24h as chk  # noqa: E402
 
+_OK = {"status": "completed", "conclusion": "success", "event": "schedule"}
+
 
 def _ledger_log(*, upstream_complete: bool, affine_complete: bool = True) -> str:
     payload = {
@@ -114,7 +116,7 @@ def test_main_fails_with_fixture_runner(
     monkeypatch.setattr(
         chk,
         "_list_scheduled_runs",
-        lambda **kw: [{"databaseId": 7, "createdAt": runs, "status": "completed", "event": "schedule"}],
+        lambda **kw: [{"databaseId": 7, "createdAt": runs, **_OK}],
     )
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: partial_log)
     assert chk.main(["--now", runs]) == 1
@@ -124,10 +126,10 @@ def test_main_fails_with_fixture_runner(
 def test_main_passes_with_complete_fixture_runner(complete_log: str, monkeypatch: pytest.MonkeyPatch) -> None:
     runs = "2026-12-18T00:00:00Z"
     rows = [
-        {"databaseId": 7 + h, "createdAt": f"2026-12-17T{h:02d}:00:00Z", "status": "completed", "event": "schedule"}
+        {"databaseId": 7 + h, "createdAt": f"2026-12-17T{h:02d}:00:00Z", **_OK}
         for h in range(24)
     ]
-    rows.append({"databaseId": 99, "createdAt": runs, "status": "completed", "event": "schedule"})
+    rows.append({"databaseId": 99, "createdAt": runs, **_OK})
     monkeypatch.setattr(chk, "_list_scheduled_runs", lambda **kw: rows)
     monkeypatch.setattr(chk, "_fetch_run_log", lambda run_id, **kw: complete_log)
     assert chk.main(["--now", runs]) == 0
@@ -303,7 +305,7 @@ def test_streaks_follow_instants_across_utc_offsets(
     """Run 2 is 10:20 UTC. Sorting the raw strings moves it after the recovery at 11:00."""
     times = ("10:00:00Z", "13:20:00+03:00", "10:40:00Z", "11:00:00Z")
     rows = [
-        {"databaseId": i, "createdAt": f"2026-12-18T{stamp}", "status": "completed", "event": "schedule"}
+        {"databaseId": i, "createdAt": f"2026-12-18T{stamp}", **_OK}
         for i, stamp in enumerate(times, 1)
     ]
 
@@ -331,7 +333,7 @@ def test_log_read_failures_are_distinct_from_missing_scan_rows(
 ) -> None:
     """Log loss must not erase the next tick or certify a failed read's partial output."""
     rows = [
-        {"databaseId": i, "createdAt": f"2026-12-18T{hour}", "status": "completed", "event": "schedule"}
+        {"databaseId": i, "createdAt": f"2026-12-18T{hour}", **_OK}
         for i, hour in enumerate(("10:00:00Z", "10:20:00Z", "10:40:00Z", "11:00:00Z"), 1)
     ]
 

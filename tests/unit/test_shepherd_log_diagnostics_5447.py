@@ -153,9 +153,10 @@ def test_verified_zero_job_cancellation_survives_an_unavailable_log() -> None:
 def test_main_exposes_log_diagnostic_in_per_run_json(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    ok = {"status": "completed", "conclusion": "success", "event": "schedule"}
     rows = [
-        {"databaseId": 7, "createdAt": "2026-12-18T00:00:00Z", "status": "completed", "event": "schedule"},
-        {"databaseId": 8, "createdAt": "2026-12-18T00:20:00Z", "status": "completed", "event": "schedule"},
+        {"databaseId": 7, "createdAt": "2026-12-18T00:00:00Z", **ok},
+        {"databaseId": 8, "createdAt": "2026-12-18T00:20:00Z", **ok},
     ]
     monkeypatch.setattr(checker, "_list_scheduled_runs", lambda **kw: rows)
     monkeypatch.setattr(

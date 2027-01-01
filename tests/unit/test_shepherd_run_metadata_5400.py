@@ -17,8 +17,12 @@ def _check(
 ) -> tuple[int, dict, list[str]]:
     """Replay a healthy window with one additional record in the middle."""
     rows: list[object] = [
-        dict(_TICK, databaseId=i + 1, createdAt=f"2026-12-25T{i:02d}:00:00Z") for i in range(24) if i != 12
+        dict(_TICK, databaseId=i + 1, createdAt=f"2026-12-25T{i:02d}:00:00Z", conclusion="success")
+        for i in range(24)
+        if i != 12
     ]
+    if isinstance(extra, dict) and extra.get("status") == "completed" and "conclusion" not in extra:
+        extra = {**extra, "conclusion": "success"}
     rows.insert(12, extra)
     fetched: list[str] = []
 
