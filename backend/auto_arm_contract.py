@@ -50,7 +50,7 @@ _DO_NOT_ARM = "do-not-arm"
 #: such as "Do not arm (this head)" is not a hold (#4931), so bare ``do not arm``
 #: is deliberately absent here.
 OWNER_HOLD_PHRASES: tuple[str, ...] = (*OWNER_HOLD_VOCABULARY, "needs-owner", _DO_NOT_ARM)
-_HOLD_LABEL_TOKENS = tuple(phrase for phrase in OWNER_HOLD_PHRASES if "-" in phrase)
+_HOLD_LABEL_TOKENS = tuple(phrase for phrase in OWNER_HOLD_PHRASES if "-" in phrase and " " not in phrase)
 _REPO = re.compile(r"^[^/\s]+/[^/\s]+$")
 _AUDIT_MARKER = "<!-- auto-arm-audit #4919 -->"
 
