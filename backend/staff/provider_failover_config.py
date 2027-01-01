@@ -137,12 +137,14 @@ def _apply_chain_policy(
     *,
     repo: str,
     skip_providers: frozenset[str] | None,
+    role_name: str = "",
 ) -> tuple[FailoverStep, ...]:
-    from staff.role_provider_chains import filter_chain_for_repo
+    from staff.role_provider_chains import filter_chain_for_repo, filter_chain_for_role
 
     result = chain
     if skip_providers:
         result = tuple(s for s in result if s.provider not in skip_providers)
+    result = filter_chain_for_role(result, role_name)
     return filter_chain_for_repo(result, repo)
 
 
@@ -172,7 +174,12 @@ def resolve_failover_chain(
 
             local_now = now or datetime.now(tz=ZoneInfo(DEFAULT_TZ))
             steps = promote_off_peak_providers(steps, local_now)
-        return _apply_chain_policy(steps, repo=repo, skip_providers=skip_providers)
+        return _apply_chain_policy(
+            steps,
+            repo=repo,
+            skip_providers=skip_providers,
+            role_name=str(getattr(role, "name", "") or "").strip().lower(),
+        )
 
     raw_providers: tuple[str, ...] = tuple(role.providers)
     providers = raw_providers

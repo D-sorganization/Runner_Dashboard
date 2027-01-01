@@ -249,6 +249,40 @@ def route_ci_fix(
     )
 
 
+def _maybe_route_ci_fix_canary(
+    workflow_name: str,
+    log_text: str,
+    *,
+    db_path: Path | None = None,
+    config_path: Path | None = None,
+    audit_path: Path | None = None,
+    env: Any = None,
+    now_ts: float | None = None,
+) -> Any:
+    """Kill-switched canary route (#5305); any gate error falls back to legacy, never raises.
+
+    Lazy import: the canary gate imports the shadow bucketer, which imports this module.
+    """
+    from ci_fix_canary_gate import CanaryGateError, CanaryRouteDecision, resolve_canary_route  # noqa: PLC0415
+
+    try:
+        return resolve_canary_route(
+            workflow_name,
+            log_text,
+            db_path=db_path,
+            config_path=config_path,
+            audit_path=audit_path,
+            env=env,
+            now_ts=now_ts,
+        )
+    except CanaryGateError as exc:
+        logger.warning("ci-fix canary gate failed (%s); legacy fallback", exc.code)
+        return CanaryRouteDecision(route="legacy_fallback", reason_code=exc.code)
+    except Exception as exc:  # noqa: BLE001 - the canary must never break a live dispatch
+        logger.warning("ci-fix canary gate failed (%s); legacy fallback", type(exc).__name__)
+        return CanaryRouteDecision(route="legacy_fallback", reason_code="CANARY_GATE_ERROR")
+
+
 def build_ci_fix_prompt(
     repo: str,
     pr_number: int,

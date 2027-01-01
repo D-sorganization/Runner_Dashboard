@@ -282,7 +282,7 @@ def _provider_family(provider: str) -> str:
     from staff.review import PROVIDER_FAMILY
 
     value = provider.strip().lower()
-    known = {*PROVIDER_FAMILY.values(), "deepseek", "fleet"}
+    known = {*PROVIDER_FAMILY.values(), "deepseek", "fleet", "muse"}
     return PROVIDER_FAMILY.get(value, value if value in known else "")
 
 
@@ -317,6 +317,7 @@ _MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
     (("nemotron", "nvidia"), "nvidia"),
     (("llama-", "meta-llama", "muse-"), "meta"),
     (("mistral", "mixtral", "codestral"), "mistral"),
+    (("muse-",), "muse"),
 )
 
 

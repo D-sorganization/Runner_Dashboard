@@ -47,7 +47,10 @@ def _role(**retry: Any) -> dict[str, Any]:
 
 
 def test_parse_role_reads_failover_chain_in_role_order() -> None:
-    spec = parse_role(_role(failover_chain=_CHAIN), "rd-barb.yml")
+    # A non-held role name: rd-barb's chain is held-provider-stripped (#5646).
+    data = _role(failover_chain=_CHAIN)
+    data["name"] = "chain-order-fixture"
+    spec = parse_role(data, "chain-order-fixture.yml")
     assert spec.valid, spec.errors
     assert spec.failover_chain == (
         FailoverStep("claude", "claude-opus-5-5"),
@@ -58,7 +61,10 @@ def test_parse_role_reads_failover_chain_in_role_order() -> None:
 
 
 def test_resolve_uses_role_chain_not_codex_first_default() -> None:
-    spec = parse_role(_role(failover_chain=_CHAIN), "rd-barb.yml")
+    # A non-held role name: rd-barb's chain is held-provider-stripped (#5646).
+    data = _role(failover_chain=_CHAIN)
+    data["name"] = "chain-order-fixture"
+    spec = parse_role(data, "chain-order-fixture.yml")
     assert [s.provider for s in resolve_failover_chain(spec)] == ["claude", "codex", "antigravity", "cursor-agent"]
     assert resolve_failover_chain(spec)[0].model == "claude-opus-5-5"
 
