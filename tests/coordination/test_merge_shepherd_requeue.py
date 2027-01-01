@@ -57,3 +57,8 @@ def test_imperative_owner_hold_still_triggers(author: str, body: str) -> None:
 def test_imperative_after_a_first_person_disclaimer_still_holds() -> None:
     body = "I do not arm this PR myself; do not requeue it."
     assert _owner_unarmed_active([(_AT, "dieterolson", body)]) is True
+
+
+def test_technical_prose_about_holding_no_key_is_not_an_owner_hold() -> None:
+    body = "The browser holds no key by design."
+    assert _owner_unarmed_active([(_AT, "dieterolson", body)]) is False

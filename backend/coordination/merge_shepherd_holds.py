@@ -192,6 +192,9 @@ _GOVERNING_NEGATION_RE = re.compile(
     re.IGNORECASE,
 )
 _BARE_NO_PREFIX_RE = re.compile(r"\bno\s+$", re.IGNORECASE)
+# Third-person ``holds no <thing>`` describes absence of a held object, not a
+# directive to leave a pull request unarmed (for example, "browser holds no key").
+_BARE_HOLDS_NO_OBJECT_RE = re.compile(r"\bholds\s+no\s+\w+", re.IGNORECASE)
 #: A bare ``hold``/``holding`` verb; hyphenated tokens (``hold-label``) are not one.
 _BARE_HOLD_RE = re.compile(
     rf"(?<![\w-])(?:{'|'.join(re.escape(verb) for verb in OWNER_HOLD_BARE_VERBS)})(?![\w-])",
@@ -347,6 +350,8 @@ def _bare_comment_holds(clean: str) -> list[tuple[int, str]]:
         start = match.start()
         verb = match.group(0).casefold()
         if _is_negated_in_clause(clean, start, allow_bare_no=verb in {"hold", "holds"}):
+            continue
+        if verb == "holds" and _BARE_HOLDS_NO_OBJECT_RE.match(clean[start:]):
             continue
         is_det_noun = bool(_HOLD_NOUN_DETERMINER_RE.search(clean[:start]))
         if verb == "hold" and _hold_is_lifted_in_clause(clean, match.end(), allow_clause_body=is_det_noun):
