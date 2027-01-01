@@ -1,0 +1,17 @@
+schema_version = 1
+families = [
+  {family = "anthropic", providers = ["claude", "claude-ollama", "anthropic-api"], provider_alias = true, model_prefixes = ["claude-", "anthropic"], model_hints = ["claude", "opus", "haiku", "sonnet"], author_tokens = ["claude", "anthropic", "opus", "sonnet", "haiku"], identity_tokens = ["claude", "anthropic"]},
+  {family = "openai", providers = ["codex"], provider_alias = true, model_prefixes = ["gpt-", "o1-", "o3-", "o4-", "codex-", "openai"], model_hints = ["gpt", "codex", "o3", "o4"], author_tokens = ["codex", "gpt", "openai"], identity_tokens = ["codex", "gpt", "openai"]},
+  {family = "google", providers = ["gemini", "antigravity"], provider_alias = true, model_prefixes = ["gemini-", "gemma-", "google"], model_hints = ["gemini", "neon"], author_tokens = ["gemini", "agy", "antigravity", "google"], identity_tokens = ["gemini", "agy", "antigravity", "google"]},
+  {family = "xai", providers = ["grok", "grok-chat"], provider_alias = true, model_prefixes = ["grok-", "x-ai", "xai"], model_hints = ["grok"], author_tokens = ["grok", "xai"], identity_tokens = ["grok", "xai"]},
+  {family = "alibaba", providers = ["qwen"], provider_alias = true, model_prefixes = ["qwen", "alibaba"], model_hints = ["qwen"], author_tokens = ["qwen", "alibaba"], identity_tokens = ["qwen", "alibaba"]},
+  {family = "deepseek", providers = [], provider_alias = true, model_prefixes = ["deepseek"], model_hints = [], author_tokens = ["deepseek"], identity_tokens = ["deepseek"]},
+  {family = "moonshot", providers = [], provider_alias = false, model_prefixes = ["kimi-", "moonshot"], model_hints = [], author_tokens = [], identity_tokens = []},
+  {family = "zhipu", providers = [], provider_alias = false, model_prefixes = ["glm-", "z-ai", "zhipu"], model_hints = [], author_tokens = ["glm", "zhipu"], identity_tokens = []},
+  {family = "nvidia", providers = [], provider_alias = false, model_prefixes = ["nemotron", "nvidia"], model_hints = [], author_tokens = [], identity_tokens = []},
+  {family = "meta", providers = [], provider_alias = false, model_prefixes = ["llama-", "meta-llama"], model_hints = [], author_tokens = [], identity_tokens = []},
+  {family = "mistral", providers = [], provider_alias = false, model_prefixes = ["mistral", "mixtral", "codestral"], model_hints = [], author_tokens = [], identity_tokens = []},
+  {family = "muse", providers = [], provider_alias = true, model_prefixes = ["muse-"], model_hints = ["muse"], author_tokens = ["muse"], identity_tokens = ["muse"]},
+  {family = "cursor", providers = ["cursor-agent"], provider_alias = true, model_prefixes = [], model_hints = [], author_tokens = ["cursor", "composer"], identity_tokens = ["cursor"]},
+  {family = "local", providers = ["ollama"], provider_alias = true, model_prefixes = [], model_hints = [], author_tokens = [], identity_tokens = []},
+]

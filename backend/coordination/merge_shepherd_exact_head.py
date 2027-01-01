@@ -279,11 +279,11 @@ def latest_approve_stamp(
 
 
 def _provider_family(provider: str) -> str:
-    from staff.review import PROVIDER_FAMILY
+    from staff import model_family_registry
 
     value = provider.strip().lower()
-    known = {*PROVIDER_FAMILY.values(), "deepseek", "fleet", "muse"}
-    return PROVIDER_FAMILY.get(value, value if value in known else "")
+    known = {*model_family_registry.provider_alias_families(), "fleet"}
+    return model_family_registry.provider_family_map().get(value, value if value in known else "")
 
 
 #: Harnesses that route to many vendors, so a provider/login token alone names no family.
@@ -305,29 +305,19 @@ _MULTI_VENDOR_ROUTERS = frozenset(
 #: Family tokens that name no single vendor and never attribute a reviewer or author.
 _UNATTRIBUTABLE_FAMILIES = frozenset({"", "fleet"})
 
-_MODEL_FAMILY_PREFIXES: tuple[tuple[tuple[str, ...], str], ...] = (
-    (("claude-", "anthropic"), "anthropic"),
-    (("gpt-", "o1-", "o3-", "o4-", "codex-", "openai"), "openai"),
-    (("gemini-", "gemma-", "google"), "google"),
-    (("grok-", "x-ai", "xai"), "xai"),
-    (("qwen", "alibaba"), "alibaba"),
-    (("deepseek",), "deepseek"),
-    (("kimi-", "moonshot"), "moonshot"),
-    (("glm-", "z-ai", "zhipu"), "zhipu"),
-    (("nemotron", "nvidia"), "nvidia"),
-    (("llama-", "meta-llama"), "meta"),
-    (("mistral", "mixtral", "codestral"), "mistral"),
-    (("muse-",), "muse"),
-)
-
 
 def _strip_unattributable(family: str) -> str:
     return "" if family in _UNATTRIBUTABLE_FAMILIES else family
 
 
 def _token_model_family(token: str) -> str:
-    """Vendor family named by a model slug token, ``""`` when the token is generic."""
-    for prefixes, family in _MODEL_FAMILY_PREFIXES:
+    """Vendor family named by a model slug token, ``""`` when the token is generic.
+
+    Prefixes come from the one model-family registry (#5666).
+    """
+    from staff import model_family_registry
+
+    for prefixes, family in model_family_registry.model_prefix_pairs():
         if token.startswith(prefixes):
             return family
     return ""
@@ -464,27 +454,6 @@ def _shared_login_key(login: str) -> bool:
     return stem in {"d-sorggeneralagent", _HUB_RELAY_STEM}
 
 
-#: Bare tokens that name a vendor family, mirroring
-#: ``shared_scripts.independent_exact_head_review._AUTHOR_PROVIDER_TOKENS`` (#5657 review).
-_TOKEN_FAMILIES: dict[str, str] = {
-    "claude": "anthropic",
-    "anthropic": "anthropic",
-    "codex": "openai",
-    "gpt": "openai",
-    "openai": "openai",
-    "gemini": "google",
-    "agy": "google",
-    "antigravity": "google",
-    "google": "google",
-    "cursor": "cursor",
-    "qwen": "alibaba",
-    "alibaba": "alibaba",
-    "grok": "xai",
-    "xai": "xai",
-    "deepseek": "deepseek",
-    "muse": "muse",
-}
-
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 
 
@@ -494,7 +463,11 @@ def _identity_families(login: str, model: str = "", provider: str = "") -> froze
     Mirrors the guard's ``_identity_families`` union (#5657 review): a login saying
     codex with a claude trailer names both families, so neither side's disagreement
     can launder the other. Router/shared tokens (``fleet``, ``ollama``) name none.
+    Bare tokens come from the one model-family registry's ``identity_tokens`` (#5666).
     """
+    from staff import model_family_registry
+
+    bare_tokens = model_family_registry.identity_token_map()
     families: set[str] = set()
     for channel in (_login_provider(login), provider):
         raw = str(channel or "").strip().lower()
@@ -509,9 +482,7 @@ def _identity_families(login: str, model: str = "", provider: str = "") -> froze
             families.add(family)
         for token in _TOKEN_RE.findall(text.lower()):
             token_family = (
-                _TOKEN_FAMILIES.get(token)
-                or _strip_unattributable(_provider_family(token))
-                or _token_model_family(token)
+                bare_tokens.get(token) or _strip_unattributable(_provider_family(token)) or _token_model_family(token)
             )
             if token_family:
                 families.add(token_family)

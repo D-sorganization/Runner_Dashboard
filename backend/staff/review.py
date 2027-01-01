@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from head_sha import STAFF_GRANT, VETO_PIN, is_canonical_head_sha
+from staff.model_family_registry import model_hint_pairs, provider_family_map
 from staff.verification import GhCliPrProbe
 
 log = logging.getLogger("dashboard.staff.review")
@@ -171,19 +172,10 @@ SAME_PROVIDER_TAG = "[review:same-provider]"
 # How many recent runs the author and dedup lookups scan.
 RUN_LOOKUP_LIMIT = 200
 
-PROVIDER_FAMILY: dict[str, str] = {
-    "claude": "anthropic",
-    "claude-ollama": "anthropic",
-    "anthropic-api": "anthropic",
-    "codex": "openai",
-    "gemini": "google",
-    "antigravity": "google",
-    "cursor-agent": "cursor",
-    "ollama": "local",
-    "qwen": "alibaba",
-    "grok": "xai",
-    "grok-chat": "xai",  # legacy author ids on pre-registry runs
-}
+# Provider -> vendor family, from the one model-family registry (#5666). Kept as a module
+# mapping because review-arm policy and playbook import it; ``_resolved_family`` reads the
+# registry live so a new family needs no edit here.
+PROVIDER_FAMILY: dict[str, str] = provider_family_map()
 
 # ``_login_provider``'s answer for ``d-sorggeneralagent[bot]``: one App account that several CLI
 # lanes push under, so it names no single vendor family. It is deliberately absent from
@@ -201,21 +193,6 @@ ALTERNATE_MODELS: dict[str, str] = {
 #: multi-vendor cursor-agent router as backup only (#4888).
 _REVIEWER_PREFERENCE: tuple[str, ...] = ("claude", "codex", "antigravity", "cursor-agent")
 _GOOGLE_FAMILY_PROVIDERS = frozenset({"antigravity", "gemini", "neon"})
-_MODEL_FAMILY_HINTS: tuple[tuple[str, str], ...] = (
-    ("claude", "anthropic"),
-    ("opus", "anthropic"),
-    ("haiku", "anthropic"),
-    ("sonnet", "anthropic"),
-    ("gpt", "openai"),
-    ("codex", "openai"),
-    ("o3", "openai"),
-    ("o4", "openai"),
-    ("gemini", "google"),
-    ("neon", "google"),
-    ("grok", "xai"),
-    ("qwen", "alibaba"),
-    ("muse", "muse"),
-)
 
 
 class RiskRequirement(Protocol):
@@ -225,11 +202,14 @@ class RiskRequirement(Protocol):
 
 
 def _resolved_family(provider: str, model: str = "") -> str:
-    """Vendor family for a provider, resolving a multi-vendor router by its model slug (#5100)."""
-    family = PROVIDER_FAMILY.get(provider, provider)
-    if provider == "cursor-agent" or model:
-        lowered = (model or "").casefold()
-        for hint, hinted in _MODEL_FAMILY_HINTS:
+    """Vendor family for a provider, resolving a multi-vendor router by its model slug (#5100).
+
+    Both vocabularies come live from the one model-family registry (#5666).
+    """
+    family = provider_family_map().get(provider, provider)
+    if model:
+        lowered = model.casefold()
+        for hint, hinted in model_hint_pairs():
             if hint in lowered:
                 return hinted
     return family

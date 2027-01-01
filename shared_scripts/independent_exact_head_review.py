@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
+import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import lru_cache
+from pathlib import Path
 from typing import Any
 
 INDEPENDENT_REVIEW_MARKER = "Independent Exact-Head Acceptance Review"
@@ -30,38 +33,36 @@ TRUSTED_INDEPENDENT_REVIEWER_LOGINS = frozenset({RUNNER_DASHBOARD_BOT_LOGIN, *FL
 #: (#4323); a FIX-NEEDED it files is still a real veto and must hold the head (RM#3152, GM#5994).
 VETO_ONLY_PUBLISHER_LOGINS = frozenset({"d-sorggeneralagent[bot]"})
 
-#: Provider ids and lane-id words that name a family, mirroring ``staff.review.PROVIDER_FAMILY``.
-#: The backend copy cannot import this module and this one cannot import the backend (#4359),
-#: so the vocabulary is duplicated here and pinned by a test rather than shared.
-_AUTHOR_PROVIDER_TOKENS: dict[str, str] = {
-    "claude": "anthropic",
-    "anthropic": "anthropic",
-    # Bare Claude tier aliases configured in staff_model_tiers.json (#5644 item 3).
-    "opus": "anthropic",
-    "sonnet": "anthropic",
-    "haiku": "anthropic",
-    "codex": "openai",
-    "gpt": "openai",
-    "openai": "openai",
-    "gemini": "google",
-    "agy": "google",
-    "antigravity": "google",
-    "google": "google",
-    "cursor": "cursor",
-    # cursor-agent's configured composer tier model (#5644 item 3).
-    "composer": "cursor",
-    "qwen": "alibaba",
-    "alibaba": "alibaba",
-    "grok": "xai",
-    "xai": "xai",
-    "deepseek": "deepseek",
-    # glm-5.3-flash:cloud is a configured tier model (claude-ollama/ollama rows);
-    # without these tokens it named no family and could never satisfy one (#5644 item 3).
-    "glm": "zhipu",
-    "zhipu": "zhipu",
-    # Muse lane ids (#5644 item 1): lanes declare ``muse-ember-1.1``, which named no family.
-    "muse": "muse",
-}
+#: Provider ids and lane-id words that name a family are read live from the one model-family
+#: registry (``config/model_family_registry.toml``, #5666), which ``staff.model_family_registry``
+#: also loads: this module cannot import the backend and the finalizer cannot import us (#4359).
+_REGISTRY_PATH = Path(__file__).resolve().parents[1] / "config" / "model_family_registry.toml"
+_SLUG = re.compile(r"[a-z0-9][a-z0-9._/-]*")
+
+
+@lru_cache(maxsize=4)
+def _author_token_table(path: Path) -> dict[str, str]:
+    """Token -> family from the registry at ``path``; ``{}`` when absent (fail closed)."""
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        version, rows = (doc.get("schema_version"), doc.get("families")) if isinstance(doc, dict) else (None, None)
+        if isinstance(version, bool) or version != 1 or not isinstance(rows, list) or not rows:
+            raise ValueError("registry needs schema_version 1 and a non-empty families list")
+        tokens: dict[str, str] = {}
+        for row in rows:
+            family, names = row["family"], row["author_tokens"]
+            if not isinstance(family, str) or not _SLUG.fullmatch(family) or not isinstance(names, list):
+                raise TypeError(f"malformed family row: {row!r}")
+            for token in names:
+                if not isinstance(token, str) or not _SLUG.fullmatch(token) or token in tokens:
+                    raise ValueError(f"bad or duplicate author token {token!r} for {family!r}")
+                tokens[token] = family
+        return tokens
+    except FileNotFoundError:
+        return {}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError(f"malformed model-family registry {path}: {exc}") from exc
+
 
 #: The only verdict that clears a review gate.
 ACCEPT_VERDICT = "PASS"
@@ -239,10 +240,12 @@ def author_provider_family(author_model: str) -> str:
 
     Guards read ``agent-model:<id>``/``Agent-Id: <id>``, which is a lane slug rather than a
     provider id, so the family is the first token that names one: ``agy-desk-001`` is Google,
-    ``agent:claude`` is Anthropic, an unrecognised slug resolves to nothing.
+    ``agent:claude`` is Anthropic, an unrecognised slug resolves to nothing. Tokens are read
+    from the one model-family registry (#5666), so a new family is added there once.
     """
+    tokens = _author_token_table(_REGISTRY_PATH)
     for token in re.split(r"[^a-z0-9]+", normalize_model_token(author_model)):
-        family = _AUTHOR_PROVIDER_TOKENS.get(token)
+        family = tokens.get(token)
         if family:
             return family
     return ""
