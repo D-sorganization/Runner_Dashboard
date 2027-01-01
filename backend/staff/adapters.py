@@ -258,6 +258,7 @@ class ProviderAdapter:
         model: str | None = None,
         session_id: str | None = None,
         read_only_tools: Sequence[str] = (),
+        images: Sequence[str] = (),
     ) -> list[str]:
         """Return argv for a read-only chat turn (SC-B4 #1307, hardened by #1484).
 
@@ -271,6 +272,9 @@ class ProviderAdapter:
             raise ChatReadOnlyUnsupportedError(
                 f"provider {self.provider_id!r} has no read-only chat mode; refusing the turn"
             )
+        if images and self.provider_id == "claude":
+            prompt += "\nInspect these images with Read. Do not repeat file paths or raw data.\n" + "\n".join(images)
+            read_only_tools = (*read_only_tools, "view_file")
         allowed = claude_allowed_tools(read_only_tools)
         chosen_model = model or self.default_model or default_model_for_provider(self.provider_id) or ""
         if self.provider_id == "deepseek-api" and chosen_model not in self.models:
@@ -298,6 +302,9 @@ class ProviderAdapter:
             if self.provider_id == "ollama":
                 cmd += ["--oss", "--local-provider", "ollama"]
             cmd += read_only + (["resume"] if session_id else []) + ["--json", "--skip-git-repo-check"]
+            if self.provider_id == "codex":
+                for image in images:
+                    cmd += ["--image", image]
             if session_id:
                 cmd.append(session_id)
         elif self.provider_id == "antigravity":

@@ -261,9 +261,7 @@ def test_a_disabled_seat_speaks_through_the_fallback_chain(monkeypatch: pytest.M
     seen: list[tuple[str, str]] = []
 
     class RecordingRunner(ScriptedRunner):
-        async def __call__(
-            self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str
-        ) -> TurnOutcome:
+        async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str) -> TurnOutcome:
             seen.append((speaker.name, speaker.provider))
             return await super().__call__(speaker, prompt, thread_id, message_id)
 
@@ -410,9 +408,7 @@ def test_panel_moderator_synthesis_after_hook_error_seat() -> None:
     """Issue #2899: one hook-broken seat is a missed turn; the Moderator still synthesises."""
 
     class HookFailRunner(ScriptedRunner):
-        async def __call__(
-            self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str
-        ) -> TurnOutcome:
+        async def __call__(self, speaker: PanelSpeaker, prompt: str, thread_id: str, message_id: str) -> TurnOutcome:
             if speaker.name == "Brook":
                 return TurnOutcome(ok=False, error="provider stop-hook error: can't discover a git worktree")
             return await super().__call__(speaker, prompt, thread_id, message_id)
@@ -562,3 +558,84 @@ def test_a_blocked_sweep_never_delays_a_panel(monkeypatch: pytest.MonkeyPatch) -
         assert res is not None and res["status"] == "complete"
     finally:
         release.set()
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("case", ["outside", "traversal", "link", "type", "suffix", "size", "count", "unset"])
+def test_panel_image_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    from PIL import Image
+
+    root = tmp_path / "allowed"
+    root.mkdir()
+    monkeypatch.setenv("STAFF_PANEL_IMAGE_DIR", str(root))
+    path = root / "photo.png"
+    Image.new("RGB", (2, 2)).save(path)
+    outside = tmp_path / "outside.png"
+    outside.write_bytes(path.read_bytes())
+    if case == "outside":
+        path = outside
+    elif case == "traversal":
+        path = root / ".." / outside.name
+    elif case == "link":
+        path = root / "link.png"
+        try:
+            path.symlink_to(outside)
+        except OSError:
+            pytest.skip("symlink privileges unavailable")
+    elif case == "type":
+        Image.new("RGB", (2, 2)).save(path, format="GIF")
+    elif case == "suffix":
+        path = path.rename(root / "image.txt")
+    elif case == "size":
+        with path.open("ab") as stream:
+            stream.truncate(5 * 1024**2 + 1)
+    elif case == "unset":
+        monkeypatch.delenv("STAFF_PANEL_IMAGE_DIR")
+    with pytest.raises(ValidationError, match="panel image|at most 4"):
+        _request(images=[str(path)] * (5 if case == "count" else 1))
+
+
+@pytest.mark.unit
+def test_panel_image_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+    from staff.adapters import get_adapter
+
+    monkeypatch.setenv("STAFF_PANEL_IMAGE_DIR", str(tmp_path))
+    monkeypatch.setattr("provider_switch.is_disabled", lambda _: False)
+    paths = [tmp_path / "sample.png", tmp_path / "sample.jpeg"]
+    for path in paths:
+        Image.new("RGB", (2, 2)).save(path)
+    providers = ["codex", "claude", "deepseek-api"]
+    request = _request(
+        experts=[dict(e, provider=p) for e, p in zip(EXPERTS, providers, strict=True)],
+        images=list(map(str, paths)),
+        rounds=1,
+        confirm_cost=True,
+    )
+    expected = [p.read_bytes() for p in paths]
+    paths[0].write_bytes(b"replaced after admission")
+    commands: list[list[str]] = []
+
+    def spawn(**kw: Any) -> Any:
+        cmd = kw["cmd"]
+        commands.append(cmd)
+        if "--image" in cmd:
+            assert [Path(cmd[i + 1]).read_bytes() for i, a in enumerate(cmd) if a == "--image"] == expected
+        return MagicMock()
+
+    monkeypatch.setattr("staff.panel.spawn_cli_process", spawn)
+    monkeypatch.setattr(
+        "staff.panel.stream_turn_output",
+        AsyncMock(return_value=TurnStreamOutput(stdout_lines=["good"], returncode=0, json_lines=False)),
+    )
+    monkeypatch.setattr(type(get_adapter("claude")), "runtime_env", lambda _: {})
+    thread_id = _run(request, default_turn_runner)
+    result = panel_result(get_conversation_store(), thread_id)
+    assert result
+    assert [t["image_status"] for t in result["turns"]] == ["attached", "attached", "excluded"]
+    codex, claude, deepseek, _ = commands
+    assert codex.count("--image") == 2
+    assert claude[claude.index("--allowedTools") + 1] == "Read"
+    assert "image-1.png" in claude[2] and "image-2.jpeg" in claude[2]
+    assert "--image" not in deepseek and "image-1.png" not in str(deepseek)
+    assert str(paths[0]) not in str(result)
