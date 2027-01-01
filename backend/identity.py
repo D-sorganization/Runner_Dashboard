@@ -7,7 +7,9 @@ import os
 import secrets
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import session_management as sm
 import yaml
@@ -411,6 +413,42 @@ def _loopback_principal() -> Principal:
     )
 
 
+# Proxy identity headers a Tailscale Serve request carries (#5530).
+_TAILNET_PROXY_IDENTITY_HEADERS = frozenset({"tailscale-user-login", "x-forwarded-for"})
+
+
+def _has_tailnet_proxy_headers(request: Any) -> bool:
+    """True when the request carries ``Tailscale-User-Login`` or ``X-Forwarded-For`` (#5530).
+
+    Pre: ``request`` exposes ``headers`` (Starlette ``Headers`` or a test double).
+    Post: True iff at least one such header is present (case-insensitive); a
+    request-shaped mock whose ``getlist`` is not a real list reports False.
+    """
+    headers = getattr(request, "headers", None)
+    if headers is None:
+        return False
+    getlist = getattr(headers, "getlist", None)
+    if callable(getlist):
+        for name in _TAILNET_PROXY_IDENTITY_HEADERS:
+            values = getlist(name)
+            if isinstance(values, (list, tuple)) and len(values) > 0:
+                return True
+    if isinstance(headers, Mapping):
+        return any(str(key).lower() in _TAILNET_PROXY_IDENTITY_HEADERS for key in headers)
+    return False
+
+
+def loopback_fallback_allowed(request: Any) -> bool:
+    """Whether the dev-only ``DASHBOARD_LOOPBACK_AUTH=1`` fallback may apply (#315, #5530).
+
+    Post: True iff the flag is exactly ``"1"``, the resolved client is loopback,
+    and the request carries no Tailscale proxy identity headers. A request that
+    claims proxy identity but failed tailnet verification hard-denies (401)
+    instead of being downgraded to the synthetic loopback principal.
+    """
+    return _loopback_auth_enabled() and _is_loopback_request(request) and not _has_tailnet_proxy_headers(request)
+
+
 def _optional_session(request: Request) -> dict:
     """Read session state without triggering Starlette's missing-middleware assertion."""
     scope = getattr(request, "scope", None)
@@ -483,8 +521,10 @@ def require_principal(
         prin = tailnet_principal(request)
 
     # 4. Optional local development bypass. Disabled by default and only grants
-    # access to the transport peer address, never forwarded headers.
-    if not prin and _loopback_auth_enabled() and _is_loopback_request(request):
+    # access to the transport peer address, never forwarded headers. A request
+    # carrying Tailscale proxy identity headers that failed step 3 hard-denies
+    # here instead of being downgraded to the loopback principal (#5530).
+    if not prin and loopback_fallback_allowed(request):
         prin = _loopback_principal()
         peer = request.client.host if request.client else "unknown"
         log.info("loopback_auth_grant peer=%s principal_id=%s", peer, prin.id)
@@ -685,7 +725,7 @@ def require_scope(required_scope: str):
             )
         if prin is None:
             _reject_unauthenticated_bearer(header_token)
-        if prin is None and _loopback_auth_enabled() and _is_loopback_request(request):
+        if prin is None and loopback_fallback_allowed(request):
             prin = _loopback_principal()
 
         if prin is None:
@@ -761,7 +801,7 @@ def _require_any_scope_impl(scopes: tuple[str, ...]):
             prin = Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
         if prin is None:
             _reject_unauthenticated_bearer(header_token)
-        if prin is None and _loopback_auth_enabled() and _is_loopback_request(request):
+        if prin is None and loopback_fallback_allowed(request):
             prin = _loopback_principal()
 
         if prin is None:
@@ -802,7 +842,7 @@ def _loopback_fleet_reader(
         return None
     if header_token is not None or cookie_token is not None:
         return None
-    if not _loopback_auth_enabled() or not _is_loopback_request(request):
+    if not loopback_fallback_allowed(request):
         return None
     principal = _loopback_principal()
     return principal if _principal_may_read_fleet(principal) else None
@@ -934,7 +974,7 @@ def require_orchestrator_peer(
     if hub_token and presented and hmac.compare_digest(presented, hub_token):
         return "fleet-peer"
 
-    if _loopback_auth_enabled() and _is_loopback_request(request):
+    if loopback_fallback_allowed(request):
         return "loopback-dev"
 
     raise HTTPException(status_code=401, detail="Authentication required")
@@ -967,7 +1007,7 @@ def resolve_perimeter_principal(request: Request) -> Principal | None:
     if hub_token and presented and hmac.compare_digest(presented, hub_token):
         return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
 
-    if _loopback_auth_enabled() and _is_loopback_request(request):
+    if loopback_fallback_allowed(request):
         return _loopback_principal()
 
     return None

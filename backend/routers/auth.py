@@ -133,7 +133,7 @@ async def github_login(request: Request):
         and os.getenv("DASHBOARD_DEV_LOGIN") != "1"
         and not external_browser_request(request)
     ):
-        from identity import _is_loopback_request, _loopback_auth_enabled
+        from identity import loopback_fallback_allowed
         from tailnet_identity import tailnet_principal
 
         t_prin = tailnet_principal(request)
@@ -145,7 +145,7 @@ async def github_login(request: Request):
             "true",
             "yes",
         )
-        if loopback_fallback and _loopback_auth_enabled() and _is_loopback_request(request):
+        if loopback_fallback and loopback_fallback_allowed(request):
             request.session.clear()
             return RedirectResponse(url="/")
     _require_production_oauth(config)

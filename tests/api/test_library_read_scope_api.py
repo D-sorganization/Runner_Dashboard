@@ -31,7 +31,7 @@ def reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(identity, "SCOPE_PRESETS", presets)
     monkeypatch.setattr(tokens, "SCOPE_PRESETS", presets)
     monkeypatch.setattr(identity, "_loopback_auth_enabled", lambda: False)
-    monkeypatch.setattr(routes, "_loopback_auth_enabled", lambda: False)
+    monkeypatch.setattr(routes, "loopback_fallback_allowed", lambda _request: False)
     monkeypatch.setenv("HUB_FLEET_TOKEN", secrets.token_urlsafe(32))
     monkeypatch.delenv("STAFF_RUN_ID", raising=False)
     monkeypatch.setenv("LIBRARY_DATA_DIR", str(tmp_path / "library"))

@@ -66,7 +66,7 @@ def test_run_identity_requires_exact_stored_role_and_active_binding(run_identity
 @pytest.fixture
 def api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_identity: SimpleNamespace) -> TestClient:
     monkeypatch.setenv("HUB_FLEET_TOKEN", secrets.token_urlsafe(32))
-    monkeypatch.setattr(library_routes, "_loopback_auth_enabled", lambda: False)
+    monkeypatch.setattr(library_routes, "loopback_fallback_allowed", lambda _request: False)
     root = tmp_path / "shared"
     root.mkdir()
     db = init_library_db(tmp_path / "library.sqlite")
