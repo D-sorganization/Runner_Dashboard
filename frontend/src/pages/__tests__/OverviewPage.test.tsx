@@ -6,6 +6,7 @@ import {
   fireEvent,
   render,
   screen,
+  within,
   waitFor,
   within,
 } from "@testing-library/react";
@@ -550,8 +551,8 @@ describe("OverviewPage", () => {
 
     renderOverview();
 
-    await screen.findByRole("region", { name: "Fleet Host Lanes" });
-    expect(await screen.findByText("hub-a")).toBeInTheDocument();
+    const hostLanes = await screen.findByRole("region", { name: "Fleet Host Lanes" });
+    expect(await within(hostLanes).findByText("hub-a")).toBeInTheDocument();
     expect(screen.getByText("Last sampled 2026-12-22T09:55:04Z")).toBeInTheDocument();
     const prLink = screen.getByRole("link", { name: /#5227/ });
     expect(prLink).toHaveAttribute(
@@ -582,7 +583,9 @@ describe("OverviewPage", () => {
 
     // When the stalled source lands, its rows replace the pending state.
     releaseLanes(jsonResponse(endpointPayload("/api/coordination/host-lanes")));
-    expect(await screen.findByText("hub-a")).toBeInTheDocument();
+    expect(
+      await within(screen.getByRole("region", { name: "Fleet Host Lanes" })).findByText("hub-a"),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/Loading host lanes…/)).not.toBeInTheDocument();
   });
 
