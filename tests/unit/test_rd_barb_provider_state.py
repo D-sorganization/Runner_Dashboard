@@ -18,12 +18,12 @@ for _p in (str(_ROOT), str(_ROOT / "backend")):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from staff import rd_barb_provider_state as ps  # noqa: E402
 from staff.availability import resolve_provider_chain  # noqa: E402
 from staff.provider_failover_config import FailoverStep, resolve_failover_chain  # noqa: E402
 from staff.role_spec import parse_role  # noqa: E402
 
 from scripts import rd_barb_provider as rp  # noqa: E402
+from staff import rd_barb_provider_state as ps  # noqa: E402
 
 
 def _rd_barb_role_data() -> dict[str, object]:
@@ -89,7 +89,8 @@ def test_router_reads_active_provider_state(tmp_path: Path, monkeypatch: pytest.
     spec = parse_role(_rd_barb_role_data(), "rd-barb.yml")
     failover_steps = resolve_failover_chain(spec)
     assert failover_steps[0] == FailoverStep("codex", "gpt-6-luna")
-    assert [s.provider for s in failover_steps] == ["codex", "claude", "antigravity", "cursor-agent"]
+    # rd-barb is a scheduled role under the repo-configured Antigravity hold (#5646).
+    assert [s.provider for s in failover_steps] == ["codex", "claude", "cursor-agent"]
 
 
 def test_stale_provider_active_falls_back_to_primary_with_warning(
