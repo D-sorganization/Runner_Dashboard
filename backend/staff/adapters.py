@@ -272,10 +272,18 @@ class ProviderAdapter:
             raise ChatReadOnlyUnsupportedError(
                 f"provider {self.provider_id!r} has no read-only chat mode; refusing the turn"
             )
+        image_rules: list[str] = []
         if images and self.provider_id == "claude":
             prompt += "\nInspect these images with Read. Do not repeat file paths or raw data.\n" + "\n".join(images)
-            read_only_tools = (*read_only_tools, "view_file")
-        allowed = claude_allowed_tools(read_only_tools)
+            if "view_file" not in read_only_tools:
+                # Ungrounded seat: scope Read to the staged copies only; a bare
+                # Read would pre-approve reading any path the service can read.
+                for staged in images:
+                    if any(ch in staged for ch in ",()"):
+                        raise ValueError(f"staged image path contains rule metacharacters: {staged!r}")
+                    image_rules.append(f"Read({staged})")
+            # Grounded seats already carry view_file (bare Read) from grounding.
+        allowed = claude_allowed_tools(read_only_tools) + image_rules
         chosen_model = model or self.default_model or default_model_for_provider(self.provider_id) or ""
         if self.provider_id == "deepseek-api" and chosen_model not in self.models:
             raise ValueError("unsupported DeepSeek model")

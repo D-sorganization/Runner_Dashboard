@@ -632,7 +632,10 @@ def test_panel_image_delivery(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     assert [t["image_status"] for t in result["turns"]] == ["attached", "attached", "excluded"]
     codex, claude, deepseek, _ = commands
     assert codex.count("--image") == 2
-    assert claude[claude.index("--allowedTools") + 1] == "Read"
+    allowed_tools = claude[claude.index("--allowedTools") + 1]
+    assert "Read" not in allowed_tools.split(",")
+    assert "image-1.png" in allowed_tools and "image-2.jpeg" in allowed_tools
+    assert all(t.startswith("Read(") and t.endswith(")") for t in allowed_tools.split(","))
     assert "image-1.png" in claude[2] and "image-2.jpeg" in claude[2]
     assert "--image" not in deepseek and "image-1.png" not in str(deepseek)
     assert str(paths[0]) not in str(result)
