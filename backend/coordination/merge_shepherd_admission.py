@@ -76,6 +76,13 @@ def skipped_eligibility(*, repo: str, pr: int, head_sha: str, reason: str) -> di
     )
 
 
+def withdraw_eligibility(events: Sequence[dict[str, Any]], *, repo: str, pr: int, reason: str) -> None:
+    """Post: every eligibility row for ``repo#pr`` reads ineligible for ``reason``."""
+    for event in events:
+        if (event.get("event"), event.get("repo"), event.get("pr")) == (ELIGIBILITY_EVENT, repo, pr):
+            event.update(action="skip", reason=reason, eligible=False)
+
+
 def merge_group_start_event(*, repo: str, pr: int, head_sha: str, entry: object) -> dict[str, Any]:
     """Missing entry or QUEUED has not started. Unrecognized state is unknown."""
     if entry is None:

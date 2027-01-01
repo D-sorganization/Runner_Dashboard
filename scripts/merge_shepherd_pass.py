@@ -35,6 +35,7 @@ from coordination.merge_shepherd_admission import (  # noqa: E402
     save_admission_state,
     spare_queue_capacity,
     verified_eligible_demand,
+    withdraw_eligibility,
 )
 from coordination.merge_shepherd_comments import COMMENTS_PAGE_QUERY, complete_comments  # noqa: E402
 from coordination.merge_shepherd_pass import (  # noqa: E402
@@ -1081,13 +1082,17 @@ def _arm_via_guard(
         "--arm",
         f"--strategy={strategy}",
         "--require-app-token",
+        "--distinct-refusal-exit",
         "--repo-root",
         str(repo_root),
     ]
     if head_sha:
         argv.extend(["--match-head-commit", head_sha])
     code = automerge_guard.main(argv, runner=runner) if runner else automerge_guard.main(argv)
-    return {"exit_code": code, "armed": code == 0}
+    result: dict[str, Any] = {"exit_code": code, "armed": code == 0}
+    if code == automerge_guard.EXIT_REQUEUE_SUPPRESSED:
+        result["refused"] = True
+    return result
 
 
 def _step_summary_markdown(payload: dict[str, Any]) -> str:
@@ -1368,6 +1373,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 repo_root=config.repo_root,
             )
             executed.append({"repo": row["repo"], "pr": row["pr"], **result})
+            if result.get("refused"):
+                # A refused head is not admission demand, or it raises a stall alert (#5668).
+                withdraw_eligibility(
+                    summary.admission, repo=str(row["repo"]), pr=int(row["pr"]), reason="requeue_suppressed"
+                )
             ack = enqueue_acknowledgement_event(
                 repo=str(row["repo"]),
                 pr=int(row["pr"]),
@@ -1455,7 +1465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     _write_step_summary(payload)
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True))
-    arm_failed = any(not ex.get("armed") for ex in executed)
+    arm_failed = any(not ex.get("armed") and not ex.get("refused") for ex in executed)
     disarm_failed = any(not ex.get("disarmed") for ex in executed_disarms)
     fatal_errors = [e for e in summary.errors if not _is_budget_exhaustion_error(str(e))]
     budget_errors = [e for e in summary.errors if _is_budget_exhaustion_error(str(e))]

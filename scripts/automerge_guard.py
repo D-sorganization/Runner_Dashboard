@@ -90,6 +90,8 @@ EXIT_ARM_CAP_REFUSED = 4
 
 #: Hold appeared during merge/enqueue after the API call succeeded (#4315).
 EXIT_IN_FLIGHT_HOLD = 5
+#: The arm was refused by the #4678 re-queue gate: a deliberate no, not a fault (#5668).
+EXIT_REQUEUE_SUPPRESSED = 6
 
 
 def _default_runner(cmd: Sequence[str]) -> subprocess.CompletedProcess[str]:
@@ -2611,6 +2613,7 @@ def _arm_cli(
     match_head_commit: str = "",
     require_pass: bool = False,
     runner: CommandRunner | None = None,
+    refusal_exit: bool = False,
 ) -> int:
     """Run ``--arm`` with optional WIP-cap reservation (RD-CI-005)."""
     run = runner or _default_runner
@@ -2680,7 +2683,7 @@ def _arm_cli(
         _emit(f"DANGER NOT armed {repo}#{pr}: {result.reason()}")
         return EXIT_ARM_MAY_BE_ON
     _emit(f"NOT armed {repo}#{pr}: {result.reason()}")
-    return 1
+    return EXIT_REQUEUE_SUPPRESSED if refusal_exit and result.detail.startswith(REQUEUE_SUPPRESSED_PREFIX) else 1
 
 
 def _disarm_cli(repo: str, pr: int, *, stale: bool, runner_kwargs: dict[str, Any]) -> int:
@@ -2697,8 +2700,9 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
     means held (or, with ``--arm``, that arming did not happen), 2 means
     ``--require-app-token`` refused a non-App token (GOV-1, #1917), 3 means
     an unverified REST arm could not be revoked (auto-merge may still be ON), 4
-    is the armed-PR cap refusal, and 5 means a hold appeared after merge or
-    enqueue completed (#4315). On the protected fleet mains a not-held head
+    is the armed-PR cap refusal, 5 means a hold appeared after merge or
+    enqueue completed (#4315), and 6 (only with
+    ``--distinct-refusal-exit``) the #4678 re-queue refusal (#5668). On the protected fleet mains a not-held head
     without an independent exact-head PASS also reports 1: exit 0 there means
     the PASS gate is satisfied too (#4976).
     """
@@ -2751,6 +2755,11 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
         action="store_true",
         help="disarm an already-armed PR whose PASS is pinned to a previous head (#5126 synchronize hook)",
     )
+    parser.add_argument(
+        "--distinct-refusal-exit",
+        action="store_true",
+        help=f"exit {EXIT_REQUEUE_SUPPRESSED}, not 1, when the re-queue gate refuses the arm (#5668)",
+    )
     args = parser.parse_args(argv)
 
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -2775,6 +2784,7 @@ def main(argv: Sequence[str] | None = None, *, runner: CommandRunner | None = No
             repo_root=args.repo_root,
             match_head_commit=args.match_head_commit,
             require_pass=args.require_pass or pass_required(),
+            refusal_exit=args.distinct_refusal_exit,
             **runner_kwargs,
         )
 
