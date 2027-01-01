@@ -25,12 +25,11 @@ from dataclasses import dataclass
 from fastapi import Depends, HTTPException, Request
 from identity import (
     Principal,
-    _is_loopback_request,
-    _loopback_auth_enabled,
     _loopback_operator_writes_enabled,
     _reject_unauthenticated_bearer,
     _resolve_principal_optional,
     auth_header,
+    loopback_fallback_allowed,
     principal_has_scope,
 )
 
@@ -114,7 +113,7 @@ def require_writer(scope: str) -> Callable[..., Caller]:
                 detail={"error": "Authorization failed", "required_scope": scope, "principal": principal.id},
             )
         _reject_unauthenticated_bearer(header_token)
-        if _loopback_auth_enabled() and _is_loopback_request(request):
+        if loopback_fallback_allowed(request):
             if scope == PRIORITIES_WRITE_SCOPE and not _loopback_operator_writes_enabled():
                 raise HTTPException(
                     status_code=403,

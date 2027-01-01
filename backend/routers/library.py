@@ -13,8 +13,6 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from identity import (
     Principal,
-    _is_loopback_request,
-    _loopback_auth_enabled,
     _loopback_principal,
     _principal_may_read_fleet,
     _resolve_principal_optional,
@@ -22,6 +20,7 @@ from identity import (
     auth_header,
     fleet_bearer_matches,
     hub_fleet_token_configured,
+    loopback_fallback_allowed,
     require_principal,
     require_scope,
 )
@@ -101,7 +100,7 @@ def require_library_peer(
         )
     if fleet_bearer_matches(header_token):
         return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"])
-    if _loopback_auth_enabled() and _is_loopback_request(request):
+    if loopback_fallback_allowed(request):
         return _loopback_principal()
     if not hub_fleet_token_configured():
         raise HTTPException(status_code=503, detail="Fleet token not configured")

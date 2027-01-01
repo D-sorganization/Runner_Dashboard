@@ -10,15 +10,15 @@ from typing import Annotated, Any
 
 from agent_bus.models import AckBody, ClaimTrackBody, HandoffBody, HeartbeatBody, RegisterBody, SendBody
 from agent_bus.store import AgentBusStore, LiveSessionConflictError, get_store
-from coordination.auth import WRITE_SCOPE, _is_loopback_request, _reject_unauthenticated_bearer
+from coordination.auth import WRITE_SCOPE, _reject_unauthenticated_bearer
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from identity import (
     Principal,
-    _loopback_auth_enabled,
     _resolve_principal_optional,
     auth_header,
     fleet_bearer_matches,
+    loopback_fallback_allowed,
     principal_has_scope,
     require_fleet_peer,
 )
@@ -42,7 +42,7 @@ def require_agent_bus_principal(
             detail={"error": "Authorization failed", "required_scope": WRITE_SCOPE, "principal": principal.id},
         )
     _reject_unauthenticated_bearer(header_token)
-    if _loopback_auth_enabled() and _is_loopback_request(request):
+    if loopback_fallback_allowed(request):
         return Principal(id="__loopback__", type="bot", name="loopback", roles=["loopback"])
     raise HTTPException(status_code=401, detail="Authentication required")
 
@@ -66,7 +66,7 @@ def _fleet_or_writer(
     if fleet_bearer_matches(header_token):
         return Principal(id="fleet-peer", type="bot", name="Fleet Peer", roles=["fleet-peer"]), True
     _reject_unauthenticated_bearer(header_token)
-    if _loopback_auth_enabled() and _is_loopback_request(request):
+    if loopback_fallback_allowed(request):
         return Principal(id="__loopback__", type="bot", name="loopback", roles=["loopback"]), True
     raise HTTPException(status_code=401, detail="Authentication required")
 
