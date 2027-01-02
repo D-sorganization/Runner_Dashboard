@@ -2,9 +2,10 @@
 
 Every rule that can stop a lane from finishing is listed once, with what it
 protects, how its cost is measured, where it is enforced, and the verdict.
-Cost measurement is the lane-ledger blocked-share / tokens-per-completed
-window in :mod:`staff.fleet_measurement` (#5685): a rule's cost is the
-blocked runs and tokens attributable to it in that measurement, not a guess.
+Cost measurement basis is the lane-ledger blocked-share / tokens-per-completed
+window in :mod:`staff.fleet_measurement` (#5685). Per-rule blocked-run/token
+attribution is not yet measured (each entry says so explicitly); that work
+is tracked in #5695, not hidden behind the shared fleet baseline.
 Required CI, independent review, and the no-admin-merge rule stay (issue
 #5683); :data:`MANDATED_KEEP_IDS` pins them so a later edit cannot quietly
 relax them.
@@ -14,23 +15,21 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+
+# Reused from lane_ledger (DRY): a second body-identical copy failed
+# tests/test_no_duplicate_top_level_functions.py in CI on this PR.
+from lane_ledger import _require_str  # noqa: PLC2701
 
 Verdict = str  # one of "keep" / "relax" / "remove"
 
 _COST_BASIS = (
-    "blocked runs and tokens in the lane-ledger window "
-    "(staff.fleet_measurement.measure_window, #5685 baseline 391/789 blocked)"
+    "unmeasured per-rule blocked runs and tokens; shared fleet-wide baseline only: "
+    "lane-ledger window (staff.fleet_measurement.measure_window, #5685 baseline "
+    "391/789 blocked); per-rule attribution tracked in #5695"
 )
 
 MANDATED_KEEP_IDS = ("required-ci", "independent-exact-head-review", "no-admin-merge")
 _VERDICTS = frozenset({"keep", "relax", "remove"})
-
-
-def _require_str(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-    return value.strip()
 
 
 @dataclass(frozen=True)
@@ -114,10 +113,14 @@ INVENTORY: tuple[BlockingRule, ...] = (
     _rule(
         "reviewer-family-separation",
         "Reviewer identity/family separation from the author",
-        "the author's own model family rubber-stamping its own head",
+        "the author's own session/account rubber-stamping its own head",
         "keep",
-        "family-quorum verdicts (backend/coordination/merge_shepherd_family_quorum.py)",
-        "Keep for the merge verdict; the cost is reviewer wait, already bounded by the review pool. "
+        "merge guard (#5692/#5693: same-family and same-model PASSes count; only the authoring session "
+        "and author account are excluded); merge_shepherd family_quorum defaults to 1 (off); "
+        "a distinct-family quorum applies only in staff/review_arm/policy.py for high-risk heads "
+        "under an enabled playbook",
+        "Keep the authoring-session/author-account exclusion; there is no general same-family bar at "
+        "the default family_quorum=1, and the #5692/#5693 counting is the current contract. "
         "Relaxing identity checks is explicitly out of scope here.",
     ),
     _rule(
@@ -146,12 +149,46 @@ INVENTORY: tuple[BlockingRule, ...] = (
     ),
     _rule(
         "wip-cap",
-        "WIP caps on open PRs per lane",
+        "Fleet WIP cap on active PRs (staff wrapper enforcement)",
         "review capacity being spent on stale heads instead of current work",
         "relax",
-        "backend/staff/gh_wip_gate_guard.py (advisory)",
-        "Keep advisory only: enforcement stays off until the #5113 acceptance evidence lands. "
-        "As a hard gate it blocks finishing lanes to satisfy a count.",
+        "enforced in staff runs: backend/staff/wrappers/gh calls check_wip_gate "
+        "(backend/staff/gh_wip_gate_guard.py, FLEET_ACTIVE_CAP=10, fail-closed on guard error) and "
+        "backend/staff/github_run_env.py puts that wrapper first on PATH; advisory only in the "
+        "installed fleet-gh tree (gh_app_credential.py), where #5113 leaves it advisory pending "
+        "acceptance evidence — that advisory status is not this repo's staff wrapper",
+        "Relax the enforced staff path to match #5113: enforcing a hard refusal there contradicts "
+        "#5113 item 1 until its acceptance evidence lands, so align/file that conflict rather than "
+        "calling the staff cap advisory. As a hard gate at 10 it blocks finishing lanes to satisfy a count.",
+    ),
+    _rule(
+        "drain-directive",
+        "Drain directive refuses new PRs into drained/on-hold repos",
+        "new work being created in a repo the owner/fleet has drained or put on hold",
+        "keep",
+        "backend/staff/wrappers/gh via check_drain_gate_for_pr_create "
+        "(backend/staff/gh_drain_gate_guard.py) refuses pr create (exit 2)",
+        "A drained repo must not gain new heads; the refusal is at creation time, before a lane burns a session.",
+    ),
+    _rule(
+        "usage-limit-stop",
+        "Usage-limit stop (halt lane until reset, no retry loop)",
+        "retry storms against an exhausted provider quota wasting runs and masking the reset time",
+        "keep",
+        "docs/agents/lane-rules-v2.md (agy/gemini: stop, record reset time, do not retry before it; "
+        "codex: halt the whole lane until reset); named in AGENTS.md lane rules",
+        "The stop is the quota contract, not a throughput preference; retrying early cannot produce a finished lane.",
+    ),
+    _rule(
+        "lane-open-pr-cap-5",
+        "Open-PR cap of 5 per lane per repo",
+        "one lane flooding a repo with open heads beyond review capacity",
+        "keep",
+        "docs/agents/lane-rules-v2.md: max 5 open PRs per lane per repo, past that fix CI on own "
+        "open PRs instead of opening new ones; separate from the fleet-wide FLEET_ACTIVE_CAP=10 "
+        "staff WIP cap (wip-cap entry)",
+        "Per-lane cap distinct from the fleet cap of 10: it bounds a single lane's footprint while "
+        "the fleet cap bounds aggregate active PRs.",
     ),
     _rule(
         "pr-size-as-gate",
