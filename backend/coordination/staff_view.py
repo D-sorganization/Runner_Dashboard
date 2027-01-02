@@ -25,6 +25,20 @@ log = logging.getLogger("dashboard.coordination")
 STAFF_RUNS_PEER_BUDGET_SECONDS = 3.0
 _STAFF_SESSION_TTL = timedelta(hours=8)
 _ISSUE_TARGET = re.compile(r"^#(\d+)$")
+# Lanes-by-model identity (#5675). Contract: a key is present only when the run
+# recorded a non-blank string for it, so rows without identity keep the legacy
+# session shape and absent values are never guessed.
+_IDENTITY_FIELDS = ("model", "reasoning", "effort", "surface")
+
+
+def _recorded_identity(run: dict[str, Any]) -> dict[str, str]:
+    """Explicit identity fields the run recorded, trimmed; unrecorded fields are omitted."""
+    identity: dict[str, str] = {}
+    for field in _IDENTITY_FIELDS:
+        value = run.get(field)
+        if isinstance(value, str) and value.strip():
+            identity[field] = value.strip()
+    return identity
 
 
 def _row(run: dict[str, Any]) -> dict[str, Any]:
@@ -39,11 +53,7 @@ def _row(run: dict[str, Any]) -> dict[str, Any]:
         "status": run.get("status"),
         "started_at": run.get("started_at"),
         "source": "staff",
-        # Lanes-by-model identity (#5675): carried only when the run recorded it.
-        "model": run.get("model"),
-        "reasoning": run.get("reasoning"),
-        "effort": run.get("effort"),
-        "surface": run.get("surface"),
+        **_recorded_identity(run),
     }
     expires = run.get("expires")
     if expires is not None and str(expires).strip():
@@ -90,10 +100,7 @@ def staff_run_as_session(run: dict[str, Any]) -> dict[str, Any]:
         "target": target,
         "status": run.get("status"),
         "source": "staff",
-        "model": run.get("model"),
-        "reasoning": run.get("reasoning"),
-        "effort": run.get("effort"),
-        "surface": run.get("surface"),
+        **_recorded_identity(run),
     }
 
 

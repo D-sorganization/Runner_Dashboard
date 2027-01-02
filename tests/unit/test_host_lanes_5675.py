@@ -92,6 +92,19 @@ def test_staff_run_model_reaches_host_lanes_through_real_producer() -> None:
     assert lane["surface"] == "host"
 
 
+def test_session_rows_carry_identity_only_when_recorded() -> None:
+    from coordination.staff_view import _row, staff_run_as_session
+
+    plain = _row({"id": "r0", "role": "worker", "provider": "claude", "model": None, "surface": "  "})
+    assert not {"model", "reasoning", "effort", "surface"} & plain.keys()
+    assert not {"model", "reasoning", "effort", "surface"} & staff_run_as_session(plain).keys()
+
+    recorded = _row({"id": "r1", "role": "worker", "provider": "claude", "model": " claude-sonnet-x "})
+    assert recorded["model"] == "claude-sonnet-x"
+    assert "reasoning" not in recorded and "effort" not in recorded and "surface" not in recorded
+    assert staff_run_as_session(recorded)["model"] == "claude-sonnet-x"
+
+
 def test_hub_registration_accepts_and_carries_lane_identity() -> None:
     from coordination import hub_sessions
     from coordination.models import HubSessionRegisterBody
