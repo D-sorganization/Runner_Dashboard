@@ -156,6 +156,16 @@ _AGENT_MODEL_LABEL = re.compile(r"^agent-model:(.+)$", re.IGNORECASE)
 _AGENT_LABEL = re.compile(r"^agent:(.+)$", re.IGNORECASE)
 _MODEL_TRAILER = re.compile(r"^Model:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
 _AGENT_ID_TRAILER = re.compile(r"^Agent-Id:\s*(.+)$", re.IGNORECASE | re.MULTILINE)
+#: Authoring-session trailers on commits (#5692, RM#3515): only these sessions are
+#: excluded from reviewing a pull; provider family and model string are not.
+_COMMIT_SESSION_TRAILER = re.compile(
+    r"^[ \t>*+\-]*(?:Agent|Claude)-Session[*_`]*:[ \t*_`]*(?P<session>\S+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_REVIEW_SESSION_DECL = re.compile(
+    r"^[ \t>*+\-]*(?:(?:Reviewer[ \t]+|Agent-|Claude-))?Session[*_`]*:[ \t*_`]*(?P<session>\S+)",
+    re.IGNORECASE | re.MULTILINE,
+)
 _FLEET_AGENT_BOT_LOGIN = re.compile(r"^d-sorg-?(?P<agent>[a-z0-9-]+?)-?agent\[bot\]$", re.IGNORECASE)
 _KNOWN_BOT_AUTHOR_MODELS: dict[str, str] = {
     "codex-scheduled-tasks[bot]": "codex",
@@ -179,6 +189,7 @@ class IndependentHeadReview:
     reviewer_login: str = ""
     source_id: str = ""
     source_snippet: str = ""
+    reviewer_sessions: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -187,6 +198,7 @@ class PullContributor:
 
     login: str = ""
     model: str = ""
+    session: str = ""
 
 
 def normalize_model_token(value: str) -> str:
@@ -283,6 +295,42 @@ def author_model_from_commit_messages(messages: Sequence[str]) -> str:
     return ""
 
 
+def _normalize_session(value: str) -> str:
+    return value.strip().strip("*_`.,;").casefold()
+
+
+def review_sessions(body: str) -> frozenset[str]:
+    """Session ids a review declares (#5692); fenced and quoted text declares nothing.
+
+    Pre: ``body`` is a ``str``. Raises ``TypeError`` otherwise (fail closed).
+    """
+    if not isinstance(body, str):
+        raise TypeError("review body must be a str")
+    visible = _QUOTED_LINE.sub("", _FENCED_BLOCK.sub("", body))
+    return frozenset(s for s in (_normalize_session(v) for v in _REVIEW_SESSION_DECL.findall(visible)) if s)
+
+
+def author_sessions_from_commit_messages(messages: Sequence[str]) -> frozenset[str]:
+    """Authoring sessions named by ``Agent-Session``/``Claude-Session`` trailers (#5692).
+
+    Pre: ``messages`` is a sequence of commit-message strings. Raises
+    ``TypeError`` for a bare string or a non-string entry (fail closed).
+    """
+    if isinstance(messages, (str, bytes)) or not isinstance(messages, Sequence):
+        raise TypeError("commit messages must be a sequence of strings")
+    sessions: set[str] = set()
+    for message in messages:
+        if not isinstance(message, str):
+            raise TypeError("commit message must be a str")
+        sessions.update(_normalize_session(v) for v in _COMMIT_SESSION_TRAILER.findall(message))
+    return frozenset(s for s in sessions if s)
+
+
+def _session_from_commit_message(message: str) -> str:
+    match = _COMMIT_SESSION_TRAILER.search(message)
+    return _normalize_session(match.group("session")) if match else ""
+
+
 def author_model_from_login(login: str) -> str:
     """Infer an author model/agent token from a fleet PR bot login, or ``""``.
 
@@ -354,7 +402,7 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
     if len(commits) >= PR_COMMITS_ENDPOINT_CAP:
         raise ValueError("commit history reaches the endpoint cap and may be partial")
     contributors: list[PullContributor] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str, str]] = set()
     shas: list[str] = []
     for item in commits:
         if not isinstance(item, Mapping):
@@ -380,13 +428,14 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
         if not isinstance(parents, Sequence) or isinstance(parents, (str, bytes)):
             raise ValueError("commit row parents is not a list")
         model = author_model_from_commit_messages([message])
-        key = (normalize_model_token(login), normalize_model_token(model))
-        if key == ("", ""):
+        session = _session_from_commit_message(message)
+        key = (normalize_model_token(login), normalize_model_token(model), session)
+        if key == ("", "", ""):
             raise ValueError("commit row names neither an author login nor a model")
         if key in seen:
             continue
         seen.add(key)
-        contributors.append(PullContributor(login=login, model=model))
+        contributors.append(PullContributor(login=login, model=model, session=session))
     if head_sha:
         if not isinstance(head_sha, str) or not head_sha.strip():
             raise ValueError("commit history check needs a head SHA")
@@ -404,8 +453,9 @@ def _identity_families(login: str, model: str) -> frozenset[str]:
 def reviewer_matches_contributor(row: IndependentHeadReview, contributor: PullContributor) -> bool:
     """Whether ``row``'s reviewer is ``contributor`` by login, model id or provider family.
 
-    Post: True for any shared axis; an identity naming no family matches only on
-    login or on an identical model token.
+    Retained for the review-arm hub (#5336), whose contributor rule the #5692
+    merge-guard slice does not change. Post: True for any shared axis; an
+    identity naming no family matches only on login or identical model token.
     """
     if contributor.login and normalize_model_token(row.reviewer_login) == normalize_model_token(contributor.login):
         return True
@@ -415,6 +465,43 @@ def reviewer_matches_contributor(row: IndependentHeadReview, contributor: PullCo
         _identity_families(row.reviewer_login, row.reviewer_model)
         & _identity_families(contributor.login, contributor.model)
     )
+
+
+def reviewer_is_excluded_author(
+    row: IndependentHeadReview,
+    contributor: PullContributor,
+    *,
+    author_login: str = "",
+) -> bool:
+    """Whether the #5692 merge-guard rule excludes ``row`` for ``contributor``.
+
+    Post: True only on a shared posting login (the contributor's or the pull
+    author's) or a shared authoring session. Model string and provider family
+    never exclude. Raises ``TypeError`` for wrong-typed arguments.
+    """
+    if not isinstance(row, IndependentHeadReview):
+        raise TypeError("row must be an IndependentHeadReview")
+    if not isinstance(contributor, PullContributor):
+        raise TypeError("contributor must be a PullContributor")
+    if not isinstance(author_login, str):
+        raise TypeError("author_login must be a str")
+    reviewer = normalize_model_token(row.reviewer_login)
+    if reviewer and (
+        (contributor.login and reviewer == normalize_model_token(contributor.login))
+        or (author_login and reviewer == normalize_model_token(author_login))
+    ):
+        return True
+    author_session = _normalize_session(contributor.session) if contributor.session else ""
+    if not author_session:
+        return False
+    declared: set[str] = set()
+    for value in row.reviewer_sessions:
+        if not isinstance(value, str):
+            raise TypeError("reviewer_sessions entries must be strings")
+        normalized = _normalize_session(value)
+        if normalized:
+            declared.add(normalized)
+    return author_session in declared
 
 
 def comment_author_login(item: Mapping[str, Any]) -> str:
@@ -458,6 +545,7 @@ def _with_source(row: IndependentHeadReview, *, source_id: str = "", source_snip
         reviewer_login=row.reviewer_login,
         source_id=source_id or row.source_id,
         source_snippet=source_snippet or row.source_snippet,
+        reviewer_sessions=row.reviewer_sessions,
     )
 
 
@@ -515,6 +603,7 @@ def parse_independent_review_comment(
         created_at=created_at,
         html_url=html_url,
         reviewer_login=reviewer_login,
+        reviewer_sessions=review_sessions(body),
     )
 
 
@@ -558,6 +647,7 @@ def parse_staff_result_comment(
             created_at=created_at,
             html_url=html_url,
             reviewer_login=reviewer_login,
+            reviewer_sessions=review_sessions(body),
         )
     if not reviewer_login_family(reviewer_login):
         return None
@@ -568,6 +658,7 @@ def parse_staff_result_comment(
         created_at=created_at,
         html_url=html_url,
         reviewer_login=reviewer_login,
+        reviewer_sessions=review_sessions(body),
     )
 
 
@@ -627,6 +718,7 @@ def _unmarked_approval_verdict(
         created_at=created_at,
         html_url=html_url,
         reviewer_login=login,
+        reviewer_sessions=review_sessions(str(item.get("body") or "")),
     )
 
 
@@ -726,25 +818,32 @@ def verdict_is_independent(
     author_model: str,
     *,
     contributors: Sequence[PullContributor] = (),
+    author_login: str = "",
 ) -> bool:
-    """Whether a verdict row stands independent of every lane that wrote the PR.
+    """Whether a verdict row stands independent of every lane that wrote the PR (#5692).
 
-    Three axes decide, in order. A reviewer matching any commit's author login,
-    declared model or provider family is a contributor and never independent (#5336):
-    independence is a property of the whole branch, not of the latest commit trailer.
-    Then the model string (#4249): only a row carrying no parseable model token falls
-    back to the authenticated App login family, which is the same unforgeable axis the
-    merge shepherd gates on, so an identical model id is never laundered by a reviewer
-    App that authenticates for another provider. A hub relay names no provider, so its
-    unparseable-model rows stay inert (AD#5933 replay, #4884).
+    Excluded only: a reviewer matching a contributor by login or authoring
+    session (:func:`reviewer_is_excluded_author`), and the pull author's own
+    posting account (``author_login``). A shared model string or provider
+    family no longer disqualifies (partial backport of RM#3515).
+    The reviewer must still declare a model token, so an unnamed or
+    ambiguously-headed row stays inert.
+    ``author_model`` is retained for call-site compatibility and no longer
+    decides independence. Raises ``TypeError`` for wrong-typed arguments.
     """
-    if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
+    if not isinstance(row, IndependentHeadReview):
+        raise TypeError("row must be an IndependentHeadReview")
+    if not isinstance(author_model, str):
+        raise TypeError("author_model must be a str")
+    if not isinstance(author_login, str):
+        raise TypeError("author_login must be a str")
+    if isinstance(contributors, (str, bytes)) or not isinstance(contributors, Sequence):
+        raise TypeError("contributors must be a sequence of PullContributor")
+    if any(reviewer_is_excluded_author(row, contributor, author_login=author_login) for contributor in contributors):
         return False
-    if normalize_model_token(row.reviewer_model):
-        return models_are_independent(author_model, row.reviewer_model)
-    reviewer_family = reviewer_login_family(row.reviewer_login)
-    author_family = author_provider_family(author_model)
-    return bool(reviewer_family and author_family and reviewer_family != author_family)
+    if author_login and normalize_model_token(row.reviewer_login) == normalize_model_token(author_login):
+        return False
+    return bool(normalize_model_token(row.reviewer_model))
 
 
 def non_author_pass_for_unknown_author(
@@ -765,7 +864,11 @@ def non_author_pass_for_unknown_author(
     compares against nothing, so callers without one keep the fail-closed hold.
     A commit contributor is never a non-author (#5336).
     """
-    if any(reviewer_matches_contributor(row, contributor) for contributor in contributors):
+    if not isinstance(row, IndependentHeadReview):
+        raise TypeError("row must be an IndependentHeadReview")
+    if not isinstance(author_login, str):
+        raise TypeError("author_login must be a str")
+    if any(reviewer_is_excluded_author(row, contributor, author_login=author_login) for contributor in contributors):
         return False
     if row.verdict != ACCEPT_VERDICT:
         return False
@@ -810,6 +913,7 @@ def parse_github_reviews(reviews: Sequence[Mapping[str, Any]]) -> list[Independe
                     reviewer_login=comment_author_login(item),
                     source_id=source_id,
                     source_snippet=_line_snippet(body, 0) or "CHANGES_REQUESTED",
+                    reviewer_sessions=review_sessions(body),
                 )
             )
             continue
@@ -1098,8 +1202,7 @@ def _eligible_pass_rows(
             row
             for row in reviews
             if row.verdict == ACCEPT_VERDICT
-            and verdict_is_independent(row, author_model, contributors=contributors)
-            and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+            and verdict_is_independent(row, author_model, contributors=contributors, author_login=author_login)
             and head_sha_matches(row.head_sha, head_sha)
         ]
     return [
@@ -1234,9 +1337,7 @@ def _pass_clears_review_abort_barrier(
     fleet App PASS other than the author's own binds (#4954).
     """
     if author_model:
-        return verdict_is_independent(
-            row, author_model, contributors=contributors
-        ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+        return verdict_is_independent(row, author_model, contributors=contributors, author_login=author_login)
     return non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
 
 

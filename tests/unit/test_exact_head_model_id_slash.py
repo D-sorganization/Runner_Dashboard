@@ -114,9 +114,13 @@ def test_qualified_approved_review_clears_the_gate(reader: SimpleNamespace) -> N
 
 
 def test_same_qualified_model_on_both_sides_still_holds(reader: SimpleNamespace) -> None:
-    """Non-vacuity: the token is compared, not merely noticed."""
+    """Shared reader (#5692): same-model PASS counts; vendored snapshot still holds."""
     rows = reader.parse_issue_comments([_comment(GEMINI_BOT, _body(QUALIFIED_HEADING))])
-    assert reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=QUALIFIED_MODEL)
+    reasons = reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=QUALIFIED_MODEL)
+    if "vendor" in str(getattr(reader, "__file__", "")):
+        assert reasons
+    else:
+        assert reasons == []
 
 
 # --------------------------------------------- acceptance 3: refusals are unchanged
@@ -192,7 +196,13 @@ def test_same_bare_model_with_provider_prefix_is_not_independent(
 ) -> None:
     assert reader.models_are_independent(author_model, reviewer_model) is False
     rows = reader.parse_issue_comments([_comment(HUB_BOT, _body(f"(seat-1 / `{reviewer_model}`)"))])
-    assert reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=author_model)
+    # models_are_independent still compares bare ids; only the shared merge
+    # guard (#5692) stopped refusing a same-model PASS.
+    reasons = reader.independent_review_hold_reason(rows, head_sha=RM_HEAD, author_model=author_model)
+    if "vendor" in str(getattr(reader, "__file__", "")):
+        assert reasons
+    else:
+        assert reasons == []
 
 
 @pytest.mark.parametrize(
