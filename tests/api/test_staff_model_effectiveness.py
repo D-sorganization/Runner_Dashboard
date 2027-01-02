@@ -66,6 +66,26 @@ def test_model_effectiveness_route_returns_rows(store: RunStore, client: TestCli
     assert row["completion_rate"] == pytest.approx(1.0)
 
 
+def test_model_effectiveness_route_applies_since_to_openbot_turns(
+    store: RunStore, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The route must pass ``since`` into the report, filtering OpenBot turns."""
+    store.create_run(_run("a"))
+    turns = tmp_path / "turns.jsonl"
+    turns.write_text(
+        '{"model": "stale-openbot", "completed": true, "timestamp": "2000-01-01T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(me.OPENBOT_USAGE_ENV, str(turns))
+    resp = client.get(f"{URL}?since=2027-01-01", headers=_XHR)
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["since"] == "2027-01-01"
+    models = {row["model"] for row in body["rows"]}
+    assert "stale-openbot" not in models
+    assert "openbot" not in body["sources"]
+
+
 def test_model_effectiveness_invalid_openbot_file_is_handled_error(
     store: RunStore, client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

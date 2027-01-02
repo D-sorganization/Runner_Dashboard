@@ -288,6 +288,43 @@ def test_quota_drop_compares_same_window_and_handles_resets() -> None:
 
 
 @pytest.mark.unit
+def test_quota_drop_same_window_reset_discards_prior_segment() -> None:
+    """A reset inside one window restarts the segment; only the latest counts.
+
+    Using a single window removes any other drop for ``max`` to fall back on,
+    so an implementation that keeps pre-reset readings would report -0.5 here.
+    """
+    report = me.build_report(
+        [_lane()],
+        [],
+        quota_snapshots=[
+            {
+                "provider": "claude",
+                "window": "five_hour",
+                "remaining_fraction": 0.1,
+                "captured_at": "2027-01-01T00:00:00Z",
+                "resets_at": "2027-01-01T05:00:00Z",
+            },
+            {
+                "provider": "claude",
+                "window": "five_hour",
+                "remaining_fraction": 0.9,
+                "captured_at": "2027-01-01T06:00:00Z",
+                "resets_at": "2027-01-01T11:00:00Z",
+            },
+            {
+                "provider": "claude",
+                "window": "five_hour",
+                "remaining_fraction": 0.6,
+                "captured_at": "2027-01-01T07:00:00Z",
+                "resets_at": "2027-01-01T11:00:00Z",
+            },
+        ],
+    )
+    assert report["rows"][0]["quota_drop"] == pytest.approx(0.3)
+
+
+@pytest.mark.unit
 def test_non_terminal_runs_do_not_count_as_failures() -> None:
     def _run(status: str) -> store_mod.RunRecord:
         return store_mod.RunRecord(
