@@ -199,11 +199,13 @@ def test_missing_registry_raises_fail_closed(tmp_path: Path, monkeypatch: pytest
             author_model="claude-opus-5-6",
             risk_req=1,
         )
-    # Arm gate: a same-family Claude PASS must not clear the gate when families are unreadable.
+    # Arm gate: a model-less PASS is judged by login family, so it must not
+    # clear the gate (and must raise) when families are unreadable. A named
+    # PASS no longer consults family at all (#5692), so it raises nothing here.
     row = guard.IndependentHeadReview(
         verdict="PASS",
         head_sha="a" * 40,
-        reviewer_model="claude-sonnet-4-6",
+        reviewer_model="",
         created_at="2027-01-01T00:00:00Z",
         reviewer_login="d-sorgclaudeagent[bot]",
     )

@@ -826,8 +826,10 @@ def verdict_is_independent(
     session (:func:`reviewer_is_excluded_author`), and the pull author's own
     posting account (``author_login``). A shared model string or provider
     family no longer disqualifies (partial backport of RM#3515).
-    The reviewer must still declare a model token, so an unnamed or
-    ambiguously-headed row stays inert.
+    A row with a declared model token is identified. A model-less row falls
+    back to the authenticated App-login family (#4804): it counts only when
+    that family provably differs from the author's, so unnamed/ambiguous
+    rows stay inert.
     ``author_model`` is retained for call-site compatibility and no longer
     decides independence. Raises ``TypeError`` for wrong-typed arguments.
     """
@@ -843,7 +845,11 @@ def verdict_is_independent(
         return False
     if author_login and normalize_model_token(row.reviewer_login) == normalize_model_token(author_login):
         return False
-    return bool(normalize_model_token(row.reviewer_model))
+    if normalize_model_token(row.reviewer_model):
+        return True
+    reviewer_family = reviewer_login_family(row.reviewer_login)
+    author_family = author_provider_family(author_model)
+    return bool(reviewer_family and author_family and reviewer_family != author_family)
 
 
 def non_author_pass_for_unknown_author(

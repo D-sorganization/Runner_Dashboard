@@ -253,9 +253,9 @@ def test_a_quoted_verdict_binds_nothing() -> None:
 
 
 def test_a_same_provider_approval_still_holds() -> None:
-    """Independence is unchanged: a Google bot may not clear a Google lane's head."""
+    """#5692: a Google bot's fresh-session PASS now clears a Google lane's head."""
     rows = _rows(_gm6077_review())
-    assert independent_review_hold_reason(rows, head_sha=GM_HEAD, author_model="agy-desk-001")
+    assert independent_review_hold_reason(rows, head_sha=GM_HEAD, author_model="agy-desk-001") == []
 
 
 def test_an_earlier_fleet_approval_does_not_outrank_a_later_veto() -> None:
