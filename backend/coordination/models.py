@@ -227,11 +227,34 @@ class HubSessionRegisterBody(_Body):
     target: str | None = Field(default=None, max_length=200)
     ttl_hours: float = Field(default=2.0, ge=0.1, le=24.0)
     epoch: int | None = Field(default=None, ge=1)
+    # Lanes-by-model identity (#5675), carried only when the lane explicitly
+    # provides it; never inferred from the role/agent name downstream.
+    model: str | None = Field(default=None, max_length=128)
+    reasoning: str | None = Field(default=None, max_length=128)
+    effort: str | None = Field(default=None, max_length=128)
+    surface: str | None = Field(default=None, max_length=16)
 
     @field_validator("repo")
     @classmethod
     def _repo(cls, value: str | None) -> str | None:
         return bare_repo(value) if value else None
+
+    @field_validator("model", "reasoning", "effort")
+    @classmethod
+    def _lane_text(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return single_line(value.strip(), "lane identity")
+
+    @field_validator("surface")
+    @classmethod
+    def _surface(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        lowered = value.strip().casefold()
+        if lowered not in ("host", "cloud"):
+            raise ValueError("surface must be 'host' or 'cloud'")
+        return lowered
 
 
 class TwinSupersedeBody(_Body):

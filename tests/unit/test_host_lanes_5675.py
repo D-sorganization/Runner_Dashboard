@@ -70,6 +70,67 @@ def test_missing_or_invalid_values_are_none_never_guessed() -> None:
     assert by_session["blank"]["surface"] == "host"
 
 
+def test_staff_run_model_reaches_host_lanes_through_real_producer() -> None:
+    from coordination.staff_view import _row, staff_run_as_session
+    from staff.store import RunRecord
+
+    run = RunRecord(
+        id="r1",
+        role="issue-worker",
+        provider="claude",
+        model="claude-sonnet-x",
+        machine="Desk",
+        repo="Tools",
+        target_kind="issue",
+        target_ref="1",
+        prompt="p",
+        status="running",
+    )
+    session = staff_run_as_session(_row(run.to_dict()))
+    (lane,) = _lanes(_build([session]))
+    assert lane["model"] == "claude-sonnet-x"
+    assert lane["surface"] == "host"
+
+
+def test_hub_registration_accepts_and_carries_lane_identity() -> None:
+    from coordination import hub_sessions
+    from coordination.models import HubSessionRegisterBody
+    from coordination.service import Caller, register_hub_session
+
+    hub_sessions.reset_hub_sessions()
+    body = HubSessionRegisterBody(
+        session="sess-abc123",
+        role="codex",
+        provider="openai",
+        machine="Desk",
+        repo="Tools",
+        model="gpt-x",
+        reasoning="high",
+        effort="medium",
+        surface="cloud",
+    )
+    row = register_hub_session(body, Caller(label="test"))["session"]
+    assert row["model"] == "gpt-x"
+    assert row["reasoning"] == "high"
+    assert row["effort"] == "medium"
+    assert row["surface"] == "cloud"
+    # A board row for the same session (no identity keys) gets them filled back.
+    board_row = {"session": "sess-abc123", "agent": "codex", "machine": "Desk", "repo": "Tools", "source": "board"}
+    (lane,) = _lanes(_build(hub_sessions.with_hub_machines([board_row])))
+    assert lane["model"] == "gpt-x"
+    assert lane["reasoning"] == "high"
+    assert lane["surface"] == "cloud"
+
+
+def test_hub_registration_rejects_invalid_surface() -> None:
+    import pytest
+    from coordination.models import HubSessionRegisterBody
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        HubSessionRegisterBody(session="s1", role="codex", provider="openai", machine="Desk", surface="moon")
+
+
 def test_unattributed_lane_without_explicit_surface_has_no_surface() -> None:
     rows = _build([_lane("lost", "nowhere", model="grok-4.7-high", surface="moon")])
     (lane,) = _lanes(rows)

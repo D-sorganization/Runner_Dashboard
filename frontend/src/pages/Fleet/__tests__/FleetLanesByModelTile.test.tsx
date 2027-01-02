@@ -65,6 +65,29 @@ describe("FleetLanesByModelTile (#5675)", () => {
     expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(2);
   });
 
+  it("does not present an unavailable source as no lanes running", () => {
+    render(
+      <FleetLanesByModelTile
+        payload={{ hosts: [], unattributed: { repos: [] }, warnings: ["coordination sessions unavailable: down"] }}
+        error="down"
+      />,
+    );
+    expect(screen.getByText(/coordination sessions unavailable/)).toBeInTheDocument();
+    expect(screen.queryByText(/^No running lanes$/)).not.toBeInTheDocument();
+  });
+
+  it("renders the same session in two repos as two rows", () => {
+    const p = payload();
+    (p.hosts[0].repos[0].lanes[0] as { repo: string }).repo = "Tools";
+    p.hosts[0].repos.push({
+      repo: "Other",
+      lanes: [{ ...p.hosts[0].repos[0].lanes[0], repo: "Other" }],
+      prs: [],
+    });
+    render(<FleetLanesByModelTile payload={p} />);
+    expect(screen.getAllByText("c1")).toHaveLength(2);
+  });
+
   it("shows an empty state instead of blank unknowns when there are no lanes", () => {
     render(<FleetLanesByModelTile payload={{ hosts: [], unattributed: { repos: [] } }} />);
     expect(screen.getByText(/No running lanes/)).toBeInTheDocument();

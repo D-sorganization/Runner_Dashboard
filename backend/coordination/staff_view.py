@@ -39,6 +39,11 @@ def _row(run: dict[str, Any]) -> dict[str, Any]:
         "status": run.get("status"),
         "started_at": run.get("started_at"),
         "source": "staff",
+        # Lanes-by-model identity (#5675): carried only when the run recorded it.
+        "model": run.get("model"),
+        "reasoning": run.get("reasoning"),
+        "effort": run.get("effort"),
+        "surface": run.get("surface"),
     }
     expires = run.get("expires")
     if expires is not None and str(expires).strip():
@@ -85,6 +90,10 @@ def staff_run_as_session(run: dict[str, Any]) -> dict[str, Any]:
         "target": target,
         "status": run.get("status"),
         "source": "staff",
+        "model": run.get("model"),
+        "reasoning": run.get("reasoning"),
+        "effort": run.get("effort"),
+        "surface": run.get("surface"),
     }
 
 

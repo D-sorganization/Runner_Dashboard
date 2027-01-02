@@ -62,7 +62,7 @@ function GroupBlock({ group }: { group: LaneByModelGroup }) {
         </Badge>
       </div>
       {group.lanes.map((lane) => (
-        <div key={lane.session} style={{ marginTop: 4, fontSize: 12 }}>
+        <div key={`${lane.session}:${lane.repo}`} style={{ marginTop: 4, fontSize: 12 }}>
           <span style={{ fontWeight: 600, color: "var(--text-primary, #c9d1d9)" }}>{lane.session}</span>{" "}
           <LaneLine label="Host/cloud" value={lane.hostLabel} />{" "}
           <LaneLine label="Placement" value={lane.surfaceLabel} />{" "}
@@ -146,12 +146,21 @@ export function FleetLanesByModelTile({
           ) : null}
         </div>
       ) : null}
+      {data.warnings.length ? (
+        <div style={{ ...MUTED_TEXT, marginBottom: 8 }}>
+          {data.warnings.map((warning) => (
+            <div key={warning}>{warning}</div>
+          ))}
+        </div>
+      ) : null}
       {pending ? (
         <div style={{ padding: 24, textAlign: "center", ...MUTED_TEXT }}>
           Loading lanes by model...
         </div>
       ) : data.total === 0 ? (
-        <div style={MUTED_TEXT}>No running lanes</div>
+        <div style={MUTED_TEXT}>
+          {error || data.warnings.length ? "No running lanes reported (some sources unavailable)" : "No running lanes"}
+        </div>
       ) : (
         data.groups.map((group) => <GroupBlock key={group.provider} group={group} />)
       )}

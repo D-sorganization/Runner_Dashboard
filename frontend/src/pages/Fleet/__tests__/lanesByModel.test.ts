@@ -83,8 +83,8 @@ describe("buildLanesByModel (#5675)", () => {
   });
 
   it("returns no groups for malformed payloads", () => {
-    expect(buildLanesByModel(undefined)).toEqual({ groups: [], total: 0 });
-    expect(buildLanesByModel({ hosts: "nope" })).toEqual({ groups: [], total: 0 });
-    expect(buildLanesByModel(null)).toEqual({ groups: [], total: 0 });
+    expect(buildLanesByModel(undefined)).toEqual({ groups: [], total: 0, warnings: [] });
+    expect(buildLanesByModel({ hosts: "nope" })).toEqual({ groups: [], total: 0, warnings: [] });
+    expect(buildLanesByModel(null)).toEqual({ groups: [], total: 0, warnings: [] });
   });
 });

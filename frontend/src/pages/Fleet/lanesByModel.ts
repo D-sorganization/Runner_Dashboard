@@ -29,6 +29,7 @@ export type ProviderGroup = (typeof PROVIDER_ORDER)[number];
 
 export interface LaneByModelRow {
   session: string;
+  repo: string;
   agent: string;
   status: string;
   providerGroup: ProviderGroup;
@@ -46,6 +47,7 @@ export interface LaneByModelGroup {
 export interface LanesByModelData {
   groups: LaneByModelGroup[];
   total: number;
+  warnings: string[];
 }
 
 const PROVIDER_TOKENS: ReadonlyArray<readonly [ProviderGroup, readonly string[]]> = [
@@ -83,6 +85,7 @@ function toRow(
   const surface = lane.surface ?? (hostKnown ? "host" : null);
   return {
     session: lane.session,
+    repo: lane.repo,
     agent: lane.agent,
     status: lane.status,
     providerGroup: providerGroupFor(lane),
@@ -118,5 +121,5 @@ export function buildLanesByModel(payload: unknown): LanesByModelData {
         a.modelLabel.localeCompare(b.modelLabel) || a.session.localeCompare(b.session),
     ),
   }));
-  return { groups, total: rows.length };
+  return { groups, total: rows.length, warnings: data.warnings };
 }

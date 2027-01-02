@@ -253,6 +253,10 @@ def register_hub_session(body: HubSessionRegisterBody, caller: Caller) -> dict[s
             "goals": {},
             "started_at": now_iso(),
             "epoch": body.epoch,
+            "model": body.model,
+            "reasoning": body.reasoning,
+            "effort": body.effort,
+            "surface": body.surface,
         }
     )
     row = hub_sessions.upsert(row)
