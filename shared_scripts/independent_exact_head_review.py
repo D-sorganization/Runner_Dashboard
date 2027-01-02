@@ -326,9 +326,18 @@ def author_sessions_from_commit_messages(messages: Sequence[str]) -> frozenset[s
     return frozenset(s for s in sessions if s)
 
 
+def _sessions_from_commit_message(message: str) -> tuple[str, ...]:
+    sessions: list[str] = []
+    for value in _COMMIT_SESSION_TRAILER.findall(message):
+        normalized = _normalize_session(value)
+        if normalized and normalized not in sessions:
+            sessions.append(normalized)
+    return tuple(sessions)
+
+
 def _session_from_commit_message(message: str) -> str:
-    match = _COMMIT_SESSION_TRAILER.search(message)
-    return _normalize_session(match.group("session")) if match else ""
+    sessions = _sessions_from_commit_message(message)
+    return sessions[0] if sessions else ""
 
 
 def author_model_from_login(login: str) -> str:
@@ -428,14 +437,14 @@ def contributors_from_commits(commits: Sequence[Mapping[str, Any]], *, head_sha:
         if not isinstance(parents, Sequence) or isinstance(parents, (str, bytes)):
             raise ValueError("commit row parents is not a list")
         model = author_model_from_commit_messages([message])
-        session = _session_from_commit_message(message)
-        key = (normalize_model_token(login), normalize_model_token(model), session)
-        if key == ("", "", ""):
+        if not normalize_model_token(login) and not normalize_model_token(model):
             raise ValueError("commit row names neither an author login nor a model")
-        if key in seen:
-            continue
-        seen.add(key)
-        contributors.append(PullContributor(login=login, model=model, session=session))
+        for session in _sessions_from_commit_message(message) or ("",):
+            key = (normalize_model_token(login), normalize_model_token(model), session)
+            if key in seen:
+                continue
+            seen.add(key)
+            contributors.append(PullContributor(login=login, model=model, session=session))
     if head_sha:
         if not isinstance(head_sha, str) or not head_sha.strip():
             raise ValueError("commit history check needs a head SHA")

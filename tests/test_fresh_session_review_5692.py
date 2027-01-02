@@ -140,6 +140,19 @@ def test_session_helpers_validate_types() -> None:
         verdict_is_independent("nope", "openai/gpt-6.1-sol")  # type: ignore[arg-type]
 
 
+def test_session_alone_does_not_identify_commit_history() -> None:
+    with pytest.raises(ValueError, match="neither an author login nor a model"):
+        contributors_from_commits([_commit("Agent-Session: lane-author-1", login="")], head_sha=_HEAD)
+
+
+def test_every_declared_authoring_session_is_collected() -> None:
+    message = "Model: openai/gpt-6.1-sol\nAgent-Session: lane-a\nAgent-Session: lane-b"
+    contributors = contributors_from_commits([_commit(message)], head_sha=_HEAD)
+    assert {c.session for c in contributors} == {"lane-a", "lane-b"}
+    rows = _reviews(_comment("claude-opus-4", extra="Reviewer session: lane-b"))
+    assert verdict_is_independent(rows[0], "openai/gpt-6.1-sol", contributors=contributors) is False
+
+
 def test_unidentified_reviewer_does_not_count() -> None:
     row = IndependentHeadReview(
         verdict="PASS",
