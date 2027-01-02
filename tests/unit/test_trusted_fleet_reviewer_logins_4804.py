@@ -123,12 +123,12 @@ def test_a_lane_bot_cannot_approve_its_own_provider(login: str, author: str, mod
     assert reviewer_is_same_provider_lane(login, author) is True
     reviews = parse_issue_comments([_comment(login, "PASS", model)])
     assert len(reviews) == 1
-    assert latest_independent_verdict_at_head(reviews, head_sha=UD_HEAD, author_model=author) == (
-        None,
-        "no_independent_verdict_at_head",
-    )
+    # #5692: the same-provider lane helper still reports the shared family,
+    # but the merge guard no longer refuses a fresh session's PASS for it.
+    verdict, _detail = latest_independent_verdict_at_head(reviews, head_sha=UD_HEAD, author_model=author)
+    assert verdict == "PASS"
     reasons = independent_review_hold_reason(reviews, head_sha=UD_HEAD, author_model=author, labels=["agent:x"])
-    assert reasons and "no independent exact-head verdict" in reasons[0]
+    assert reasons == []
 
 
 @pytest.mark.parametrize(

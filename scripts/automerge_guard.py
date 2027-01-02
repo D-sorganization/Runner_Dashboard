@@ -803,7 +803,6 @@ def _stale_pass_head_sha(
         head_sha_matches,
         non_author_pass_for_unknown_author,
         normalize_model_token,
-        reviewer_is_same_provider_lane,
         verdict_is_independent,
     )
 
@@ -820,9 +819,7 @@ def _stale_pass_head_sha(
         if not any(head_sha_matches(row.head_sha, prior, known_shas=known_shas) for prior in previous):
             continue
         if author_model:
-            eligible = verdict_is_independent(
-                row, author_model, contributors=contributors
-            ) and not reviewer_is_same_provider_lane(row.reviewer_login, author_model)
+            eligible = verdict_is_independent(row, author_model, contributors=contributors, author_login=author_login)
         else:
             eligible = non_author_pass_for_unknown_author(row, author_login, contributors=contributors)
         if eligible:

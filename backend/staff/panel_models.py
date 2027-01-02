@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from typing import Any, Literal
 
 import provider_switch
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationInfo, field_validator, model_validator
 from staff.adapter_policies import _CHAT_READ_ONLY_FLAGS
+from staff.panel_images import MAX_IMAGES, PanelImage, admit_images
 
 MODERATOR_NAME = "Moderator"
 PANEL_MODES = ("debate", "brainstorm")
@@ -111,6 +112,22 @@ class PanelCreateRequest(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+
+    images: list[str] = Field(
+        default_factory=list,
+        max_length=MAX_IMAGES,
+        description="PNG/JPEG paths under STAFF_PANEL_IMAGE_DIR, up to 5 MiB each",
+    )
+    _attachments: tuple[PanelImage, ...] = PrivateAttr(default=())
+
+    @model_validator(mode="after")
+    def _validate_images(self) -> PanelCreateRequest:
+        self._attachments = admit_images(self.images)
+        return self
+
+    @property
+    def attachments(self) -> tuple[PanelImage, ...]:
+        return self._attachments
 
     topic: str = Field(min_length=1, max_length=4000)
     experts: list[PanelExpert] = Field(min_length=3, max_length=4)
@@ -212,6 +229,7 @@ class PanelSpeaker:
     perspective: str
     provider: str
     model: str | None = None
+    images: tuple[PanelImage, ...] = ()
 
 
 @dataclass(frozen=True)

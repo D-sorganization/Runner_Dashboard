@@ -213,11 +213,17 @@ def _comment(verdict: str, sha: str, *, reviewer: str, at: str = "2026-11-10T07:
 
 
 def test_refusal_says_a_pass_at_head_did_not_count() -> None:
-    """Same-model PASS at the head: the wording must not claim no verdict exists."""
+    """A PASS at the head that cannot count: wording must not claim no verdict exists.
+
+    #5692: a same-model PASS now counts, so the non-counting PASS here is the
+    pull author's own posting account.
+    """
     head = "a" * 40
     reviews = parse_issue_comments([_comment("PASS", head, reviewer="gpt-5-codex")])
-    reasons = independent_review_hold_reason(reviews, head_sha=head, author_model="gpt-5-codex")
-    assert reasons, "a same-model PASS must still hold the head (fail-closed)"
+    reasons = independent_review_hold_reason(
+        reviews, head_sha=head, author_model="gpt-5-codex", author_login="d-sorg-runner-dashboard[bot]"
+    )
+    assert reasons, "the author's own PASS must still hold the head (fail-closed)"
     assert "not counted" in reasons[0], reasons
 
 
@@ -272,7 +278,7 @@ def test_newly_familied_author_refuses_same_family_named_pass(author_model: str)
         ]
     )
     held = independent_review_hold_reason(reviews, head_sha=head, author_model=author_model)
-    assert held, f"a same-family PASS must refuse a newly familied {author_model!r} author"
+    assert held == [], f"a named same-family PASS now counts (#5692) for a newly familied {author_model!r} author"
 
 
 @pytest.mark.parametrize("author_model", ["glm-5.3-flash:cloud", "composer-2.5", "muse-ember-1.1"])

@@ -16,6 +16,7 @@ import json
 import logging
 import os
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from staff.conversation_models import ThreadRecord
 from staff.conversations import ConversationStore, get_conversation_store
 from staff.panel_grounding import GROUNDING_DIR, GROUNDING_TOOLS, build_snapshot, remove_snapshot
 from staff.panel_hook_errors import hook_error_reason, is_hook_error_reply
+from staff.panel_images import IMAGE_PROVIDERS, PanelImage
 from staff.panel_models import (
     CODEBASE_REPOS,
     DEFAULT_TURN_TIMEOUT_SECONDS,
@@ -154,6 +156,7 @@ async def _speak(
     timeout: float,
     *,
     strict_subscription: bool = False,
+    images: tuple[PanelImage, ...] = (),
 ) -> dict[str, Any]:
     """Run one turn into its own message and return the turn record (status ok/error/timeout).
 
@@ -169,6 +172,16 @@ async def _speak(
     status: str
     text: str
     error: str | None
+    delivery: dict[str, Any] = {"image_status": "not_sent"} if images else {}
+
+    async def run_attempt(trial: PanelSpeaker, body: str, thread: str, message: str | None) -> TurnOutcome:
+        supported = trial.provider in IMAGE_PROVIDERS
+        delivery.update(image_provider=trial.provider, image_status="not_sent" if supported else "excluded")
+        result = await runner(replace(trial, images=images) if supported else trial, body, thread, message)
+        if supported and result.ok:
+            delivery["image_status"] = "attached"
+        return result
+
     policy_failure = check_provider_subscription(speaker.provider) if strict_subscription else None
     if policy_failure is not None and not policy_failure.ok:
         status, text, error = "error", "", f"subscription policy: {policy_failure.reason}"
@@ -176,7 +189,9 @@ async def _speak(
         steps = (FallbackStep(speaker.provider, speaker.model),) if strict_subscription else None
         try:
             outcome = await asyncio.wait_for(
-                run_turn_with_fallback(speaker, prompt, thread_id, placeholder.id, runner, steps=steps),
+                run_turn_with_fallback(
+                    speaker, prompt, thread_id, placeholder.id, run_attempt if images else runner, steps=steps
+                ),
                 timeout=timeout,
             )
             status, text, error = ("ok", outcome.text, None) if outcome.ok else ("error", "", outcome.error or "failed")
@@ -186,7 +201,7 @@ async def _speak(
             log.warning("panel turn by %s failed: %s", speaker.name, exc)
             status, text, error = "error", "", str(exc)
     stance, position = parse_stance(text) if status == "ok" else (None, None)
-    final_meta = {**meta, "panel_status": status, "panel_stance": stance, "panel_position": position}
+    final_meta = {**meta, **delivery, "panel_status": status, "panel_stance": stance, "panel_position": position}
     if error:
         final_meta["error"] = error
     store.update_message(
@@ -292,6 +307,7 @@ async def run_panel(
                     meta,
                     run,
                     turn_timeout,
+                    images=request.attachments,
                     strict_subscription=request.require_verified_subscription,
                 )
                 record.update(round=round_no, expert=speaker.name)
@@ -393,6 +409,7 @@ def panel_result(store: ConversationStore, thread_id: str) -> dict[str, Any] | N
                     "status": meta.get("panel_status", "running"),
                     "stance": meta.get("panel_stance"),
                     "position": meta.get("panel_position"),
+                    **{k: meta[k] for k in ("image_status", "image_provider") if k in meta},
                     "body_md": msg.body_md,
                     "error": meta.get("error"),
                 }
@@ -490,7 +507,16 @@ async def default_turn_runner(
     proc = None
     try:
         try:
-            cmd = adapter.chat_argv(prompt=prompt, workdir=workdir, model=speaker.model, read_only_tools=tools)
+            paths = (
+                [image.stage(scratch_dir, i) for i, image in enumerate(speaker.images, 1)]
+                if speaker.provider in IMAGE_PROVIDERS
+                else []
+            )
+            cmd = adapter.chat_argv(
+                prompt=prompt, workdir=workdir, model=speaker.model, read_only_tools=tools, images=paths
+            )
+            if paths and grounding_dir and speaker.provider == "claude":
+                cmd += ["--add-dir", scratch_dir]
         except (ChatReadOnlyUnsupportedError, ValueError) as exc:
             return TurnOutcome(ok=False, error=str(exc))
         env.update(adapter.runtime_env())

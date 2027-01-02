@@ -246,7 +246,7 @@ function Get-FleetCliLaneTarget {
         headroom = [Math]::Max(0, $LaneTargetMax - $Active)
         reviewer_reserve = $ReviewerReserve
         reviewer_first_threshold = $LaneTargetMax - $ReviewerReserve
-        refill = @{ online = $RefillHostOnline; free_slots = $RefillFreeSlots; deficit = $deficit; to_start = $toStart; reason = $reason }
+        refill = @{ online = $RefillHostOnline; free_slots = $RefillFreeSlots; deficit = $deficit; to_start = $toStart; reason = $reason; model_tier = 'routine'; is_premium = $false; premium_lane = $false; complex_work = $false }
     }
 }
 

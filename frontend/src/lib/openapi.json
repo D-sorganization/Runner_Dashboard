@@ -4955,6 +4955,15 @@
             "title": "Ground Repos",
             "type": "boolean"
           },
+          "images": {
+            "description": "PNG/JPEG paths under STAFF_PANEL_IMAGE_DIR, up to 5 MiB each",
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "title": "Images",
+            "type": "array"
+          },
           "mode": {
             "default": "debate",
             "enum": ["debate", "brainstorm"],

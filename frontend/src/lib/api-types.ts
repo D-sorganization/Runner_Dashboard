@@ -12344,6 +12344,11 @@ export interface components {
              */
             ground_repos: boolean;
             /**
+             * Images
+             * @description PNG/JPEG paths under STAFF_PANEL_IMAGE_DIR, up to 5 MiB each
+             */
+            images?: string[];
+            /**
              * Mode
              * @default debate
              * @enum {string}

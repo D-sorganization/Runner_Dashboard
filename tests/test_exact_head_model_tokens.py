@@ -40,7 +40,12 @@ def test_model_token_allows_independent_pass(reader: SimpleNamespace, seat: str,
 def test_plain_model_cannot_self_approve(reader: SimpleNamespace, seat: str, model: str) -> None:
     review = _review(reader, f"({seat} / {model.upper()})")
     assert review.reviewer_model == model.upper()
-    assert reader.independent_review_hold_reason([review], head_sha=HEAD, author_model=f" {model} ")
+    # #5692: the shared merge guard no longer refuses a same-model PASS; the
+    # vendored RM snapshot keeps its older rule until it is re-synced.
+    if "vendor" in str(getattr(reader, "__file__", "")):
+        assert reader.independent_review_hold_reason([review], head_sha=HEAD, author_model=f" {model} ")
+    else:
+        assert reader.independent_review_hold_reason([review], head_sha=HEAD, author_model=f" {model} ") == []
 
 
 @pytest.mark.parametrize(

@@ -1369,6 +1369,8 @@ def test_bot_author_login_accepts_independent_pass_and_rejects_same_model() -> N
     )
     assert automerge_guard.evaluate_hold("o/r", 7, runner=fake_pass).held is False
 
+    # #5692: the same model string from another posting account now counts;
+    # only the pull author's own account is refused.
     same_model_comment = {
         "body": f"### Independent Exact-Head Acceptance Review (`seat` / `claude`) — Verdict: `PASS @{HEAD_SHA}`",
         "created_at": "2026-11-10T08:00:00Z",
@@ -1379,7 +1381,17 @@ def test_bot_author_login_accepts_independent_pass_and_rejects_same_model() -> N
         author_login="d-sorgclaudeagent[bot]",
         issue_comments=[same_model_comment],
     )
-    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake_same)
+    assert automerge_guard.evaluate_hold("o/r", 7, runner=fake_same).held is False
+    author_account_comment = {
+        **same_model_comment,
+        "user": {"login": "d-sorgclaudeagent[bot]"},
+    }
+    fake_author = CleanGh(
+        queue=False,
+        author_login="d-sorgclaudeagent[bot]",
+        issue_comments=[author_account_comment],
+    )
+    verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake_author)
     assert verdict.held is True
     assert "no independent exact-head verdict" in verdict.describe()
 

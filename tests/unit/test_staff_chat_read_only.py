@@ -65,6 +65,27 @@ def test_claude_chat_allowlist_comes_from_read_only_tools() -> None:
 
 
 @pytest.mark.unit
+def test_claude_image_turn_scopes_read_to_staged_paths() -> None:
+    argv = get_adapter("claude").chat_argv("hi", "/tmp/scratch", images=("/tmp/scratch/image-1.png",))
+    assert _pair(argv, "--allowedTools") == "Read(/tmp/scratch/image-1.png)"
+
+
+@pytest.mark.unit
+def test_claude_image_turn_grounded_keeps_grounding_read() -> None:
+    argv = get_adapter("claude").chat_argv(
+        "hi", "/tmp/scratch", read_only_tools=("view_file",), images=("/tmp/scratch/image-1.png",)
+    )
+    assert _pair(argv, "--allowedTools") == "Read"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad", ["/tmp/a,b.png", "/tmp/a(b.png", "/tmp/a)b.png"])
+def test_claude_image_turn_path_with_rule_metachars_fails_closed(bad: str) -> None:
+    with pytest.raises(ValueError, match="staged image path"):
+        get_adapter("claude").chat_argv("hi", "/tmp/scratch", images=(bad,))
+
+
+@pytest.mark.unit
 def test_chat_rejects_a_tool_outside_the_read_only_vocabulary() -> None:
     with pytest.raises(ValueError, match="write_file"):
         get_adapter("claude").chat_argv("hi", "/tmp/scratch", read_only_tools=("write_file",))
