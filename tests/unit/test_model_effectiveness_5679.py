@@ -325,6 +325,32 @@ def test_quota_drop_same_window_reset_discards_prior_segment() -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    "resets_seconds",
+    [(0, 0, 1), (0, 1, 1), (1, 0, 0)],
+)
+def test_quota_drop_ignores_resets_at_jitter(resets_seconds: tuple[int, int, int]) -> None:
+    """One-second ``resets_at`` jitter inside one window is not a reset (#5690 review 6588981986)."""
+    fractions = [0.90, 0.40, 0.39]
+    captured = ["2027-01-01T00:00:00Z", "2027-01-01T01:00:00Z", "2027-01-01T02:00:00Z"]
+    report = me.build_report(
+        [_lane(provider="codex")],
+        [],
+        quota_snapshots=[
+            {
+                "provider": "codex",
+                "window": "seven_day",
+                "remaining_fraction": fraction,
+                "captured_at": stamp,
+                "resets_at": f"2027-01-08T00:00:0{second}Z",
+            }
+            for fraction, stamp, second in zip(fractions, captured, resets_seconds, strict=True)
+        ],
+    )
+    assert report["rows"][0]["quota_drop"] == pytest.approx(0.51)
+
+
+@pytest.mark.unit
 def test_non_terminal_runs_do_not_count_as_failures() -> None:
     def _run(status: str) -> store_mod.RunRecord:
         return store_mod.RunRecord(

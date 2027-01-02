@@ -23,11 +23,15 @@ import math
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from contract_fields import require_nonempty_str as _require_str
+
+# Codex logs jitter ``resets_at`` by ~1s inside one window; a real reset
+# moves it forward by a window length (hours/days), far past this tolerance.
+RESETS_AT_TOLERANCE = timedelta(minutes=5)
 
 UNKNOWN_MODEL = "unknown"
 OPENBOT_PROVIDER = "openbot"
@@ -115,9 +119,11 @@ def _quota_drops(snapshots: Iterable[Mapping[str, Any]]) -> dict[str, float]:
     """Per-provider quota drop: same-window readings only, reset-aware (#5679 review).
 
     Readings are grouped by (provider, window); windows are never subtracted
-    from each other. Within a window, a changed ``resets_at`` starts a new
-    segment and only the latest segment counts, so a reset cannot produce a
-    meaningless negative drop. The provider drop is the largest qualifying
+    from each other. Within a window, ``resets_at`` moving forward by more
+    than :data:`RESETS_AT_TOLERANCE` starts a new segment and only the
+    latest segment counts, so a reset cannot produce a meaningless negative
+    drop; smaller jitter (Codex logs report ±1s inside one window) does not.
+    The provider drop is the largest qualifying
     window drop (the fullest consumption), or absent when no window has two
     readings in its latest segment.
     """
@@ -145,7 +151,7 @@ def _quota_drops(snapshots: Iterable[Mapping[str, Any]]) -> dict[str, float]:
         segment = [readings[0]]
         for reading in readings[1:]:
             prev_resets, cur_resets = segment[-1][2], reading[2]
-            if prev_resets is not None and cur_resets is not None and cur_resets != prev_resets:
+            if prev_resets is not None and cur_resets is not None and cur_resets - prev_resets > RESETS_AT_TOLERANCE:
                 segment = [reading]
             else:
                 segment.append(reading)
