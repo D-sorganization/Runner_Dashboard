@@ -27,15 +27,11 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from contract_fields import require_nonempty_str as _require_str
+
 UNKNOWN_MODEL = "unknown"
 OPENBOT_PROVIDER = "openbot"
 OPENBOT_USAGE_ENV = "OPENBOT_USAGE_JSONL"
-
-
-def _require_str(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-    return value.strip()
 
 
 def _require_tokens(value: Any, name: str) -> int | None:
