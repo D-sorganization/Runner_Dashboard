@@ -7,8 +7,14 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from staff.store import RunStore
 
-USAGE_GROUPS = ("provider", "role", "day")
-_USAGE_GROUP_SQL = {"provider": "provider", "role": "role", "day": "substr(created_at, 1, 10)"}
+USAGE_GROUPS = ("provider", "role", "day", "model")
+_USAGE_GROUP_SQL = {
+    "provider": "provider",
+    "role": "role",
+    "day": "substr(created_at, 1, 10)",
+    # Per-model burn (#5679): unset models group as ``unknown``, never NULL/''.
+    "model": "COALESCE(NULLIF(model, ''), 'unknown')",
+}
 
 
 def usage_by(store: RunStore, group: str = "provider", since: str | None = None) -> list[dict[str, Any]]:

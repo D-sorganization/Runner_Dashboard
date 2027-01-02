@@ -19,6 +19,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
+from contract_fields import require_nonempty_str as _require_str
+
 log = logging.getLogger("dashboard.lane_ledger")
 
 MAX_RESULT_LINE = 500
@@ -36,12 +38,6 @@ _SESSION_FIELDS = {
     "total_tokens",
 }
 _QUOTA_FIELDS = {"provider", "captured_at", "remaining_fraction", "window_label"}
-
-
-def _require_str(value: Any, name: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise ValueError(f"{name} must be a non-empty string")
-    return value.strip()
 
 
 def _require_aware(value: Any, name: str) -> datetime:

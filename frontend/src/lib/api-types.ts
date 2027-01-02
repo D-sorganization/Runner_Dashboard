@@ -8390,6 +8390,29 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/staff/model-effectiveness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Get Model Effectiveness
+         * @description Per-model completion rate, tokens per finished lane and quota drop (#5679).
+         *
+         *     Rows come from this node's staff runs; OpenBot agent turns (which the lane
+         *     ledger does not cover) are folded in from ``OPENBOT_USAGE_JSONL`` when set.
+         */
+        get: operations["get_model_effectiveness_api_v1_staff_model_effectiveness_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/staff/outcomes": {
         parameters: {
             query?: never;
@@ -28817,6 +28840,39 @@ export interface operations {
                 "application/json": components["schemas"]["DetectStalledRequest"] | null;
             };
         };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_model_effectiveness_api_v1_staff_model_effectiveness_get: {
+        parameters: {
+            query?: {
+                since?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
         responses: {
             /** @description Successful Response */
             200: {

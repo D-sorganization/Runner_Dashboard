@@ -284,16 +284,24 @@ def _newest_session_files(dirs: Iterable[Path], limit: int) -> list[Path]:
     return [path for _mtime, path in files[:limit]]
 
 
-def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
+def _tail_text(path: Path) -> str | None:
     try:
         with path.open("rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - _CODEX_TAIL_BYTES))
-            tail = fh.read().decode("utf-8", errors="replace")
+            return fh.read().decode("utf-8", errors="replace")
     except OSError:
         return None
-    for line in reversed(tail.splitlines()):
+
+
+def _snapshots_in(path: Path) -> list[QuotaSnapshot]:
+    """Every Codex quota reading in a session log's tail, oldest first."""
+    tail = _tail_text(path)
+    if tail is None:
+        return []
+    found: list[QuotaSnapshot] = []
+    for line in tail.splitlines():
         if '"rate_limits"' not in line:
             continue
         try:
@@ -301,8 +309,14 @@ def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
         except json.JSONDecodeError:
             continue
         if isinstance(obj, Mapping) and (snap := from_codex_line(obj)) is not None:
-            return snap
-    return None
+            found.append(snap)
+    found.sort(key=lambda s: s.observed_at)
+    return found
+
+
+def _last_snapshot_in(path: Path) -> QuotaSnapshot | None:
+    snaps = _snapshots_in(path)
+    return snaps[-1] if snaps else None
 
 
 def read_codex_sessions(dirs: Sequence[Path] | None = None) -> QuotaSnapshot | None:
@@ -315,6 +329,36 @@ def read_codex_sessions(dirs: Sequence[Path] | None = None) -> QuotaSnapshot | N
     if not found:
         return None
     return max(found, key=lambda s: s.observed_at)
+
+
+def snapshots_from_codex_sessions(dirs: Sequence[Path] | None = None) -> list[QuotaSnapshot]:
+    """Every Codex quota reading in the most recent session logs, oldest first (#5679).
+
+    Session logs carry a ``rate_limits`` reading per token-count event, so the
+    history needed for a first-to-last quota drop exists on disk even though
+    :class:`QuotaStore` keeps only the newest snapshot per account.
+    """
+    snaps: list[QuotaSnapshot] = []
+    for path in _newest_session_files(dirs if dirs is not None else codex_session_dirs(), _CODEX_FILES_SCANNED):
+        snaps.extend(_snapshots_in(path))
+    snaps.sort(key=lambda s: s.observed_at)
+    return snaps
+
+
+def history_snapshots(store: QuotaStore | None = None, codex_dirs: Sequence[Path] | None = None) -> list[QuotaSnapshot]:
+    """All quota readings available on this node: Codex log history + newest per account.
+
+    Post: de-duplicated by (account, observed_at), oldest first. Providers other
+    than Claude/Codex have no on-node quota source, so they contribute nothing.
+    """
+    snaps = snapshots_from_codex_sessions(codex_dirs)
+    seen = {(s.account, s.observed_at) for s in snaps}
+    active_store = store or _STORE
+    for snap in active_store.history():
+        if (snap.account, snap.observed_at) not in seen:
+            snaps.append(snap)
+    snaps.sort(key=lambda s: s.observed_at)
+    return snaps
 
 
 # ── store ────────────────────────────────────────────────────────────────
@@ -353,8 +397,47 @@ class QuotaStore:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def history(self, account: str | None = None) -> list[QuotaSnapshot]:
+        """Every kept snapshot (newest-per-account plus its history), oldest first (#5679)."""
+        with self._lock:
+            data = self._load()
+        raw_history = data.get("_history")
+        by_account: dict[str, list[QuotaSnapshot]] = {}
+        if isinstance(raw_history, Mapping):
+            for acct, entries in raw_history.items():
+                if not isinstance(entries, list):
+                    continue
+                parsed: list[QuotaSnapshot] = []
+                for entry in entries:
+                    if isinstance(entry, Mapping):
+                        try:
+                            parsed.append(QuotaSnapshot.from_dict(entry))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                by_account[str(acct)] = parsed
+        for acct, raw in data.items():
+            if acct.startswith("_") or not isinstance(raw, Mapping):
+                continue
+            try:
+                current = QuotaSnapshot.from_dict(raw)
+            except (KeyError, TypeError, ValueError):
+                continue
+            entries = by_account.setdefault(acct, [])
+            if all(s.observed_at != current.observed_at for s in entries):
+                entries.append(current)
+        accounts = [account] if account else sorted(by_account)
+        snaps = [s for acct in accounts for s in by_account.get(acct, [])]
+        snaps.sort(key=lambda s: s.observed_at)
+        return snaps
+
     def record(self, snapshot: QuotaSnapshot) -> bool:
-        """Keep ``snapshot`` unless a newer one is already stored. Returns whether it was kept."""
+        """Keep ``snapshot`` unless a newer one is already stored. Returns whether it was kept.
+
+        Kept snapshots are also appended to a bounded per-account history
+        (``_history``, newest 200) so first-to-last quota drops (#5679) can be
+        computed for stored-only sources such as Claude, whose newest snapshot
+        alone cannot form a drop.
+        """
         with self._lock:
             data = self._load()
             existing = data.get(snapshot.account)
@@ -363,6 +446,20 @@ class QuotaStore:
                 if seen is not None and seen >= snapshot.observed_at:
                     return False
             data[snapshot.account] = snapshot.to_dict()
+            history = data.get("_history")
+            if not isinstance(history, dict):
+                history = {}
+                data["_history"] = history
+            entries = history.get(snapshot.account)
+            if not isinstance(entries, list):
+                entries = []
+            entries = [
+                e
+                for e in entries
+                if not (isinstance(e, Mapping) and _utc(e.get("observed_at")) == snapshot.observed_at)
+            ]
+            entries.append(snapshot.to_dict())
+            history[snapshot.account] = entries[-200:]
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
