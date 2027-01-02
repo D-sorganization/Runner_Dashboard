@@ -29,6 +29,29 @@ OPEN_PRS_LIMIT = 2000
 _TARGET_NUMBER = re.compile(r"(?:#|\b(?:issue|pr|pull)[:/])(\d+)$", re.IGNORECASE)
 _PR_FIELDS = ("number", "title", "url", "draft", "head_ref")
 _LANE_FIELDS = ("session", "agent", "provider", "machine", "source", "status", "issue", "branch", "target")
+# Lanes-by-model tile (#5675): identity fields a lane may explicitly carry. They are
+# shown only when present and valid; a missing or malformed value stays None (shown
+# as unknown) and is never inferred from the agent name or any other field.
+_LANE_TEXT_FIELDS = ("model", "reasoning", "effort")
+_SURFACE_FIELDS = ("surface", "placement", "location")
+_MAX_LANE_TEXT = 128
+
+
+def _lane_text(value: object) -> str | None:
+    """A trimmed short string, else None. Bools, numbers (incl. NaN/inf) and containers are rejected."""
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    return text[:_MAX_LANE_TEXT] if text and len(text) <= _MAX_LANE_TEXT else None
+
+
+def _lane_surface(session: dict[str, Any], resolved_host: str | None) -> str | None:
+    """Explicit host/cloud placement only; a resolved host row is factual placement on that host."""
+    for field in _SURFACE_FIELDS:
+        raw = session.get(field)
+        if isinstance(raw, str) and raw.strip().casefold() in ("host", "cloud"):
+            return raw.strip().casefold()
+    return "host" if resolved_host else None
 
 
 def _token(name: object) -> str:
@@ -128,8 +151,15 @@ def build_host_rows(
         repo = _bare_repo(session.get("repo"))
         linked = _linked_prs(session, prs_by_repo.get(repo.casefold(), []))
         claimed.update(id(pr) for pr in linked)
-        lane = {**_pick(session, _LANE_FIELDS), "repo": repo, "prs": [_pick(pr, _PR_FIELDS) for pr in linked]}
-        lanes.setdefault(resolver.resolve(session.get("machine")), []).append(lane)
+        resolved = resolver.resolve(session.get("machine"))
+        lane = {
+            **_pick(session, _LANE_FIELDS),
+            **{field: _lane_text(session.get(field)) for field in _LANE_TEXT_FIELDS},
+            "surface": _lane_surface(session, resolved),
+            "repo": repo,
+            "prs": [_pick(pr, _PR_FIELDS) for pr in linked],
+        }
+        lanes.setdefault(resolved, []).append(lane)
 
     rows = []
     for host in sorted(hosts, key=str.casefold):

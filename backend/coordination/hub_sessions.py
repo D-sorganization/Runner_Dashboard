@@ -128,6 +128,10 @@ def with_hub_machines(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for row in rows:
         hub = registered.get(str(row.get("session") or ""), {})
-        fill = {key: hub[key] for key in ("machine", "target") if hub.get(key) and not row.get(key)}
+        fill = {
+            key: hub[key]
+            for key in ("machine", "target", "model", "reasoning", "effort", "surface")
+            if hub.get(key) and not row.get(key)
+        }
         out.append({**row, **fill})
     return out

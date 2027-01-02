@@ -3766,6 +3766,18 @@
         "additionalProperties": false,
         "description": "Register or heartbeat a hub-local session (Cursor cloud lane, Barb, external agent).",
         "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
           "epoch": {
             "anyOf": [
               {
@@ -3784,11 +3796,35 @@
             "title": "Machine",
             "type": "string"
           },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
           "provider": {
             "maxLength": 64,
             "minLength": 1,
             "title": "Provider",
             "type": "string"
+          },
+          "reasoning": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reasoning"
           },
           "repo": {
             "anyOf": [
@@ -3812,6 +3848,18 @@
             "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
             "title": "Session",
             "type": "string"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "maxLength": 16,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Surface"
           },
           "target": {
             "anyOf": [

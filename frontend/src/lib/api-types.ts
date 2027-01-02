@@ -11848,18 +11848,26 @@ export interface components {
          * @description Register or heartbeat a hub-local session (Cursor cloud lane, Barb, external agent).
          */
         HubSessionRegisterBody: {
+            /** Effort */
+            effort?: string | null;
             /** Epoch */
             epoch?: number | null;
             /** Machine */
             machine: string;
+            /** Model */
+            model?: string | null;
             /** Provider */
             provider: string;
+            /** Reasoning */
+            reasoning?: string | null;
             /** Repo */
             repo?: string | null;
             /** Role */
             role: string;
             /** Session */
             session: string;
+            /** Surface */
+            surface?: string | null;
             /** Target */
             target?: string | null;
             /**
