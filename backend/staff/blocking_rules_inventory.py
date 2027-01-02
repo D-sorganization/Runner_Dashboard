@@ -9,7 +9,8 @@ baseline is not per-rule attribution, and the expert-panel / Bob attribution
 input named in #5683 has not landed. :func:`attribute_blocked` measures
 per-rule blocked runs and tokens from ledger-like rows, and
 :func:`apply_measured_costs` replaces each ``unmeasured`` cost basis with its
-measured figure once that input is supplied (#5695).
+measured figure once that input is supplied. The engine is #5698; supplying and
+applying the input stays open in #5695.
 Required CI, independent review, and the no-admin-merge rule stay (issue
 #5683); :data:`MANDATED_KEEP_IDS` pins them so a later edit cannot quietly
 relax them.
@@ -75,7 +76,7 @@ class BlockingRule:
 
 @dataclass(frozen=True)
 class RuleAttribution:
-    """Measured blocked-run/token attribution for one inventoried rule (#5695).
+    """Measured blocked-run/token attribution for one inventoried rule (#5698).
 
     Pre: ``rule_id`` is a non-empty string; the four counts are non-negative
     ints (bools, floats including NaN/inf rejected) and blocked counts never
@@ -321,7 +322,7 @@ def attribute_blocked(
     records: Sequence[Mapping[str, Any]],
     inventory: Sequence[BlockingRule] = INVENTORY,
 ) -> dict[str, RuleAttribution]:
-    """Measure blocked runs and tokens attributable to each inventoried rule (#5695).
+    """Measure blocked runs and tokens attributable to each inventoried rule (#5698).
 
     Pre: ``inventory`` is valid; ``records`` is a sequence of mappings, each
     carrying ``rule_id`` (an inventory rule id or :data:`UNATTRIBUTED`) plus the
@@ -363,7 +364,7 @@ def apply_measured_costs(
     attribution: Mapping[str, RuleAttribution],
     inventory: Sequence[BlockingRule] = INVENTORY,
 ) -> tuple[BlockingRule, ...]:
-    """Replace every rule's ``unmeasured`` cost basis with its measured figure (#5695).
+    """Replace every rule's ``unmeasured`` cost basis with its measured figure (#5698).
 
     Pre: ``inventory`` is valid; ``attribution`` is a mapping keyed by exactly
     the inventory rule ids plus :data:`UNATTRIBUTED`, and each value is a

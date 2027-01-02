@@ -1,4 +1,4 @@
-"""Issue #5695: per-rule blocked-run/token attribution for the lane-blocking inventory."""
+"""Issue #5698: measurement engine for per-rule attribution (preparatory for #5695)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def _row(rule_id: Any, status: str, tokens: Any, **extra: Any) -> dict[str, Any]
 
 
 def test_fleet_guard_hooks_enforcement_names_installed_hook_shims():
-    # PR #5694 review (folded into #5695): the hooks are global core.hooksPath
+    # PR #5694 review (folded into #5698): the hooks are global core.hooksPath
     # shims installed by `fleet-guard install`, not by the fleet gh wrapper.
     by_id = {rule.rule_id: rule for rule in INVENTORY}
     text = by_id["fleet-guard-hooks"].enforcement.lower()
