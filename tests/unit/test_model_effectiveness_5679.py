@@ -249,6 +249,169 @@ def test_report_from_runs_defaults_to_node_quota_history(monkeypatch: pytest.Mon
 
 
 @pytest.mark.unit
+def test_quota_drop_compares_same_window_and_handles_resets() -> None:
+    report = me.build_report(
+        [_lane()],
+        [],
+        quota_snapshots=[
+            {
+                "provider": "claude",
+                "window": "five_hour",
+                "remaining_fraction": 0.95,
+                "captured_at": "2027-01-01T00:00:00Z",
+                "resets_at": "2027-01-01T05:00:00Z",
+            },
+            {
+                "provider": "claude",
+                "window": "seven_day",
+                "remaining_fraction": 0.20,
+                "captured_at": "2027-01-01T00:00:00Z",
+                "resets_at": "2027-01-08T00:00:00Z",
+            },
+            {
+                "provider": "claude",
+                "window": "five_hour",
+                "remaining_fraction": 0.60,
+                "captured_at": "2027-01-01T01:00:00Z",
+                "resets_at": "2027-01-01T05:00:00Z",
+            },
+            {
+                "provider": "claude",
+                "window": "seven_day",
+                "remaining_fraction": 0.98,
+                "captured_at": "2027-01-01T01:00:00Z",
+                "resets_at": "2027-01-15T00:00:00Z",
+            },
+        ],
+    )
+    assert report["rows"][0]["quota_drop"] == pytest.approx(0.35)
+
+
+@pytest.mark.unit
+def test_non_terminal_runs_do_not_count_as_failures() -> None:
+    def _run(status: str) -> store_mod.RunRecord:
+        return store_mod.RunRecord(
+            id=status,
+            role="r",
+            provider="claude",
+            model="m",
+            machine="n",
+            repo="",
+            target_kind="prompt",
+            target_ref="",
+            prompt="p",
+            status=status,
+            input_tokens=1,
+            output_tokens=1,
+        )
+
+    report = me.report_from_runs([_run("succeeded"), _run("running"), _run("queued")], quota_snapshots=[])
+    assert report["rows"][0]["completion_rate"] == pytest.approx(1.0)
+    assert report["totals"]["completion_rate"] == pytest.approx(1.0)
+
+
+@pytest.mark.unit
+def test_sources_reflect_actual_inputs(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    monkeypatch.delenv(me.OPENBOT_USAGE_ENV, raising=False)
+    run = store_mod.RunRecord(
+        id="a",
+        role="r",
+        provider="claude",
+        model="m",
+        machine="n",
+        repo="",
+        target_kind="prompt",
+        target_ref="",
+        prompt="p",
+        status="succeeded",
+    )
+    assert me.report_from_runs([run], quota_snapshots=[])["sources"] == ["staff-runs"]
+    assert me.build_report([], [])["sources"] == []
+    turns_file = tmp_path / "turns.jsonl"  # type: ignore[operator]
+    turns_file.write_text('{"model": "gpt-x", "completed": true}\n', encoding="utf-8")
+    monkeypatch.setenv(me.OPENBOT_USAGE_ENV, str(turns_file))
+    assert me.report_from_runs([run], quota_snapshots=[])["sources"] == ["staff-runs", "openbot"]
+
+
+@pytest.mark.unit
+def test_since_filters_openbot_turns_and_quota_readings(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    turns_file = tmp_path / "turns.jsonl"  # type: ignore[operator]
+    turns_file.write_text(
+        '{"model": "old", "completed": true, "timestamp": "2000-01-01T00:00:00Z"}\n'
+        '{"model": "new", "completed": true, "timestamp": "2027-06-01T00:00:00Z"}\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv(me.OPENBOT_USAGE_ENV, str(turns_file))
+    run = store_mod.RunRecord(
+        id="a",
+        role="r",
+        provider="claude",
+        model="m",
+        machine="n",
+        repo="",
+        target_kind="prompt",
+        target_ref="",
+        prompt="p",
+        status="succeeded",
+        created_at="2027-06-01T00:00:00Z",
+    )
+    report = me.report_from_runs(
+        [run],
+        since="2027-01-01",
+        quota_snapshots=[
+            {"provider": "claude", "remaining_fraction": 0.9, "captured_at": "2000-01-01T00:00:00Z"},
+            {"provider": "claude", "remaining_fraction": 0.8, "captured_at": "2027-06-01T00:00:00Z"},
+            {"provider": "claude", "remaining_fraction": 0.5, "captured_at": "2027-06-02T00:00:00Z"},
+        ],
+    )
+    models = {r["model"] for r in report["rows"]}
+    assert "old" not in models and "new" in models
+    claude_row = next(r for r in report["rows"] if r["provider"] == "claude")
+    assert claude_row["quota_drop"] == pytest.approx(0.3)
+
+
+@pytest.mark.unit
+def test_openbot_invalid_line_names_file_and_line(tmp_path: object) -> None:
+    bad = tmp_path / "turns.jsonl"  # type: ignore[operator]
+    bad.write_text('{"model": "ok", "completed": true}\n{broken json\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"turns\.jsonl:2"):
+        me.openbot_turns_from_env({me.OPENBOT_USAGE_ENV: str(bad)})
+    bad_completed = tmp_path / "turns2.jsonl"  # type: ignore[operator]
+    bad_completed.write_text('{"model": "x", "completed": "yes"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match=r"turns2\.jsonl:1"):
+        me.openbot_turns_from_env({me.OPENBOT_USAGE_ENV: str(bad_completed)})
+
+
+@pytest.mark.unit
+def test_claude_quota_history_and_per_window_conversion(tmp_path: object) -> None:
+    from datetime import UTC, datetime
+
+    from staff import quota as quota_mod
+
+    store = quota_mod.QuotaStore(tmp_path / "q.json")  # type: ignore[arg-type]
+    store.record(
+        quota_mod.QuotaSnapshot(
+            "claude",
+            datetime(2027, 1, 1, tzinfo=UTC),
+            "t",
+            (quota_mod.QuotaWindow("five_hour", 10.0), quota_mod.QuotaWindow("seven_day", 80.0)),
+        )
+    )
+    store.record(
+        quota_mod.QuotaSnapshot(
+            "claude",
+            datetime(2027, 1, 1, 6, tzinfo=UTC),
+            "t",
+            (quota_mod.QuotaWindow("five_hour", 40.0), quota_mod.QuotaWindow("seven_day", 85.0)),
+        )
+    )
+    readings = me.quota_snapshots_from_sources(store=store, codex_dirs=[])
+    report = me.build_report([_lane()], [], quota_snapshots=readings)
+    assert report["rows"][0]["quota_drop"] == pytest.approx(0.30)
+    assert {(r["provider"], r["window"]) for r in readings} == {("claude", "five_hour"), ("claude", "seven_day")}
+
+
+@pytest.mark.unit
 def test_codex_quota_history_collects_every_reading(tmp_path) -> None:
     import json
 

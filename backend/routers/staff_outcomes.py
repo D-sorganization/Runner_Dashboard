@@ -130,7 +130,12 @@ async def get_model_effectiveness(
     start = _checked_since(since)
     runner = get_runner()
     runs = runner.store.list_runs(limit=RUN_LIMIT, since=start)
-    body = model_effectiveness.report_from_runs(runs)
+    try:
+        body = model_effectiveness.report_from_runs(runs, since=start)
+    except (TypeError, ValueError) as exc:
+        # A malformed OpenBot usage file (or bad quota reading) fails loudly
+        # as a handled error naming the file/line, never an unhandled 500 (#5679).
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
     return {**body, "since": start, "machine": runner.machine}
 
 

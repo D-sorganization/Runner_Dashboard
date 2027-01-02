@@ -354,9 +354,8 @@ def history_snapshots(store: QuotaStore | None = None, codex_dirs: Sequence[Path
     snaps = snapshots_from_codex_sessions(codex_dirs)
     seen = {(s.account, s.observed_at) for s in snaps}
     active_store = store or _STORE
-    for account in sorted(set(QUOTA_ACCOUNT.values())):
-        snap = active_store.get(account)
-        if snap is not None and (snap.account, snap.observed_at) not in seen:
+    for snap in active_store.history():
+        if (snap.account, snap.observed_at) not in seen:
             snaps.append(snap)
     snaps.sort(key=lambda s: s.observed_at)
     return snaps
@@ -398,8 +397,47 @@ class QuotaStore:
         except (KeyError, TypeError, ValueError):
             return None
 
+    def history(self, account: str | None = None) -> list[QuotaSnapshot]:
+        """Every kept snapshot (newest-per-account plus its history), oldest first (#5679)."""
+        with self._lock:
+            data = self._load()
+        raw_history = data.get("_history")
+        by_account: dict[str, list[QuotaSnapshot]] = {}
+        if isinstance(raw_history, Mapping):
+            for acct, entries in raw_history.items():
+                if not isinstance(entries, list):
+                    continue
+                parsed: list[QuotaSnapshot] = []
+                for entry in entries:
+                    if isinstance(entry, Mapping):
+                        try:
+                            parsed.append(QuotaSnapshot.from_dict(entry))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                by_account[str(acct)] = parsed
+        for acct, raw in data.items():
+            if acct.startswith("_") or not isinstance(raw, Mapping):
+                continue
+            try:
+                current = QuotaSnapshot.from_dict(raw)
+            except (KeyError, TypeError, ValueError):
+                continue
+            entries = by_account.setdefault(acct, [])
+            if all(s.observed_at != current.observed_at for s in entries):
+                entries.append(current)
+        accounts = [account] if account else sorted(by_account)
+        snaps = [s for acct in accounts for s in by_account.get(acct, [])]
+        snaps.sort(key=lambda s: s.observed_at)
+        return snaps
+
     def record(self, snapshot: QuotaSnapshot) -> bool:
-        """Keep ``snapshot`` unless a newer one is already stored. Returns whether it was kept."""
+        """Keep ``snapshot`` unless a newer one is already stored. Returns whether it was kept.
+
+        Kept snapshots are also appended to a bounded per-account history
+        (``_history``, newest 200) so first-to-last quota drops (#5679) can be
+        computed for stored-only sources such as Claude, whose newest snapshot
+        alone cannot form a drop.
+        """
         with self._lock:
             data = self._load()
             existing = data.get(snapshot.account)
@@ -408,6 +446,20 @@ class QuotaStore:
                 if seen is not None and seen >= snapshot.observed_at:
                     return False
             data[snapshot.account] = snapshot.to_dict()
+            history = data.get("_history")
+            if not isinstance(history, dict):
+                history = {}
+                data["_history"] = history
+            entries = history.get(snapshot.account)
+            if not isinstance(entries, list):
+                entries = []
+            entries = [
+                e
+                for e in entries
+                if not (isinstance(e, Mapping) and _utc(e.get("observed_at")) == snapshot.observed_at)
+            ]
+            entries.append(snapshot.to_dict())
+            history[snapshot.account] = entries[-200:]
             self.path.parent.mkdir(parents=True, exist_ok=True)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
