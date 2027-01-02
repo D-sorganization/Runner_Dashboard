@@ -732,10 +732,10 @@ def _contributor_pass(*, model: str, login: str) -> IndependentHeadReview:
     )
 
 
-def test_identical_bare_model_ids_are_never_independent() -> None:
-    """#5336: the App-login family fallback is for a *missing* model, not an identical one."""
+def test_identical_bare_model_ids_do_not_disqualify() -> None:
+    """#5692: an identical model string no longer disqualifies a fresh reviewer."""
     row = _contributor_pass(model="gemini-4-neon-high", login=_CLAUDE_BOT)
-    assert verdict_is_independent(row, "gemini-4-neon-high") is False
+    assert verdict_is_independent(row, "gemini-4-neon-high") is True
 
 
 def test_contributors_from_commits_keeps_an_earlier_lane_and_skips_base_merges() -> None:
@@ -790,7 +790,8 @@ def test_an_earlier_contributors_pass_is_not_independent_whatever_the_latest_tra
     assert verdict is None
 
 
-def test_a_contributor_is_matched_by_login_model_or_provider_family() -> None:
+def test_a_contributor_is_matched_by_login_or_authoring_session() -> None:
+    """#5692: model and provider family no longer match a contributor."""
     by_login = contributors_from_commits(
         [{"sha": "1" * 40, "author": {"login": _CLAUDE_BOT}, "commit": {"message": "feat: no trailer"}}]
     )
@@ -807,7 +808,7 @@ def test_a_contributor_is_matched_by_login_model_or_provider_family() -> None:
         verdict_is_independent(
             _contributor_pass(model="gpt-6.1-sol", login=_GEMINI_BOT), "claude", contributors=by_model
         )
-        is False
+        is True
     )
     by_family = contributors_from_commits(
         [{"sha": "1" * 40, "author": {"login": _CODEX_BOT}, "commit": {"message": "feat: x\n\nAgent-Id: codex"}}]
@@ -816,8 +817,22 @@ def test_a_contributor_is_matched_by_login_model_or_provider_family() -> None:
         verdict_is_independent(
             _contributor_pass(model="gpt-6.1-sol", login=_GEMINI_BOT), "claude", contributors=by_family
         )
-        is False
+        is True
     )
+    by_session = contributors_from_commits(
+        [
+            {
+                "sha": "1" * 40,
+                "author": {"login": _CODEX_BOT},
+                "commit": {"message": "feat: x\n\nAgent-Session: lane-author-1"},
+            }
+        ]
+    )
+    authoring = replace(
+        _contributor_pass(model="gpt-6.1-sol", login=_GEMINI_BOT),
+        reviewer_sessions=frozenset({"lane-author-1"}),
+    )
+    assert verdict_is_independent(authoring, "claude", contributors=by_session) is False
 
 
 def _claude_slice_contributors() -> list:

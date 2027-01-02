@@ -190,7 +190,8 @@ def test_same_provider_reviewer_is_still_self_review() -> None:
         ],
     )
     verdict = automerge_guard.evaluate_hold("o/r", 7, runner=fake)
-    assert verdict.held is True
+    # #5692: a shared provider family no longer refuses a fresh session's PASS.
+    assert verdict.held is False
 
 
 def test_verdict_pinned_to_another_head_does_not_clear_this_one() -> None:

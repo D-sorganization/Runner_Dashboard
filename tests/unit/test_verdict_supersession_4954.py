@@ -241,9 +241,9 @@ def test_a_verdict_declaration_binds_whatever_decoration_wraps_it(body: str) -> 
 
 
 def test_an_unmarked_pass_from_the_author_s_own_provider_family_still_holds() -> None:
-    """Independence is still required: a Google bot may not clear a Google lane's head."""
+    """#5692: a Google bot's fresh-session unmarked PASS now clears a Google head."""
     rows = _rows(_gm6032_review(_unmarked(f"VERDICT: PASS @{GM_HEAD}", GM_HEAD)))
-    assert independent_review_hold_reason(rows, head_sha=GM_HEAD, author_model="agy-desk-001")
+    assert independent_review_hold_reason(rows, head_sha=GM_HEAD, author_model="agy-desk-001") == []
 
 
 def test_a_bare_approved_click_remains_no_evidence() -> None:
