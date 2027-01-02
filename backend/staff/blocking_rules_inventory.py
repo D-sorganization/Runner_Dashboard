@@ -3,9 +3,13 @@
 Every rule that can stop a lane from finishing is listed once, with what it
 protects, how its cost is measured, where it is enforced, and the verdict.
 Cost measurement basis is the lane-ledger blocked-share / tokens-per-completed
-window in :mod:`staff.fleet_measurement` (#5685). Per-rule blocked-run/token
-attribution is not yet measured (each entry says so explicitly); that work
-is tracked in #5695, not hidden behind the shared fleet baseline.
+window in :mod:`staff.fleet_measurement` (#5685). The shipped :data:`INVENTORY`
+still carries the explicit per-rule ``unmeasured`` cost basis: the shared fleet
+baseline is not per-rule attribution, and the expert-panel / Bob attribution
+input named in #5683 has not landed. :func:`attribute_blocked` measures
+per-rule blocked runs and tokens from ledger-like rows, and
+:func:`apply_measured_costs` replaces each ``unmeasured`` cost basis with its
+measured figure once that input is supplied (#5695).
 Required CI, independent review, and the no-admin-merge rule stay (issue
 #5683); :data:`MANDATED_KEEP_IDS` pins them so a later edit cannot quietly
 relax them.
@@ -13,14 +17,17 @@ relax them.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from typing import Any
 
 # Reused from lane_ledger (DRY): a second body-identical copy failed
 # tests/test_no_duplicate_top_level_functions.py in CI on this PR.
 from lane_ledger import _require_str  # noqa: PLC2701
+from staff.fleet_measurement import _require_count, measure_window  # noqa: PLC2701
 
 Verdict = str  # one of "keep" / "relax" / "remove"
+UNATTRIBUTED = "unattributed"  # blocked rows not mapped to an inventoried rule
 
 _COST_BASIS = (
     "unmeasured per-rule blocked runs and tokens; shared fleet-wide baseline only: "
@@ -63,6 +70,51 @@ class BlockingRule:
             "verdict": self.verdict,
             "enforcement": self.enforcement,
             "rationale": self.rationale,
+        }
+
+
+@dataclass(frozen=True)
+class RuleAttribution:
+    """Measured blocked-run/token attribution for one inventoried rule (#5695).
+
+    Pre: ``rule_id`` is a non-empty string; the four counts are non-negative
+    ints (bools, floats including NaN/inf rejected) and blocked counts never
+    exceed their totals. Post: :meth:`as_cost_basis` renders the measured
+    figure that replaces the ``unmeasured`` #5683 basis for this rule.
+    """
+
+    rule_id: str
+    blocked_runs: int
+    blocked_tokens: int
+    total_runs: int
+    total_tokens: int
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "rule_id", _require_str(self.rule_id, "rule_id"))
+        object.__setattr__(self, "blocked_runs", _require_count(self.blocked_runs, "blocked_runs"))
+        object.__setattr__(self, "blocked_tokens", _require_count(self.blocked_tokens, "blocked_tokens"))
+        object.__setattr__(self, "total_runs", _require_count(self.total_runs, "total_runs"))
+        object.__setattr__(self, "total_tokens", _require_count(self.total_tokens, "total_tokens"))
+        if self.blocked_runs > self.total_runs:
+            raise ValueError("blocked_runs must not exceed total_runs")
+        if self.blocked_tokens > self.total_tokens:
+            raise ValueError("blocked_tokens must not exceed total_tokens")
+
+    def as_cost_basis(self) -> str:
+        """Render the measured cost basis that replaces the ``unmeasured`` text."""
+        return (
+            f"measured per-rule attribution: {self.blocked_runs} blocked runs and "
+            f"{self.blocked_tokens} blocked tokens attributable to {self.rule_id} "
+            f"across {self.total_runs} runs ({self.total_tokens} tokens) in the measured window"
+        )
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "rule_id": self.rule_id,
+            "blocked_runs": self.blocked_runs,
+            "blocked_tokens": self.blocked_tokens,
+            "total_runs": self.total_runs,
+            "total_tokens": self.total_tokens,
         }
 
 
@@ -136,7 +188,8 @@ INVENTORY: tuple[BlockingRule, ...] = (
         "Fleet-guard git hooks (pre-push/pre-commit)",
         "secrets, conflict markers, and guard violations reaching the remote",
         "keep",
-        "fleet-guard hooks installed by the fleet gh wrapper",
+        "global core.hooksPath shims installed by `fleet-guard install` from "
+        "Repository_Management shared_scripts/fleet_guard",
         "Cost is local and seconds; the failure it prevents (a leaked secret) is not reversible by revert.",
     ),
     _rule(
@@ -262,6 +315,83 @@ def validate_inventory(inventory: Sequence[BlockingRule]) -> Sequence[BlockingRu
         if by_id[rule_id].verdict != "keep":
             raise ValueError(f"mandated rule {rule_id!r} must stay verdict=keep, got {by_id[rule_id].verdict!r}")
     return inventory
+
+
+def attribute_blocked(
+    records: Sequence[Mapping[str, Any]],
+    inventory: Sequence[BlockingRule] = INVENTORY,
+) -> dict[str, RuleAttribution]:
+    """Measure blocked runs and tokens attributable to each inventoried rule (#5695).
+
+    Pre: ``inventory`` is valid; ``records`` is a sequence of mappings, each
+    carrying ``rule_id`` (an inventory rule id or :data:`UNATTRIBUTED`) plus the
+    ``status``/``outcome`` and token fields accepted by
+    :func:`staff.fleet_measurement.measure_window`.
+    Post: one :class:`RuleAttribution` for every inventory rule id and one for
+    :data:`UNATTRIBUTED`; each rule's counts equal :func:`measure_window` over
+    the rows citing that rule, so no row is dropped or double-counted.
+    """
+    validate_inventory(inventory)
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise TypeError(f"records must be a Sequence of mappings, got {type(records).__name__}")
+    rule_ids = [rule.rule_id for rule in inventory]
+    allowed = frozenset(rule_ids) | {UNATTRIBUTED}
+    grouped: dict[str, list[Mapping[str, Any]]] = {rule_id: [] for rule_id in (*rule_ids, UNATTRIBUTED)}
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            raise TypeError(f"record must be a Mapping, got {type(rec).__name__}")
+        if "rule_id" not in rec:
+            raise ValueError("record missing rule_id")
+        rule_id = _require_str(rec["rule_id"], "rule_id")
+        if rule_id not in allowed:
+            raise ValueError(f"rule_id must be an inventoried rule id or {UNATTRIBUTED!r}")
+        grouped[rule_id].append(rec)
+    result: dict[str, RuleAttribution] = {}
+    for rule_id in (*rule_ids, UNATTRIBUTED):
+        measured = measure_window(grouped[rule_id])
+        result[rule_id] = RuleAttribution(
+            rule_id=rule_id,
+            blocked_runs=measured["blocked_runs"],
+            blocked_tokens=measured["blocked_tokens"],
+            total_runs=measured["total_runs"],
+            total_tokens=measured["total_tokens"],
+        )
+    return result
+
+
+def apply_measured_costs(
+    attribution: Mapping[str, RuleAttribution],
+    inventory: Sequence[BlockingRule] = INVENTORY,
+) -> tuple[BlockingRule, ...]:
+    """Replace every rule's ``unmeasured`` cost basis with its measured figure (#5695).
+
+    Pre: ``inventory`` is valid; ``attribution`` is a mapping keyed by exactly
+    the inventory rule ids plus :data:`UNATTRIBUTED`, and each value is a
+    :class:`RuleAttribution` whose ``rule_id`` matches its key.
+    Post: same rules in the same order with verdicts and other fields
+    unchanged, each ``cost_basis`` equal to its attribution row's
+    :meth:`RuleAttribution.as_cost_basis`.
+    """
+    validate_inventory(inventory)
+    if not isinstance(attribution, Mapping):
+        raise TypeError(f"attribution must be a Mapping, got {type(attribution).__name__}")
+    rule_ids = [rule.rule_id for rule in inventory]
+    expected = frozenset(rule_ids) | {UNATTRIBUTED}
+    missing = expected - set(attribution)
+    if missing:
+        raise ValueError(f"attribution missing keys: {', '.join(sorted(missing))}")
+    unknown = set(attribution) - expected
+    if unknown:
+        raise ValueError(f"attribution has unknown keys: {', '.join(sorted(str(k) for k in unknown))}")
+    for key in sorted(expected):
+        row = attribution[key]
+        if not isinstance(row, RuleAttribution):
+            raise TypeError(f"attribution[{key!r}] must be a RuleAttribution, got {type(row).__name__}")
+        if row.rule_id != key:
+            raise ValueError(f"attribution[{key!r}].rule_id does not match its key")
+    measured = tuple(replace(rule, cost_basis=attribution[rule.rule_id].as_cost_basis()) for rule in inventory)
+    validate_inventory(measured)
+    return measured
 
 
 def rules_by_verdict(inventory: Sequence[BlockingRule] = INVENTORY) -> dict[str, tuple[BlockingRule, ...]]:
