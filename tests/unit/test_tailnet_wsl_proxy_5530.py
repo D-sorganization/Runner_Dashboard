@@ -222,3 +222,143 @@ def test_invalid_secret_and_bad_inputs_fail_closed(bad: str) -> None:
         assert verify(**{**kw, **over}) is None
     assert tailnet_wsl_proxy.run_windows_cli(["/bin/true"], timeout=math.nan) is None
     assert tailnet_wsl_proxy.run_windows_cli(["/bin/true"], timeout=True) is None
+
+
+# ---------------------------------------------------------------------------
+# #5530: strict fail-closed env parsing and canonical IP validation before
+# spawning the Windows whois CLI (spec threat-matrix rows 4 and 5).
+# ---------------------------------------------------------------------------
+
+_NON_CANONICAL_TRUE = ["true", "True", "TRUE", "yes", "Yes", "on", " 1", "1 ", " 1 ", "2", "enabled"]
+
+
+@pytest.mark.parametrize("value", _NON_CANONICAL_TRUE)
+def test_non_canonical_env_flag_values_disable_tailnet_auth(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_AUTH", value)
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", _whois_ok)
+    assert tailnet_identity.tailnet_principal(_req(headers=_headers(int(time.time())))) is None
+
+
+def test_unrecognized_env_flag_warns_once_without_echoing_value(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    probe = "not-a-bool-probe-value"
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_AUTH", probe)
+    with caplog.at_level("WARNING", logger="dashboard"):
+        assert not tailnet_identity._tailscale_auth_enabled()
+        assert not tailnet_identity._tailscale_auth_enabled()
+    warnings = [record.getMessage() for record in caplog.records if "DASHBOARD_TAILSCALE_AUTH" in record.getMessage()]
+    assert len(warnings) == 1
+    assert probe not in warnings[0]
+
+
+@pytest.mark.parametrize("value", _NON_CANONICAL_TRUE)
+def test_non_canonical_env_flag_values_disable_wsl_whois(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_WSL_WHOIS", value)
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", _whois_ok)
+    assert tailnet_identity.tailnet_principal(_req(headers=_headers(int(time.time())))) is None
+
+
+@pytest.mark.parametrize("value", ["yes", "true", " 1 "])
+def test_non_canonical_direct_allow_never_admits_tailnet_peer(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_DIRECT_ALLOW", value)
+    monkeypatch.setattr(tailnet_identity, "_tailscaled_whois_localapi", lambda host, port: WhoIsIdentity(LOGIN, "n"))
+    assert tailnet_identity.tailnet_principal(_req(peer_ip=REMOTE, headers={})) is None
+
+
+@pytest.mark.parametrize("value", _NON_CANONICAL_TRUE)
+def test_non_canonical_operator_writes_never_grant_operator_roles(monkeypatch: pytest.MonkeyPatch, value: str) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_OPERATOR_WRITES", value)
+    monkeypatch.setenv("DASHBOARD_LOOPBACK_OPERATOR_WRITES", value)
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", _whois_ok)
+    admitted = tailnet_identity.tailnet_principal(_req(headers=_headers(int(time.time()))))
+    assert admitted is not None
+    assert not {"operator", "admin"} & set(admitted.roles)
+
+
+def test_canonical_one_still_enables_direct_allow_and_operator_roles(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_DIRECT_ALLOW", "1")
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_OPERATOR_WRITES", "1")
+    monkeypatch.setattr(tailnet_identity, "_tailscaled_whois_localapi", lambda host, port: WhoIsIdentity(LOGIN, "n"))
+    admitted = tailnet_identity.tailnet_principal(_req(peer_ip=REMOTE, headers={}))
+    assert admitted is not None
+    assert {"operator", "admin", "tailnet-approver"} <= set(admitted.roles)
+
+
+@pytest.mark.parametrize(
+    "self_ips",
+    [
+        "100.64.0.10,not-an-ip",
+        "100.64.0.10,100.64.0.10%eth0",
+        "100.64.0.10,",
+        ",100.64.0.10",
+        "100.64.0.10,100.64.0.256",
+        "not-an-ip",
+    ],
+)
+def test_malformed_self_ips_fails_closed_for_approver_role(monkeypatch: pytest.MonkeyPatch, self_ips: str) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_SELF_IPS", self_ips)
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", _whois_ok)
+    admitted = tailnet_identity.tailnet_principal(_req(headers=_headers(int(time.time()))))
+    assert admitted is not None
+    assert admitted.roles == ["loopback"]
+
+
+def test_padded_valid_self_ips_tokens_still_grant_approver_role(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_TAILSCALE_SELF_IPS", " 100.64.0.10 , fd7a:115c:a1e0::1 ")
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", _whois_ok)
+    admitted = tailnet_identity.tailnet_principal(_req(headers=_headers(int(time.time()))))
+    assert admitted is not None
+    assert "tailnet-approver" in admitted.roles
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "100.64.0.20 & calc",
+        "100.64.0.20,10.0.0.1",
+        "100.64.0.20%eth0",
+        " 100.64.0.20",
+        "100.64.0.20 ",
+        "tail.example.com",
+        "",
+        "100.64.0.256",
+    ],
+)
+def test_non_ip_whois_host_never_spawns_windows_cli(monkeypatch: pytest.MonkeyPatch, host: str) -> None:
+    _env(monkeypatch)
+    spawned: list[list[str]] = []
+
+    def record(argv: list[str], *, timeout: float) -> str:
+        spawned.append(argv)
+        return _whois_ok(argv, timeout=timeout)
+
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", record)
+    assert tailnet_identity._tailscaled_whois_windows_cli(host, 443) is None
+    assert tailnet_identity._tailscaled_whois(host, 443) is None
+    assert spawned == []
+
+
+def test_windows_whois_cli_receives_canonical_host_and_port(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    seen: list[list[str]] = []
+
+    def fake(argv: list[str], *, timeout: float) -> str:
+        seen.append(argv)
+        return _whois_ok(argv, timeout=timeout)
+
+    monkeypatch.setattr(tailnet_identity, "run_windows_cli", fake)
+    assert tailnet_identity._tailscaled_whois_windows_cli("fd7a:115c:a1e0:0::1", 443) is not None
+    assert seen[-1][0].endswith("tailscale.exe")
+    assert seen[-1][1:3] == ["whois", "--json"]
+    assert seen[-1][3] == "[fd7a:115c:a1e0::1]:443"
+    assert tailnet_identity._tailscaled_whois_windows_cli("100.64.0.20", 443) is not None
+    assert seen[-1][3] == "100.64.0.20:443"

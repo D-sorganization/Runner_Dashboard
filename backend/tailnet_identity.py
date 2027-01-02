@@ -49,6 +49,7 @@ import socket
 import subprocess  # noqa: F401  # kept for existing monkeypatch seam in tests
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, cast
 
 from identity import Principal
@@ -108,12 +109,42 @@ def _tailscaled_socket_path() -> str:
     return os.environ.get("DASHBOARD_TAILSCALED_SOCKET", _DEFAULT_TAILSCALED_SOCKET)
 
 
+@lru_cache(maxsize=64)
+def _warn_unrecognized_env_flag(name: str, _value: str) -> None:
+    log.warning("ignoring unrecognized boolean for %s (expected '1' or '0'); treating as disabled", name)
+
+
+def _env_flag(name: str) -> bool:
+    """Strict fail-closed boolean env flag (#5530).
+
+    Pre/Post: only the exact value ``"1"`` enables; absent, ``""`` and ``"0"``
+    disable silently; every other value (whitespace, case variants,
+    ``true``/``yes``/``on``, other numbers) disables and warns once per
+    distinct value. The raw value is never logged.
+    """
+    value = os.environ.get(name)
+    if value == "1":
+        return True
+    if value not in (None, "", "0"):
+        _warn_unrecognized_env_flag(name, value)
+    return False
+
+
 def _wsl_windows_whois_enabled() -> bool:
-    return os.environ.get("DASHBOARD_TAILSCALE_WSL_WHOIS", "0").strip().lower() in (
-        "1",
-        "true",
-        "yes",
-    )
+    return _env_flag("DASHBOARD_TAILSCALE_WSL_WHOIS")
+
+
+def _canonical_whois_host(host: object) -> str | None:
+    """Strict single canonical IP for whois argv (#5530).
+
+    Post: canonical ``str(ip_address)`` (IPv4-mapped IPv6 unwrapped), or
+    ``None`` for non-str, zone IDs (``%``), surrounding whitespace, hostnames,
+    commas or any non-IP literal.
+    """
+    if not isinstance(host, str) or not host or host != host.strip() or "%" in host:
+        return None
+    addr = normalize_ip(host)
+    return str(addr) if addr is not None else None
 
 
 def _running_in_wsl() -> bool:
@@ -165,8 +196,16 @@ def _tailscaled_whois_windows_cli(host: str, port: int | None) -> WhoIsIdentity 
     """Opt-in whois via the Windows ``tailscale.exe`` when RD runs in WSL2 (#4577)."""
     if not (_wsl_windows_whois_enabled() and _running_in_wsl()):
         return None
+    canonical_host = _canonical_whois_host(host)
+    if canonical_host is None:
+        return None
     output = run_windows_cli(
-        [_tailscale_whois_cli_path(), "whois", "--json", host if port is None else _format_host_port(host, port)],
+        [
+            _tailscale_whois_cli_path(),
+            "whois",
+            "--json",
+            canonical_host if port is None else _format_host_port(canonical_host, port),
+        ],
         timeout=_WHOIS_TIMEOUT_SECONDS,
     )
     if output is None or len(output.encode("utf-8", "replace")) > _MAX_WHOIS_BYTES:
@@ -236,12 +275,13 @@ def _tailscaled_whois(host: str | None, port: int | None) -> WhoIsIdentity | Non
     ``DASHBOARD_TAILSCALE_WSL_WHOIS=1``, falls back to the Windows-hosted
     ``tailscale.exe whois`` transport (still fail-closed on any mismatch).
     """
-    if not isinstance(host, str) or not host.strip() or not is_valid_port(port):
+    canonical_host = _canonical_whois_host(host)
+    if canonical_host is None or not is_valid_port(port):
         return None
-    verified = _tailscaled_whois_localapi(host, port)
+    verified = _tailscaled_whois_localapi(canonical_host, port)
     if verified is not None:
         return verified
-    return _tailscaled_whois_windows_cli(host, port)
+    return _tailscaled_whois_windows_cli(canonical_host, port)
 
 
 class TransportPeerMiddleware:
@@ -276,7 +316,7 @@ def build_asgi_app(app: ASGIApp) -> ASGIApp:
 
 
 def _tailscale_auth_enabled() -> bool:
-    return os.environ.get("DASHBOARD_TAILSCALE_AUTH") == "1"
+    return _env_flag("DASHBOARD_TAILSCALE_AUTH")
 
 
 def _is_loopback_addr(host: str | None) -> bool:
@@ -316,14 +356,21 @@ def windows_serve_identity(host: str, login: str) -> WhoIsIdentity | None:
 
 
 def _self_tailnet_ips() -> set[str] | None:
-    """This host's own tailnet addresses, or ``None`` when not configured."""
+    """This host's own tailnet addresses, or ``None`` when unset or malformed.
+
+    Every CSV token must parse via ``ipaddress.ip_address`` (#5530); one bad
+    token fails closed to ``None`` so no ``tailnet-approver`` role is granted.
+    """
     raw = os.environ.get("DASHBOARD_TAILSCALE_SELF_IPS", "")
+    if not raw.strip():
+        return None
     ips: set[str] = set()
     for part in raw.split(","):
         try:
             ips.add(str(ipaddress.ip_address(part.strip())))
         except ValueError:
-            continue
+            log.warning("ignoring malformed DASHBOARD_TAILSCALE_SELF_IPS; approver role disabled")
+            return None
     return ips or None
 
 
@@ -348,7 +395,7 @@ def tailnet_principal(request: HTTPConnection) -> Principal | None:
     if not _tailscale_auth_enabled():
         return None
 
-    direct_allow = os.getenv("DASHBOARD_TAILSCALE_DIRECT_ALLOW", "0").strip().lower() in ("1", "true", "yes")
+    direct_allow = _env_flag("DASHBOARD_TAILSCALE_DIRECT_ALLOW")
     scope = getattr(request, "scope", None)
     transport_peer = scope.get(_TRANSPORT_PEER_SCOPE_KEY) if isinstance(scope, dict) else None
     transport_port = scope.get(_TRANSPORT_PEER_PORT_SCOPE_KEY) if isinstance(scope, dict) else None
@@ -413,9 +460,7 @@ def tailnet_principal(request: HTTPConnection) -> Principal | None:
     roles = ["loopback"]
     if _from_other_tailnet_device(str(resolved_host)):
         roles.append(TAILNET_APPROVER_ROLE)
-    if os.getenv("DASHBOARD_TAILSCALE_OPERATOR_WRITES", "0").strip().lower() in ("1", "true", "yes") or os.getenv(
-        "DASHBOARD_LOOPBACK_OPERATOR_WRITES", "0"
-    ).strip().lower() in ("1", "true", "yes"):
+    if _env_flag("DASHBOARD_TAILSCALE_OPERATOR_WRITES") or _env_flag("DASHBOARD_LOOPBACK_OPERATOR_WRITES"):
         for extra_role in ("operator", "admin"):
             if extra_role not in roles:
                 roles.append(extra_role)
